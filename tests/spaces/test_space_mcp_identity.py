@@ -335,9 +335,16 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                 db, space_id=space_id, creator_id=_ALICE_ID, agent_id=pm_agent_id, model_id=exec_t.model.id, title="打开原型页"
             )
             ambient_run = await launch_space_task_run(
-                db, space, target=exec_t, actor_id=_ALICE_ID, actor_display_name="Alice",
-                input_text=trigger_msg.content, request_key=f"amb-mcp-{uuid4().hex}",
-                topic_session=topic, trigger_message_seq=int(trigger_msg.seq), trigger_source=RunTriggerSource.AMBIENT.value,
+                db,
+                space,
+                target=exec_t,
+                actor_id=_ALICE_ID,
+                actor_display_name="Alice",
+                input_text=trigger_msg.content,
+                request_key=f"amb-mcp-{uuid4().hex}",
+                topic_session=topic,
+                trigger_message_seq=int(trigger_msg.seq),
+                trigger_source=RunTriggerSource.AMBIENT.value,
             )
             ambient_run_id = ambient_run.id
 

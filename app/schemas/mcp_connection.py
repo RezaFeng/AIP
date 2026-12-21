@@ -16,8 +16,13 @@ def _validate_mcp_url(value: str) -> str:
     try:
         p = urlsplit(raw)
         valid = (
-            p.scheme in ("http", "https") and bool(p.hostname) and p.username is None and p.password is None and not p.fragment
-            and (p.port is None or 1 <= p.port <= 65535) and not any(c.isspace() or ord(c) < 32 for c in raw)
+            p.scheme in ("http", "https")
+            and bool(p.hostname)
+            and p.username is None
+            and p.password is None
+            and not p.fragment
+            and (p.port is None or 1 <= p.port <= 65535)
+            and not any(c.isspace() or ord(c) < 32 for c in raw)
         )
     except ValueError:
         valid = False
@@ -54,8 +59,7 @@ class _McpConnInputBase(BaseModel):
 
 _APPROVAL_DESC = "连接允许的最高工具权限档位：read_only / controlled_write / auto_approve"
 _BINDING_DESC = (
-    "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，"
-    "user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
+    "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
 )
 _PROPAGATE_DESC = "是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）"
 _URL_DESC = "远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）"
@@ -197,7 +201,10 @@ class McpUserBindingStartIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     redirect_uri: str | None = Field(
-        default=None, max_length=1024, description="OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）", examples=["https://app.example.com/settings/mcp"]
+        default=None,
+        max_length=1024,
+        description="OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）",
+        examples=["https://app.example.com/settings/mcp"],
     )
 
     @field_validator("redirect_uri")
@@ -210,7 +217,9 @@ class McpUserBindingStartOut(BaseModel):
     connection_id: int = Field(description="MCP 连接 ID", examples=[1])
     mode: McpUserBindingMode = Field(description="调用者个人绑定模式", examples=["pairing_code"])
     pairing_code: str | None = Field(default=None, description="一次性配对码（pairing_code 模式返回）", examples=["PAIR-123456"])
-    authorize_url: str | None = Field(default=None, description="远端网页授权跳转地址（oauth_redirect 模式返回）", examples=["https://auth.example.com/authorize?state=xyz"])
+    authorize_url: str | None = Field(
+        default=None, description="远端网页授权跳转地址（oauth_redirect 模式返回）", examples=["https://auth.example.com/authorize?state=xyz"]
+    )
     ws_url: str | None = Field(default=None, description="远端本地桥接 WebSocket 地址", examples=[None])
     state: str | None = Field(default=None, description="远端绑定流程状态标识", examples=["state-abc"])
     expires_in: int | None = Field(default=None, description="配对码或授权会话有效秒数", examples=[300])

@@ -43,7 +43,13 @@ class ResourceType(StrEnum):
 
 class GranteeType(StrEnum):
     PLATFORM_ALL, TENANT, ORG_SUBTREE, ORG_UNIT, ROLE, COLLAB_SPACE, USER = (
-        "platform_all", "tenant", "org_subtree", "org_unit", "role", "collab_space", "user",
+        "platform_all",
+        "tenant",
+        "org_subtree",
+        "org_unit",
+        "role",
+        "collab_space",
+        "user",
     )
 
 
@@ -53,7 +59,11 @@ class GrantAccessLevel(StrEnum):
 
 class ApprovalTicketKind(StrEnum):
     SKILL_PUBLISH, MCP_PUBLISH, MCP_ACCESS_REQUEST, AGENT_PUBLISH, MODEL_PUBLISH = (
-        "skill_publish", "mcp_publish", "mcp_access_request", "agent_publish", "model_publish",
+        "skill_publish",
+        "mcp_publish",
+        "mcp_access_request",
+        "agent_publish",
+        "model_publish",
     )
 
 

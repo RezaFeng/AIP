@@ -22,6 +22,7 @@ from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
+
 @pytest.fixture(autouse=True)
 def _register_project_test_plugins() -> None:
     register_project_plugins()
@@ -298,9 +299,7 @@ async def test_default_workspace_isolation_session_move_and_step_fork(tmp_path: 
 
         # 默认工作区会话 vs 项目会话
         s_default = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "日常随聊"})).json()
-        s_proj = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "架构评审", "project_id": pid})
-        ).json()
+        s_proj = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "架构评审", "project_id": pid})).json()
         assert s_default["project_id"] is None
         assert s_proj["project_id"] == pid
 
@@ -445,10 +444,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
             assert (await db.get(Artifact, uploaded_id)).expires_at is not None
 
         # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限（单次最多绑定 20 个）
-        extra_ids = [
-            await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x")
-            for i in range(24)
-        ]
+        extra_ids = [await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x") for i in range(24)]
         fill_resp_1 = await env.client.post(
             f"/api/v2/projects/{p1}/files",
             headers=h1,
@@ -478,9 +474,7 @@ async def test_project_delete_detach_and_cascade_sessions(tmp_path: Path) -> Non
         # 场景 A: delete_sessions=False 将会话移回默认工作区
         p_keep = await env.client.post("/api/v2/projects", headers=h1, json={"name": "保留会话项目"})
         p_keep_id = p_keep.json()["id"]
-        s_keep = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "保留会话", "project_id": p_keep_id})
-        ).json()["id"]
+        s_keep = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "保留会话", "project_id": p_keep_id})).json()["id"]
 
         del_keep = await env.client.post(
             f"/api/v2/projects/{p_keep_id}/delete",
@@ -495,9 +489,7 @@ async def test_project_delete_detach_and_cascade_sessions(tmp_path: Path) -> Non
         # 场景 B: delete_sessions=True 同步逻辑删除工作区下会话
         p_drop = await env.client.post("/api/v2/projects", headers=h1, json={"name": "级联删除项目"})
         p_drop_id = p_drop.json()["id"]
-        s_drop = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "待删会话", "project_id": p_drop_id})
-        ).json()["id"]
+        s_drop = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "待删会话", "project_id": p_drop_id})).json()["id"]
 
         del_drop = await env.client.post(
             f"/api/v2/projects/{p_drop_id}/delete",

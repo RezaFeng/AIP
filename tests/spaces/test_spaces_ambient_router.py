@@ -135,30 +135,56 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
             msg_row = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == msg_seq))
             assert msg_row is not None
             dec = await resolve_ambient_routing_decision(
-                db, space_id, msg_row,
+                db,
+                space_id,
+                msg_row,
                 AmbientRouteOut(
                     scene_analysis="用户明确提出明天的华东负荷预测调整问题，属于负荷分析专家职责",
-                    intent_kind="task_for_ai", should_respond=True, target_ref=f"agent:{spec_id}",
-                    session_action="new", session_id=None, topic_title="华东负荷预测调整",
+                    intent_kind="task_for_ai",
+                    should_respond=True,
+                    target_ref=f"agent:{spec_id}",
+                    session_action="new",
+                    session_id=None,
+                    topic_title="华东负荷预测调整",
                 ),
             )
             assert dec is not None and (dec.agent_id, dec.topic_title) == (spec_id, "华东负荷预测调整")
 
             # 2) 非可行动意图（uncertain）或编造的封闭名册外 target_ref -> 自动抑制
-            assert await resolve_ambient_routing_decision(
-                db, space_id, msg_row,
-                AmbientRouteOut(
-                    scene_analysis="意图尚不明确，保守静默", intent_kind="uncertain", should_respond=True,
-                    target_ref="space_assistant", session_action="new", session_id=None, topic_title="不应触发",
-                ),
-            ) is None
-            assert await resolve_ambient_routing_decision(
-                db, space_id, msg_row,
-                AmbientRouteOut(
-                    scene_analysis="模型幻觉输出不存在的专家ID", intent_kind="task_for_ai", should_respond=True,
-                    target_ref="agent:999999", session_action="new", session_id=None, topic_title="不应触发",
-                ),
-            ) is None
+            assert (
+                await resolve_ambient_routing_decision(
+                    db,
+                    space_id,
+                    msg_row,
+                    AmbientRouteOut(
+                        scene_analysis="意图尚不明确，保守静默",
+                        intent_kind="uncertain",
+                        should_respond=True,
+                        target_ref="space_assistant",
+                        session_action="new",
+                        session_id=None,
+                        topic_title="不应触发",
+                    ),
+                )
+                is None
+            )
+            assert (
+                await resolve_ambient_routing_decision(
+                    db,
+                    space_id,
+                    msg_row,
+                    AmbientRouteOut(
+                        scene_analysis="模型幻觉输出不存在的专家ID",
+                        intent_kind="task_for_ai",
+                        should_respond=True,
+                        target_ref="agent:999999",
+                        session_action="new",
+                        session_id=None,
+                        topic_title="不应触发",
+                    ),
+                )
+                is None
+            )
 
         # 3) 发送更新的人类消息 msg2 后，旧 seq 上下文准备自动退出，仅最新 seq 有效
         msg2 = await client.post(
@@ -575,10 +601,17 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
             f_msg = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == followup_seq))
             assert f_msg is not None
             resolved_f = await resolve_ambient_routing_decision(
-                db, space_id, f_msg,
+                db,
+                space_id,
+                f_msg,
                 AmbientRouteOut(
-                    scene_analysis="尝试错误续接等待审批的会话", intent_kind="task_for_ai", should_respond=True,
-                    target_ref=f"agent:{spec_id}", session_action="continue", session_id=interrupted_sess.id, topic_title="",
+                    scene_analysis="尝试错误续接等待审批的会话",
+                    intent_kind="task_for_ai",
+                    should_respond=True,
+                    target_ref=f"agent:{spec_id}",
+                    session_action="continue",
+                    session_id=interrupted_sess.id,
+                    topic_title="",
                 ),
             )
         assert resolved_f is not None

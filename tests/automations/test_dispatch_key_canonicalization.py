@@ -234,11 +234,7 @@ async def test_r5_versioned_webhook_digests_v2_v1_unknown_unversioned_and_pre019
 
         async def _complete_all_runs() -> None:
             async with env.sessions.begin() as db:
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.automation_id == auto_id)
-                    .values(state=RunState.COMPLETED.value, active_thread_id=None)
-                )
+                await db.execute(update(AgentRun).where(AgentRun.automation_id == auto_id).values(state=RunState.COMPLETED.value, active_thread_id=None))
 
         async def _post(delivery_id: str, body: bytes, content_type: str = "application/json"):
             return await client.post(
@@ -284,9 +280,5 @@ async def test_r5_versioned_webhook_digests_v2_v1_unknown_unversioned_and_pre019
         # 2) 非 v2: 摘要（v1:/v3:/无版本 64-hex/NULL）一律 fail-closed 409
         for non_v2 in ("v1:" + ("b" * 61), "v3:" + ("a" * 61), hashlib.sha256(b'["json",1]').hexdigest(), None):
             async with env.sessions.begin() as db:
-                await db.execute(
-                    update(AutomationDispatch)
-                    .where(AutomationDispatch.id == r_arr.json()["dispatch_id"])
-                    .values(webhook_payload_sha256=non_v2)
-                )
+                await db.execute(update(AutomationDispatch).where(AutomationDispatch.id == r_arr.json()["dispatch_id"]).values(webhook_payload_sha256=non_v2))
             assert (await _post("v2-arr", b'["json", 1]')).status_code == 409

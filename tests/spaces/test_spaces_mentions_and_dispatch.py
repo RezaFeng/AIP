@@ -256,12 +256,8 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
 
         # 为群助手与财务专家各自预置 1 个空闲开放话题，确保后续显式 @ 命中外部话题路由分支
         async with env.sessions() as db:
-            asst_idle = await create_space_topic_session(
-                db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="Q4 预算核对"
-            )
-            spec_idle = await create_space_topic_session(
-                db, space_id=space_id, creator_id=1, agent_id=spec_id, model_id=1, title="差旅报销规范"
-            )
+            asst_idle = await create_space_topic_session(db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="Q4 预算核对")
+            spec_idle = await create_space_topic_session(db, space_id=space_id, creator_id=1, agent_id=spec_id, model_id=1, title="差旅报销规范")
             await db.commit()
 
         gate = asyncio.Event()
@@ -271,10 +267,7 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
         async def _gated_router(messages, info: AgentInfo) -> ModelResponse:
             nonlocal entered_count
             prompt_text = "\n".join(
-                pt.content
-                for msg in messages
-                for pt in getattr(msg, "parts", ())
-                if hasattr(pt, "content") and isinstance(pt.content, str)
+                pt.content for msg in messages for pt in getattr(msg, "parts", ()) if hasattr(pt, "content") and isinstance(pt.content, str)
             )
             entered_count += 1
             if entered_count >= 2:
@@ -402,9 +395,7 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
                 # 3) 撤回竞态保护：消息落库后、路由模型返回前用户撤回消息 -> 后台安静中止，零 Run 落库且状态为 skipped
                 # 为群助手补建一个空闲话题（前一条已把 asst_idle 置为排队占用），确保本轮再次进入后台路由模型分支
                 async with env.sessions() as db:
-                    await create_space_topic_session(
-                        db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="空闲待命话题"
-                    )
+                    await create_space_topic_session(db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="空闲待命话题")
                     await db.commit()
 
                 gate2 = asyncio.Event()
@@ -573,11 +564,7 @@ async def test_quote_reply_mention_only_smart_assist_automation_and_disabled_spe
 
         # 5) 停用法务专家后，在 smart_assist 下引用法务专家消息 -> 0 runs 且 suppress_ambient=True，拦截后台误路由
         async with env.sessions() as db:
-            await db.execute(
-                update(CollabSpaceAgent)
-                .where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == spec_id)
-                .values(enabled=False)
-            )
+            await db.execute(update(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == spec_id).values(enabled=False))
             await db.commit()
 
         q_disabled = await client.post(
@@ -686,7 +673,6 @@ async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_a
         amb_run = spawned[0]
         assert amb_run.trigger_source == RunTriggerSource.AMBIENT.value
         async with env.sessions() as db:
-
             # 验证 AgentMessageAttachment 已落库
             att = await db.scalar(
                 select(AgentMessageAttachment)

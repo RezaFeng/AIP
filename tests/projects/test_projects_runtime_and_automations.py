@@ -33,6 +33,7 @@ from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
+
 @pytest.fixture(autouse=True)
 def _register_project_test_plugins() -> None:
     register_project_plugins()
@@ -77,9 +78,7 @@ async def test_project_runtime_prompt_sandbox_context_and_subagent_inheritance(t
         sess_artifact_id = sess_upload["id"]
 
         # 创建项目会话与默认工作区会话，分别发起 Run
-        proj_sess = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "项目会话", "project_id": pid})
-        ).json()
+        proj_sess = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "项目会话", "project_id": pid})).json()
         def_sess = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "默认会话"})).json()
 
         proj_run_resp = await env.client.post(
@@ -108,21 +107,13 @@ async def test_project_runtime_prompt_sandbox_context_and_subagent_inheritance(t
             assert def_run.project_id is None
 
             # 2) RunContextProvider 渐进式文件索引：项目运行有索引，默认工作区运行为空
-            proj_ctx = [
-                contrib
-                for provider in iter_run_context_providers()
-                for contrib in await provider(db, proj_run, catalog_model=model, resume=False)
-            ]
+            proj_ctx = [contrib for provider in iter_run_context_providers() for contrib in await provider(db, proj_run, catalog_model=model, resume=False)]
             assert any(
                 doc.source == "project_files" and "/input/project_ref.txt" in doc.content and proj_artifact_id in doc.content
                 for contrib in proj_ctx
                 for doc in contrib.documents
             )
-            def_ctx = [
-                contrib
-                for provider in iter_run_context_providers()
-                for contrib in await provider(db, def_run, catalog_model=model, resume=False)
-            ]
+            def_ctx = [contrib for provider in iter_run_context_providers() for contrib in await provider(db, def_run, catalog_model=model, resume=False)]
             assert not any(doc.source == "project_files" for contrib in def_ctx for doc in contrib.documents)
 
         # 3) resolve_sandbox_input_artifacts 同时包含会话附件与项目共享文件
@@ -166,9 +157,7 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
         ).json()
         pid = proj["id"]
 
-        sess = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "主对话", "project_id": pid})
-        ).json()
+        sess = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "主对话", "project_id": pid})).json()
         upload = await presigned_upload_file(env.client, h1, "guide.txt", b"guide body")
         artifact_id = upload["id"]
 
@@ -377,9 +366,7 @@ async def test_project_automations_scoping_tool_dispatch_and_cascades(tmp_path: 
         assert auto["model_id"] == 2
 
         # 3) 对话中 AutomationToolSource.create_automation 默认继承 run.project_id，use_default_workspace=True 建在默认工作区
-        proj_sess = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "对话建自动化", "project_id": pid})
-        ).json()
+        proj_sess = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "对话建自动化", "project_id": pid})).json()
         proj_run = (
             await env.client.post(
                 f"/api/v2/sessions/{proj_sess['id']}/runs",

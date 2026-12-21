@@ -40,12 +40,8 @@ class QoSLane(StrEnum):
     P0_INTERACTIVE, P1_SYNC_SUBAGENT, P2_BACKGROUND = "p0_interactive", "p1_sync_subagent", "p2_background"
 
 
-def qos_lane_priority(lane: QoSLane) -> int:
-    return 0 if lane == QoSLane.P0_INTERACTIVE else (1 if lane == QoSLane.P1_SYNC_SUBAGENT else 2)
-
-
 def qos_lane_for_run(
-    run: Any = None, *, parent_run_id: Any = _UNSET, execution_mode: Any = _UNSET, trigger_source: Any = _UNSET, automation_id: Any = _UNSET,
+    run: Any = None, *, parent_run_id: Any = _UNSET, execution_mode: Any = _UNSET, trigger_source: Any = _UNSET, automation_id: Any = _UNSET
 ) -> QoSLane:
     p_id = getattr(run, "parent_run_id", None) if parent_run_id is _UNSET else parent_run_id
     mode = getattr(run, "execution_mode", None) if execution_mode is _UNSET else execution_mode
@@ -65,7 +61,9 @@ class ConcurrencyLimitExceeded(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ConcurrencyLease:
-    token: str; keys: tuple[str, ...]; backend: Literal["redis"] = "redis"  # noqa: E702
+    token: str
+    keys: tuple[str, ...]
+    backend: Literal["redis"] = "redis"  # noqa: E702
 
 
 class DistributedConcurrencyLimiter:
@@ -90,8 +88,13 @@ class DistributedConcurrencyLimiter:
         return await redis.eval(_LUA_ACQUIRE_MULTI, len(keys), *keys, *args)
 
     async def acquire_many(
-        self, buckets: Sequence[tuple[str, int]], *, wait_timeout_seconds: float = 0.0,
-        lease_ttl_seconds: float = 300.0, redis_factory: Callable[[], Awaitable[Any]] | None = None, priority: int = 0,
+        self,
+        buckets: Sequence[tuple[str, int]],
+        *,
+        wait_timeout_seconds: float = 0.0,
+        lease_ttl_seconds: float = 300.0,
+        redis_factory: Callable[[], Awaitable[Any]] | None = None,
+        priority: int = 0,
     ) -> ConcurrencyLease | None:
         del priority
         deduped: dict[str, int] = {}
@@ -167,14 +170,15 @@ class CapacityScopeLevel(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class CapacityLockKey:
-    level: CapacityScopeLevel; stable_id: str  # noqa: E702
+    level: CapacityScopeLevel
+    stable_id: str  # noqa: E702
     advisory_name = property(lambda self: self.stable_id)
 
 
 def subagent_capacity_lock_key(scope_key: str) -> CapacityLockKey:
     adv, raw = (scope_key if scope_key.startswith("subagent_slot:") else f"subagent_slot:{scope_key}"), scope_key.removeprefix("subagent_slot:")
-    lvl = CapacityScopeLevel.SPACE if raw.startswith("space:") else (
-        CapacityScopeLevel.SESSION if raw.startswith("session:") else CapacityScopeLevel.DELEGATION
+    lvl = (
+        CapacityScopeLevel.SPACE if raw.startswith("space:") else (CapacityScopeLevel.SESSION if raw.startswith("session:") else CapacityScopeLevel.DELEGATION)
     )
     return CapacityLockKey(lvl, adv)
 
@@ -191,16 +195,31 @@ class RootBudgetExceededError(RuntimeError):
 
 @dataclass(slots=True)
 class RootBudgetSnapshot:
-    max_total_actions: int | None = None; settled_actions: int = 0; settled_subagent_spawns: int = 0  # noqa: E702
-    reserved_actions: int = 0; unknown_actions: int = 0; max_model_calls: int | None = None  # noqa: E702
-    settled_model_calls: int = 0; reserved_model_calls: int = 0; unknown_model_calls: int = 0  # noqa: E702
-    unknown_model_ops_count: int = 0; written_off_model_calls: int = 0; max_total_tokens: int | None = None  # noqa: E702
-    settled_total_tokens: int = 0; reserved_tokens: int = 0; unknown_tokens: int = 0; written_off_tokens: int = 0  # noqa: E702
-    max_pending_unknown_model_ops: int | None = None; settled_steps: int = 0  # noqa: E702
-    reserved_by_action: dict[str, int] = field(default_factory=dict); unknown_pending_by_action: dict[str, int] = field(default_factory=dict)  # noqa: E702
-    reserved_model_calls_by_op: dict[str, int] = field(default_factory=dict); reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)  # noqa: E702
+    max_total_actions: int | None = None
+    settled_actions: int = 0
+    settled_subagent_spawns: int = 0  # noqa: E702
+    reserved_actions: int = 0
+    unknown_actions: int = 0
+    max_model_calls: int | None = None  # noqa: E702
+    settled_model_calls: int = 0
+    reserved_model_calls: int = 0
+    unknown_model_calls: int = 0  # noqa: E702
+    unknown_model_ops_count: int = 0
+    written_off_model_calls: int = 0
+    max_total_tokens: int | None = None  # noqa: E702
+    settled_total_tokens: int = 0
+    reserved_tokens: int = 0
+    unknown_tokens: int = 0
+    written_off_tokens: int = 0  # noqa: E702
+    max_pending_unknown_model_ops: int | None = None
+    settled_steps: int = 0  # noqa: E702
+    reserved_by_action: dict[str, int] = field(default_factory=dict)
+    unknown_pending_by_action: dict[str, int] = field(default_factory=dict)  # noqa: E702
+    reserved_model_calls_by_op: dict[str, int] = field(default_factory=dict)
+    reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)  # noqa: E702
     unknown_model_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
-    settled_model_calls_by_role: dict[str, int] = field(default_factory=dict); settled_tokens_by_role: dict[str, int] = field(default_factory=dict)  # noqa: E702
+    settled_model_calls_by_role: dict[str, int] = field(default_factory=dict)
+    settled_tokens_by_role: dict[str, int] = field(default_factory=dict)  # noqa: E702
 
     max_total_actions_source = property(lambda s: "unlimited" if s.max_total_actions is None else "explicit")
     committed_and_reserved = property(lambda s: int(s.settled_actions) + int(s.reserved_actions) + int(s.unknown_actions))
@@ -209,41 +228,62 @@ class RootBudgetSnapshot:
     in_flight_reserved_tokens = property(lambda s: int(s.reserved_tokens))
     unknown_model_tokens = property(lambda s: int(s.unknown_tokens))
     written_off_total_tokens = property(lambda s: int(s.written_off_tokens))
-    committed_and_reserved_model_calls = property(lambda s: int(s.settled_model_calls) + int(s.reserved_model_calls) + int(s.unknown_model_calls) + int(s.written_off_model_calls))  # noqa: E501
+    committed_and_reserved_model_calls = property(
+        lambda s: int(s.settled_model_calls) + int(s.reserved_model_calls) + int(s.unknown_model_calls) + int(s.written_off_model_calls)
+    )  # noqa: E501
     remaining_model_calls = property(lambda s: None if s.max_model_calls is None else max(0, int(s.max_model_calls) - s.committed_and_reserved_model_calls))
     committed_and_reserved_tokens = property(lambda s: int(s.settled_total_tokens) + int(s.reserved_tokens) + int(s.unknown_tokens) + int(s.written_off_tokens))
     remaining_tokens = property(lambda s: None if s.max_total_tokens is None else max(0, int(s.max_total_tokens) - s.committed_and_reserved_tokens))
     action_budget_status = property(
-        lambda s: "unlimited" if s.max_total_actions is None else (
-            "available" if s.committed_and_reserved < s.max_total_actions
-            else ("temporarily_reserved" if s.settled_actions < s.max_total_actions else "exhausted")
+        lambda s: (
+            "unlimited"
+            if s.max_total_actions is None
+            else (
+                "available"
+                if s.committed_and_reserved < s.max_total_actions
+                else ("temporarily_reserved" if s.settled_actions < s.max_total_actions else "exhausted")
+            )
         )
     )
-    budget_buckets = property(lambda s: {
-        "settled": {"calls": int(s.settled_model_calls), "tokens": int(s.settled_total_tokens)},
-        "in_flight_reserved": {"calls": int(s.reserved_model_calls), "tokens": int(s.reserved_tokens)},
-        "unknown": {"calls": int(s.unknown_model_calls), "tokens": int(s.unknown_tokens)},
-        "written_off": {"calls": int(s.written_off_model_calls), "tokens": int(s.written_off_tokens)},
-    })
-    unknown_model_ops_audit_view = property(lambda s: [
-        {
-            "op_id": str(k), "calls": max(0, int(it.get("calls") or 0)), "reserved_tokens": max(0, int(it.get("reserved_tokens") or 0)),
-            "role": str(it.get("role") or "primary"), "disposition": str(it.get("disposition") or "stream_interrupted_unknown"),
-            "run_id": str(it["run_id"]) if isinstance(it.get("run_id"), str) and it["run_id"] else None,
-            "updated_at": str(it["updated_at"]) if isinstance(it.get("updated_at"), str) and it["updated_at"] else None,
+    budget_buckets = property(
+        lambda s: {
+            "settled": {"calls": int(s.settled_model_calls), "tokens": int(s.settled_total_tokens)},
+            "in_flight_reserved": {"calls": int(s.reserved_model_calls), "tokens": int(s.reserved_tokens)},
+            "unknown": {"calls": int(s.unknown_model_calls), "tokens": int(s.unknown_tokens)},
+            "written_off": {"calls": int(s.written_off_model_calls), "tokens": int(s.written_off_tokens)},
         }
-        for k, it in s.unknown_model_ops.items() if isinstance(it, dict)
-    ])
+    )
+    unknown_model_ops_audit_view = property(
+        lambda s: [
+            {
+                "op_id": str(k),
+                "calls": max(0, int(it.get("calls") or 0)),
+                "reserved_tokens": max(0, int(it.get("reserved_tokens") or 0)),
+                "role": str(it.get("role") or "primary"),
+                "disposition": str(it.get("disposition") or "stream_interrupted_unknown"),
+                "run_id": str(it["run_id"]) if isinstance(it.get("run_id"), str) and it["run_id"] else None,
+                "updated_at": str(it["updated_at"]) if isinstance(it.get("updated_at"), str) and it["updated_at"] else None,
+            }
+            for k, it in s.unknown_model_ops.items()
+            if isinstance(it, dict)
+        ]
+    )
 
     def format_action_budget_rejection(self, action_label: str = "工具操作") -> dict[str, Any]:
         status, retryable = self.action_budget_status, self.action_budget_status == "temporarily_reserved"
         msg = (
             f"根任务累计操作配额暂被在途预留或待核对动作占满（已结算 {self.settled_actions}/预留 {self.reserved_actions}/"
             f"待核对 {self.unknown_actions}/上限 {self.max_total_actions}），暂缓派发{action_label}，待预留释放后可重试"
-            if retryable else f"根任务累计操作配额已耗尽（已用/预留/待核对 {self.committed_and_reserved}/{self.max_total_actions}），拒绝继续派发{action_label}"
+            if retryable
+            else f"根任务累计操作配额已耗尽（已用/预留/待核对 {self.committed_and_reserved}/{self.max_total_actions}），拒绝继续派发{action_label}"
         )
         return {
-            "error": "root_budget_exceeded", "budget_status": status, "settled_actions": int(self.settled_actions),
-            "reserved_actions": int(self.reserved_actions), "unknown_actions": int(self.unknown_actions),
-            "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None, "retryable": retryable, "message": msg,
+            "error": "root_budget_exceeded",
+            "budget_status": status,
+            "settled_actions": int(self.settled_actions),
+            "reserved_actions": int(self.reserved_actions),
+            "unknown_actions": int(self.unknown_actions),
+            "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None,
+            "retryable": retryable,
+            "message": msg,
         }

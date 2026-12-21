@@ -75,7 +75,6 @@ async def _spawn_test_adhoc_child(
     )
 
 
-
 @pytest.mark.anyio
 async def test_due_dispatch_overlap_skip_circuit_breaker_and_agent_delete_pause(tmp_path: Path) -> None:
     async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
@@ -145,7 +144,6 @@ async def test_due_dispatch_overlap_skip_circuit_breaker_and_agent_delete_pause(
             assert auto.state == AutomationState.PAUSED.value
             assert auto.pause_reason == AutomationPauseReason.AGENT_DELETED.value
             assert auto.next_run_at is None
-
 
 
 @pytest.mark.anyio
@@ -253,7 +251,6 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
         assert revoke_resp.status_code == 200, revoke_resp.text
         assert revoke_resp.json()["standing_grants"]["tools"] == []
         assert revoke_resp.headers["ETag"] == f'"v{revoke_resp.json()["standing_grants"]["version"]}"'
-
 
 
 @pytest.mark.anyio
@@ -387,7 +384,6 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
         assert reactivated.json()["next_run_at"] is not None
 
 
-
 @pytest.mark.anyio
 async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
     tmp_path: Path,
@@ -456,7 +452,6 @@ async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
         )
         assert third.status_code == 429
         assert third.json()["code"] == "AUTOMATION_CONCURRENCY_LIMIT"
-
 
 
 @pytest.mark.anyio
@@ -623,7 +618,6 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
         assert history_after["items"][0]["pending_interrupt_kind"] is None
 
 
-
 @pytest.mark.anyio
 async def test_dispatch_due_failure_savepoint_preserves_circuit_breaker_and_no_orphan_session(
     tmp_path: Path,
@@ -674,9 +668,7 @@ async def test_dispatch_due_failure_savepoint_preserves_circuit_breaker_and_no_o
                 )
             )
             assert int(failed_count or 0) == 2
-            orphan_sessions = await db.scalar(
-                select(func.count(AgentSession.id)).where(AgentSession.automation_id == auto_id)
-            )
+            orphan_sessions = await db.scalar(select(func.count(AgentSession.id)).where(AgentSession.automation_id == auto_id))
             assert int(orphan_sessions or 0) == 0
 
         # 2. 一次性任务首派失败（即使 max_consecutive_failures=3）也立即转为 paused，避免残留 active 且 next_run_at=None 的僵尸规则
@@ -705,10 +697,13 @@ async def test_dispatch_due_failure_savepoint_preserves_circuit_breaker_and_no_o
             once_auto = await db.get(Automation, once_id)
             assert once_auto is not None
             once_auto.next_run_at = shanghai_now(naive=True) - timedelta(seconds=10)
-        assert await dispatch_due_automations(
-            env.sessions,
-            settings=AppSettings(automation=AutomationSettings(max_consecutive_failures=3)),
-        ) == 0
+        assert (
+            await dispatch_due_automations(
+                env.sessions,
+                settings=AppSettings(automation=AutomationSettings(max_consecutive_failures=3)),
+            )
+            == 0
+        )
         async with env.sessions() as db:
             once_auto = await db.get(Automation, once_id)
             assert once_auto is not None

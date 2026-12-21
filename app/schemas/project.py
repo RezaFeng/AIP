@@ -11,14 +11,17 @@ from app.core.settings import MAX_UPLOAD_FILES
 from app.schemas.agent_session import PositiveId
 from app.schemas.artifact import ArtifactId
 
+
 def _normalize_optional_text(value: Any) -> Any:
     return (value.strip() or None) if isinstance(value, str) else value
+
 
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 OptionalProjectDescription = Annotated[Annotated[str, StringConstraints(max_length=512)] | None, BeforeValidator(_normalize_optional_text)]
 OptionalProjectIcon = Annotated[Annotated[str, StringConstraints(max_length=64)] | None, BeforeValidator(_normalize_optional_text)]
 OptionalProjectNote = Annotated[Annotated[str, StringConstraints(max_length=255)] | None, BeforeValidator(_normalize_optional_text)]
 ProjectInstructions = Annotated[str, Field(max_length=16384)]
+
 
 class ProjectCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -27,12 +30,12 @@ class ProjectCreateIn(BaseModel):
     description: OptionalProjectDescription = Field(default=None, description="工作区简要描述", examples=["整理华东区域历史负荷数据与预测模型说明", None])
     icon: OptionalProjectIcon = Field(default=None, description="工作区图标标识", examples=["folder-kanban", None])
     instructions: ProjectInstructions = Field(
-        default="", description="项目工作区规范指令（Markdown），提交运行时自动冻结并注入系统提示词",
-        examples=["回答需使用中文，所有数据引用注明来源文件。"],
+        default="", description="项目工作区规范指令（Markdown），提交运行时自动冻结并注入系统提示词", examples=["回答需使用中文，所有数据引用注明来源文件。"]
     )
     default_agent_id: PositiveId | None = Field(default=None, description="工作区可选默认首选智能体 ID", examples=[1, None])
     default_model_id: PositiveId | None = Field(default=None, description="工作区可选默认首选模型 ID", examples=[2, None])
     pinned: bool = Field(default=False, description="是否在侧栏置顶展示", examples=[False])
+
 
 class ProjectUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -41,17 +44,19 @@ class ProjectUpdateIn(BaseModel):
     description: OptionalProjectDescription = Field(default=None, description="更新工作区简要描述；显式传 null 清除", examples=["更新后的项目说明", None])
     icon: OptionalProjectIcon = Field(default=None, description="更新工作区图标标识；显式传 null 清除", examples=["sparkles", None])
     instructions: ProjectInstructions | None = Field(
-        default=None, description="更新项目工作区规范指令（Markdown）", examples=["优先引用共享参考目录中的最新报表。"],
+        default=None, description="更新项目工作区规范指令（Markdown）", examples=["优先引用共享参考目录中的最新报表。"]
     )
     default_agent_id: PositiveId | None = Field(default=None, description="更新默认首选智能体 ID；显式传 null 清除", examples=[1, None])
     default_model_id: PositiveId | None = Field(default=None, description="更新默认首选模型 ID；显式传 null 清除", examples=[2, None])
     pinned: bool | None = Field(default=None, description="是否置顶展示", examples=[True])
     archived: bool | None = Field(default=None, description="是否归档该工作区", examples=[False])
 
+
 class ProjectDeleteIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     delete_sessions: bool = Field(default=False, strict=True, description="是否同时逻辑删除工作区下所有会话；false 时移回默认工作区", examples=[False])
+
 
 class ProjectOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -75,21 +80,25 @@ class ProjectOut(BaseModel):
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-13T07:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-13T08:00:00Z"])
 
+
 class ProjectPageOut(BaseModel):
     items: list[ProjectOut] = Field(description="当前页项目工作区列表", examples=[[]])
     total: int = Field(ge=0, description="符合条件的工作区总数", examples=[5])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
 
+
 class ProjectFileBindIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     artifact_ids: list[ArtifactId] = Field(
-        min_length=1, max_length=MAX_UPLOAD_FILES,
+        min_length=1,
+        max_length=MAX_UPLOAD_FILES,
         description=f"待挂载的正式产物或上传附件 ID 列表（单次 1 至 {MAX_UPLOAD_FILES} 个）",
         examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
     note: OptionalProjectNote = Field(default=None, description="文件用途简注", examples=["2025 年华东片区负荷基准表", None])
+
 
 class ProjectFileOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -104,8 +113,7 @@ class ProjectFileOut(BaseModel):
     version_no: int = Field(default=1, ge=1, description="同名文件当前版本号（1 起单调递增）", examples=[2])
     version_count: int = Field(default=1, ge=1, description="同名文件累计有效版本数", examples=[2])
     source_type: WorkspaceFileSource = Field(
-        default=WorkspaceFileSource.USER_UPLOAD, description="工作区文件来源类型",
-        examples=["user_upload", "agent_generated", "automation_generated"],
+        default=WorkspaceFileSource.USER_UPLOAD, description="工作区文件来源类型", examples=["user_upload", "agent_generated", "automation_generated"]
     )
     producer_agent_id: int | None = Field(default=None, description="产出该文件的智能体 ID；空值表示用户上传或系统默认主控", examples=[1, None])
     producer_name: str = Field(default="用户", description="产出者展示名称", examples=["数据分析助手", "张工"])

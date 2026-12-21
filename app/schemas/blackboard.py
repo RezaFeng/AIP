@@ -159,9 +159,7 @@ def is_human_waiting_interrupt(active_interrupt_kind: InterruptKind | str | None
 
 
 def classify_blackboard_task_status(
-    state: RunState | str,
-    execution_phase: str | None = None,
-    interrupt_kind: InterruptKind | str | None = None,
+    state: RunState | str, execution_phase: str | None = None, interrupt_kind: InterruptKind | str | None = None
 ) -> tuple[BlackboardStatusKind, str]:
     """将运行状态、执行阶段与中断类型投影为黑板态势键与中文文案。"""
     sv = state.value if isinstance(state, RunState) else str(state)
@@ -191,10 +189,7 @@ def format_interrupted_prompt_state(active_interrupt_kind: InterruptKind | str |
 
 
 def format_blackboard_prompt_run_state(
-    state: RunState | str,
-    active_interrupt_kind: InterruptKind | str | None = None,
-    *,
-    extra_queued: int = 0,
+    state: RunState | str, active_interrupt_kind: InterruptKind | str | None = None, *, extra_queued: int = 0
 ) -> tuple[str, str]:
     """将运行状态格式化为路由/上下文 Prompt 语义标签。"""
     sv = state.value if isinstance(state, RunState) else str(state)
@@ -217,10 +212,7 @@ def build_topic_digest_payload(*, goal: str, latest_conclusion: str, key_artifac
 
 
 def normalize_topic_digest(
-    raw: dict[str, Any] | None,
-    *,
-    fallback_preview: str | None = None,
-    fallback_updated_at: datetime | None = None,
+    raw: dict[str, Any] | None, *, fallback_preview: str | None = None, fallback_updated_at: datetime | None = None
 ) -> BlackboardTopicDigestOut | None:
     if isinstance(raw, dict):
         goal = _compact_text(raw.get("goal"), 160)

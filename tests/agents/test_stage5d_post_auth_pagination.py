@@ -398,7 +398,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
 
     admin_conn = await asyncpg.connect(host=pg_host, port=pg_port, user=pg_user, password=pg_pass, database="postgres")
     try:
-        await admin_conn.execute(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\'')
+        await admin_conn.execute(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'")
     finally:
         await admin_conn.close()
 
@@ -473,9 +473,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
                                         "status": 1,
                                     }
                                 )
-                            inserted_ids = list(
-                                (await db.scalars(insert(AgentConfig).returning(AgentConfig.id), batch_rows)).all()
-                            )
+                            inserted_ids = list((await db.scalars(insert(AgentConfig).returning(AgentConfig.id), batch_rows)).all())
                             grant_rows = [
                                 {
                                     "tenant_id": 1,
@@ -596,9 +594,10 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
             with tenant_scope(1):
                 async with sessions() as db:
                     explain_rows = (
-                        await db.execute(
-                            text(
-                                """
+                        (
+                            await db.execute(
+                                text(
+                                    """
                                 EXPLAIN (ANALYZE, FORMAT TEXT)
                                 SELECT a.id
                                 FROM yp_agent_config a
@@ -620,9 +619,12 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
                                 ORDER BY a.is_system_default DESC, a.id DESC
                                 OFFSET 80 LIMIT 20
                                 """
+                                )
                             )
                         )
-                    ).scalars().all()
+                        .scalars()
+                        .all()
+                    )
                     bench["pg_explain_10k_head"] = list(explain_rows)[:6]
 
             assert bench["10k"]["agents_sql_count"] == bench["1k"]["agents_sql_count"]

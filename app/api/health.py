@@ -32,11 +32,7 @@ async def health_ready(db: AsyncSession = Depends(get_db_session)):
     except Exception:
         db_ok = False
         worker_ok = False
-    payload = HealthReadyOut(
-        status="ok" if (db_ok and worker_ok) else "degraded",
-        database=db_ok,
-        worker_available=worker_ok,
-    )
+    payload = HealthReadyOut(status="ok" if (db_ok and worker_ok) else "degraded", database=db_ok, worker_available=worker_ok)
     if not (db_ok and worker_ok):
         return JSONResponse(status_code=503, content=payload.model_dump(mode="json"))
     return payload

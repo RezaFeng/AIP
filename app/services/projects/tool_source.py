@@ -33,36 +33,45 @@ PROJECT_PROMPT_FRAGMENT = (
 )
 
 UPDATE_PROJECT_INSTRUCTIONS_ENTRY = ToolCatalogEntry(
-    model_name="update_project_instructions", display_name="更新项目工作区指令",
-    description="在用户确认后追加或替换当前项目工作区的规范指令（Markdown）", tier="system",
+    model_name="update_project_instructions",
+    display_name="更新项目工作区指令",
+    description="在用户确认后追加或替换当前项目工作区的规范指令（Markdown）",
+    tier="system",
 )
 PIN_PROJECT_FILE_ENTRY = ToolCatalogEntry(
-    model_name="pin_project_file", display_name="固定文件至项目工作区",
-    description="在用户确认后将当前会话中的可读文件固定为项目工作区共享参考文件", tier="system",
+    model_name="pin_project_file",
+    display_name="固定文件至项目工作区",
+    description="在用户确认后将当前会话中的可读文件固定为项目工作区共享参考文件",
+    tier="system",
 )
+
 
 class _UpdateProjectInstructionsArgs(BaseModel):
     mode: Literal["append", "replace"] = Field(default="append", description="更新模式：append 追加至现有指令末尾，replace 全量替换")
     content: str = Field(min_length=1, max_length=MAX_PROJECT_INSTRUCTIONS_CHARS, description="要写入的项目规范指令内容（Markdown）")
     summary: str = Field(min_length=1, max_length=200, description="本次修改的简短变更摘要，将展示在审批卡片中")
+
+
 class _PinProjectFileArgs(BaseModel):
     artifact_id: str = Field(min_length=1, max_length=64, description="要固定到项目工作区的产物或附件 ID")
     note: OptionalProjectNote = Field(default=None, description="可选文件用途简注")
+
+
 def _dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
+
 
 async def _resolve_tool_project_run(ctx: ToolContext, db: AsyncSession, action_label: str) -> tuple[AgentRun, Any, int, int]:
     principal = ctx.authoritative_principal()
     owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
     actor_id = int(principal.effective_principal_id) if principal is not None else owner_id
-    run, attempt = await ctx.require_active_attempt(
-        db, enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
-    )
+    run, attempt = await ctx.require_active_attempt(db, enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None)
     if not run.project_id:
         raise ModelRetry(f"当前运行未关联项目工作区，无法{action_label}")
     if principal is not None and principal.resource_scope.project_id and principal.resource_scope.project_id != run.project_id:
         raise ModelRetry(f"运行项目工作区与已授权主体作用域不一致，无法{action_label}")
     return run, attempt, owner_id, actor_id
+
 
 def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -87,10 +96,15 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
             await ctx.verify_attempt_before_commit(db, attempt)
             await db.commit()
             return _dump({"project_id": project.id, "mode": mode, "summary": summary, "instructions_length": len(new_text), "version": project.version})
+
     return make_native_tool(
-        name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.model_name, description=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.description,
-        handler=_run, args_model=_UpdateProjectInstructionsArgs, base_context=context,
+        name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.model_name,
+        description=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.description,
+        handler=_run,
+        args_model=_UpdateProjectInstructionsArgs,
+        base_context=context,
     )
+
 
 def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -111,15 +125,26 @@ def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
             await ctx.verify_attempt_before_commit(db, attempt)
             await db.commit()
         m = next((item for item in files if item.artifact_id == readable.id), None)
-        return _dump({
-            "project_id": run.project_id, "file_id": m.id if m else None, "artifact_id": readable.id,
-            "filename": m.filename if m else readable.filename, "version_no": m.version_no if m else None,
-            "sandbox_path": m.sandbox_path if m else f"/input/{readable.filename}", "note": m.note if m else note,
-        })
+        return _dump(
+            {
+                "project_id": run.project_id,
+                "file_id": m.id if m else None,
+                "artifact_id": readable.id,
+                "filename": m.filename if m else readable.filename,
+                "version_no": m.version_no if m else None,
+                "sandbox_path": m.sandbox_path if m else f"/input/{readable.filename}",
+                "note": m.note if m else note,
+            }
+        )
+
     return make_native_tool(
-        name=PIN_PROJECT_FILE_ENTRY.model_name, description=PIN_PROJECT_FILE_ENTRY.description,
-        handler=_run, args_model=_PinProjectFileArgs, base_context=context,
+        name=PIN_PROJECT_FILE_ENTRY.model_name,
+        description=PIN_PROJECT_FILE_ENTRY.description,
+        handler=_run,
+        args_model=_PinProjectFileArgs,
+        base_context=context,
     )
+
 
 def make_project_approval_preview_provider(tool_name: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _preview(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -132,10 +157,13 @@ def make_project_approval_preview_provider(tool_name: str) -> Callable[[dict[str
         if tool_name == PIN_PROJECT_FILE_ENTRY.model_name:
             return {k: v.strip()[:lim] for k, lim in (("artifact_id", 64), ("note", 255)) if isinstance(v := arguments.get(k), str) and v.strip()}
         return {}
+
     return _preview
+
 
 class ProjectToolSource:
     catalog_entries: tuple[ToolCatalogEntry, ...] = (UPDATE_PROJECT_INSTRUCTIONS_ENTRY, PIN_PROJECT_FILE_ENTRY)
+
     async def specs(self, _db: Any, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or run.project_id is None or any((run.parent_run_id, run.automation_id, run.space_id)):
             return ()
@@ -146,11 +174,22 @@ class ProjectToolSource:
         return tuple(
             build_tool_spec(
                 ToolDefinition(
-                    name=e.model_name, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL, call_kind=RunCallKind.TOOL,
-                    display_name=e.display_name, prompt_fragment=p, action_domain=ToolActionDomain.PERSISTENT_ACTION, default_requires_approval=True,
+                    name=e.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=e.display_name,
+                    prompt_fragment=p,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
                 ),
-                factory=f, enabled=lambda cur: cur.id == run.id, run=run, facts=context.policy_facts,
-                access_tier=context.access_tier, resource_type="project", resource_id=run.project_id,
+                factory=f,
+                enabled=lambda cur: cur.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=context.access_tier,
+                resource_type="project",
+                resource_id=run.project_id,
             )
             for e, f, p in pairs
         )

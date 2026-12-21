@@ -45,12 +45,20 @@ def configure_telemetry(settings: TelemetrySettings) -> bool:
         return False
     service_name = (settings.service_name or "").strip() or "y-point"
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, headers=parse_otlp_headers(settings.otlp_headers) or None, timeout=settings.timeout_seconds)))  # noqa: E501
+    provider.add_span_processor(
+        BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, headers=parse_otlp_headers(settings.otlp_headers) or None, timeout=settings.timeout_seconds))
+    )  # noqa: E501
     _active_tracer_provider = provider
-    Agent.instrument_all(InstrumentationSettings(
-        tracer_provider=provider, include_content=True, include_binary_content=False,
-        version=5, use_aggregated_usage_attribute_names=True, span_metadata_keys=SPAN_METADATA_KEYS,
-    ))
+    Agent.instrument_all(
+        InstrumentationSettings(
+            tracer_provider=provider,
+            include_content=True,
+            include_binary_content=False,
+            version=5,
+            use_aggregated_usage_attribute_names=True,
+            span_metadata_keys=SPAN_METADATA_KEYS,
+        )
+    )
     logger.info("已启用原生 Pydantic AI OTLP 遥测 service={} endpoint={}", service_name, endpoint)
     return True
 

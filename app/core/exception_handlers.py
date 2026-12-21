@@ -7,10 +7,20 @@ from app.core.execution import RunConflictError, RunNotFoundError
 from app.core.http import problem_response
 
 _HTTP_STATUS_CODES: dict[int, str] = {
-    400: "BAD_REQUEST", 401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND",
-    405: "METHOD_NOT_ALLOWED", 409: "CONFLICT", 412: "ETAG_MISMATCH", 413: "PAYLOAD_TOO_LARGE",
-    415: "UNSUPPORTED_MEDIA_TYPE", 422: "VALIDATION_ERROR", 428: "ETAG_REQUIRED",
-    429: "RATE_LIMITED", 500: "INTERNAL_SERVER_ERROR", 503: "SERVICE_UNAVAILABLE",
+    400: "BAD_REQUEST",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
+    412: "ETAG_MISMATCH",
+    413: "PAYLOAD_TOO_LARGE",
+    415: "UNSUPPORTED_MEDIA_TYPE",
+    422: "VALIDATION_ERROR",
+    428: "ETAG_REQUIRED",
+    429: "RATE_LIMITED",
+    500: "INTERNAL_SERVER_ERROR",
+    503: "SERVICE_UNAVAILABLE",
 }
 
 
@@ -48,8 +58,7 @@ def register_exception_handlers(app: FastAPI, debug: bool) -> None:
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
         issues = [
-            {"loc": list(e.get("loc", ())), "code": str(e.get("type", "validation_error")), "message": str(e.get("msg", "参数校验失败"))}
-            for e in exc.errors()
+            {"loc": list(e.get("loc", ())), "code": str(e.get("type", "validation_error")), "message": str(e.get("msg", "参数校验失败"))} for e in exc.errors()
         ]
         return problem_response(status_code=422, code="VALIDATION_ERROR", detail="请求参数校验失败", request_id=_rid(request), errors=issues)
 

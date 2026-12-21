@@ -76,24 +76,49 @@ def attempt_from_run(run: AttemptCarrier) -> AttemptRef:
 
 def attempt_fencing_predicates(run_cls: Any, attempt: AttemptRef) -> tuple[ColumnElement[bool], ...]:
     worker_cond = run_cls.worker_id.is_(None) if attempt.worker_id is None else run_cls.worker_id == attempt.worker_id
-    return (run_cls.tenant_id == attempt.tenant_id, run_cls.id == attempt.run_id, worker_cond, run_cls.lease_epoch == attempt.epoch, run_cls.lease_token == attempt.token)  # noqa: E501
+    return (
+        run_cls.tenant_id == attempt.tenant_id,
+        run_cls.id == attempt.run_id,
+        worker_cond,
+        run_cls.lease_epoch == attempt.epoch,
+        run_cls.lease_token == attempt.token,
+    )  # noqa: E501
 
 
 class ActionBudgetAuthorityPort(Protocol):
     async def resolve_root_run_id(self, db: AsyncSession, run_id: str) -> str: ...
-    async def reserve_root_budget_action(self, db: AsyncSession, *, run_id: str, action_id: str, units: int = 1, max_total_actions: int | None = None, locked_root: Any = None) -> tuple[bool, RootBudgetSnapshot]: ...  # noqa: E501
-    async def settle_root_budget_action(self, db: AsyncSession, *, run_id: str, action_id: str, actual_units: int = 1, unknown: bool = False) -> RootBudgetSnapshot | None: ...  # noqa: E501
+    async def reserve_root_budget_action(
+        self, db: AsyncSession, *, run_id: str, action_id: str, units: int = 1, max_total_actions: int | None = None, locked_root: Any = None
+    ) -> tuple[bool, RootBudgetSnapshot]: ...  # noqa: E501
+    async def settle_root_budget_action(
+        self, db: AsyncSession, *, run_id: str, action_id: str, actual_units: int = 1, unknown: bool = False
+    ) -> RootBudgetSnapshot | None: ...  # noqa: E501
     async def release_root_budget_action(self, db: AsyncSession, *, run_id: str, action_id: str, locked_root: Any = None) -> RootBudgetSnapshot | None: ...
 
 
 class RunEventSinkPort(Protocol):
     async def allocate_event_sequences(self, db: AsyncSession, run_id: str, count: int = 1) -> int: ...
-    async def append_running_event(self, db: AsyncSession, run_id: str, attempt: AttemptRef, event_type: str, *, content: str | None = None, tool_call_id: str | None = None, tool_name: str | None = None, failure_code: str | None = None, details: dict[str, Any] | None = None, allow_cancel_requested: bool = False) -> Any: ...  # noqa: E501
+    async def append_running_event(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        attempt: AttemptRef,
+        event_type: str,
+        *,
+        content: str | None = None,
+        tool_call_id: str | None = None,
+        tool_name: str | None = None,
+        failure_code: str | None = None,
+        details: dict[str, Any] | None = None,
+        allow_cancel_requested: bool = False,
+    ) -> Any: ...  # noqa: E501
     async def notify_run_event(self, run_id: str, sequence: int | None = None, *, terminal: bool = False) -> None: ...
 
 
 class RunTaskListStorePort(Protocol):
-    async def persist_run_task_list(self, db: AsyncSession, run_id: str, attempt: AttemptRef, snapshot: dict[str, Any], *, tool_call_id: str | None = None) -> Any: ...  # noqa: E501
+    async def persist_run_task_list(
+        self, db: AsyncSession, run_id: str, attempt: AttemptRef, snapshot: dict[str, Any], *, tool_call_id: str | None = None
+    ) -> Any: ...  # noqa: E501
 
 
 class SystemRunCancelPort(Protocol):

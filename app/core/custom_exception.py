@@ -3,16 +3,32 @@ from typing import Any
 from fastapi import HTTPException
 
 _STATUS_DEFAULT_CODES: dict[int, str] = {
-    400: "BAD_REQUEST", 401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT",
-    412: "ETAG_MISMATCH", 413: "PAYLOAD_TOO_LARGE", 415: "UNSUPPORTED_MEDIA_TYPE", 422: "VALIDATION_ERROR",
-    428: "ETAG_REQUIRED", 429: "RATE_LIMITED", 500: "INTERNAL_SERVER_ERROR", 503: "SERVICE_UNAVAILABLE",
+    400: "BAD_REQUEST",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    412: "ETAG_MISMATCH",
+    413: "PAYLOAD_TOO_LARGE",
+    415: "UNSUPPORTED_MEDIA_TYPE",
+    422: "VALIDATION_ERROR",
+    428: "ETAG_REQUIRED",
+    429: "RATE_LIMITED",
+    500: "INTERNAL_SERVER_ERROR",
+    503: "SERVICE_UNAVAILABLE",
 }
 
 
 class CustomException(HTTPException):
     def __init__(
-        self, status_code: int = 400, detail: str = "出现异常", custom_code: int | None = None,
-        data: Any = None, *, error_code: str | None = None, errors: list[dict[str, Any]] | None = None,
+        self,
+        status_code: int = 400,
+        detail: str = "出现异常",
+        custom_code: int | None = None,
+        data: Any = None,
+        *,
+        error_code: str | None = None,
+        errors: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(status_code=status_code, detail=detail)
         self.custom_code = custom_code if custom_code is not None else status_code

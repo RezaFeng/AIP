@@ -99,10 +99,7 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
             with tenant_scope(1):
                 async with m.sessions() as db:
                     jobs = list((await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value))).all())
-                    assert any(
-                        any(src.get("source_id") == space_msg_id for src in (job.payload or {}).get("sources", []))
-                        for job in jobs
-                    )
+                    assert any(any(src.get("source_id") == space_msg_id for src in (job.payload or {}).get("sources", [])) for job in jobs)
                     # 验证 space_message 解析器通过 load_space_messages_by_ids 返回有效人类消息
                     resolved_space_snips = await load_space_message_sources(db, [{"source_type": "space_message", "source_id": space_msg_id}])
                     assert len(resolved_space_snips) == 1
@@ -228,10 +225,7 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                         )
                     await db.flush()
                     extract_job = await db.scalar(
-                        select(MemoryJob)
-                        .where(MemoryJob.kind == MemoryJobKind.EXTRACT.value, MemoryJob.tenant_id == 1)
-                        .order_by(MemoryJob.id.desc())
-                        .limit(1)
+                        select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value, MemoryJob.tenant_id == 1).order_by(MemoryJob.id.desc()).limit(1)
                     )
                     assert extract_job is not None
                     queued_sources = list((extract_job.payload or {}).get("sources") or ())

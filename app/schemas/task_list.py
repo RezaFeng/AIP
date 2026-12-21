@@ -180,10 +180,6 @@ def extract_task_ledger_context(snapshot: Mapping[str, Any] | None) -> dict[str,
     return result
 
 
-def has_task_ledger_context(snapshot: Mapping[str, Any] | None) -> bool:
-    return bool(extract_task_ledger_context(snapshot))
-
-
 def merge_task_ledger_context(base_context: Mapping[str, Any] | None, override_context: Mapping[str, Any] | None) -> dict[str, Any]:
     """合并长期任务上下文：标量/约束按非空覆盖，decisions 与 evidence 保序去重归并。"""
     base, over = extract_task_ledger_context(base_context), extract_task_ledger_context(override_context)
@@ -296,10 +292,7 @@ def _norm_item(raw: Mapping[str, Any], idx: int, status: str) -> dict[str, Any]:
 
 
 def prepare_inherited_task_list(
-    snapshot: Mapping[str, Any] | None,
-    previous_state: RunState | str | None = None,
-    *,
-    explicit_resume: bool = False,
+    snapshot: Mapping[str, Any] | None, previous_state: RunState | str | None = None, *, explicit_resume: bool = False
 ) -> dict[str, Any] | None:
     """准备跨轮继承或显式恢复的任务清单快照。"""
     if not isinstance(snapshot, Mapping):

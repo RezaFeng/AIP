@@ -18,6 +18,4 @@ class McpApprovalConstraint(StrEnum):
 
 
 class McpUserBindingMode(StrEnum):
-    NONE, PAIRING_CODE, OAUTH_REDIRECT, USER_SECRET, UPSTREAM_4A_TOKEN = (
-        "none", "pairing_code", "oauth_redirect", "user_secret", "upstream_4a_token",
-    )
+    NONE, PAIRING_CODE, OAUTH_REDIRECT, USER_SECRET, UPSTREAM_4A_TOKEN = ("none", "pairing_code", "oauth_redirect", "user_secret", "upstream_4a_token")

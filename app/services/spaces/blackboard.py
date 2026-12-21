@@ -118,11 +118,18 @@ async def load_visible_space_blackboard_files(
     mounted = build_mounted_sandbox_paths([(i.artifact_id, i.filename) for i in filtered])
     return [
         BlackboardSharedFileOut(
-            artifact_id=i.artifact_id, filename=i.filename, sandbox_path=mounted[i.artifact_id], version_no=max(1, int(i.version_no or 1)),
+            artifact_id=i.artifact_id,
+            filename=i.filename,
+            sandbox_path=mounted[i.artifact_id],
+            version_no=max(1, int(i.version_no or 1)),
             producer_name=str(getattr(i, "producer_name", "")) if actor_id is not None else producers[i.artifact_id],
-            producer_thread_id=None, media_type=i.media_type, byte_size=max(0, int(i.byte_size or 0)), change_summary=i.change_summary,
-            note=None, updated_at=(getattr(i, "created_at", None) if actor_id is not None
-                else (getattr(i, "update_time", None) or getattr(i, "create_time", None))) or now,
+            producer_thread_id=None,
+            media_type=i.media_type,
+            byte_size=max(0, int(i.byte_size or 0)),
+            change_summary=i.change_summary,
+            note=None,
+            updated_at=(getattr(i, "created_at", None) if actor_id is not None else (getattr(i, "update_time", None) or getattr(i, "create_time", None)))
+            or now,
         )
         for i in filtered
     ]
@@ -135,8 +142,9 @@ async def resolve_space_session_snippets(
     del db, space_id
     out: dict[str, str] = {}
     for sess in sessions:
-        if text := format_topic_digest_snippet(getattr(sess, "topic_digest_json", None), fallback_preview=getattr(sess, "last_reply_preview", None),
-            max_chars=max_chars):
+        if text := format_topic_digest_snippet(
+            getattr(sess, "topic_digest_json", None), fallback_preview=getattr(sess, "last_reply_preview", None), max_chars=max_chars
+        ):
             out[sess.id] = text
     return out
 
@@ -148,14 +156,22 @@ async def load_ordered_active_space_runs(
     if exclude_run_id is not None:
         conds.append(AgentRun.id != exclude_run_id)
     prio = case((AgentRun.state == RunState.RUNNING, 0), (AgentRun.state == RunState.QUEUED, 1), else_=2)
-    return list((await db.scalars(select(AgentRun).where(*conds).order_by(prio, AgentRun.create_time.desc(),
-        AgentRun.id.desc()).limit(max(1, int(limit))))).all())
+    return list(
+        (await db.scalars(select(AgentRun).where(*conds).order_by(prio, AgentRun.create_time.desc(), AgentRun.id.desc()).limit(max(1, int(limit))))).all()
+    )
 
 
 async def _load_space_domain_state(
-    db: AsyncSession, space_id: str, *, actor_id: int | None = None, space_owner_id: int | None = None,
-    include_subagents: bool = False, include_files: bool = True, include_snippets: bool = True,
-    include_pending_interrupts: bool = False, exclude_run_id: str | None = None,
+    db: AsyncSession,
+    space_id: str,
+    *,
+    actor_id: int | None = None,
+    space_owner_id: int | None = None,
+    include_subagents: bool = False,
+    include_files: bool = True,
+    include_snippets: bool = True,
+    include_pending_interrupts: bool = False,
+    exclude_run_id: str | None = None,
 ) -> _SpaceDomainState:
     active_main = await load_ordered_active_space_runs(db, space_id, exclude_run_id=exclude_run_id)
     active_sub = await load_active_subagent_runs(db, space_id=space_id, limit=SPACE_BLACKBOARD_QUERY_LIMIT) if include_subagents else []
@@ -192,11 +208,13 @@ def _project_tasks(state: _SpaceDomainState, *, include_subagents: bool, now: da
         return (r.display_name or "临时子代理") if r.parent_run_id is not None else SPACE_ASSISTANT_NAME
 
     return project_blackboard_task_items(
-        runs, pending_interrupts=state.pending_interrupts,
+        runs,
+        pending_interrupts=state.pending_interrupts,
         relation_fn=lambda r: "subagent" if r.parent_run_id is not None else "space_task",
         actor_name_fn=_actor,
         title_fn=lambda r, a: r.display_name or state.session_title_by_id.get(r.session_id or "", "") or state.input_by_run_id.get(r.id, "") or a,
-        now=now, sort_key_fn=lambda i: (0 if i.relation == "space_task" else 1, -blackboard_timestamp_seconds(i.updated_at), i.run_id),
+        now=now,
+        sort_key_fn=lambda i: (0 if i.relation == "space_task" else 1, -blackboard_timestamp_seconds(i.updated_at), i.run_id),
     )
 
 
@@ -211,14 +229,19 @@ def _project_topics(state: _SpaceDomainState) -> list[BlackboardRelatedTopicOut]
         head = s_runs[0] if s_runs else None
         topics.append(
             build_blackboard_topic_item(
-                session_id=s.id, title=s.title, agent_id=s.agent_id,
+                session_id=s.id,
+                title=s.title,
+                agent_id=s.agent_id,
                 actor_name=SPACE_ASSISTANT_NAME if s.agent_id is None else state.agent_names.get(int(s.agent_id), f"智能体#{s.agent_id}"),
-                active_run_state=head.state if head else None, active_run_phase=head.execution_phase if head else None,
+                active_run_state=head.state if head else None,
+                active_run_phase=head.execution_phase if head else None,
                 active_run_interrupt_kind=(state.pending_interrupts.get(head.id) or head.active_interrupt_kind) if head else None,
                 extra_queued=max(0, len(s_runs) - 1),
                 progress_summary=summarize_task_list_progress(head.task_list, max_in_progress=1) if head else "",
-                topic_digest_raw=s.topic_digest_json, fallback_preview=s.last_reply_preview or state.latest_msg_by_session.get(s.id),
-                fallback_conclusion=state.latest_msg_by_session.get(s.id, ""), updated_at=s.updated_at,
+                topic_digest_raw=s.topic_digest_json,
+                fallback_preview=s.last_reply_preview or state.latest_msg_by_session.get(s.id),
+                fallback_conclusion=state.latest_msg_by_session.get(s.id, ""),
+                updated_at=s.updated_at,
             )
         )
     return topics
@@ -227,8 +250,9 @@ def _project_topics(state: _SpaceDomainState) -> list[BlackboardRelatedTopicOut]
 async def build_peer_in_flight_blackboard_lines(
     db: AsyncSession, space_id: str, *, exclude_run_id: str, context_window: int | None = None, budgeter: ProportionalContextBudgeter | None = None
 ) -> list[str]:
-    state = await _load_space_domain_state(db, space_id, include_files=False, include_snippets=False, include_pending_interrupts=True,
-        exclude_run_id=exclude_run_id)
+    state = await _load_space_domain_state(
+        db, space_id, include_files=False, include_snippets=False, include_pending_interrupts=True, exclude_run_id=exclude_run_id
+    )
     tasks = _project_tasks(state, include_subagents=False, now=shanghai_now(naive=True))
     if not tasks:
         return []
@@ -257,19 +281,28 @@ async def build_space_run_blackboard_documents(
         shared_files = [f.model_copy(update={"sandbox_path": mounted.get(f.artifact_id, f.sandbox_path)}) for f in shared_files]
     docs = (
         pack_blackboard_markdown_doc(
-            _project_tasks(state, include_subagents=False, now=shanghai_now(naive=True)), bb_tokens,
-            render_line=format_blackboard_task_line, render_section=render_blackboard_tasks_markdown,
-            source="collab_space_blackboard_tasks", title="空间共享黑板：当前群内其他在途与排队任务实时看板",
+            _project_tasks(state, include_subagents=False, now=shanghai_now(naive=True)),
+            bb_tokens,
+            render_line=format_blackboard_task_line,
+            render_section=render_blackboard_tasks_markdown,
+            source="collab_space_blackboard_tasks",
+            title="空间共享黑板：当前群内其他在途与排队任务实时看板",
         ),
         pack_blackboard_markdown_doc(
-            _project_topics(state), bb_tokens,
-            render_line=format_blackboard_topic_line, render_section=render_blackboard_topics_markdown,
-            source="collab_space_blackboard_topics", title="空间共享黑板：群内开放话题目标与最新结论进展",
+            _project_topics(state),
+            bb_tokens,
+            render_line=format_blackboard_topic_line,
+            render_section=render_blackboard_topics_markdown,
+            source="collab_space_blackboard_topics",
+            title="空间共享黑板：群内开放话题目标与最新结论进展",
         ),
         pack_blackboard_markdown_doc(
-            shared_files, bb_tokens,
-            render_line=format_blackboard_file_line, render_section=render_blackboard_files_markdown,
-            source="collab_space_files", title="已挂载至 /input 的群共享文件清单（最新版本，可直接用 read_file 或代码沙箱读取）",
+            shared_files,
+            bb_tokens,
+            render_line=format_blackboard_file_line,
+            render_section=render_blackboard_files_markdown,
+            source="collab_space_files",
+            title="已挂载至 /input 的群共享文件清单（最新版本，可直接用 read_file 或代码沙箱读取）",
         ),
     )
     return [d for d in docs if d is not None]
@@ -278,13 +311,19 @@ async def build_space_run_blackboard_documents(
 async def build_space_blackboard_out(db: AsyncSession, space_id: str, actor_id: int) -> BlackboardSnapshotOut:
     space, _m = await get_active_space_and_member(db, space_id, actor_id)
     now = shanghai_now(naive=True)
-    state = await _load_space_domain_state(db, space.id, actor_id=actor_id, space_owner_id=int(space.owner_id), include_subagents=True,
-        include_pending_interrupts=True)
+    state = await _load_space_domain_state(
+        db, space.id, actor_id=actor_id, space_owner_id=int(space.owner_id), include_subagents=True, include_pending_interrupts=True
+    )
     all_topics = _project_topics(state)
     return finalize_blackboard_snapshot(
-        scope_kind="space", space_id=space.id, space_title=space.title,
-        timestamp_candidates=[space.last_message_at, space.update_time or space.create_time], fallback_updated_at=space.create_time or now,
+        scope_kind="space",
+        space_id=space.id,
+        space_title=space.title,
+        timestamp_candidates=[space.last_message_at, space.update_time or space.create_time],
+        fallback_updated_at=space.create_time or now,
         active_tasks=_project_tasks(state, include_subagents=True, now=now),
-        related_topics=all_topics[:_MAX_TOPICS], topics_overflow_count=max(0, len(all_topics) - _MAX_TOPICS),
-        shared_files=state.visible_files[:_MAX_FILES], files_overflow_count=max(0, len(state.visible_files) - _MAX_FILES),
+        related_topics=all_topics[:_MAX_TOPICS],
+        topics_overflow_count=max(0, len(all_topics) - _MAX_TOPICS),
+        shared_files=state.visible_files[:_MAX_FILES],
+        files_overflow_count=max(0, len(state.visible_files) - _MAX_FILES),
     )

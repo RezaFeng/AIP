@@ -15,12 +15,7 @@ from app.core.http import SHANGHAI_TZ, UtcDatetime
 from app.schemas.task_list import TaskListSnapshotOut
 
 
-def compute_run_elapsed_ms(
-    *,
-    create_time: datetime | None,
-    started_at: datetime | None,
-    finished_at: datetime | None,
-) -> int | None:
+def compute_run_elapsed_ms(*, create_time: datetime | None, started_at: datetime | None, finished_at: datetime | None) -> int | None:
     """统一计算运行进入终态后的总耗时（毫秒）；未结束返回 None，历史数据无 started_at 时回退 create_time。"""
     if finished_at is None:
         return None
@@ -44,27 +39,15 @@ class RunOut(BaseModel):
     credential_actor_id: int | None = Field(default=None, description="工具与连接器凭据执行主体用户 ID", examples=[None])
     trigger_message_seq: int | None = Field(default=None, description="触发本次运行的空间消息序号", examples=[None])
     handoff_from_run_id: str | None = Field(
-        default=None,
-        description="触发本轮受控转交的来源运行 ID；非转交运行为空",
-        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+        default=None, description="触发本轮受控转交的来源运行 ID；非转交运行为空", examples=[None, "550e8400-e29b-41d4-a716-446655440000"]
     )
-    handoff_from_agent_name: str | None = Field(
-        default=None,
-        description="触发本轮受控转交的来源运行展示名称；非转交运行为空",
-        examples=[None, "财务分析专员"],
-    )
-    handoff_reason: str | None = Field(
-        default=None,
-        description="专职智能体发起受控转交的原因说明",
-        examples=[None, "需要法务专员复核合同违约条款"],
-    )
+    handoff_from_agent_name: str | None = Field(default=None, description="触发本轮受控转交的来源运行展示名称；非转交运行为空", examples=[None, "财务分析专员"])
+    handoff_reason: str | None = Field(default=None, description="专职智能体发起受控转交的原因说明", examples=[None, "需要法务专员复核合同违约条款"])
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
     trigger_source: RunTriggerSource = Field(
-        default=RunTriggerSource.USER,
-        description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
-        examples=["user"],
+        default=RunTriggerSource.USER, description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理", examples=["user"]
     )
     execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="执行编排模式（sync 同步或 background 后台异步）", examples=["sync"])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
@@ -96,11 +79,7 @@ class RunOut(BaseModel):
         description="细粒度执行阶段投影（queued/preparing/thinking/tool_executing/compacting/waiting_human/waiting_subagents/sleeping/finishing/terminal）",
         examples=["queued", "thinking", "tool_executing", "waiting_human"],
     )
-    active_interrupt_kind: str | None = Field(
-        default=None,
-        description="当前活跃中断类型投影；非中断态为空",
-        examples=[None, "tool_approval", "delegation"],
-    )
+    active_interrupt_kind: str | None = Field(default=None, description="当前活跃中断类型投影；非中断态为空", examples=[None, "tool_approval", "delegation"])
     version: int = Field(default=0, ge=0, description="运行乐观锁版本号", examples=[1])
     event_seq: int = Field(description="最新事件序号", examples=[1])
     task_list: TaskListSnapshotOut | None = Field(default=None, description="运行期动态任务清单最新快照", examples=[None])
@@ -108,21 +87,10 @@ class RunOut(BaseModel):
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-10-22T14:00:00Z"])
     started_at: UtcDatetime | None = Field(
-        default=None,
-        description="运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空",
-        examples=["2026-12-16T12:00:01Z", None],
+        default=None, description="运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空", examples=["2026-12-16T12:00:01Z", None]
     )
-    finished_at: UtcDatetime | None = Field(
-        default=None,
-        description="运行进入终态的时间（UTC）；运行中为空",
-        examples=["2026-12-16T12:01:25Z", None],
-    )
-    elapsed_ms: int | None = Field(
-        default=None,
-        ge=0,
-        description="运行进入终态后的总耗时（毫秒）；进行中为空",
-        examples=[84000, None],
-    )
+    finished_at: UtcDatetime | None = Field(default=None, description="运行进入终态的时间（UTC）；运行中为空", examples=["2026-12-16T12:01:25Z", None])
+    elapsed_ms: int | None = Field(default=None, ge=0, description="运行进入终态后的总耗时（毫秒）；进行中为空", examples=[84000, None])
 
     @classmethod
     def from_run(
@@ -151,12 +119,7 @@ class RunOut(BaseModel):
             "reported_reasoning_tokens",
         }
         payload = {field: getattr(run, field) for field in cls.model_fields if field not in derived}
-        for token_field in (
-            "reported_input_tokens",
-            "reported_cached_input_tokens",
-            "reported_output_tokens",
-            "reported_reasoning_tokens",
-        ):
+        for token_field in ("reported_input_tokens", "reported_cached_input_tokens", "reported_output_tokens", "reported_reasoning_tokens"):
             payload[token_field] = max(0, int(getattr(run, token_field, 0) or 0))
         if not payload.get("execution_phase"):
             payload["execution_phase"] = RunExecutionPhase.QUEUED.value
@@ -172,11 +135,7 @@ class RunOut(BaseModel):
         payload["update_time"] = getattr(run, "update_time")
         payload["started_at"] = started_at
         payload["finished_at"] = finished_at
-        payload["elapsed_ms"] = compute_run_elapsed_ms(
-            create_time=create_time,
-            started_at=started_at,
-            finished_at=finished_at,
-        )
+        payload["elapsed_ms"] = compute_run_elapsed_ms(create_time=create_time, started_at=started_at, finished_at=finished_at)
         return cls.model_validate(payload)
 
 
@@ -184,10 +143,7 @@ class RunQueuedUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input_text: str = Field(
-        min_length=1,
-        max_length=MAX_RUN_INPUT_CHARS,
-        description="修改后的排队运行用户输入正文",
-        examples=["请改为汇总华南区 2026 年 Q4 营收明细"],
+        min_length=1, max_length=MAX_RUN_INPUT_CHARS, description="修改后的排队运行用户输入正文", examples=["请改为汇总华南区 2026 年 Q4 营收明细"]
     )
 
 
@@ -195,15 +151,10 @@ class RunSteerIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str = Field(
-        min_length=1,
-        max_length=MAX_RUN_INPUT_CHARS,
-        description="运行中途追加的用户引导或纠偏指令正文",
-        examples=["请重点核对 2026 年 Q4 华东区数据"],
+        min_length=1, max_length=MAX_RUN_INPUT_CHARS, description="运行中途追加的用户引导或纠偏指令正文", examples=["请重点核对 2026 年 Q4 华东区数据"]
     )
     priority: Literal["asap", "when_idle"] = Field(
-        default="asap",
-        description="引导消息投递优先级：asap 在下一节点尽早注入（默认），when_idle 待本轮收尾空闲时投递",
-        examples=["asap", "when_idle"],
+        default="asap", description="引导消息投递优先级：asap 在下一节点尽早注入（默认），when_idle 待本轮收尾空闲时投递", examples=["asap", "when_idle"]
     )
 
 
@@ -212,9 +163,7 @@ class RunSteerOut(BaseModel):
     run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     content: str = Field(description="引导指令正文", examples=["请重点核对 2026 年 Q4 华东区数据"])
     priority: Literal["asap", "when_idle"] = Field(
-        default="asap",
-        description="引导消息当前投递优先级（asap 尽早注入或 when_idle 空闲投递）",
-        examples=["asap", "when_idle"],
+        default="asap", description="引导消息当前投递优先级（asap 尽早注入或 when_idle 空闲投递）", examples=["asap", "when_idle"]
     )
     sender_user_id: int | None = Field(default=None, description="提交该引导消息的用户 ID", examples=[1])
     sender_name: str | None = Field(default=None, description="提交该引导消息的用户展示名", examples=["张工"])
@@ -247,42 +196,23 @@ class UserQuestionResolveIn(BaseModel):
     answer: dict[str, Any] | None = Field(default=None, description="结构化答复内容", examples=[{"selected": ["选项A"]}])
 
 
-RunInterruptResolveIn = Annotated[
-    ToolApprovalResolveIn | UserQuestionResolveIn,
-    Field(discriminator="kind"),
-]
+RunInterruptResolveIn = Annotated[ToolApprovalResolveIn | UserQuestionResolveIn, Field(discriminator="kind")]
 
 
 class RunExternalEventIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     payload: dict[str, Any] = Field(
-        default_factory=dict,
-        description="外部系统回调携带的结构化事件载荷",
-        examples=[{"status": "approved", "ticket_id": "TICK-001"}],
+        default_factory=dict, description="外部系统回调携带的结构化事件载荷", examples=[{"status": "approved", "ticket_id": "TICK-001"}]
     )
-    idempotency_key: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=128,
-        description="可选的外部事件投递幂等键",
-        examples=["evt-20261215-001"],
-    )
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, description="可选的外部事件投递幂等键", examples=["evt-20261215-001"])
 
 
 class RunExternalEventOut(BaseModel):
     correlation_key: str = Field(description="外部事件关联匹配键", examples=["approval:ticket-001"])
     resolved_count: int = Field(ge=0, description="本次成功唤醒的运行中断数量", examples=[1])
-    run_ids: list[str] = Field(
-        default_factory=list,
-        description="被本次外部事件唤醒的运行 ID 列表",
-        examples=[["550e8400-e29b-41d4-a716-446655440000"]],
-    )
-    interrupt_ids: list[str] = Field(
-        default_factory=list,
-        description="本次转为已解决状态的中断 ID 列表",
-        examples=[["550e8400-e29b-41d4-a716-446655440001"]],
-    )
+    run_ids: list[str] = Field(default_factory=list, description="被本次外部事件唤醒的运行 ID 列表", examples=[["550e8400-e29b-41d4-a716-446655440000"]])
+    interrupt_ids: list[str] = Field(default_factory=list, description="本次转为已解决状态的中断 ID 列表", examples=[["550e8400-e29b-41d4-a716-446655440001"]])
 
 
 class InterruptOut(BaseModel):
@@ -295,15 +225,9 @@ class InterruptOut(BaseModel):
     payload: dict = Field(description="按中断类型存储的结构化上下文载荷", examples=[{"tool_name": "query_db"}])
     resolution: dict | None = Field(default=None, description="用户提交的结构化处置结果", examples=[{"decision": "approve"}, None])
     allowed_scopes: list[SessionApprovalScope] = Field(
-        default_factory=lambda: [SessionApprovalScope.ONCE],
-        description="当前中断可选择的会话范围",
-        examples=[["once"]],
+        default_factory=lambda: [SessionApprovalScope.ONCE], description="当前中断可选择的会话范围", examples=[["once"]]
     )
-    can_current_user_approve: bool = Field(
-        default=True,
-        description="当前请求用户是否具有审批或处置该中断的权限",
-        examples=[True],
-    )
+    can_current_user_approve: bool = Field(default=True, description="当前请求用户是否具有审批或处置该中断的权限", examples=[True])
     expires_at: UtcDatetime | None = Field(default=None, description="中断到期时间（UTC），空值表示无超时倒计时", examples=[None])
     resolved_at: UtcDatetime | None = Field(default=None, description="中断处置时间（UTC）", examples=["2026-10-22T14:30:00Z"])
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="中断创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])

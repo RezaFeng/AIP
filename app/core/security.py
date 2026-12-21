@@ -108,27 +108,46 @@ class ExecutionPrincipal:
     def to_audit_context(self) -> dict[str, Any]:
         s = self.resource_scope
         return {
-            "tenant_id": self.tenant_id, "initiator_user_id": self.initiator_user_id, "effective_principal_id": self.effective_principal_id,
-            "run_owner_id": self.run_owner_id, "credential_actor_id": self.credential_actor_id, "delegated_agent_id": self.delegated_agent_id,
-            "publisher_user_id": self.publisher_user_id, "space_member_id": self.space_member_id, "delegator_user_id": self.delegator_user_id,
-            "trigger_source": self.trigger_source, "scope_kind": s.scope_kind, "space_id": s.space_id, "project_id": s.project_id,
-            "session_id": s.session_id, "automation_id": s.automation_id, "parent_run_id": s.parent_run_id, "workspace_mode": s.workspace_mode,
-            "delegation_chain": list(self.delegation_chain), "delegation_depth": self.delegation_depth, "principal_fingerprint": self.fingerprint(),
+            "tenant_id": self.tenant_id,
+            "initiator_user_id": self.initiator_user_id,
+            "effective_principal_id": self.effective_principal_id,
+            "run_owner_id": self.run_owner_id,
+            "credential_actor_id": self.credential_actor_id,
+            "delegated_agent_id": self.delegated_agent_id,
+            "publisher_user_id": self.publisher_user_id,
+            "space_member_id": self.space_member_id,
+            "delegator_user_id": self.delegator_user_id,
+            "trigger_source": self.trigger_source,
+            "scope_kind": s.scope_kind,
+            "space_id": s.space_id,
+            "project_id": s.project_id,
+            "session_id": s.session_id,
+            "automation_id": s.automation_id,
+            "parent_run_id": s.parent_run_id,
+            "workspace_mode": s.workspace_mode,
+            "delegation_chain": list(self.delegation_chain),
+            "delegation_depth": self.delegation_depth,
+            "principal_fingerprint": self.fingerprint(),
         }
 
 
 def build_execution_principal_from_run(
-    run: AgentRun, *, delegation_chain: tuple[str, ...] | None = None, publisher_user_id: int | None = None, delegator_user_id: int | None = None,
+    run: AgentRun, *, delegation_chain: tuple[str, ...] | None = None, publisher_user_id: int | None = None, delegator_user_id: int | None = None
 ) -> ExecutionPrincipal:
     tenant_id = int(run.tenant_id) if run.tenant_id is not None else 1
     run_owner_id = int(run.owner_id) if run.owner_id is not None else 0
     initiator_id = int(run.triggered_by_user_id) if run.triggered_by_user_id is not None else run_owner_id
     cred_actor_id = int(run.credential_actor_id) if run.credential_actor_id is not None else None
     scope_kind: Literal["personal", "project", "space", "automation", "subagent"] = (
-        "subagent" if (run.parent_run_id is not None or run.handoff_from_run_id is not None)
-        else "automation" if run.automation_id is not None
-        else "space" if run.space_id is not None
-        else "project" if run.project_id is not None else "personal"
+        "subagent"
+        if (run.parent_run_id is not None or run.handoff_from_run_id is not None)
+        else "automation"
+        if run.automation_id is not None
+        else "space"
+        if run.space_id is not None
+        else "project"
+        if run.project_id is not None
+        else "personal"
     )
     if delegation_chain is not None:
         chain = tuple(str(h) for h in delegation_chain if h)
@@ -137,16 +156,28 @@ def build_execution_principal_from_run(
     resolved_delegator = delegator_user_id if delegator_user_id is not None else cred_actor_id
     space_member_id = int(run.triggered_by_user_id) if (run.space_id is not None and run.triggered_by_user_id is not None) else None
     return ExecutionPrincipal(
-        tenant_id=tenant_id, initiator_user_id=initiator_id, effective_principal_id=cred_actor_id if cred_actor_id is not None else run_owner_id,
-        run_owner_id=run_owner_id, delegated_agent_id=int(run.agent_id) if run.agent_id is not None else None, delegation_chain=chain,
+        tenant_id=tenant_id,
+        initiator_user_id=initiator_id,
+        effective_principal_id=cred_actor_id if cred_actor_id is not None else run_owner_id,
+        run_owner_id=run_owner_id,
+        delegated_agent_id=int(run.agent_id) if run.agent_id is not None else None,
+        delegation_chain=chain,
         trigger_source=str(run.trigger_source or "user"),
         resource_scope=PrincipalResourceScope(
-            scope_kind=scope_kind, space_id=run.space_id, project_id=run.project_id, session_id=run.session_id,
-            automation_id=run.automation_id, parent_run_id=run.parent_run_id, workspace_mode=str(run.workspace_mode or AgentWorkspaceMode.SHARED.value),
+            scope_kind=scope_kind,
+            space_id=run.space_id,
+            project_id=run.project_id,
+            session_id=run.session_id,
+            automation_id=run.automation_id,
+            parent_run_id=run.parent_run_id,
+            workspace_mode=str(run.workspace_mode or AgentWorkspaceMode.SHARED.value),
         ),
-        credential_actor_id=cred_actor_id, publisher_user_id=int(publisher_user_id) if publisher_user_id is not None else None,
-        space_member_id=space_member_id, delegator_user_id=int(resolved_delegator) if resolved_delegator is not None else None,
-        automation_approval_policy=run.automation_approval_policy, require_mcp_approval=bool(run.require_mcp_approval),
+        credential_actor_id=cred_actor_id,
+        publisher_user_id=int(publisher_user_id) if publisher_user_id is not None else None,
+        space_member_id=space_member_id,
+        delegator_user_id=int(resolved_delegator) if resolved_delegator is not None else None,
+        automation_approval_policy=run.automation_approval_policy,
+        require_mcp_approval=bool(run.require_mcp_approval),
     )
 
 
@@ -156,8 +187,11 @@ def utc_now() -> datetime:
 
 def validate_password(password: str) -> None:
     if (
-        len(password) < 12 or len(password.encode()) > 72
-        or not any(c.isupper() for c in password) or not any(c.islower() for c in password) or not any(c.isdigit() for c in password)
+        len(password) < 12
+        or len(password.encode()) > 72
+        or not any(c.isupper() for c in password)
+        or not any(c.islower() for c in password)
+        or not any(c.isdigit() for c in password)
     ):
         raise CustomException(status_code=422, error_code="PASSWORD_POLICY_VIOLATION", detail="密码需为 12-72 位，且包含大小写字母和数字")
 
@@ -169,7 +203,16 @@ def new_refresh_token() -> tuple[str, str]:
 
 def make_access_token(user: Admin, session_id: str, *, tenant_id: int = 1, expires_in: int = ACCESS_TOKEN_SECONDS) -> str:
     now = datetime.now(timezone.utc)
-    payload = {"sub": str(user.id), "sid": session_id, "ver": user.token_version, "tid": tenant_id, "type": "access", "iat": now, "exp": now + timedelta(seconds=expires_in), "jti": str(uuid4())}  # noqa: E501
+    payload = {
+        "sub": str(user.id),
+        "sid": session_id,
+        "ver": user.token_version,
+        "tid": tenant_id,
+        "type": "access",
+        "iat": now,
+        "exp": now + timedelta(seconds=expires_in),
+        "jti": str(uuid4()),
+    }  # noqa: E501
     return jwt.encode(payload, get_config().SECRET_KEY, algorithm="HS256")
 
 
@@ -184,11 +227,17 @@ def parse_org_path_ids(path: str) -> set[int]:
 async def is_active_tenant_member(db: AsyncSession, tenant_id: int, user_id: int) -> bool:
     with tenant_scope(tenant_id):
         row = await db.scalar(
-            select(TenantMember.id).join(Tenant, Tenant.id == TenantMember.tenant_id).where(
-                TenantMember.tenant_id == tenant_id, TenantMember.user_id == user_id,
-                TenantMember.member_status == TenantMemberStatus.ACTIVE.value, TenantMember.is_deleted == 0,
-                Tenant.is_deleted == 0, Tenant.status == 1,
-            ).limit(1)
+            select(TenantMember.id)
+            .join(Tenant, Tenant.id == TenantMember.tenant_id)
+            .where(
+                TenantMember.tenant_id == tenant_id,
+                TenantMember.user_id == user_id,
+                TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                TenantMember.is_deleted == 0,
+                Tenant.is_deleted == 0,
+                Tenant.status == 1,
+            )
+            .limit(1)
         )
     return row is not None
 
@@ -204,17 +253,24 @@ async def build_actor_context(db: AsyncSession, user: Admin, tenant_id: int, ses
         raise CustomException(status_code=403, error_code="TENANT_INACTIVE", detail="目标租户不存在或已停用")
     member = await db.scalar(
         select(TenantMember).where(
-            TenantMember.tenant_id == tenant_id, TenantMember.user_id == user.id,
-            TenantMember.member_status == TenantMemberStatus.ACTIVE.value, TenantMember.is_deleted == 0,
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.user_id == user.id,
+            TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+            TenantMember.is_deleted == 0,
         )
     )
     if member is None:
         raise CustomException(status_code=403, error_code="TENANT_MEMBER_INACTIVE", detail="当前账号在该租户中未激活或已被停用")
     aff_rows = (
         await db.execute(
-            select(MemberOrgAffiliation, OrgUnit).join(OrgUnit, OrgUnit.id == MemberOrgAffiliation.org_unit_id).where(
-                MemberOrgAffiliation.tenant_id == tenant_id, MemberOrgAffiliation.user_id == user.id,
-                MemberOrgAffiliation.is_deleted == 0, OrgUnit.tenant_id == tenant_id, OrgUnit.is_deleted == 0,
+            select(MemberOrgAffiliation, OrgUnit)
+            .join(OrgUnit, OrgUnit.id == MemberOrgAffiliation.org_unit_id)
+            .where(
+                MemberOrgAffiliation.tenant_id == tenant_id,
+                MemberOrgAffiliation.user_id == user.id,
+                MemberOrgAffiliation.is_deleted == 0,
+                OrgUnit.tenant_id == tenant_id,
+                OrgUnit.is_deleted == 0,
             )
         )
     ).all()
@@ -233,9 +289,14 @@ async def build_actor_context(db: AsyncSession, user: Admin, tenant_id: int, ses
         subject_filters.append((RoleBinding.subject_type == RoleSubjectType.ORG_SUBTREE.value) & (RoleBinding.subject_id.in_(ancestor_org_ids)))
     binding_rows = (
         await db.execute(
-            select(RoleBinding, Role).join(Role, Role.id == RoleBinding.role_id).where(
-                RoleBinding.tenant_id == tenant_id, RoleBinding.is_deleted == 0, Role.is_deleted == 0,
-                or_(Role.tenant_id == tenant_id, Role.tenant_id.is_(None)), or_(*subject_filters),
+            select(RoleBinding, Role)
+            .join(Role, Role.id == RoleBinding.role_id)
+            .where(
+                RoleBinding.tenant_id == tenant_id,
+                RoleBinding.is_deleted == 0,
+                Role.is_deleted == 0,
+                or_(Role.tenant_id == tenant_id, Role.tenant_id.is_(None)),
+                or_(*subject_filters),
             )
         )
     ).all()
@@ -254,30 +315,41 @@ async def build_actor_context(db: AsyncSession, user: Admin, tenant_id: int, ses
     if needed_scope_oids:
         scope_paths = {
             int(oid): str(opath)
-            for oid, opath in (await db.execute(select(OrgUnit.id, OrgUnit.path).where(OrgUnit.tenant_id == tenant_id, OrgUnit.id.in_(needed_scope_oids), OrgUnit.is_deleted == 0))).all()  # noqa: E501
+            for oid, opath in (
+                await db.execute(
+                    select(OrgUnit.id, OrgUnit.path).where(OrgUnit.tenant_id == tenant_id, OrgUnit.id.in_(needed_scope_oids), OrgUnit.is_deleted == 0)
+                )
+            ).all()  # noqa: E501
         }
         for perm, oids in scoped_oids_by_perm.items():
             if paths := frozenset(scope_paths[oid] for oid in oids if oid in scope_paths):
                 scoped_permissions[perm] = paths
     return RequestActorContext(
-        user=user, user_id=user.id, tenant_id=tenant.id, tenant_slug=tenant.slug, session_id=session_id,
-        is_platform_admin=user.is_platform_admin, employee_no=member.employee_no, primary_org_id=primary_org_id,
-        primary_org_code=primary_org_code, direct_org_ids=frozenset(direct_org_ids), ancestor_org_ids=frozenset(ancestor_org_ids),
-        role_ids=frozenset(role_ids), permissions=frozenset(tenant_wide_perms), scoped_permissions=scoped_permissions,
+        user=user,
+        user_id=user.id,
+        tenant_id=tenant.id,
+        tenant_slug=tenant.slug,
+        session_id=session_id,
+        is_platform_admin=user.is_platform_admin,
+        employee_no=member.employee_no,
+        primary_org_id=primary_org_id,
+        primary_org_code=primary_org_code,
+        direct_org_ids=frozenset(direct_org_ids),
+        ancestor_org_ids=frozenset(ancestor_org_ids),
+        role_ids=frozenset(role_ids),
+        permissions=frozenset(tenant_wide_perms),
+        scoped_permissions=scoped_permissions,
     )
 
 
 async def get_current_actor(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    db: AsyncSession = Depends(get_db_session),
+    request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db_session)
 ) -> AsyncGenerator[RequestActorContext, None]:
     if credentials is None:
         raise unauthorized()
     try:
         payload = jwt.decode(
-            credentials.credentials, get_config().SECRET_KEY, algorithms=["HS256"],
-            options={"require": ["sub", "sid", "ver", "type", "iat", "exp"]},
+            credentials.credentials, get_config().SECRET_KEY, algorithms=["HS256"], options={"require": ["sub", "sid", "ver", "type", "iat", "exp"]}
         )
         if payload["type"] != "access" or type(payload["ver"]) is not int or type(payload["exp"]) is not int:
             raise unauthorized()
@@ -290,9 +362,14 @@ async def get_current_actor(
     with system_cross_tenant_scope("auth_verify"):
         user, auth_session = await db.get(Admin, user_id), await db.get(AuthSession, session_id)
         if (
-            user is None or user.status != 1 or user.is_deleted != 0 or user.token_version != payload["ver"]
-            or auth_session is None or auth_session.admin_id != user_id
-            or auth_session.revoked_at is not None or auth_session.expires_at <= utc_now()
+            user is None
+            or user.status != 1
+            or user.is_deleted != 0
+            or user.token_version != payload["ver"]
+            or auth_session is None
+            or auth_session.admin_id != user_id
+            or auth_session.revoked_at is not None
+            or auth_session.expires_at <= utc_now()
         ):
             raise unauthorized()
     active_tid = int(auth_session.active_tenant_id)
@@ -334,4 +411,5 @@ def require_permission(perm: PermissionCode) -> Callable[..., Any]:
         if not actor.has_permission(perm):
             raise CustomException(status_code=403, error_code="PERMISSION_DENIED", detail=f"缺少所需权限：{perm.value}")
         return actor
+
     return _check

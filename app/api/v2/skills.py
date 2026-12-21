@@ -2,6 +2,7 @@
 """Skill 不可变包仓库、版本子资源与包内只读浏览路由（v2）。"""
 
 from pathlib import PurePosixPath
+from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
@@ -15,23 +16,13 @@ from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, get_current_actor, require_permission
 from app.db.session import get_db_session
 from app.schemas.skill import SkillBatchImportOut, SkillOut, SkillPageOut, SkillUpdateIn, SkillVersionDetailOut, SkillVersionPageOut
-from app.services.skills.package import build_starter_template_zip
-from app.services.skills.registry import (
-    MAX_IMPORT_FILES,
-    build_skill_export_zip,
-    delete_owned_skill,
-    get_skill_summary,
-    get_skill_version_detail,
-    import_skill_zip_batch,
-    list_skill_versions_page,
-    list_visible_skills_page,
-    parse_skill_version_ref,
-    publish_skill_version,
-    read_skill_file_payload,
-    update_skill_metadata,
-)
+import app.services.skills.package as sp
+import app.services.skills.registry as sr
 
 router = APIRouter(prefix="/skills", tags=["skills"])
+_Actor = Annotated[RequestActorContext, Depends(get_current_actor)]
+_Db = Annotated[AsyncSession, Depends(get_db_session)]
+_Ver = Annotated[int, Depends(require_if_match)]
 
 
 def _parse_form_bool(raw: str | None, *, default: bool = True) -> bool:
@@ -47,40 +38,35 @@ def _parse_form_bool(raw: str | None, *, default: bool = True) -> bool:
 
 @router.get("", response_model=SkillPageOut, summary="分页查询可见 Skill")
 async def list_skills_route(
+    actor: _Actor,
+    db: _Db,
     q: str | None = Query(default=None, max_length=120, description="按名称、分组或简介分词检索"),
     category: str | None = Query(default=None, max_length=64, description="按分组筛选"),
     visibility: Visibility | None = Query(default=None, description="按可见性筛选"),
     enabled: bool | None = Query(default=None, description="按启用状态筛选"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
 ) -> SkillPageOut:
-    return SkillPageOut.model_validate(
-        await list_visible_skills_page(
-            db, actor.user_id, query=q, category=category, visibility=visibility, enabled=enabled, page=page, page_size=page_size, actor=actor
-        )
+    data = await sr.list_visible_skills_page(
+        db, actor.user_id, query=q, category=category, visibility=visibility, enabled=enabled, page=page, page_size=page_size, actor=actor
     )
+    return SkillPageOut.model_validate(data)
 
 
 @router.get("/template", response_class=Response, summary="下载标准 Skill 入门模板 ZIP")
-async def download_template_route(_: RequestActorContext = Depends(get_current_actor)) -> Response:
-    return Response(
-        build_starter_template_zip(),
-        media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="skill-template.zip"'},
-    )
+async def download_template_route(_: _Actor) -> Response:
+    return Response(sp.build_starter_template_zip(), media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="skill-template.zip"'})
 
 
 @router.post("", response_model=SkillBatchImportOut, status_code=201, summary="批量导入标准 Skill ZIP 并发布 v1")
 async def import_skill_route(
     response: Response,
-    files: list[UploadFile] = File(description=f"1 至 {MAX_IMPORT_FILES} 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）"),
+    db: _Db,
+    files: list[UploadFile] = File(description=f"1 至 {sr.MAX_IMPORT_FILES} 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）"),
     category: str | None = Form(default=None, max_length=64, description="可选分组名称"),
     scope: AssetOwnerScope = Form(default=AssetOwnerScope.TENANT, description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）"),
     enabled: str | None = Form(default=None, description="发布后是否立即启用（true/false，默认 true）"),
     actor: RequestActorContext = Depends(require_permission(PermissionCode.SKILL_CREATE)),
-    db: AsyncSession = Depends(get_db_session),
 ) -> SkillBatchImportOut:
     try:
         enabled_flag = _parse_form_bool(enabled, default=True)
@@ -88,100 +74,93 @@ async def import_skill_route(
         for upload in files:
             await upload.close()
         raise
-    out = SkillBatchImportOut.model_validate(
-        await import_skill_zip_batch(
-            db, actor.user_id, files, category=category, scope=scope, enabled=enabled_flag,
-            artifact_settings=get_config().to_artifact_settings(), actor=actor,
-        )
+    data = await sr.import_skill_zip_batch(
+        db, actor.user_id, files, category=category, scope=scope, enabled=enabled_flag, artifact_settings=get_config().to_artifact_settings(), actor=actor
     )
+    out = SkillBatchImportOut.model_validate(data)
     response.status_code = 201 if out.items else 200
     return out
 
 
 @router.get("/{skill_id}", response_model=SkillOut, summary="查看 Skill 元数据与当前版本摘要")
-async def get_skill_route(
-    skill_id: int, response: Response, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session)
-) -> SkillOut:
-    out = SkillOut.model_validate(await get_skill_summary(db, skill_id, actor.user_id, actor=actor))
+async def get_skill_route(skill_id: int, response: Response, actor: _Actor, db: _Db) -> SkillOut:
+    out = SkillOut.model_validate(await sr.get_skill_summary(db, skill_id, actor.user_id, actor=actor))
     set_etag(response, out.version)
     return out
 
 
 @router.post("/{skill_id}/update", response_model=SkillOut, summary="更新 Skill 元数据或回滚当前生效版本")
-async def update_skill_route(
-    skill_id: int, body: SkillUpdateIn, response: Response, expected_version: int = Depends(require_if_match),
-    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
-) -> SkillOut:
-    out = SkillOut.model_validate(await update_skill_metadata(db, skill_id, actor.user_id, body, expected_version=expected_version, actor=actor))
+async def update_skill_route(skill_id: int, body: SkillUpdateIn, response: Response, ver: _Ver, actor: _Actor, db: _Db) -> SkillOut:
+    out = SkillOut.model_validate(await sr.update_skill_metadata(db, skill_id, actor.user_id, body, expected_version=ver, actor=actor))
     set_etag(response, out.version)
     return out
 
 
 @router.post("/{skill_id}/delete", status_code=204, response_class=Response, summary="删除 Skill 并回收存储配额")
-async def delete_skill_route(
-    skill_id: int, expected_version: int = Depends(require_if_match),
-    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
-) -> Response:
-    await delete_owned_skill(
-        db, skill_id, actor.user_id, expected_version=expected_version, artifact_settings=get_config().to_artifact_settings(), actor=actor
-    )
+async def delete_skill_route(skill_id: int, ver: _Ver, actor: _Actor, db: _Db) -> Response:
+    await sr.delete_owned_skill(db, skill_id, actor.user_id, expected_version=ver, artifact_settings=get_config().to_artifact_settings(), actor=actor)
     return Response(status_code=204)
 
 
 @router.get("/{skill_id}/versions", response_model=SkillVersionPageOut, summary="分页查询 Skill 不可变版本历史")
 async def list_skill_versions_route(
-    skill_id: int, page: int = Query(default=1, ge=1, description="页码"), page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
+    skill_id: int,
+    actor: _Actor,
+    db: _Db,
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
 ) -> SkillVersionPageOut:
-    return SkillVersionPageOut.model_validate(
-        await list_skill_versions_page(db, skill_id, actor.user_id, page=page, page_size=page_size, actor=actor)
-    )
+    return SkillVersionPageOut.model_validate(await sr.list_skill_versions_page(db, skill_id, actor.user_id, page=page, page_size=page_size, actor=actor))
 
 
 @router.post("/{skill_id}/versions", response_model=SkillOut, status_code=201, summary="上传新 ZIP 发布 Skill 新版本")
 async def publish_skill_version_route(
-    skill_id: int, response: Response, file: UploadFile = File(description="最多 32 MiB 的新版 Skill ZIP（须与当前 Skill 同名）"),
-    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
+    skill_id: int, response: Response, actor: _Actor, db: _Db, file: UploadFile = File(description="最多 32 MiB 的新版 Skill ZIP（须与当前 Skill 同名）")
 ) -> SkillOut:
     out = SkillOut.model_validate(
-        await publish_skill_version(db, skill_id, actor.user_id, file, artifact_settings=get_config().to_artifact_settings(), actor=actor)
+        await sr.publish_skill_version(db, skill_id, actor.user_id, file, artifact_settings=get_config().to_artifact_settings(), actor=actor)
     )
     set_etag(response, out.version)
     return out
 
 
 @router.get("/{skill_id}/versions/{version}", response_model=SkillVersionDetailOut, summary="查看指定版本详情与完整文件清单")
-async def get_skill_version_route(
-    skill_id: int, version: str, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session)
-) -> SkillVersionDetailOut:
-    return SkillVersionDetailOut.model_validate(await get_skill_version_detail(db, skill_id, version, actor.user_id, actor=actor))
+async def get_skill_version_route(skill_id: int, version: str, actor: _Actor, db: _Db) -> SkillVersionDetailOut:
+    return SkillVersionDetailOut.model_validate(await sr.get_skill_version_detail(db, skill_id, version, actor.user_id, actor=actor))
 
 
 @router.get("/{skill_id}/versions/{version}/archive", response_class=Response, summary="导出指定版本的不可变单根 ZIP")
-async def export_skill_version_archive_route(
-    skill_id: int, version: str, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session)
-) -> Response:
-    filename, payload = await build_skill_export_zip(
-        db, skill_id, parse_skill_version_ref(version), actor.user_id, artifact_settings=get_config().to_artifact_settings(), actor=actor
+async def export_skill_version_archive_route(skill_id: int, version: str, actor: _Actor, db: _Db) -> Response:
+    filename, payload = await sr.build_skill_export_zip(
+        db, skill_id, sr.parse_skill_version_ref(version), actor.user_id, artifact_settings=get_config().to_artifact_settings(), actor=actor
     )
     return Response(payload, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.get("/{skill_id}/versions/{version}/files", response_class=Response, summary="只读查看或下载指定版本包内单文件")
 async def get_skill_version_file_route(
-    skill_id: int, version: str, path: str = Query(max_length=255, description="包内相对逻辑路径"),
+    skill_id: int,
+    version: str,
+    actor: _Actor,
+    db: _Db,
+    path: str = Query(max_length=255, description="包内相对逻辑路径"),
     download: bool = Query(default=False, description="是否以附件下载方式返回"),
-    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     cfg = get_config().to_app_settings()
-    raw, entry = await read_skill_file_payload(
-        db, skill_id, path, parse_skill_version_ref(version), actor.user_id,
-        artifact_settings=cfg.artifact, sandbox_storage_dir=cfg.code_sandbox.storage_dir, actor=actor,
+    raw, entry = await sr.read_skill_file_payload(
+        db,
+        skill_id,
+        path,
+        sr.parse_skill_version_ref(version),
+        actor.user_id,
+        artifact_settings=cfg.artifact,
+        sandbox_storage_dir=cfg.code_sandbox.storage_dir,
+        actor=actor,
     )
-    disposition = "attachment" if download or not entry.get("is_text") else "inline"
+    disp = "attachment" if download or not entry.get("is_text") else "inline"
     headers = {
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
-        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(PurePosixPath(path).name)}",
+        "Content-Disposition": f"{disp}; filename*=UTF-8''{quote(PurePosixPath(path).name)}",
     }
     return Response(raw, media_type="text/plain" if entry.get("is_text") else entry["media_type"], headers=headers)

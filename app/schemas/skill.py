@@ -61,9 +61,7 @@ class SkillOut(BaseModel):
     enabled: bool = Field(description="是否启用", examples=[True])
     owner_scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="资产归属作用域：tenant 租户级，platform 平台级统发", examples=["tenant"])
     publish_status: AssetPublishStatus = Field(
-        default=AssetPublishStatus.DRAFT,
-        description="资产发布状态：draft/pending_approval/published/published_with_draft",
-        examples=["draft"],
+        default=AssetPublishStatus.DRAFT, description="资产发布状态：draft/pending_approval/published/published_with_draft", examples=["draft"]
     )
     published_version: int | None = Field(default=None, ge=1, description="当前已发布对外生效的不可变版本号", examples=[1, None])
     has_unpublished_changes: bool = Field(default=False, description="是否存在尚未对外发布的新版本或草稿改动", examples=[False])
