@@ -16,26 +16,9 @@ import shlex
 import tempfile
 import time
 from typing import Any, Literal
-from uuid import uuid4
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
-    CommandResult,
-    FileEntry,
-    ReadOnlyWorkspace,
-    SupportsCommands,
-    SupportsFilesystem,
-    SupportsMove,
-    SupportsRealpath,
-    SupportsRunInDirectory,
-    Workspace,
-    WorkspaceBackend,
-    WorkspaceCommand,
-    WorkspaceReadOnlyError,
-    WorkspaceRef,
-    WorkspaceTimeoutError,
-)
+import pydantic_ai.workspaces as _pw
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode
@@ -49,7 +32,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.services.artifacts.access import load_owned_ready_artifacts_map
-from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, BlobIntegrityError, read_blob, store_blob
+from app.services.artifacts.blob import BlobIntegrityError, read_blob
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
 from app.services.sandbox.compute import ComputeExecRequest
 import app.services.sandbox.lifecycle as _sl
@@ -57,10 +40,13 @@ import app.services.sandbox.mounts as _sm
 from app.services.sandbox.storage import list_local_skill_dir_sync, open_local_skill_file_sync, stat_local_skill_entry_sync
 
 _L, _LS, _R, _RS, _WM, _RF = SandboxLease, SandboxLeaseState, AgentRun, RunState, AgentWorkspaceMode, RunCallFailure
+type _SESSIONS = async_sessionmaker[AsyncSession]
+type _DB = AsyncSession
+type _CFG = AppSettings
 _HANDLE_CACHE_TTL, _SAFE_TAG_RE = 30.0, re.compile(r"[^a-zA-Z0-9_-]+")
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
 AuthorityLevel = Literal["operator", "user", "none"]
-SkillAuthorityLoader = Callable[[AsyncSession, AgentRun], Awaitable[Mapping[str, AuthorityLevel]]]
+SkillAuthorityLoader = Callable[[_DB, AgentRun], Awaitable[Mapping[str, AuthorityLevel]]]
 _SKILL_AUTHORITY_LOADER: PluginSlot[SkillAuthorityLoader] = PluginSlot("sandbox.workspace.skill_authority_loader")
 _VROOTS = (
     ("/workspace", "workspace", _sm.normalize_workspace_relpath),
@@ -70,7 +56,7 @@ _VROOTS = (
 register_skill_authority_loader = _SKILL_AUTHORITY_LOADER.set
 
 
-async def resolve_run_skill_path_authority(db: AsyncSession, run: AgentRun) -> dict[str, AuthorityLevel]:
+async def resolve_run_skill_path_authority(db: _DB, run: AgentRun) -> dict[str, AuthorityLevel]:
     return dict(await loader(db, run)) if (loader := _SKILL_AUTHORITY_LOADER.get()) else {}
 
 
@@ -90,63 +76,18 @@ def isolated_subagent_output_path(child_run_id: str, rel_path: str) -> str:
     return f"output/subagents/{_SAFE_TAG_RE.sub('', child_run_id)[:8] or 'subagent'}/{clean.removeprefix('output/')}"
 
 
-def _tmp_read(suffix: str) -> Path:
-    with tempfile.NamedTemporaryFile(mode="wb", prefix="yp-ws-read-", suffix=suffix, delete=False) as tmp:
-        return Path(tmp.name)
-
-
 def _tar_manifest_sync(tar_path: Path, max_f: int, max_b: int) -> tuple[str, tuple[str, ...]]:
     ms = list(_sm.iter_tar_gz_members_sync(tar_path, max_files=max_f, max_bytes=max_b))
     m_sha = _sm.compute_manifest_sha256((c, hashlib.sha256(d).hexdigest(), sz) for c, sz, d in ms)
     return m_sha, tuple(sorted(c for c, _, _ in ms if c.startswith("output/")))
 
 
-def _tenant_ctx(tid: int) -> Any:
-    return tenant_scope(tid) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext()
-
-
-async def _upload_tar_and_advance_version(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    scope: _sl.SandboxScope,
-    provider: str,
-    expected_version: int | None,
-    manifest_sha256: str,
-    tar_path: Path | None,
-    settings: AppSettings,
-    hibernate: bool = False,
-    node_id: str | None = None,
-) -> int:
-    new_key, s_sha, s_bytes, saved = None, None, 0, False
-    try:
-        if tar_path is not None:
-            s_sha, s_bytes = await asyncio.to_thread(_sm.hash_file_sync, tar_path)
-            await store_blob((new_key := uuid4().hex), tar_path, namespace=SANDBOX_BLOB_NAMESPACE, settings=settings.artifact)
-        with _tenant_ctx(scope.tenant_id):
-            async with sessions.begin() as db:
-                new_ver, old_snap = await _sl.advance_workspace_version_in_tx(
-                    db,
-                    scope=scope,
-                    provider=provider,
-                    expected_version=expected_version,
-                    manifest_sha256=manifest_sha256,
-                    snapshot_key=new_key,
-                    snapshot_sha256=s_sha,
-                    snapshot_bytes=s_bytes,
-                    hibernate=hibernate,
-                    node_id=node_id,
-                )
-        saved = True
-        if old_snap != new_key:
-            await _sl.delete_blob_quiet(old_snap, settings.artifact)
-        return new_ver
-    finally:
-        if not saved:
-            await _sl.delete_blob_quiet(new_key, settings.artifact)
+def _dentry(name: str, path: str) -> _pw.FileEntry:
+    return _pw.FileEntry(name=name, path=path, is_dir=True, size=None)
 
 
 async def load_committed_run_deliverable_blobs(
-    db: AsyncSession, *, run_id: str, owner_id: int, declared_output_paths: Sequence[str] = ()
+    db: _DB, *, run_id: str, owner_id: int, declared_output_paths: Sequence[str] = ()
 ) -> tuple[list[_sm.CommittedDeliverableBlob], list[str]]:
     rmap = await list_run_ready_deliverables_by_source(db, run_id=run_id, owner_id=owner_id)
     arts = await load_owned_ready_artifacts_map(db, owner_id, [str(m["artifact_id"]) for m in rmap.values() if m.get("artifact_id")])
@@ -168,38 +109,33 @@ async def load_committed_run_deliverable_blobs(
 
 
 async def ensure_workspace_merge_intent_in_tx(
-    db: AsyncSession, child_run: AgentRun, *, declared_output_paths: Sequence[str] = (), now: datetime | None = None
+    db: _DB, child_run: AgentRun, *, declared_output_paths: Sequence[str] = (), now: datetime | None = None
 ) -> dict[str, Any] | None:
     del db
     if not (child_run.parent_run_id and child_run.workspace_mode == _WM.ISOLATED.value and child_run.space_id is None):
         return None
+    upd = (now or shanghai_now(naive=True)).isoformat()
+    ep, cp, pr = int(child_run.lease_epoch or 0), child_run.checkpoint_id, child_run.parent_run_id
     return _sm.build_isolated_merge_metadata(
-        status="pending",
-        parent_run_id=child_run.parent_run_id,
-        checkpoint_id=child_run.checkpoint_id,
-        lease_epoch=int(child_run.lease_epoch or 0),
-        declared_output_paths=declared_output_paths,
-        updated_at=(now or shanghai_now(naive=True)).isoformat(),
+        status="pending", parent_run_id=pr, checkpoint_id=cp, lease_epoch=ep, declared_output_paths=declared_output_paths, updated_at=upd
     )
 
 
-async def read_isolated_workspace_merge_state(db: AsyncSession, run_id: str, *, checkpoint_id: str | None = None) -> dict[str, Any] | None:
+async def read_isolated_workspace_merge_state(db: _DB, run_id: str, *, checkpoint_id: str | None = None) -> dict[str, Any] | None:
     if not ((child := await db.get(_R, run_id)) and child.parent_run_id and child.workspace_mode == _WM.ISOLATED.value):
         return None
     rmap = await list_run_ready_deliverables_by_source(db, run_id=child.id, owner_id=int(child.owner_id))
+    paths = sorted({isolated_subagent_output_path(child.id, p) for p, _ in rmap})
+    aids = sorted({str(m["artifact_id"]) for m in rmap.values() if m.get("artifact_id")})
+    st, upd = ("merged" if child.state == _RS.COMPLETED else "pending"), (child.update_time or shanghai_now(naive=True)).isoformat()
+    cp, ep, pr = checkpoint_id or child.checkpoint_id, int(child.lease_epoch or 0), child.parent_run_id
     return _sm.build_isolated_merge_metadata(
-        status="merged" if child.state == _RS.COMPLETED else "pending",
-        parent_run_id=child.parent_run_id,
-        checkpoint_id=checkpoint_id or child.checkpoint_id,
-        lease_epoch=int(child.lease_epoch or 0),
-        merged_paths=sorted({isolated_subagent_output_path(child.id, p) for p, _ in rmap}),
-        artifact_ids=sorted({str(m["artifact_id"]) for m in rmap.values() if m.get("artifact_id")}),
-        updated_at=(child.update_time or shanghai_now(naive=True)).isoformat(),
+        status=st, parent_run_id=pr, checkpoint_id=cp, lease_epoch=ep, merged_paths=paths, artifact_ids=aids, updated_at=upd
     )
 
 
 async def mark_isolated_workspace_merge_pending_retry(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: _SESSIONS,
     run_id: str,
     *,
     parent_run_id: str | None = None,
@@ -211,26 +147,24 @@ async def mark_isolated_workspace_merge_pending_retry(
 ) -> dict[str, Any] | None:
     del sessions, run_id, expected_attempt_token
     err = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
-    return _sm.build_isolated_merge_metadata(
-        status="pending_retry",
-        parent_run_id=parent_run_id,
-        checkpoint_id=checkpoint_id,
-        lease_epoch=lease_epoch,
-        declared_output_paths=declared_output_paths,
-        last_error=err,
-        updated_at=shanghai_now(naive=True).isoformat(),
-    )
+    kw: dict[str, Any] = {
+        "parent_run_id": parent_run_id,
+        "checkpoint_id": checkpoint_id,
+        "lease_epoch": lease_epoch,
+        "declared_output_paths": declared_output_paths,
+    }
+    return _sm.build_isolated_merge_metadata(status="pending_retry", last_error=err, updated_at=shanghai_now(naive=True).isoformat(), **kw)
 
 
 async def commit_isolated_run_deliverables_to_parent(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: _SESSIONS,
     run_id: str,
     *,
     manager: _sl.SandboxSessionManager | None = None,
     expected_checkpoint_id: str | None = None,
     declared_output_paths: Sequence[str] = (),
     attempt: AttemptRef | None = None,
-    settings: AppSettings | None = None,
+    settings: _CFG | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     expected_lease_epoch: int | None = None,
@@ -266,12 +200,10 @@ async def commit_isolated_run_deliverables_to_parent(
     p_scope = replace(p_sc, scope_key=target_k, workspace_readonly=False)
     mgr = manager or _sl.SandboxSessionManager(backend=_sl.get_shared_sandbox_backend(active), settings=active, owns_backend=False)
     max_b, max_f = max(1, int(active.code_sandbox.workspace_max_bytes)), max(1, int(active.code_sandbox.workspace_max_files))
-    target_files = {
-        isolated_subagent_output_path(child.id, b.source_path): await read_blob(
-            b.storage_key, expected_sha256=b.sha256, expected_size=int(b.byte_size), max_bytes=max_b, settings=active.artifact
-        )
-        for b in blobs
-    }
+    target_files = {}
+    for b in blobs:
+        dst = isolated_subagent_output_path(child.id, b.source_path)
+        target_files[dst] = await read_blob(b.storage_key, expected_sha256=b.sha256, expected_size=int(b.byte_size), max_bytes=max_b, settings=active.artifact)
     async with mgr.acquire_scope_lock(target_k):
         with tenant_scope(p_scope.tenant_id):
             async with sessions() as db:
@@ -300,26 +232,12 @@ async def commit_isolated_run_deliverables_to_parent(
                 if pl and pl.snapshot_storage_key:
                     base_tmp = await _sl.download_snapshot_to_temp(pl.snapshot_storage_key, snapshot_sha=pl.snapshot_sha256, max_bytes=max_b, settings=active)
                 _, m_sha, _ = await asyncio.to_thread(_sm.merge_tar_gz_files_sync, base_tmp, target_files, out_tmp, max_files=max_f, max_bytes=max_b)
-            new_ver = await _upload_tar_and_advance_version(
-                sessions,
-                scope=p_scope,
-                provider=mgr.backend.backend_name,
-                expected_version=cur_ver,
-                manifest_sha256=m_sha,
-                tar_path=out_tmp,
-                settings=active,
-                hibernate=(store is None),
+            nv = await _sl.upload_tar_and_advance_version(
+                sessions, p_scope, mgr.backend.backend_name, cur_ver, m_sha, out_tmp, active, hibernate=(store is None)
             )
+            aids = tuple(b.artifact_id for b in blobs)
             return _sm.IsolatedWorkspaceCommitResult(
-                child.id,
-                child.parent_run_id,
-                tuple(sorted(target_files)),
-                skipped_paths=tuple(skipped),
-                parent_version=new_ver,
-                parent_manifest_sha256=m_sha,
-                committed=True,
-                artifact_ids=tuple(b.artifact_id for b in blobs),
-                merge_status="merged",
+                child.id, child.parent_run_id, tuple(sorted(target_files)), (), tuple(skipped), nv, m_sha, True, aids, "merged"
             )
         finally:
             await _sl.unlink_quiet(base_tmp)
@@ -333,14 +251,16 @@ async def reconcile_pending_isolated_workspace_commits(*args: Any, **kwargs: Any
     return []
 
 
-class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsCommands, SupportsMove, SupportsRealpath, SupportsRunInDirectory):
+class SandboxWorkspaceBackend(
+    _pw.WorkspaceBackend, _pw.SupportsFilesystem, _pw.SupportsCommands, _pw.SupportsMove, _pw.SupportsRealpath, _pw.SupportsRunInDirectory
+):
     def __init__(
         self,
         *,
         manager: _sl.SandboxSessionManager,
-        sessions: async_sessionmaker[AsyncSession],
+        sessions: _SESSIONS,
         run: AgentRun,
-        settings: AppSettings,
+        settings: _CFG,
         delegation_workspace_mode: str | None = None,
         mount_plan: _sm.MountPlan | None = None,
         scope: _sl.SandboxScope | None = None,
@@ -362,31 +282,14 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         self._sk_mounts_rev, self._local_ver = -1, 0
 
     def _plan_for(self, scope: _sl.SandboxScope) -> _sm.MountPlan:
-        if isinstance(self.manager, _sl.SandboxSessionManager):
-            return self.manager.resolve_run_mount_plan(self._run, self._settings, delegation_workspace_mode=self._del_mode, scope=scope)
-        caps = getattr(getattr(self.manager, "backend", None), "capabilities", None)
-        return _sm.resolve_mount_plan(
-            tenant_id=scope.tenant_id,
-            scope_key=scope.scope_key,
-            workspace_mode=getattr(self._run, "workspace_mode", None),
-            delegation_workspace_mode=self._del_mode,
-            settings=self._settings.code_sandbox,
-            workspace_source_scope_key=scope.readonly_source_scope_key,
-            run_timeout_seconds=getattr(self._run, "tool_timeout_seconds", None),
-            persistent=scope.persistent,
-            has_parent_fork=scope.parent_scope_key is not None,
-            backend_capabilities=caps if isinstance(caps, _sm.BackendCapabilities) else None,
-        )
+        return _sl.resolve_scope_mount_plan(self.manager.backend, self._run, scope, self._settings.code_sandbox, delegation_workspace_mode=self._del_mode)
 
     async def _ensure_scope(self) -> _sl.SandboxScope:
         if not (self._scope_resolved or self._sessions is None or self._run.parent_run_id is None):
             chain = await _sl.resolve_sandbox_scope_chain_for_run(self._sessions, self._run, delegation_workspace_mode=self._del_mode)
             res, self._ancestors = chain[-1], chain[:-1]
-            if (res.scope_key, res.parent_scope_key, res.readonly_source_scope_key) != (
-                self._scope.scope_key,
-                self._scope.parent_scope_key,
-                self._scope.readonly_source_scope_key,
-            ):
+            sc = self._scope
+            if (res.scope_key, res.parent_scope_key, res.readonly_source_scope_key) != (sc.scope_key, sc.parent_scope_key, sc.readonly_source_scope_key):
                 self._scope = res
                 if not self._plan_explicit:
                     self.mount_plan = self._plan_for(res)
@@ -394,8 +297,8 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         return self._scope
 
     @property
-    def ref(self) -> WorkspaceRef | None:
-        return WorkspaceRef(provider=self.manager.backend.backend_name, id=self._scope.scope_key)
+    def ref(self) -> _pw.WorkspaceRef | None:
+        return _pw.WorkspaceRef(provider=self.manager.backend.backend_name, id=self._scope.scope_key)
 
     @property
     def recorded_output_paths(self) -> tuple[str, ...]:
@@ -403,11 +306,8 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
 
     @property
     def was_acquired(self) -> bool:
-        return (
-            self._acquired
-            or self.manager.has_active_run(self._run.id)
-            or (isinstance(self.manager, _sl.SandboxSessionManager) and self._run.id in self.manager.registered_contexts)
-        )
+        in_ctx = isinstance(self.manager, _sl.SandboxSessionManager) and self._run.id in self.manager.registered_contexts
+        return self._acquired or self.manager.has_active_run(self._run.id) or in_ctx
 
     @property
     def is_persistent(self) -> bool:
@@ -422,7 +322,12 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
 
     def _assert_writable(self, root: VirtualRoot, action: str) -> None:
         if root != "workspace" or self.mount_plan.workspace_mount.read_only:
-            raise WorkspaceReadOnlyError(f"/{root} 为只读目录或当前工作区为只读模式，禁止{action}")
+            raise _pw.WorkspaceReadOnlyError(f"/{root} 为只读目录或当前工作区为只读模式，禁止{action}")
+
+    def _parse_writable(self, path: str, action: str) -> str:
+        root, rel = parse_sandbox_virtual_path(path)
+        self._assert_writable(root, action)
+        return rel
 
     def _active_sbx(self) -> bool:
         if not isinstance(self.manager, _sl.SandboxSessionManager):
@@ -436,7 +341,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         keys = {k for k in (self._scope.scope_key, self._scope.readonly_source_scope_key, self._scope.parent_scope_key) if k} | {
             a.readonly_source_scope_key or a.scope_key for a in self._ancestors
         }
-        with _tenant_ctx(self._scope.tenant_id):
+        with tenant_scope(self._scope.tenant_id) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
             async with self._sessions() as db:
                 rows = (await db.execute(select(_L.state, _L.snapshot_storage_key).where(_L.scope_key.in_(sorted(keys))))).all()
         return any(st in (_LS.ACTIVE, _LS.PROVISIONING, _LS.HIBERNATING) or bool(snap) for st, snap in rows)
@@ -459,17 +364,21 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
                         )
                     self._local_ver += 1
                     return _sm.WorkspaceCommitResult(self._local_ver, m_sha, outputs, self.mount_plan.node_affinity)
-                new_ver = await _upload_tar_and_advance_version(
-                    self._sessions,
-                    scope=self._scope,
-                    provider=self.manager.backend.backend_name,
-                    expected_version=expected_base_version,
-                    manifest_sha256=m_sha,
-                    tar_path=tmp if has_tar else None,
-                    settings=self._settings,
-                    node_id=self.mount_plan.node_affinity,
+                tar = tmp if has_tar else None
+                na, nv = (
+                    self.mount_plan.node_affinity,
+                    await _sl.upload_tar_and_advance_version(
+                        self._sessions,
+                        self._scope,
+                        self.manager.backend.backend_name,
+                        expected_base_version,
+                        m_sha,
+                        tar,
+                        self._settings,
+                        node_id=self.mount_plan.node_affinity,
+                    ),
                 )
-                return _sm.WorkspaceCommitResult(new_ver, m_sha, outputs, self.mount_plan.node_affinity)
+                return _sm.WorkspaceCommitResult(nv, m_sha, outputs, na)
             finally:
                 await _sl.unlink_quiet(tmp)
 
@@ -479,13 +388,9 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
     def _eff_constraints(self, extra: _sm.SandboxExecutionConstraints | None = None) -> _sm.SandboxExecutionConstraints:
         cs, bc, lim = self._settings.code_sandbox, self._base_c, self.mount_plan.limits
         cpu_d, mem_d = (float(lim.cpus), int(lim.memory_mib)) if self._plan_explicit else (float(cs.platform_max_cpus), int(cs.platform_max_memory_mib))
-        base = _sm.SandboxExecutionConstraints(
-            max(1, int(lim.timeout_seconds)),
-            not bool(self.mount_plan.network_deny),
-            float(bc.max_cpu_cores) if (bc and bc.max_cpu_cores and bc.max_cpu_cores > 0) else cpu_d,
-            int(bc.max_memory_mb) if (bc and bc.max_memory_mb and bc.max_memory_mb > 0) else mem_d,
-            self._del_mode,
-        )
+        cpu = float(bc.max_cpu_cores) if (bc and bc.max_cpu_cores and bc.max_cpu_cores > 0) else cpu_d
+        mem = int(bc.max_memory_mb) if (bc and bc.max_memory_mb and bc.max_memory_mb > 0) else mem_d
+        base = _sm.SandboxExecutionConstraints(max(1, int(lim.timeout_seconds)), not bool(self.mount_plan.network_deny), cpu, mem, self._del_mode)
         base = _sm.intersect_sandbox_execution_constraints(base, bc) or base
         return (
             _sm.intersect_sandbox_execution_constraints(base, extra if extra is not None else (self._rt_c_provider() if self._rt_c_provider else None)) or base
@@ -497,34 +402,23 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         await self._ensure_scope()
         eff_c = self._eff_constraints(extra_constraints)
         eff_cs, eff_ws = _sm.narrow_code_sandbox_settings(self._settings.code_sandbox, eff_c), eff_c.workspace_mode or self._del_mode
-        ws_eff = resolve_effective_workspace_mode(getattr(self._run, "workspace_mode", None), delegation_workspace_mode=eff_ws)
-        spec = _sm.resolve_sandbox_resource_spec(eff_cs)
-        req_c = _sm.ProvisionedSandboxContract(
-            int(self._scope.tenant_id),
-            int(self._scope.owner_id),
-            str(self._scope.scope_key),
-            bool(self._scope.workspace_readonly or ws_eff == _WM.READONLY.value),
-            bool(eff_cs.enable_network_deny_policy),
-            float(spec.cpus),
-            int(spec.memory_mib),
+        ws_eff, spec, sc = (
+            resolve_effective_workspace_mode(getattr(self._run, "workspace_mode", None), delegation_workspace_mode=eff_ws),
+            _sm.resolve_sandbox_resource_spec(eff_cs),
+            self._scope,
         )
-        if (
-            (h := self._cached_handle)
-            and self.manager.has_active_run(self._run.id)
-            and (time.monotonic() - self._cached_at) < _HANDLE_CACHE_TTL
-            and self.manager.run_skill_revision(self._run.id) == self._cached_sk_rev
-        ):
-            net_ok = (not eff_cs.enable_network_deny_policy) or await _sl.check_compute_network_deny_satisfied(h.compute)
+        ro, net_d = bool(sc.workspace_readonly or ws_eff == _WM.READONLY.value), bool(eff_cs.enable_network_deny_policy)
+        req_c = _sm.ProvisionedSandboxContract(int(sc.tenant_id), int(sc.owner_id), str(sc.scope_key), ro, net_d, float(spec.cpus), int(spec.memory_mib))
+        h = self._cached_handle
+        fresh = h and self.manager.has_active_run(self._run.id) and (time.monotonic() - self._cached_at) < _HANDLE_CACHE_TTL
+        if fresh and self.manager.run_skill_revision(self._run.id) == self._cached_sk_rev:
+            net_ok = (not net_d) or await _sl.check_compute_network_deny_satisfied(h.compute)
             enf = bool(require_verified_contract or extra_constraints or self._rt_c_provider or isinstance(self.manager, _sl.SandboxSessionManager))
+            max_c, max_m = float(eff_cs.platform_max_cpus), int(eff_cs.platform_max_memory_mib)
             c_ok = (
-                h.provisioned_contract.is_reusable_for(
-                    req_c,
-                    max_allowed_cpus=float(eff_cs.platform_max_cpus),
-                    max_allowed_memory_mib=int(eff_cs.platform_max_memory_mib),
-                    check_skill_mounts=False,
-                )
-                if h.provisioned_contract
-                else (not enf)
+                (not enf)
+                if not h.provisioned_contract
+                else h.provisioned_contract.is_reusable_for(req_c, max_allowed_cpus=max_c, max_allowed_memory_mib=max_m, check_skill_mounts=False)
             )
             if c_ok and net_ok:
                 return h
@@ -565,12 +459,12 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             return root, rel, "empty_ws"
         return root, rel, None
 
-    def _merge_dirs(self, entries: Mapping[str, FileEntry], rel: str) -> list[FileEntry]:
+    def _merge_dirs(self, entries: Mapping[str, _pw.FileEntry], rel: str) -> list[_pw.FileEntry]:
         merged, pre = dict(entries), (f"{rel}/" if rel else "")
         for k in self._known_dirs:
             if (not pre or k.startswith(pre)) and (rem := k[len(pre) :]):
                 top = rem.split("/", 1)[0]
-                merged.setdefault(top, FileEntry(name=top, path=f"/workspace/{f'{rel}/{top}' if rel else top}", is_dir=True, size=None))
+                merged.setdefault(top, _dentry(top, f"/workspace/{f'{rel}/{top}' if rel else top}"))
         return [merged[k] for k in sorted(merged)]
 
     async def exists(self, path: str) -> bool:
@@ -580,19 +474,19 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         except (FileNotFoundError, PermissionError, ValueError):
             return False
 
-    async def stat(self, path: str) -> FileEntry:
+    async def stat(self, path: str) -> _pw.FileEntry:
         try:
             root, rel, hit = await self._resolve_virtual_target(path)
         except ValueError as exc:
             raise FileNotFoundError(str(exc)) from None
         if root == "root" or not rel:
-            return FileEntry(name="/" if root == "root" else root, path="/" if root == "root" else f"/{root}", is_dir=True, size=None)
+            return _dentry("/" if root == "root" else root, "/" if root == "root" else f"/{root}")
         if hit == "empty_ws":
             if rel in self._known_dirs:
-                return FileEntry(name=PurePosixPath(rel).name, path=f"/workspace/{rel}", is_dir=True, size=None)
+                return _dentry(PurePosixPath(rel).name, f"/workspace/{rel}")
             raise FileNotFoundError(path)
         if root == "input" and hit is not None:
-            return FileEntry(name=rel, path=f"/input/{rel}", is_dir=False, size=int(getattr(hit, "byte_size", 0) or 0))
+            return _pw.FileEntry(name=rel, path=f"/input/{rel}", is_dir=False, size=int(getattr(hit, "byte_size", 0) or 0))
         if root == "skills" and hit is not None:
             if (e := await asyncio.to_thread(stat_local_skill_entry_sync, hit[0].host_dir, hit[0].name, hit[1])) is not None:
                 return e
@@ -603,15 +497,15 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             self._cached_handle, self._cached_at = None, 0.0
             raise
         if direct is not None:
-            return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=direct[0], size=None if direct[0] else direct[1])
+            return _pw.FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=direct[0], size=None if direct[0] else direct[1])
         if rel in self._known_dirs:
-            return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=True, size=None)
+            return _dentry(PurePosixPath(rel).name, f"/{root}/{rel}")
         raise FileNotFoundError(path)
 
-    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+    async def list_dir(self, path: str) -> Sequence[_pw.FileEntry]:
         root, rel, hit = await self._resolve_virtual_target(path)
         if root == "root":
-            return [FileEntry(name=r, path=f"/{r}", is_dir=True, size=None) for r in ("workspace", "input", "skills")]
+            return [_dentry(r, f"/{r}") for r in ("workspace", "input", "skills")]
         if hit == "empty_ws":
             if not rel or rel in self._known_dirs:
                 return self._merge_dirs({}, rel)
@@ -619,10 +513,10 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if root == "input" and hit is not None:
             if rel:
                 raise NotADirectoryError(path)
-            return [FileEntry(name=n, path=f"/input/{n}", is_dir=False, size=int(getattr(hit[n], "byte_size", 0) or 0)) for n in sorted(hit)]
+            return [_pw.FileEntry(name=n, path=f"/input/{n}", is_dir=False, size=int(getattr(hit[n], "byte_size", 0) or 0)) for n in sorted(hit)]
         if root == "skills" and hit is not None:
             return (
-                [FileEntry(name=n, path=f"/skills/{n}", is_dir=True, size=None) for n in sorted(hit)]
+                [_dentry(n, f"/skills/{n}") for n in sorted(hit)]
                 if not rel
                 else await asyncio.to_thread(list_local_skill_dir_sync, hit[0].host_dir, hit[0].name, hit[1])
             )
@@ -633,14 +527,14 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
                 raise NotADirectoryError(path)
             if not (any(e.path.startswith(pre) for e in entries) or rel in self._known_dirs or (await remote.stat_entry(root, rel) or (False,))[0]):
                 raise FileNotFoundError(path)
-        ch: dict[str, FileEntry] = {}
+        ch: dict[str, _pw.FileEntry] = {}
         for e in entries:
             if (not pre or e.path.startswith(pre)) and (rem := e.path[len(pre) :]):
                 if "/" in rem:
                     d = rem.split("/", 1)[0]
-                    ch.setdefault(d, FileEntry(name=d, path=f"/{root}/{f'{rel}/{d}' if rel else d}", is_dir=True, size=None))
+                    ch.setdefault(d, _dentry(d, f"/{root}/{f'{rel}/{d}' if rel else d}"))
                 else:
-                    ch[rem] = FileEntry(name=rem, path=f"/{root}/{e.path}", is_dir=False, size=e.byte_size)
+                    ch[rem] = _pw.FileEntry(name=rem, path=f"/{root}/{e.path}", is_dir=False, size=e.byte_size)
         return self._merge_dirs(ch, rel) if root == "workspace" else [ch[k] for k in sorted(ch)]
 
     async def read_bytes(self, path: str) -> bytes:
@@ -665,22 +559,17 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
 
             yield await asyncio.to_thread(_probe)
             return
-        tmp = await asyncio.to_thread(_tmp_read, Path(rel).suffix)
+        fd, tmp_s = await asyncio.to_thread(tempfile.mkstemp, Path(rel).suffix, "yp-ws-read-")
+        os.close(fd)
+        tmp = Path(tmp_s)
         try:
             if root == "input" and hit is not None:
                 lim = min(self._settings.code_sandbox.max_input_bytes, max_bytes) if max_bytes is not None else self._settings.code_sandbox.max_input_bytes
                 bsz, sha = int(getattr(hit, "byte_size", 0) or 0), getattr(hit, "sha256", None)
                 if max_bytes is not None and bsz > max_bytes:
                     raise ValueError(f"输入文件超过大小上限（{max_bytes} B）：{rel}")
-                await _sl.stream_blob_to_file(
-                    str(hit.storage_key),
-                    tmp,
-                    max_bytes=lim,
-                    expected_sha256=sha,
-                    expected_size=bsz if sha else None,
-                    settings=self._settings.artifact,
-                    label=f"输入文件 {rel}",
-                )
+                exp_s, lbl, art_s = (bsz if sha else None), f"输入文件 {rel}", self._settings.artifact
+                await _sl.stream_blob_to_file(str(hit.storage_key), tmp, max_bytes=lim, expected_sha256=sha, expected_size=exp_s, settings=art_s, label=lbl)
             else:
                 await (await self._acquire_handle()).storage.copy_file_to_local(rel, tmp, root=root, max_bytes=max_bytes)
             yield tmp
@@ -694,9 +583,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             self._known_dirs.add(p)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        root, rel = parse_sandbox_virtual_path(path)
-        self._assert_writable(root, "写入")
-        if not rel:
+        if not (rel := self._parse_writable(path, "写入")):
             raise IsADirectoryError(path)
         if len(data) > _sm.MAX_WORKSPACE_TEXT_BYTES * 8:
             raise ValueError(f"写入文件超出容量上限：{path}")
@@ -704,17 +591,13 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         self._track_ws_write(rel)
 
     async def make_dir(self, path: str) -> None:
-        root, rel = parse_sandbox_virtual_path(path)
-        self._assert_writable(root, "创建目录")
-        if rel:
+        if rel := self._parse_writable(path, "创建目录"):
             parts = rel.split("/")
             self._known_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
             await (await self._acquire_handle()).storage.make_dir(rel)
 
     async def remove(self, path: str) -> None:
-        root, rel = parse_sandbox_virtual_path(path)
-        self._assert_writable(root, "删除")
-        if not rel:
+        if not (rel := self._parse_writable(path, "删除")):
             raise ValueError("不允许删除工作区根目录")
         pre, remote = f"{rel}/", (await self._acquire_handle()).storage
         try:
@@ -732,7 +615,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
     async def move(self, src: str, dst: str, *, overwrite: bool = True) -> None:
         (sr, srel), (dr, drel) = parse_sandbox_virtual_path(src), parse_sandbox_virtual_path(dst)
         if sr != "workspace" or dr != "workspace":
-            raise WorkspaceReadOnlyError("仅允许在 /workspace 内移动文件")
+            raise _pw.WorkspaceReadOnlyError("仅允许在 /workspace 内移动文件")
         self._assert_writable("workspace", "移动文件")
         if not srel or not drel:
             raise ValueError("源路径或目标路径不能为根目录")
@@ -740,7 +623,9 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         self._recorded_outputs.discard(srel)
         self._track_ws_write(drel)
 
-    async def _run_command(self, command: WorkspaceCommand, *, cwd: str, shell: bool, env: Mapping[str, str] | None, timeout: float | None) -> CommandResult:
+    async def _run_command(
+        self, command: _pw.WorkspaceCommand, *, cwd: str, shell: bool, env: Mapping[str, str] | None, timeout: float | None
+    ) -> _pw.CommandResult:
         if shell:
             if not isinstance(command, str):
                 raise TypeError("shell=True requires a string command")
@@ -751,7 +636,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             cmdline = shlex.join(str(p) for p in command)
         croot, crel = parse_sandbox_virtual_path(cwd)
         if croot != "workspace":
-            raise WorkspaceReadOnlyError("命令工作目录必须位于 /workspace 内")
+            raise _pw.WorkspaceReadOnlyError("命令工作目录必须位于 /workspace 内")
         if timeout is not None and (timeout <= 0 or timeout != timeout):
             raise ValueError("timeout must be a positive finite number")
         eff_c, cap = self._eff_constraints(), max(1, int(self._settings.code_sandbox.timeout_seconds))
@@ -772,38 +657,36 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
                 if allow_bg
                 else "当前沙箱后端不支持后台命令，请拆分任务或优化耗时后重试。"
             )
-            raise WorkspaceTimeoutError(
-                f"沙箱命令执行超时（{eff_t}s；当前单次上限 {max_t}s）。{hint}",
-                stdout=str(getattr(exc, "stdout", "") or ""),
-                stderr=str(getattr(exc, "stderr", "") or ""),
-            ) from exc
-        return CommandResult(exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr)
+            so, se = str(getattr(exc, "stdout", "") or ""), str(getattr(exc, "stderr", "") or "")
+            raise _pw.WorkspaceTimeoutError(f"沙箱命令执行超时（{eff_t}s；当前单次上限 {max_t}s）。{hint}", stdout=so, stderr=se) from exc
+        return _pw.CommandResult(exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr)
 
-    async def run(self, command: WorkspaceCommand, *, shell: bool = False, env: Mapping[str, str] | None = None, timeout: float | None = None) -> CommandResult:
+    async def run(
+        self, command: _pw.WorkspaceCommand, *, shell: bool = False, env: Mapping[str, str] | None = None, timeout: float | None = None
+    ) -> _pw.CommandResult:
         return await self._run_command(command, cwd="/workspace", shell=shell, env=env, timeout=timeout)
 
     async def run_in_directory(
-        self, command: WorkspaceCommand, *, cwd: str, shell: bool = False, env: Mapping[str, str] | None = None, timeout: float | None = None
-    ) -> CommandResult:
+        self, command: _pw.WorkspaceCommand, *, cwd: str, shell: bool = False, env: Mapping[str, str] | None = None, timeout: float | None = None
+    ) -> _pw.CommandResult:
         return await self._run_command(command, cwd=cwd, shell=shell, env=env, timeout=timeout)
 
 
 def wrap_run_workspace(
     backend: SandboxWorkspaceBackend, *, readonly: bool = False, skill_path_authority: Mapping[str, AuthorityLevel] | None = None
-) -> Workspace:
-    ws: Workspace = AuthorityWorkspace(
-        Workspace(backend), authority="operator", path_authority={"/input": "user", "/skills": "user", "/workspace": "none", **(skill_path_authority or {})}
-    )
-    return ReadOnlyWorkspace(ws) if readonly else ws
+) -> _pw.Workspace:
+    pa: dict[str, AuthorityLevel] = {"/input": "user", "/skills": "user", "/workspace": "none", **(skill_path_authority or {})}
+    ws: _pw.Workspace = _pw.AuthorityWorkspace(_pw.Workspace(backend), authority="operator", path_authority=pa)
+    return _pw.ReadOnlyWorkspace(ws) if readonly else ws
 
 
 class SandboxWorkspaceCapability(AbstractCapability[Any]):
-    def __init__(self, workspace: Workspace, *, backend: SandboxWorkspaceBackend | None = None) -> None:
+    def __init__(self, workspace: _pw.Workspace, *, backend: SandboxWorkspaceBackend | None = None) -> None:
         self.workspace, self._backend = workspace, backend
 
     @property
     def is_writable(self) -> bool:
-        return not isinstance(self.workspace, ReadOnlyWorkspace)
+        return not isinstance(self.workspace, _pw.ReadOnlyWorkspace)
 
     @property
     def was_acquired(self) -> bool:
@@ -838,6 +721,6 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
         async with self._backend.open_readable_file(path, max_bytes=max_bytes) as local_p:
             yield local_p
 
-    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None = None) -> Workspace:
+    def get_workspace(self, ctx: RunContext[Any], *, ref: _pw.WorkspaceRef | None = None) -> _pw.Workspace:
         del ctx, ref
         return self.workspace
