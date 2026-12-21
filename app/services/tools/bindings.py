@@ -337,8 +337,16 @@ def finalize_resolved_toolset(
     if len(tool_names) != len(set(tool_names)) or (all_names & _td.RESERVED_TOOL_NAMES) or not (set(interrupt_on) <= all_names):
         return "runtime_error"
     deferred_names = frozenset(n for n, s in specs.items() if s.definition.defer_schema) if _should_use_dynamic_loading(specs, settings) else frozenset()
+    def _denied_fn(spec: ToolSpec) -> Any:
+        async def _deny(*_a: Any, **_kw: Any) -> str:
+            return _az.build_auth_denial_json(spec.decision, spec.display_name or spec.name)
+        return _deny
     final_tools = sorted((replace(
         t, defer_loading=False, sequential=specs[t.name].control_plane or t.sequential, requires_approval=False,
+        description=(f"{t.description or specs[t.name].display_name or t.name}{READ_ONLY_DESCRIPTION_SUFFIX}"
+                     if specs[t.name].decision.reason == _et.ToolAuthReason.READ_ONLY_PERMISSION and READ_ONLY_DESCRIPTION_SUFFIX not in (t.description or "")
+                     else t.description),
+        function=(_denied_fn(specs[t.name]) if specs[t.name].decision.is_denied else t.function),
         metadata={**(t.metadata or {}), "control_plane": specs[t.name].control_plane,
                   "exclusive_scope": specs[t.name].definition.exclusive_scope, "requires_approval": specs[t.name].decision.requires_approval},
     ) for t in tools), key=lambda t: t.name)

@@ -8,7 +8,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from sqlalchemy import Integer, Select, and_, case, cast, exists, func, or_, select, tuple_
+from sqlalchemy import Integer, Select, and_, case, cast, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -65,7 +65,8 @@ def _alevel(v: GrantAccessLevel | str) -> str: return _norm_enum(GrantAccessLeve
 def _now(now: datetime | None) -> datetime: return (shanghai_datetime(now, naive=True) if now is not None else None) or shanghai_now(naive=True)
 def _live(stmt: Any, live: bool) -> Any: return stmt.execution_options(populate_existing=True) if live else stmt
 def _not_exp(eff_now: datetime, m: Any = _RG) -> Any: return or_(m.expires_at.is_(None), m.expires_at > eff_now)
-def _gt_in(tuples: Sequence[tuple[str, str]], m: Any = _RG) -> Any: return tuple_(m.grantee_type, m.grantee_id).in_(tuples)
+def _gt_in(tuples: Sequence[tuple[str, str]], m: Any = _RG) -> Any:
+    return or_(*(and_(m.grantee_type == gt, m.grantee_id == gid) for gt, gid in tuples)) if tuples else False
 
 def principal_context_from_actor(actor: RequestActorContext, *, space_id: str | None = None) -> GrantPrincipalContext:
     return GrantPrincipalContext(
