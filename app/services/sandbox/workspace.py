@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """基于 pydantic_ai.workspaces 的会话沙箱工作区适配器与无冲突子代理交付发布。"""
 
 from __future__ import annotations
@@ -147,13 +146,9 @@ async def mark_isolated_workspace_merge_pending_retry(
 ) -> dict[str, Any] | None:
     del sessions, run_id, expected_attempt_token
     err = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
-    kw: dict[str, Any] = {
-        "parent_run_id": parent_run_id,
-        "checkpoint_id": checkpoint_id,
-        "lease_epoch": lease_epoch,
-        "declared_output_paths": declared_output_paths,
-    }
-    return _sm.build_isolated_merge_metadata(status="pending_retry", last_error=err, updated_at=shanghai_now(naive=True).isoformat(), **kw)
+    kw: dict[str, Any] = {"parent_run_id": parent_run_id, "checkpoint_id": checkpoint_id, "lease_epoch": lease_epoch}
+    kw |= {"declared_output_paths": declared_output_paths, "last_error": err, "updated_at": shanghai_now(naive=True).isoformat()}
+    return _sm.build_isolated_merge_metadata(status="pending_retry", **kw)
 
 
 async def commit_isolated_run_deliverables_to_parent(
@@ -365,19 +360,8 @@ class SandboxWorkspaceBackend(
                     self._local_ver += 1
                     return _sm.WorkspaceCommitResult(self._local_ver, m_sha, outputs, self.mount_plan.node_affinity)
                 tar = tmp if has_tar else None
-                na, nv = (
-                    self.mount_plan.node_affinity,
-                    await _sl.upload_tar_and_advance_version(
-                        self._sessions,
-                        self._scope,
-                        self.manager.backend.backend_name,
-                        expected_base_version,
-                        m_sha,
-                        tar,
-                        self._settings,
-                        node_id=self.mount_plan.node_affinity,
-                    ),
-                )
+                tar, na, bname = (tmp if has_tar else None), self.mount_plan.node_affinity, self.manager.backend.backend_name
+                nv = await _sl.upload_tar_and_advance_version(self._sessions, self._scope, bname, expected_base_version, m_sha, tar, self._settings, node_id=na)
                 return _sm.WorkspaceCommitResult(nv, m_sha, outputs, na)
             finally:
                 await _sl.unlink_quiet(tmp)
@@ -402,11 +386,8 @@ class SandboxWorkspaceBackend(
         await self._ensure_scope()
         eff_c = self._eff_constraints(extra_constraints)
         eff_cs, eff_ws = _sm.narrow_code_sandbox_settings(self._settings.code_sandbox, eff_c), eff_c.workspace_mode or self._del_mode
-        ws_eff, spec, sc = (
-            resolve_effective_workspace_mode(getattr(self._run, "workspace_mode", None), delegation_workspace_mode=eff_ws),
-            _sm.resolve_sandbox_resource_spec(eff_cs),
-            self._scope,
-        )
+        sc, wm = self._scope, getattr(self._run, "workspace_mode", None)
+        ws_eff, spec = resolve_effective_workspace_mode(wm, delegation_workspace_mode=eff_ws), _sm.resolve_sandbox_resource_spec(eff_cs)
         ro, net_d = bool(sc.workspace_readonly or ws_eff == _WM.READONLY.value), bool(eff_cs.enable_network_deny_policy)
         req_c = _sm.ProvisionedSandboxContract(int(sc.tenant_id), int(sc.owner_id), str(sc.scope_key), ro, net_d, float(spec.cpus), int(spec.memory_mib))
         h = self._cached_handle
@@ -559,9 +540,9 @@ class SandboxWorkspaceBackend(
 
             yield await asyncio.to_thread(_probe)
             return
-        fd, tmp_s = await asyncio.to_thread(tempfile.mkstemp, Path(rel).suffix, "yp-ws-read-")
+        fd, tmp_s = await asyncio.to_thread(tempfile.mkstemp, suffix=Path(rel).suffix, prefix="yp-ws-read-")
         os.close(fd)
-        tmp = Path(tmp_s)
+        tmp = Path(os.fsdecode(tmp_s))
         try:
             if root == "input" and hit is not None:
                 lim = min(self._settings.code_sandbox.max_input_bytes, max_bytes) if max_bytes is not None else self._settings.code_sandbox.max_input_bytes

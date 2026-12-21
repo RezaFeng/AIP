@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """OpenSandbox 远端隔离沙箱后端（复用 yp_fs.py，流式 Tar 快照）。"""
 
 from __future__ import annotations

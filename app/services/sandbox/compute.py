@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """沙箱纯计算资源契约（provision / execute / cancel / inspect / destroy）。"""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """沙箱租约生命周期管理、并发准入、空闲休眠、流式快照恢复与控制面对账 GC。"""
 
 from __future__ import annotations
@@ -323,22 +322,11 @@ def resolve_scope_mount_plan(
     network_deny_override: bool | None = None,
 ) -> _sm.MountPlan:
     caps = getattr(backend, "capabilities", None)
-    bc, wm, rt = (caps if isinstance(caps, _sm.BackendCapabilities) else None), getattr(run, "workspace_mode", None), getattr(run, "tool_timeout_seconds", None)
-    return _sm.resolve_mount_plan(
-        tenant_id=scope.tenant_id,
-        scope_key=scope.scope_key,
-        workspace_mode=wm,
-        delegation_workspace_mode=delegation_workspace_mode,
-        settings=settings,
-        workspace_source_scope_key=scope.readonly_source_scope_key,
-        skill_mounts=skill_mounts,
-        input_bytes=input_bytes,
-        run_timeout_seconds=rt,
-        persistent=scope.persistent,
-        has_parent_fork=scope.parent_scope_key is not None,
-        backend_capabilities=bc,
-        network_deny_override=network_deny_override,
-    )
+    kw: dict[str, Any] = {"tenant_id": scope.tenant_id, "scope_key": scope.scope_key, "workspace_mode": getattr(run, "workspace_mode", None)}
+    kw |= {"delegation_workspace_mode": delegation_workspace_mode, "settings": settings, "workspace_source_scope_key": scope.readonly_source_scope_key}
+    kw |= {"skill_mounts": skill_mounts, "input_bytes": input_bytes, "run_timeout_seconds": getattr(run, "tool_timeout_seconds", None)}
+    kw |= {"persistent": scope.persistent, "has_parent_fork": scope.parent_scope_key is not None, "network_deny_override": network_deny_override}
+    return _sm.resolve_mount_plan(**kw, backend_capabilities=caps if isinstance(caps, _sm.BackendCapabilities) else None)
 
 
 async def upload_tar_and_advance_version(
@@ -431,16 +419,9 @@ class SandboxSessionManager:
         scope: SandboxScope | None = None,
     ) -> _sm.MountPlan:
         active, sc = settings or self._settings, scope or resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
-        return resolve_scope_mount_plan(
-            self.backend,
-            run,
-            sc,
-            active.code_sandbox,
-            delegation_workspace_mode=delegation_workspace_mode,
-            skill_mounts=skill_mounts,
-            input_bytes=input_bytes,
-            network_deny_override=network_deny_override,
-        )
+        kw: dict[str, Any] = {"delegation_workspace_mode": delegation_workspace_mode, "skill_mounts": skill_mounts}
+        kw |= {"input_bytes": input_bytes, "network_deny_override": network_deny_override}
+        return resolve_scope_mount_plan(self.backend, run, sc, active.code_sandbox, **kw)
 
     @asynccontextmanager
     async def acquire_scope_lock(self, scope_key: str) -> AsyncGenerator[None, None]:
@@ -529,15 +510,8 @@ class SandboxSessionManager:
         )
         _sm.validate_mount_plan_against_capabilities(plan, caps)
         req_net, sc = bool(plan.network_deny or cs.enable_network_deny_policy), scope
-        req_c = _sm.ProvisionedSandboxContract.from_mount_plan(
-            tenant_id=sc.tenant_id,
-            owner_id=sc.owner_id,
-            scope_key=sc.scope_key,
-            workspace_readonly=sc.workspace_readonly,
-            mount_plan=plan,
-            skill_mount_hashes=sk_h,
-            require_network_deny=req_net,
-        )
+        kw: dict[str, Any] = {"tenant_id": sc.tenant_id, "owner_id": sc.owner_id, "scope_key": sc.scope_key, "workspace_readonly": sc.workspace_readonly}
+        req_c = _sm.ProvisionedSandboxContract.from_mount_plan(**kw, mount_plan=plan, skill_mount_hashes=sk_h, require_network_deny=req_net)
         old_kill: ComputeInstance | None = None
         old_fresh, staged, staged_saved, h_out = False, None, False, None
         try:

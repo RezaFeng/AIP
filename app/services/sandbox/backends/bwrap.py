@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """基于 bubblewrap 的本地命名空间隔离沙箱后端。"""
 
 from __future__ import annotations
