@@ -12,6 +12,7 @@
 | 启动 API、Worker 和 RustFS | [本地开发](local-development.md) · [阶段 4 推理与调度](runtime-plan-4.md) |
 | 调整运行限额与遥测 | [配置与运行限额](configuration.md) |
 | 定位服务域、插件装配与回滚矩阵 | [架构与核心业务](architecture.md) |
+| 排查对话故障、安排整改与发布验收 | [对话稳定性整改与验收清单](runtime-acceptance-checklist.md) |
 | 迁移数据库、选择测试范围 | [数据库迁移与测试](testing.md) · [运行内核整改总览与阶段 0](runtime-plan-0.md) |
 
 ## 核心运行与扩展专题
