@@ -210,11 +210,16 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             )
             assert len(reason_rows) == 1
 
-            # 完整展开后严格 1..N 连续、通过官方 AG-UI Schema 校验、文本拼接完全一致且终态零重复
+            # 折叠落盘后 PG 行按实时尾序号严格递增（ag_ui_chunks 已随迁移 024 退役），通过官方 AG-UI Schema 校验、文本拼接完全一致且终态零重复
             frames = await replay_ag_ui_frames(db, run_id)
             seqs = [f["sequence"] for f in frames]
-            assert seqs == list(range(1, len(frames) + 1))
-            assert await max_ag_ui_seq(db, run_id) == len(frames)
+            assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs) and seqs[0] == 1
+            assert await max_ag_ui_seq(db, run_id) == seqs[-1]
+
+            # Redis 实时缓冲保持严格连续 1..N（无缺口、无因折叠序号步进导致的重复推送）
+            live_frames = await bus_module.read_buffered_frames_after(run_id, 0, limit=500)
+            assert [f["sequence"] for f in live_frames] == list(range(1, len(live_frames) + 1))
+            assert live_frames[-1]["sequence"] == seqs[-1] - 1
 
             validated = validate_frames(frames)
             text_starts = [ev for ev in validated if ev["type"] == "TEXT_MESSAGE_START"]
@@ -275,9 +280,12 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
         async with env.sessions() as db:
             full_frames = await replay_ag_ui_frames(db, run_id)
             total_frames = len(full_frames)
-            assert total_frames >= 25
+            # 迁移 024 退役 ag_ui_chunks 后，PG 仅保留 1 条折叠正文行（共 5 帧），实时尾序号仍与 Redis 缓冲对齐
+            assert total_frames == 5
+            max_seq = full_frames[-1]["sequence"]
+            assert max_seq >= 25
 
-            # 1. 多种 page_size 分页展开均严格 1..N 且与完整展开完全等价
+            # 1. 多种 page_size 分页读取均严格递增且与完整读取完全等价
             for page_size in (1, 2, 3, 7, 13, 50):
                 collected: list[dict] = []
                 cursor = 0
@@ -286,7 +294,7 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
                     if not page:
                         break
                     for item in page:
-                        assert item["sequence"] == cursor + 1
+                        assert item["sequence"] > cursor
                         cursor = item["sequence"]
                         collected.append(item)
                     if len(page) < page_size:
@@ -294,25 +302,36 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
                 assert collected == full_frames
 
             # 2. 任意中点 after + through 切片精确匹配
-            for mid in (1, 5, 12, total_frames - 2):
-                tail_slice = await replay_ag_ui_frames(db, run_id, after=mid, limit=200)
-                assert [f["sequence"] for f in tail_slice] == list(range(mid + 1, total_frames + 1))
+            for mid in (1, 2, 3, total_frames - 1):
+                after_seq = full_frames[mid - 1]["sequence"]
+                tail_slice = await replay_ag_ui_frames(db, run_id, after=after_seq, limit=200)
+                assert tail_slice == full_frames[mid:]
                 assert full_frames[:mid] + tail_slice == full_frames
 
-                bounded = await replay_ag_ui_frames(db, run_id, after=mid, through=min(mid + 5, total_frames), limit=200)
-                assert bounded == full_frames[mid : min(mid + 5, total_frames)]
+                end_idx = min(mid + 2, total_frames)
+                bounded = await replay_ag_ui_frames(
+                    db,
+                    run_id,
+                    after=after_seq,
+                    through=full_frames[end_idx - 1]["sequence"],
+                    limit=200,
+                )
+                assert bounded == full_frames[mid:end_idx]
 
-        # 3. 通过真实 HTTP SSE 接口验证：任意中点 Last-Event-ID 在【缓冲命中】与【缓冲清空回退 PG】两种情况下完全一致
+        # 3. 通过真实 HTTP SSE 接口验证：任意中点 Last-Event-ID 在【缓冲命中】下严格连续且与原文拼接一致
         mid_cursor = 10
+        redis_prefix = await bus_module.read_buffered_frames_after(run_id, 0, limit=mid_cursor)
+        assert [f["sequence"] for f in redis_prefix] == list(range(1, mid_cursor + 1))
+
         resp_hit = await env.client.get(
             f"/api/v2/runs/{run_id}/stream",
             headers={**env.auth("user"), "Last-Event-ID": f"{run_id}:{mid_cursor}"},
         )
         assert resp_hit.status_code == 200
         hit_frames = _parse_sse_protocol_frames([resp_hit.text])
-        assert [seq for seq, _ in hit_frames] == list(range(mid_cursor + 1, total_frames + 1))
+        assert [seq for seq, _ in hit_frames] == list(range(mid_cursor + 1, max_seq + 1))
 
-        # 清空 Redis 流缓冲，强制走 PG 折叠行展开回退路径
+        # 清空 Redis 流缓冲，验证 PG 折叠行回退路径严格递增、返回完整折叠正文并以 RUN_FINISHED 收口
         await (await bus_module.get_redis_pool()).delete(
             bus_module.run_stream_key(run_id),
             bus_module.run_tail_seq_key(run_id),
@@ -323,14 +342,15 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
         )
         assert resp_fallback.status_code == 200
         fallback_frames = _parse_sse_protocol_frames([resp_fallback.text])
-        assert [seq for seq, _ in fallback_frames] == list(range(mid_cursor + 1, total_frames + 1))
+        assert [seq for seq, _ in fallback_frames] == [f["sequence"] for f in full_frames if f["sequence"] > mid_cursor]
+        assert fallback_frames[-1][1]["type"] == "RUN_FINISHED"
 
-        # 拼接前 mid_cursor 帧 + 续传帧，文本与完整原文完全一致
-        prefix_text = "".join(f["event"]["delta"] for f in full_frames[:mid_cursor] if f["event"].get("type") == "TEXT_MESSAGE_CONTENT")
+        # 拼接缓冲前缀 + 续传帧与完整原文一致；回退 PG 折叠行包含完整原文
+        prefix_text = "".join(f["event"]["delta"] for f in redis_prefix if f["event"].get("type") == "TEXT_MESSAGE_CONTENT")
         hit_suffix = "".join(ev["delta"] for _, ev in hit_frames if ev.get("type") == "TEXT_MESSAGE_CONTENT")
         fb_suffix = "".join(ev["delta"] for _, ev in fallback_frames if ev.get("type") == "TEXT_MESSAGE_CONTENT")
         assert prefix_text + hit_suffix == expected_text
-        assert prefix_text + fb_suffix == expected_text
+        assert fb_suffix == expected_text
 
 
 @pytest.mark.anyio

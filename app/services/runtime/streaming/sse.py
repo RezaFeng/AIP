@@ -387,6 +387,7 @@ async def build_run_stream(
     if after > cur_ag:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     init_res_seq = 0 if after == 0 else await get_event_seq(db, run_id)
+    run_state, run_exec_mode = run.state, run.execution_mode
     session_id, token_ver, token_exp = request.state.auth_session_id, request.state.auth_token_version, request.state.auth_token_expires_at
     expected_tid, owner_id, multiplex, poll_s = (
         getattr(request.state, "tenant_id", None) or run.tenant_id,
@@ -409,10 +410,11 @@ async def build_run_stream(
 
     async def event_stream():
         encoder = EventEncoder()
-        state = ReplayState(parent=ReplaySourceCursor(run_id=run_id, cursor=after, seen_resource_seq=init_res_seq, execution_mode=run.execution_mode))
+        state = ReplayState(parent=ReplaySourceCursor(run_id=run_id, cursor=after, seen_resource_seq=init_res_seq, execution_mode=run_exec_mode))
         live_p, live_c, sub_children = [], {}, set()
         last_act = last_hb = last_pg = time.monotonic()
         last_auth, need_pg, cur_run, main_key = None, True, run, run_stream_key(run_id)
+        cur_state, cur_mode = run_state, run_exec_mode
         try:
             async with LiveStreamSubscription(subscribe_keys=(main_key,)) as sub:
                 while not await request.is_disconnected() and time.time() < token_exp:
@@ -421,6 +423,7 @@ async def build_run_stream(
                         if (checked := await _checked_run(auth=auth_due)) is None:
                             break
                         cur_run = checked
+                        cur_state, cur_mode = checked.state, checked.execution_mode
                         if auth_due:
                             last_auth = time.monotonic()
                     p_live, live_p = tuple(live_p), []
@@ -485,8 +488,8 @@ async def build_run_stream(
                         p_snap = ReplaySourceSnapshot(
                             run_id=run_id,
                             is_child=False,
-                            state=cur_run.state,
-                            execution_mode=cur_run.execution_mode,
+                            state=cur_state,
+                            execution_mode=cur_mode,
                             live_frames=p_live,
                             seen_resource_seq=state.parent.seen_resource_seq,
                         )

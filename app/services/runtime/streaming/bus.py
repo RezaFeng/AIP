@@ -441,23 +441,52 @@ async def buffered_tail_seq(run_id: str) -> int:
     return await _redis_tail_seq_fast(await get_redis_pool(), run_id, run_stream_key(run_id))
 
 
+def _decode_needed_ag_ui_entries(raw_entries: Sequence[Any], *, after: int) -> tuple[dict[int, dict[str, Any]], int | None]:
+    by_seq: dict[int, dict[str, Any]] = {}
+    min_seen: int | None = None
+    for _, fields in raw_entries:
+        parsed = _decode_entry(fields)
+        if parsed is None or parsed.get("kind") != "ag_ui" or not isinstance(parsed.get("event"), dict):
+            continue
+        seq = int(parsed.get("sequence", 0))
+        if min_seen is None or seq < min_seen:
+            min_seen = seq
+        if seq > after:
+            by_seq[seq] = parsed["event"]
+    return by_seq, min_seen
+
+
+def _extract_contiguous_buffered_frames(by_seq: dict[int, dict[str, Any]], *, after: int, limit: int) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    expected = after + 1
+    while expected in by_seq and len(out) < limit:
+        out.append({"sequence": expected, "prev_seq": expected - 1, "event": dict(by_seq[expected])})
+        expected += 1
+    return out
+
+
 async def read_buffered_frames_after(run_id: str, after: int = 0, *, limit: int = 500) -> list[dict[str, Any]]:
     if after < 0 or limit < 1:
         raise ValueError("无效的流缓冲游标或数量")
     stream_key, redis = run_stream_key(run_id), await get_redis_pool()
     if (tail_seq := await _redis_tail_seq_fast(redis, run_id, stream_key)) > 0 and tail_seq <= after:
         return []
-    raw_entries = list((await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN), timeout=0.5)) or ())
-    by_seq = {
-        int(p["sequence"]): p["event"]
-        for _, fields in raw_entries
-        if (p := _decode_entry(fields)) is not None and p.get("kind") == "ag_ui" and isinstance(p.get("event"), dict) and int(p.get("sequence", 0)) > after
-    }
-    out, expected = [], after + 1
-    while expected in by_seq and len(out) < limit:
-        out.append({"sequence": expected, "prev_seq": expected - 1, "event": dict(by_seq[expected])})
-        expected += 1
-    return out
+    if after == 0:
+        fetch_count = min(_REDIS_STREAM_MAXLEN, max(limit * 2 + 16, 64))
+        raw_entries = list((await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=fetch_count), timeout=0.5)) or ())
+        parsed_entries, _ = _decode_needed_ag_ui_entries(raw_entries, after=0)
+        frames = _extract_contiguous_buffered_frames(parsed_entries, after=0, limit=limit)
+        if len(frames) >= limit or len(raw_entries) < fetch_count:
+            return frames
+    elif tail_seq > after:
+        fetch_count = min(_REDIS_STREAM_MAXLEN, max((tail_seq - after) * 2 + 16, 32))
+        raw_rev = list((await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=fetch_count), timeout=0.5)) or ())
+        parsed_entries, min_seen = _decode_needed_ag_ui_entries(list(reversed(raw_rev)), after=after)
+        if (min_seen is not None and min_seen <= after + 1) or len(raw_rev) < fetch_count:
+            return _extract_contiguous_buffered_frames(parsed_entries, after=after, limit=limit)
+    raw_all = list((await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN), timeout=0.5)) or ())
+    parsed_all, _ = _decode_needed_ag_ui_entries(raw_all, after=after)
+    return _extract_contiguous_buffered_frames(parsed_all, after=after, limit=limit)
 
 
 async def publish_ag_ui_frame(run_id: str, sequence: int, prev_seq: int, event: dict, *, terminal: bool = False) -> None:
