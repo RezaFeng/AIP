@@ -372,7 +372,7 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
             async with sessions() as db:
                 before_leases = list((await db.scalars(select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
                 assert len(before_leases) == 3
-            await destroy_scope_sandbox(sessions, owner_id=1, session_id=session_id, backend=mgr._backend, settings=settings)
+            await destroy_scope_sandbox(sessions, owner_id=1, session_id=session_id, backend=mgr.backend, settings=settings)
             async with sessions() as db:
                 after_leases = list((await db.scalars(select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
                 assert len(after_leases) == 3

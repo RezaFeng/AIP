@@ -75,7 +75,8 @@ async def check_worker(*, mode: Literal["liveness", "readiness"] = "liveness") -
             raise RuntimeError(f"当前 worker 处于非就绪状态：{marker_state}")
         if isinstance(readiness_file, str) and readiness_file:
             rpath = Path(readiness_file)
-            if not rpath.is_file() or rpath.read_text(encoding="utf-8").strip() != identifier:
+            rmarker = read_worker_health_marker(rpath)
+            if rmarker is None or str(rmarker.get("worker_id") or "").strip() != identifier:
                 raise RuntimeError("当前 worker 就绪标记已撤销")
 
     try:

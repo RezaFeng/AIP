@@ -54,11 +54,13 @@ def decide_orphan_recovery(
 ) -> tuple[str, str | None]:
     if run.state == RunState.CANCEL_REQUESTED:
         return "cancel", "cancel_timeout"
+    if run.checkpoint_id and snapshot is None:
+        return "fail", "checkpoint_mismatch"
     if snapshot is not None:
         try:
             decode_step_cursor(snapshot)
         except UnsupportedCursorVersionError:
-            return "fail", "checkpoint_error"
+            return "fail", "checkpoint_mismatch"
     if snapshot is not None and snapshot.pending_interrupt_json is not None and interrupt is not None:
         return "restore_interrupt", snapshot.id
     if int(run.recovery_attempt or 0) >= max(0, int(max_recovery_attempts)):
@@ -157,7 +159,7 @@ async def _recover_planned_tool_step(
                 uncertain_to_fail.append(act.id)
             return_parts.append(ToolReturnPart(
                 tool_name=tc.tool_name, content=_DISCONNECTED_WRITE_NOTE, tool_call_id=tc.tool_call_id,
-                outcome="failed", metadata={"is_error": True, "disconnected_mid_write": True},
+                outcome="failed", metadata={"is_error": True, "disconnected_mid_write": True, "failover_recovery": True},
             ))
         else:
             has_pending_safe = True
@@ -166,7 +168,7 @@ async def _recover_planned_tool_step(
             for aid in uncertain_to_fail:
                 act_row = await db.get(RunToolAction, aid)
                 if act_row is not None and act_row.state in (ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value):
-                    act_row.state = ToolActionState.FAILED.value
+                    act_row.state = ToolActionState.UNKNOWN.value
                     act_row.failure_disposition = ToolFailureDisposition.UNCERTAIN.value
                     act_row.result_ref = {"content": _DISCONNECTED_WRITE_NOTE, "disconnected_mid_write": True}
             await db.flush()
@@ -204,6 +206,10 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         async with ctx.sessions() as db:
             snap = await load_step_snapshot(db, ctx.run.checkpoint_id or "", thread_id=ctx.thread_id)
             if snap is None or not isinstance(snap.pending_interrupt_json, Mapping):
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+            try:
+                decode_step_cursor(snap)
+            except UnsupportedCursorVersionError:
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
             pending = dict(snap.pending_interrupt_json)
             try:

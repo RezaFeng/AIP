@@ -30,7 +30,7 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     on_event,
 )
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
     EnqueuedMessagesEvent,
@@ -418,6 +418,7 @@ class HarnessDeps:
     pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
     pending_inbox_messages: list[ModelRequest] = field(default_factory=list)
     pending_inbox_ids: list[str] = field(default_factory=list)
+    acked_inbox_seq: int = 0
     approved_call_ids: set[str] = field(default_factory=set)
     approved_evidence: dict[str, ApprovedActionEvidence] = field(default_factory=dict)
     current_step_action_ids: dict[str, str] = field(default_factory=dict)
@@ -491,6 +492,9 @@ class _InboxTailCapability(AbstractCapability[HarnessDeps]):
             tail = [ModelRequest.user_text_prompt(format_inbox_event_content(i)) for i in items]
             deps.pending_inbox_messages.extend(tail)
             deps.pending_inbox_ids.extend(str(i["id"]) for i in items if i.get("id"))
+            seqs = [int(i.get("seq") or i.get("sequence") or 0) for i in items]
+            if seqs:
+                deps.acked_inbox_seq = max(deps.acked_inbox_seq, max(seqs))
             request_context.messages = [*request_context.messages, *tail]
             ctx.messages.extend(tail)
         return request_context
@@ -681,9 +685,13 @@ async def run_harness_loop(
     initial_run_checkpoint_id: str | None = None, prior_model_calls: int = 0,
 ) -> LoopOutcome:
     cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
-    # 1. 只读根预算预检 + 原生 UsageLimits 封顶
+    # 1. 只读根预算预检 + 扣除已消耗 prior_model_calls + 原生 UsageLimits 封顶
     token_limit: int | None = None
     rem_requests = cfg.request_limit
+    if rem_requests is not None:
+        rem_requests = rem_requests - max(0, int(prior_model_calls))
+        if rem_requests <= 0:
+            raise UsageLimitExceeded(f"The next request would exceed the request_limit of {cfg.request_limit}")
     async with deps.sessions() as db:
         snap = await load_root_budget_tracker(db, run_id=cfg.run_id)
     if snap is not None:
@@ -707,6 +715,7 @@ async def run_harness_loop(
     semantic_chain: list[AbstractCapability[Any]] = [_TrackedInContextCompaction(), summarizer, sliding] if deps.summary_model is None else [summarizer,
         sliding]
     allowed_names = frozenset(cfg.tool_names)
+    capability_builtins = frozenset({"compact_context", "search_tools", "read_tool_result"})
     capabilities: list[AbstractCapability[Any]] = [
         *tuple(getattr(tb, "capabilities", ()) or ()),
         RetryOnModelErrors(),
@@ -720,7 +729,7 @@ async def run_harness_loop(
         ),
         DetectLoops(),
         WrapUpAtLimits(),
-        PrepareTools(lambda _ctx, defs: [d for d in defs if d.name in allowed_names] if allowed_names else defs),
+        PrepareTools(lambda _ctx, defs: [d for d in defs if d.name in allowed_names or d.name in capability_builtins] if allowed_names else defs),
         _EnqueuedEventsCapability(),
         _InboxTailCapability(),
         ToolGovernanceCapability(),
@@ -783,8 +792,13 @@ async def run_harness_loop(
                 if decision.messages:
                     state.messages = list(decision.messages)
                 if decision.cursor_phase is not None:
-                    state.cursor = StepCursor(phase=decision.cursor_phase, completion_guard_retries=state.completion_guard_retries,
-                        guard_checked=decision.guard_checked).to_dict()
+                    state.cursor = StepCursor(
+                        phase=decision.cursor_phase,
+                        acked_inbox_seq=deps.acked_inbox_seq,
+                        model_steps_used=deps.current_model_step,
+                        completion_guard_retries=state.completion_guard_retries,
+                        guard_checked=decision.guard_checked,
+                    ).to_dict()
                 u = decision.usage
                 cur_usage = (
                     int(getattr(u, "requests", 0) or 0),
