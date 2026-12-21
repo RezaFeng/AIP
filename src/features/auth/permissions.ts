@@ -2,7 +2,7 @@ import type { CurrentUser } from '@/api/auth';
 import type { PermissionCode } from '@/api/tenants';
 import { useCurrentUser } from './useCurrentUser';
 
-const USER_ADMIN_PERMISSIONS: readonly PermissionCode[] = [
+export const USER_ADMIN_PERMISSIONS: readonly PermissionCode[] = [
   'tenant:read',
   'tenant:manage',
   'org:read',

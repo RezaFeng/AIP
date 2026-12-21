@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { ManagedUser, UserRole } from '@/api/users';
 import { PageFilters } from '@/components/PageShell';
 import { SearchInput } from '@/components/SearchInput';
@@ -11,6 +11,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useManagedUsers } from './queries';
 import { UserTable } from './UserTable';
 import { ROLE_LABELS } from './validation';
@@ -40,19 +41,11 @@ interface Props {
 export function AccountsPanel({ onEdit, onResetPassword, onJoinTenant }: Props) {
   const currentUser = useCurrentUser().data;
   const [keyword, setKeyword] = useState('');
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const debouncedKeyword = useDebouncedValue(keyword, 250);
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(keyword);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keyword]);
 
   const usersQuery = useManagedUsers({
     q: debouncedKeyword || undefined,
@@ -64,7 +57,6 @@ export function AccountsPanel({ onEdit, onResetPassword, onJoinTenant }: Props) 
 
   const resetFilters = () => {
     setKeyword('');
-    setDebouncedKeyword('');
     setRoleFilter('all');
     setStatusFilter('all');
     setPage(1);
@@ -77,7 +69,10 @@ export function AccountsPanel({ onEdit, onResetPassword, onJoinTenant }: Props) 
       <PageFilters>
         <SearchInput
           value={keyword}
-          onChange={setKeyword}
+          onChange={(next) => {
+            setKeyword(next);
+            setPage(1);
+          }}
           placeholder="搜索用户名、昵称或邮箱"
           className="min-w-[220px] flex-1 sm:max-w-[320px]"
         />

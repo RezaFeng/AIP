@@ -253,51 +253,6 @@ export function resolveMemberRoles(
   return resolved;
 }
 
-export interface EffectivePermissions {
-  canManageOrg: boolean;
-  canManageMember: boolean;
-  canManageRole: boolean;
-  canManageTenant: boolean;
-}
-
-export const NO_PERMISSIONS: EffectivePermissions = {
-  canManageOrg: false,
-  canManageMember: false,
-  canManageRole: false,
-  canManageTenant: false,
-};
-
-/** 与后端 `RequestActorContext.has_permission` 对齐：仅全单位范围（scope=0）的角色权限算作单位级权限。 */
-export function computeEffectivePermissions(input: {
-  isPlatformAdmin: boolean;
-  member?: Pick<TenantMember, 'user_id' | 'affiliations'>;
-  roles: TenantRole[];
-  bindings: RoleBinding[];
-  orgById: Map<number, OrgUnit>;
-}): EffectivePermissions {
-  if (input.isPlatformAdmin) {
-    return {
-      canManageOrg: true,
-      canManageMember: true,
-      canManageRole: true,
-      canManageTenant: true,
-    };
-  }
-  if (!input.member) return NO_PERMISSIONS;
-  const granted = new Set<string>();
-  for (const item of resolveMemberRoles(input.member, input.roles, input.bindings, input.orgById)) {
-    if (item.binding.scope_org_unit_id === 0) {
-      for (const permission of item.role.permissions ?? []) granted.add(permission);
-    }
-  }
-  return {
-    canManageOrg: granted.has('org:manage'),
-    canManageMember: granted.has('member:manage'),
-    canManageRole: granted.has('role:manage'),
-    canManageTenant: false,
-  };
-}
-
 export const memberDisplayLabel = (member: {
   user_id: number;
   nickname: string | null;

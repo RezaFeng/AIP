@@ -1,11 +1,10 @@
 import { Ellipsis, KeyRound, Power, UserMinus, Users } from 'lucide-react';
 import { tenantApi, type TenantMember } from '@/api/tenants';
-import { breakpoints } from '@/app/breakpoints';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { MemberAvatar } from '@/components/EntityAvatar';
 import { InfoPanel } from '@/components/InfoPanel';
-import { PaginationBar } from '@/components/PaginationBar';
+import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -15,18 +14,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Skeleton } from '@/components/ui/skeleton';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
-import { useMinWidth } from '@/hooks/useMediaQuery';
 import { formatTime } from '@/utils/format';
 import {
   MEMBER_STATUS_LABELS,
@@ -56,8 +45,6 @@ interface Props {
   onResetPassword: (member: TenantMember) => void;
 }
 
-const HEAD_CLASS = 'h-11 px-4 text-xs font-normal text-muted-foreground';
-
 export function TenantMemberTable({
   members,
   total,
@@ -74,7 +61,6 @@ export function TenantMemberTable({
   onEdit,
   onResetPassword,
 }: Props) {
-  const isTabletUp = useMinWidth(breakpoints.tablet);
   const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh(false));
 
@@ -114,214 +100,138 @@ export function TenantMemberTable({
     });
   };
 
-  const renderActions = (member: TenantMember) => {
-    if (!editable) return null;
-    const isSelf = member.user_id === currentUserId;
-    const suspended = member.member_status === 'suspended';
-
-    return (
-      <div className="flex items-center justify-end gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={pending}
-          onClick={() => onEdit(member)}
-        >
-          编辑
-        </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                disabled={pending}
-                aria-label={`更多操作：${memberDisplayLabel(member)}`}
-              />
-            }
-          >
-            <Ellipsis className="size-4" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem disabled={isSelf && !suspended} onClick={() => toggleStatus(member)}>
-              <Power className="size-4" />
-              {suspended ? '恢复成员' : '停用成员'}
-            </DropdownMenuItem>
-            {isPlatformAdmin && (
-              <DropdownMenuItem onClick={() => onResetPassword(member)}>
-                <KeyRound className="size-4" />
-                重置密码
-              </DropdownMenuItem>
-            )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              variant="destructive"
-              disabled={isSelf}
-              onClick={() => removeMember(member)}
-            >
-              <UserMinus className="size-4" />
-              移出当前单位
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-    );
-  };
-
-  const emptyState = (
-    <EmptyState
-      compact
-      icon={<Users className="size-6" />}
-      title={hasFilters ? '没有匹配的成员' : '暂无成员'}
-      action={
-        hasFilters ? (
-          <Button type="button" variant="outline" size="sm" onClick={onResetFilters}>
-            重置筛选
-          </Button>
-        ) : undefined
-      }
-    />
-  );
-
-  if (!isTabletUp) {
-    if (loading && members.length === 0) {
-      return (
-        <div className="flex flex-col gap-3">
-          {Array.from({ length: 3 }, (_, i) => (
-            <div
-              key={i}
-              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-            >
-              <Skeleton className="h-5 w-1/2" />
-              <Skeleton className="h-20 w-full" />
-            </div>
-          ))}
-        </div>
-      );
-    }
-    if (members.length === 0) return emptyState;
-
-    return (
-      <div className="flex flex-col gap-3">
-        <ul className="flex flex-col gap-3">
-          {members.map((member) => (
-            <li
-              key={member.id}
-              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-            >
-              <MemberIdentity member={member} isSelf={member.user_id === currentUserId} />
-              <InfoPanel
-                items={[
-                  { label: '工号', value: <EmployeeNo value={member.employee_no} /> },
-                  { label: '归属组织', value: <MemberOrgCell member={member} /> },
-                  {
-                    label: '单位角色',
-                    value: <MemberRoleBadges roles={rolesByUser?.get(member.user_id)} />,
-                  },
-                  { label: '状态', value: <MemberStatusBadge status={member.member_status} /> },
-                  { label: '加入时间', value: formatTime(member.joined_at) },
-                ]}
-              />
-              {editable && (
-                <div className="flex items-center justify-end border-t border-border pt-2">
-                  {renderActions(member)}
+  const columns: ResponsiveColumn<TenantMember>[] = [
+    {
+      key: 'member',
+      title: '成员',
+      render: (_, member) => (
+        <MemberIdentity member={member} isSelf={member.user_id === currentUserId} />
+      ),
+    },
+    {
+      key: 'employee_no',
+      title: '工号',
+      className: 'text-sm',
+      render: (_, member) => <EmployeeNo value={member.employee_no} />,
+    },
+    {
+      key: 'org',
+      title: '归属组织',
+      render: (_, member) => <MemberOrgCell member={member} />,
+    },
+    {
+      key: 'roles',
+      title: '单位角色',
+      render: (_, member) => <MemberRoleBadges roles={rolesByUser?.get(member.user_id)} />,
+    },
+    {
+      key: 'status',
+      title: '状态',
+      render: (_, member) => <MemberStatusBadge status={member.member_status} />,
+    },
+    {
+      key: 'joined_at',
+      title: '加入时间',
+      className: 'text-sm text-muted-foreground',
+      render: (_, member) => formatTime(member.joined_at),
+    },
+    ...(editable
+      ? [
+          {
+            key: 'actions',
+            title: '操作',
+            width: 124,
+            className: 'text-right',
+            render: (_: unknown, member: TenantMember) => {
+              const isSelf = member.user_id === currentUserId;
+              const suspended = member.member_status === 'suspended';
+              return (
+                <div className="flex items-center justify-end gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => onEdit(member)}
+                  >
+                    编辑
+                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={pending}
+                          aria-label={`更多操作：${memberDisplayLabel(member)}`}
+                        />
+                      }
+                    >
+                      <Ellipsis className="size-4" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        disabled={isSelf && !suspended}
+                        onClick={() => toggleStatus(member)}
+                      >
+                        <Power className="size-4" />
+                        {suspended ? '恢复成员' : '停用成员'}
+                      </DropdownMenuItem>
+                      {isPlatformAdmin && (
+                        <DropdownMenuItem onClick={() => onResetPassword(member)}>
+                          <KeyRound className="size-4" />
+                          重置密码
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        disabled={isSelf}
+                        onClick={() => removeMember(member)}
+                      >
+                        <UserMinus className="size-4" />
+                        移出当前单位
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </div>
-              )}
-            </li>
-          ))}
-        </ul>
-        <PaginationBar
-          align="center"
-          current={page}
-          pageSize={pageSize}
-          total={total}
-          hideOnSinglePage
-          onChange={onPageChange}
-        />
-      </div>
-    );
-  }
+              );
+            },
+          } satisfies ResponsiveColumn<TenantMember>,
+        ]
+      : []),
+  ];
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="overflow-hidden rounded-xl border border-border bg-card">
-        <Table>
-          <TableHeader className="bg-muted">
-            <TableRow className="hover:bg-muted">
-              <TableHead className={HEAD_CLASS}>成员</TableHead>
-              <TableHead className={HEAD_CLASS}>工号</TableHead>
-              <TableHead className={HEAD_CLASS}>归属组织</TableHead>
-              <TableHead className={HEAD_CLASS}>单位角色</TableHead>
-              <TableHead className={HEAD_CLASS}>状态</TableHead>
-              <TableHead className={HEAD_CLASS}>加入时间</TableHead>
-              {editable && (
-                <TableHead className={`${HEAD_CLASS} w-[124px] text-right`}>操作</TableHead>
-              )}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading && members.length === 0 ? (
-              Array.from({ length: 4 }, (_, idx) => (
-                <TableRow key={`skeleton-${idx}`} className="hover:bg-transparent">
-                  {Array.from({ length: editable ? 7 : 6 }, (__, cellIdx) => (
-                    <TableCell key={cellIdx} className="px-4 py-4">
-                      <Skeleton className="h-4 w-full max-w-[120px]" />
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))
-            ) : members.length === 0 ? (
-              <TableRow className="hover:bg-transparent">
-                <TableCell colSpan={editable ? 7 : 6} className="p-0">
-                  {emptyState}
-                </TableCell>
-              </TableRow>
-            ) : (
-              members.map((member) => (
-                <TableRow key={member.id} className="hover:bg-accent/60">
-                  <TableCell className="px-4 py-3.5 whitespace-normal">
-                    <MemberIdentity member={member} isSelf={member.user_id === currentUserId} />
-                  </TableCell>
-                  <TableCell className="px-4 py-3.5 text-sm">
-                    <EmployeeNo value={member.employee_no} />
-                  </TableCell>
-                  <TableCell className="px-4 py-3.5 whitespace-normal">
-                    <MemberOrgCell member={member} />
-                  </TableCell>
-                  <TableCell className="px-4 py-3.5 whitespace-normal">
-                    <MemberRoleBadges roles={rolesByUser?.get(member.user_id)} />
-                  </TableCell>
-                  <TableCell className="px-4 py-3.5">
-                    <MemberStatusBadge status={member.member_status} />
-                  </TableCell>
-                  <TableCell className="px-4 py-3.5 text-sm text-muted-foreground">
-                    {formatTime(member.joined_at)}
-                  </TableCell>
-                  {editable && (
-                    <TableCell className="px-4 py-3.5 text-right">
-                      {renderActions(member)}
-                    </TableCell>
-                  )}
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
-
-      {(total > 0 || !loading) && (
-        <PaginationBar
-          current={page}
-          pageSize={pageSize}
-          total={total}
-          onChange={onPageChange}
-          showSizeChanger
-          summary={`共 ${total} 位成员`}
+    <ResponsiveTable
+      columns={columns}
+      dataSource={members}
+      rowKey="id"
+      loading={loading}
+      summary={`共 ${total} 位成员`}
+      pagination={{
+        current: page,
+        pageSize,
+        total,
+        onChange: onPageChange,
+        showSizeChanger: true,
+      }}
+      emptyState={
+        <EmptyState
+          compact
+          icon={<Users className="size-6" />}
+          title={hasFilters ? '没有匹配的成员' : '暂无成员'}
+          action={
+            hasFilters ? (
+              <Button type="button" variant="outline" size="sm" onClick={onResetFilters}>
+                重置筛选
+              </Button>
+            ) : undefined
+          }
         />
-      )}
-    </div>
+      }
+    />
   );
 }
 

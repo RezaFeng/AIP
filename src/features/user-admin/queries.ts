@@ -7,19 +7,8 @@ import {
   type TenantListParams,
 } from '@/api/tenants';
 import { userApi, type UserListParams } from '@/api/users';
-import { isPlatformAdminUser } from '@/features/auth/permissions';
-import {
-  CURRENT_USER_KEY,
-  MY_TENANTS_KEY,
-  useCurrentUser,
-  useMyTenants,
-} from '@/features/auth/useCurrentUser';
-import {
-  buildOrgTree,
-  computeEffectivePermissions,
-  NO_PERMISSIONS,
-  type EffectivePermissions,
-} from './constants';
+import { CURRENT_USER_KEY, MY_TENANTS_KEY, useMyTenants } from '@/features/auth/useCurrentUser';
+import { buildOrgTree } from './constants';
 
 const PENDING_KEY = ['user-admin', 'pending'] as const;
 
@@ -115,33 +104,6 @@ export function useManagedUsers(params: UserListParams, enabled = true) {
     enabled,
     placeholderData: keepPreviousData,
   });
-}
-
-/**
- * 当前登录账号在当前单位的生效治理权限（仅用于界面提示，后端始终是最终裁决）。
- * 平台管理员直接放行；其他账号按角色与授权绑定推算，推算所需数据无权读取时按只读处理。
- */
-export function useActorPermissions(): EffectivePermissions & { isPlatformAdmin: boolean } {
-  const { data: user } = useCurrentUser();
-  const isPlatformAdmin = isPlatformAdminUser(user);
-  const needsLookup = Boolean(user) && !isPlatformAdmin;
-  const { orgs } = useOrgTree();
-  const roles = useTenantRoles(needsLookup);
-  const bindings = useTenantRoleBindings({}, needsLookup);
-  const self = useTenantMembers({ q: user?.username ?? undefined, page_size: 100 }, needsLookup);
-
-  const permissions = useMemo(() => {
-    if (!user) return NO_PERMISSIONS;
-    return computeEffectivePermissions({
-      isPlatformAdmin,
-      member: self.data?.items.find((item) => item.user_id === user.id),
-      roles: roles.data ?? [],
-      bindings: bindings.data ?? [],
-      orgById: new Map(orgs.map((org) => [org.id, org])),
-    });
-  }, [user, isPlatformAdmin, self.data, roles.data, bindings.data, orgs]);
-
-  return { ...permissions, isPlatformAdmin };
 }
 
 /** 刷新用户管理模块全部数据；`includeSelf` 时同步刷新当前登录用户资料。 */

@@ -1,10 +1,5 @@
-import { flexRender } from '@tanstack/react-table';
-import {
-  getCoreRowModel,
-  useLegacyTable,
-  type LegacyColumnDef,
-} from '@tanstack/react-table/legacy';
-import { useMemo, useState, type ReactNode } from 'react';
+import { flexRender, tableFeatures, useTable, type ColumnDef } from '@tanstack/react-table';
+import { useMemo, type ReactNode } from 'react';
 import { breakpoints } from '@/app/breakpoints';
 import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel } from '@/components/InfoPanel';
@@ -19,7 +14,10 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { usePagination } from '@/hooks/usePagination';
 import { cn } from '@/lib/utils';
+
+const CORE_FEATURES = tableFeatures({});
 
 export interface ResponsiveColumn<T> {
   key: string;
@@ -30,14 +28,25 @@ export interface ResponsiveColumn<T> {
   width?: number | string;
 }
 
+export interface ResponsiveTablePagination {
+  current: number;
+  pageSize: number;
+  total: number;
+  onChange: (page: number, pageSize: number) => void;
+  showSizeChanger?: boolean;
+}
+
 interface Props<T> {
   columns: ResponsiveColumn<T>[];
   dataSource: T[];
   rowKey: keyof T & string;
   loading?: boolean;
   emptyText?: ReactNode;
+  emptyState?: ReactNode;
   /** 分页左侧的汇总文案。 */
   summary?: ReactNode;
+  /** 传入时启用受控服务端分页；省略时自动使用前端分页。 */
+  pagination?: ResponsiveTablePagination;
 }
 
 const PAGE_SIZE = 10;
@@ -46,59 +55,36 @@ const ACTIONS_KEY = 'actions';
 /** 桌面端为表格；移动端改为卡片：首列作标题，key 为 actions 的列置于卡片底部。 */
 export function ResponsiveTable<T extends object>(props: Props<T>) {
   const isTabletUp = useMinWidth(breakpoints.tablet);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(PAGE_SIZE);
-  const current = Math.min(page, Math.max(1, Math.ceil(props.dataSource.length / pageSize)));
-  const pageItems = props.dataSource.slice((current - 1) * pageSize, current * pageSize);
-
-  const onPageChange = (nextPage: number, nextSize: number) => {
-    setPage(nextPage);
-    setPageSize(nextSize);
+  const local = usePagination(props.pagination ? [] : props.dataSource, PAGE_SIZE);
+  const pageItems = props.pagination ? props.dataSource : local.pageItems;
+  const activePagination: ResponsiveTablePagination = props.pagination ?? {
+    ...local.pagination,
+    showSizeChanger: true,
   };
 
   if (isTabletUp) {
-    return (
-      <DesktopTable
-        {...props}
-        pageItems={pageItems}
-        current={current}
-        pageSize={pageSize}
-        onPageChange={onPageChange}
-      />
-    );
+    return <DesktopTable {...props} pageItems={pageItems} activePagination={activePagination} />;
   }
 
-  return (
-    <MobileCards
-      {...props}
-      pageItems={pageItems}
-      current={current}
-      pageSize={pageSize}
-      onPageChange={onPageChange}
-    />
-  );
+  return <MobileCards {...props} pageItems={pageItems} activePagination={activePagination} />;
 }
 
 interface ViewProps<T> extends Props<T> {
   pageItems: T[];
-  current: number;
-  pageSize: number;
-  onPageChange: (page: number, pageSize: number) => void;
+  activePagination: ResponsiveTablePagination;
 }
 
 function DesktopTable<T extends object>({
   columns,
-  dataSource,
   pageItems,
   rowKey,
   loading,
   emptyText,
+  emptyState,
   summary,
-  current,
-  pageSize,
-  onPageChange,
+  activePagination,
 }: ViewProps<T>) {
-  const columnDefs = useMemo<LegacyColumnDef<T>[]>(
+  const columnDefs = useMemo<ColumnDef<typeof CORE_FEATURES, T, unknown>[]>(
     () =>
       columns.map((col) => ({
         id: col.key,
@@ -108,10 +94,10 @@ function DesktopTable<T extends object>({
     [columns],
   );
 
-  const table = useLegacyTable({
+  const table = useTable({
+    features: CORE_FEATURES,
     data: pageItems,
     columns: columnDefs,
-    getCoreRowModel: getCoreRowModel(),
     getRowId: (row) => String(row[rowKey]),
   });
 
@@ -153,13 +139,13 @@ function DesktopTable<T extends object>({
             ) : table.getRowModel().rows.length === 0 ? (
               <TableRow className="hover:bg-transparent">
                 <TableCell colSpan={columns.length} className="p-0">
-                  <EmptyState compact description={emptyText ?? '暂无数据'} />
+                  {emptyState ?? <EmptyState compact description={emptyText ?? '暂无数据'} />}
                 </TableCell>
               </TableRow>
             ) : (
               table.getRowModel().rows.map((row) => (
                 <TableRow key={row.id} className="hover:bg-accent/60">
-                  {row.getVisibleCells().map((cell, idx) => (
+                  {row.getAllCells().map((cell, idx) => (
                     <TableCell
                       key={cell.id}
                       className={cn('px-4 py-4 whitespace-normal', columns[idx]?.className)}
@@ -174,13 +160,13 @@ function DesktopTable<T extends object>({
         </Table>
       </div>
 
-      {(dataSource.length > 0 || summary) && (
+      {(activePagination.total > 0 || summary) && (
         <PaginationBar
-          current={current}
-          pageSize={pageSize}
-          total={dataSource.length}
-          onChange={onPageChange}
-          showSizeChanger
+          current={activePagination.current}
+          pageSize={activePagination.pageSize}
+          total={activePagination.total}
+          onChange={activePagination.onChange}
+          showSizeChanger={activePagination.showSizeChanger ?? true}
           summary={summary}
         />
       )}
@@ -190,14 +176,12 @@ function DesktopTable<T extends object>({
 
 function MobileCards<T extends object>({
   columns,
-  dataSource,
   pageItems,
   rowKey,
   loading,
   emptyText,
-  current,
-  pageSize,
-  onPageChange,
+  emptyState,
+  activePagination,
 }: ViewProps<T>) {
   const [head, ...rest] = columns;
   const fields = rest.filter((c) => c.key !== ACTIONS_KEY);
@@ -218,8 +202,8 @@ function MobileCards<T extends object>({
 
   return (
     <div className="flex flex-col gap-3">
-      {dataSource.length === 0 ? (
-        <EmptyState compact description={emptyText ?? '暂无数据'} />
+      {pageItems.length === 0 ? (
+        (emptyState ?? <EmptyState compact description={emptyText ?? '暂无数据'} />)
       ) : (
         <ul className="flex flex-col gap-3">
           {pageItems.map((record, index) => (
@@ -246,11 +230,11 @@ function MobileCards<T extends object>({
       )}
       <PaginationBar
         align="center"
-        current={current}
-        pageSize={pageSize}
-        total={dataSource.length}
+        current={activePagination.current}
+        pageSize={activePagination.pageSize}
+        total={activePagination.total}
         hideOnSinglePage
-        onChange={onPageChange}
+        onChange={activePagination.onChange}
       />
     </div>
   );

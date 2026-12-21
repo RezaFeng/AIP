@@ -1,4 +1,5 @@
 import { createBrowserRouter, Navigate, Outlet } from 'react-router';
+import { USER_ADMIN_PERMISSIONS } from '@/features/auth/permissions';
 import { RequireAuth } from '@/features/auth/RequireAuth';
 import { PendingPage } from '@/pages/PendingPage';
 import { RouteError } from '@/pages/RouteError';
@@ -105,9 +106,20 @@ export const router = createBrowserRouter([
       },
       {
         path: 'users',
-        lazy: async () => ({
-          Component: (await import('@/features/user-admin/UserManagementPage')).UserManagementPage,
-        }),
+        element: (
+          <RequireAuth anyPermissions={USER_ADMIN_PERMISSIONS}>
+            <Outlet />
+          </RequireAuth>
+        ),
+        children: [
+          {
+            index: true,
+            lazy: async () => ({
+              Component: (await import('@/features/user-admin/UserManagementPage'))
+                .UserManagementPage,
+            }),
+          },
+        ],
       },
     ],
   },

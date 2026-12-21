@@ -8,19 +8,14 @@ import { userApi, type ManagedUser } from '@/api/users';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { usePermissions } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { AccountsPanel } from './AccountsPanel';
 import { MemberAddDrawer } from './MemberAddDrawer';
 import { MemberEditDrawer } from './MemberEditDrawer';
 import { MembersPanel, type OrgOverlayAction } from './MembersPanel';
 import { OrgUnitDialog, type OrgDialogState } from './OrgUnitDialog';
-import {
-  useActiveTenantId,
-  useActorPermissions,
-  useCurrentTenant,
-  useOrgTree,
-  useTenantRoles,
-} from './queries';
+import { useActiveTenantId, useCurrentTenant, useOrgTree, useTenantRoles } from './queries';
 import { ResetPasswordDialog } from './ResetPasswordDialog';
 import { RoleBindingDialog } from './RoleBindingDialog';
 import { RoleFormDrawer } from './RoleFormDrawer';
@@ -54,7 +49,13 @@ type Overlay =
 export function UserManagementPage() {
   const [params, setParams] = useSearchParams();
   const currentUser = useCurrentUser().data;
-  const permissions = useActorPermissions();
+  const authPerms = usePermissions();
+  const permissions = {
+    isPlatformAdmin: authPerms.isPlatformAdmin,
+    canManageOrg: authPerms.hasPermission('org:manage'),
+    canManageMember: authPerms.hasPermission('member:manage'),
+    canManageRole: authPerms.hasPermission('role:manage'),
+  };
   const tenantQuery = useCurrentTenant();
   const tenantId = useActiveTenantId();
   const { orgs, tree } = useOrgTree();
@@ -129,7 +130,6 @@ export function UserManagementPage() {
   const visibleTabs = (Object.keys(TAB_LABELS) as Tab[]).filter(
     (key) => permissions.isPlatformAdmin || !PLATFORM_TABS.includes(key),
   );
-  const isOpen = (type: Overlay['type']) => overlayOpen && overlay?.type === type;
 
   return (
     <PageShell>
@@ -194,59 +194,75 @@ export function UserManagementPage() {
         )}
       </Tabs>
 
-      <MemberAddDrawer
-        open={isOpen('member-add')}
-        sessionKey={sessionKey}
-        presetUser={overlay?.type === 'member-add' ? overlay.user : undefined}
-        defaultOrgId={selectedOrgId}
-        onOpenChange={setOverlayOpen}
-      />
-      <MemberEditDrawer
-        open={isOpen('member-edit')}
-        sessionKey={sessionKey}
-        member={overlay?.type === 'member-edit' ? overlay.member : undefined}
-        currentUserId={currentUser?.id}
-        canManageRole={permissions.canManageRole}
-        isPlatformAdmin={permissions.isPlatformAdmin}
-        onResetPassword={(member) => void openResetPassword(member)}
-        onOpenChange={setOverlayOpen}
-      />
-      <OrgUnitDialog
-        state={isOpen('org') && overlay?.type === 'org' ? overlay.state : null}
-        tree={tree}
-        orgs={orgs}
-        onClose={() => setOverlayOpen(false)}
-      />
-      <RoleFormDrawer
-        open={isOpen('role-form')}
-        sessionKey={sessionKey}
-        role={overlay?.type === 'role-form' ? overlay.role : undefined}
-        onOpenChange={setOverlayOpen}
-      />
-      <RoleBindingDialog
-        open={isOpen('role-binding')}
-        sessionKey={sessionKey}
-        roles={roles.data ?? []}
-        roleId={overlay?.type === 'role-binding' ? overlay.roleId : undefined}
-        onOpenChange={setOverlayOpen}
-      />
-      <TenantFormDrawer
-        open={isOpen('tenant-form')}
-        sessionKey={sessionKey}
-        tenant={overlay?.type === 'tenant-form' ? overlay.tenant : undefined}
-        onOpenChange={setOverlayOpen}
-      />
-      <UserFormDrawer
-        open={isOpen('account-form')}
-        user={overlay?.type === 'account-form' ? overlay.user : undefined}
-        currentUserId={currentUser?.id}
-        sessionKey={sessionKey}
-        onOpenChange={setOverlayOpen}
-      />
-      <ResetPasswordDialog
-        user={isOpen('account-reset') && overlay?.type === 'account-reset' ? overlay.user : null}
-        onClose={() => setOverlayOpen(false)}
-      />
+      {overlay?.type === 'member-add' && (
+        <MemberAddDrawer
+          open={overlayOpen}
+          sessionKey={sessionKey}
+          presetUser={overlay.user}
+          defaultOrgId={selectedOrgId}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'member-edit' && (
+        <MemberEditDrawer
+          open={overlayOpen}
+          sessionKey={sessionKey}
+          member={overlay.member}
+          currentUserId={currentUser?.id}
+          canManageRole={permissions.canManageRole}
+          isPlatformAdmin={permissions.isPlatformAdmin}
+          onResetPassword={(member) => void openResetPassword(member)}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'org' && (
+        <OrgUnitDialog
+          state={overlayOpen ? overlay.state : null}
+          tree={tree}
+          orgs={orgs}
+          onClose={() => setOverlayOpen(false)}
+        />
+      )}
+      {overlay?.type === 'role-form' && (
+        <RoleFormDrawer
+          open={overlayOpen}
+          sessionKey={sessionKey}
+          role={overlay.role}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'role-binding' && (
+        <RoleBindingDialog
+          open={overlayOpen}
+          sessionKey={sessionKey}
+          roles={roles.data ?? []}
+          roleId={overlay.roleId}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'tenant-form' && (
+        <TenantFormDrawer
+          open={overlayOpen}
+          sessionKey={sessionKey}
+          tenant={overlay.tenant}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'account-form' && (
+        <UserFormDrawer
+          open={overlayOpen}
+          user={overlay.user}
+          currentUserId={currentUser?.id}
+          sessionKey={sessionKey}
+          onOpenChange={setOverlayOpen}
+        />
+      )}
+      {overlay?.type === 'account-reset' && (
+        <ResetPasswordDialog
+          user={overlayOpen ? overlay.user : null}
+          onClose={() => setOverlayOpen(false)}
+        />
+      )}
     </PageShell>
   );
 }

@@ -1,5 +1,5 @@
 import { Pencil } from 'lucide-react';
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { tenantApi, type OrgUnit, type Tenant, type TenantMember } from '@/api/tenants';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { PageFilters } from '@/components/PageShell';
@@ -16,12 +16,8 @@ import {
 } from '@/components/ui/select';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
-import {
-  parseOrgPathIds,
-  resolveMemberRoles,
-  type EffectivePermissions,
-  type ResolvedMemberRole,
-} from './constants';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { parseOrgPathIds, resolveMemberRoles, type ResolvedMemberRole } from './constants';
 import { OrgTreePanel, type OrgAction } from './OrgTreePanel';
 import {
   useOrgTree,
@@ -44,7 +40,12 @@ export type OrgOverlayAction = Exclude<OrgAction, { type: 'delete' }>;
 
 interface Props {
   tenant?: Tenant;
-  permissions: EffectivePermissions & { isPlatformAdmin: boolean };
+  permissions: {
+    canManageOrg: boolean;
+    canManageMember: boolean;
+    canManageRole: boolean;
+    isPlatformAdmin: boolean;
+  };
   selectedOrgId: number | null;
   onSelectOrg: (orgId: number | null) => void;
   onOrgAction: (action: OrgOverlayAction) => void;
@@ -67,19 +68,11 @@ export function MembersPanel({
   const { run } = useAction(() => refresh());
   const { tree, isPending: orgsPending } = useOrgTree();
   const [keyword, setKeyword] = useState('');
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const debouncedKeyword = useDebouncedValue(keyword, 250);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [roleFilter, setRoleFilter] = useState('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(keyword);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keyword]);
 
   const canReadRoles =
     permissions.isPlatformAdmin || permissions.canManageRole || permissions.canManageMember;
@@ -145,7 +138,6 @@ export function MembersPanel({
 
   const resetFilters = () => {
     setKeyword('');
-    setDebouncedKeyword('');
     setStatusFilter('all');
     setRoleFilter('all');
     setPage(1);
@@ -257,7 +249,10 @@ export function MembersPanel({
         <PageFilters>
           <SearchInput
             value={keyword}
-            onChange={setKeyword}
+            onChange={(next) => {
+              setKeyword(next);
+              setPage(1);
+            }}
             placeholder="搜索用户名、昵称、邮箱或工号"
             className="min-w-[220px] flex-1 sm:max-w-[320px]"
           />
