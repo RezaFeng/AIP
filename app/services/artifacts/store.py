@@ -37,7 +37,16 @@ from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
 from app.services.artifacts.access import can_read_artifact_run, filter_accessible_artifacts, get_owned_artifact, ready_artifact_conds
 import app.services.artifacts.blob as _bl
 import app.services.artifacts.codecs as _cd
-from app.services.artifacts.blob import store_blob
+from app.services.artifacts.blob import (
+    commit_temp_blob as commit_temp_blob,
+    delete_blob as delete_blob,
+    store_blob,
+    write_bytes_blob as write_bytes_blob,
+)
+from app.services.artifacts.codecs import (
+    ArtifactConflictError as ArtifactConflictError,
+    ArtifactQuotaExceededError as ArtifactQuotaExceededError,
+)
 from app.services.artifacts.context import aggregate_runs_artifacts, format_child_producer, load_run_context_artifact_ids, resolve_agent_names
 from app.services.auth.authorization import ArtifactPublishLimits as _Lim, resolve_live_artifact_publish_policy
 
@@ -177,7 +186,7 @@ async def _enforce_upload_quota(db: AsyncSession, owner_id: int, tenant_id: int,
 
 async def _cleanup_blob(key: str, *, namespace: str = _bl.DEFAULT_BLOB_NAMESPACE, settings: _Cfg | None = None) -> None:
     try:
-        await _bl.delete_blob(key, namespace=namespace, settings=settings)
+        await delete_blob(key, namespace=namespace, settings=settings)
     except Exception as exc:
         logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
 
@@ -261,7 +270,7 @@ async def complete_artifact_upload(db: AsyncSession, artifact_id: str, owner_id:
         staged_tmp = staged.temp_path
         _req(staged.byte_size > 0, "文件不能为空")
         media_type = await asyncio.to_thread(_cd.validate_file, staged.temp_path, filename, max_image_bytes=_cd.image_upload_max_bytes(active))
-        await _bl.commit_temp_blob(staged.temp_path, formal_key, namespace=_bl.DEFAULT_BLOB_NAMESPACE, settings=active)
+        await commit_temp_blob(staged.temp_path, formal_key, namespace=_bl.DEFAULT_BLOB_NAMESPACE, settings=active)
         staged_tmp, formal_uploaded = None, True
     except _bl.BlobNotFoundError:
         raise _cd.ArtifactValidationError("文件尚未上传至对象存储") from None
@@ -410,7 +419,7 @@ async def delete_user_artifact(db: AsyncSession, artifact_id: str, owner_id: int
     key, item.state, item.is_deleted = item.storage_key, _S.DELETED, 1
     await db.commit()
     try:
-        await _bl.delete_blob(key, settings=active)
+        await delete_blob(key, settings=active)
     except (OSError, BotoCoreError, ClientError, _bl.BlobError) as exc:
         logger.warning("已撤销文件 {} 的访问，但文件清理失败：{}", artifact_id, type(exc).__name__)
 
@@ -420,7 +429,7 @@ async def stage_immutable_package_artifact(
 ) -> StagedPackageArtifact:
     active, key = _cfg(settings), uuid4().hex
     try:
-        await _bl.write_bytes_blob(key, payload, settings=active)
+        await write_bytes_blob(key, payload, settings=active)
         with db.no_autoflush:
             await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(payload), settings=active)
     except BaseException:
@@ -722,7 +731,7 @@ async def stage_generated_artifact(
 
         async def _upload(storage_key: str) -> str:
             mt = await asyncio.to_thread(_cd.validate_file, src_path, filename, generated=True)
-            await (_bl.commit_temp_blob(src_path, storage_key, settings=active) if unlink_source else store_blob(storage_key, src_path, settings=active))
+            await (commit_temp_blob(src_path, storage_key, settings=active) if unlink_source else store_blob(storage_key, src_path, settings=active))
             return mt
 
         async def _racer() -> Artifact | None:
@@ -778,7 +787,7 @@ async def save_deliverable_text(
     _req(len(data) <= pre_lim.max_single_bytes, f"交付文件超过能力单文件大小配额上限（{pre_lim.max_single_bytes} B）", _cd.ArtifactQuotaExceededError)
 
     async def _upload(storage_key: str) -> str:
-        await _bl.write_bytes_blob(storage_key, data, settings=active)
+        await write_bytes_blob(storage_key, data, settings=active)
         return media_type
 
     lim_in = (pre_lim, max_single_bytes, max_total_bytes, max_file_count)
@@ -1226,8 +1235,8 @@ async def prune_artifacts(sessions: _Sess, *, limit: int = 1000, settings: _Cfg 
                     expired_targets.append((item.storage_key, str(item.state), str(item.source)))
                     item.state, item.is_deleted = _S.DELETED, 1
             for key, st, src in expired_targets:
-                await _bl.delete_blob(key, namespace=_bl.STAGING_BLOB_NAMESPACE, settings=settings) if (st == _S.PENDING and src == _O.UPLOAD) else None
-                await _bl.delete_blob(key, namespace=_bl.DEFAULT_BLOB_NAMESPACE, settings=settings)
+                await delete_blob(key, namespace=_bl.STAGING_BLOB_NAMESPACE, settings=settings) if (st == _S.PENDING and src == _O.UPLOAD) else None
+                await delete_blob(key, namespace=_bl.DEFAULT_BLOB_NAMESPACE, settings=settings)
             before, orphaned = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS), 0
             loaders: list[tuple[str, Callable[[AsyncSession, list[str]], Awaitable[set[str]]]]] = [
                 (_bl.DEFAULT_BLOB_NAMESPACE, lambda d, ks: _blob_refs(d, _A.storage_key.in_(ks), _A.state.in_((_S.READY, _S.PENDING)))),
@@ -1239,7 +1248,7 @@ async def prune_artifacts(sessions: _Sess, *, limit: int = 1000, settings: _Cfg 
                     async with sessions() as db:
                         refs = await loader(db, old_keys) if old_keys else set()
                     for key in [k for k in old_keys if k not in refs]:
-                        await _bl.delete_blob(key, namespace=ns, settings=settings)
+                        await delete_blob(key, namespace=ns, settings=settings)
                         if (orphaned := orphaned + 1) >= limit:
                             return len(expired), orphaned
             return len(expired), orphaned

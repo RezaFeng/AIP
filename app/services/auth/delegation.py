@@ -10,6 +10,7 @@ import json
 from typing import Any, Literal, TypeGuard
 
 import app.core.enums.tool as _te
+from app.core.enums.tool import CapabilityOperation as CapabilityOperation, CapabilityResource as CapabilityResource
 from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode as _eff_ws
 from app.core.enums.automation import AutomationApprovalPolicy as _AutoPol
 from app.core.enums.mcp import McpApprovalConstraint as _MAC

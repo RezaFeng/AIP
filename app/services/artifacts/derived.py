@@ -11,6 +11,7 @@ from typing import Any, TypeVar, cast
 from app.core.settings import ArtifactStorageSettings
 from app.services.artifacts.blob import read_blob, verify_blob_integrity
 import app.services.artifacts.codecs as _cd
+from app.services.artifacts.codecs import extract_document_async
 
 _L1_MAX_BYTES, _L1_SINGLE_ENTRY_MAX_BYTES = 64 * 1024 * 1024, 16 * 1024 * 1024
 _L1_LOCK, _L1_ENTRIES, _L1_BYTES = threading.Lock(), OrderedDict[tuple[Any, ...], tuple[int, Any]](), 0
@@ -58,7 +59,7 @@ async def get_or_extract_document(
     ocr = int(media_type == "application/pdf" and _cd.get_document_ocr_hook() is not None)
 
     async def _build(raw: bytes) -> tuple[_cd.ExtractedDocument, int]:
-        doc = await _cd.extract_document_async(raw, media_type, max_bytes=max_bytes)
+        doc = await extract_document_async(raw, media_type, max_bytes=max_bytes)
         return doc, len(json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     k = ("doc", storage_key, expected_sha256, media_type, max_bytes, ocr, _cd.CODEC_VERSION)

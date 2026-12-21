@@ -75,7 +75,7 @@ def _att(run: AgentRun, token: str) -> AttemptRef:
 
 
 def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
-    d = str(act.args_digest or "")
+    d, r = str(act.args_digest or ""), act.external_receipt
     return {
         "action_id": act.id,
         "call_id": act.tool_call_id,
@@ -89,7 +89,7 @@ def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
         "recovery": act.recovery,
         "dispatch_epoch": int(act.dispatch_epoch or 0),
         "dispatched_at": act.dispatched_at.isoformat() if act.dispatched_at is not None else None,
-        "external_receipt": dict(act.external_receipt) if isinstance(act.external_receipt, Mapping) else None,
+        "external_receipt": dict(r) if isinstance(r, Mapping) else None,
     }
 
 
@@ -102,43 +102,9 @@ async def _get_action(db: AsyncSession, action_id: str, tenant_id: int, *, run_i
     return await db.scalar(stmt.with_for_update() if for_update else stmt)
 
 
-def _new_action(
-    tenant_id: int,
-    run_id: str,
-    step_id: str,
-    step_seq: int,
-    call_id: str,
-    event_id: str | None,
-    tool_name: str,
-    tool_version: str | None,
-    args_digest: str,
-    auth_ref: str | None,
-    effect: str,
-    recovery: str,
-    state: str,
-    receipt: dict[str, Any] | None = None,
-) -> RunToolAction:
-    return _A(
-        id=str(uuid4()),
-        tenant_id=int(tenant_id),
-        run_id=run_id,
-        committed_step_id=step_id,
-        step_seq=int(step_seq),
-        tool_call_id=call_id,
-        event_id=event_id,
-        tool_name=tool_name,
-        tool_version=tool_version,
-        args_digest=args_digest,
-        auth_ref=auth_ref,
-        effect=effect,
-        recovery=recovery,
-        state=state,
-        dispatch_epoch=0,
-        external_receipt=receipt,
-        version=1,
-        is_deleted=0,
-        status=1,
-    )
+def _new_action(tenant_id: int, run_id: str, step_id: str, state: str, **vals: Any) -> RunToolAction:
+    base: dict[str, Any] = {"id": str(uuid4()), "tenant_id": int(tenant_id), "run_id": run_id, "committed_step_id": step_id, "state": state}
+    return _A(**(base | {"dispatch_epoch": 0, "version": 1, "is_deleted": 0, "status": 1} | vals))
 
 
 async def _cas(db: AsyncSession, where: Sequence[Any], **vals: Any) -> bool:
@@ -170,22 +136,18 @@ async def prepare_planned_tool_actions(
     ordered: list[RunToolAction] = []
     for it in items:
         if (row := by_seq.get(int(it.step_seq))) is None:
-            row = _new_action(
-                tenant_id,
-                run_id,
-                committed_step_id,
-                it.step_seq,
-                it.tool_call_id,
-                it.event_id,
-                it.tool_name,
-                it.tool_version,
-                it.args_digest,
-                it.auth_ref,
-                it.effect,
-                it.recovery,
-                _S.PREPARED.value,
-            )
-            db.add(row)
+            kw: dict[str, Any] = {
+                "step_seq": int(it.step_seq),
+                "tool_call_id": it.tool_call_id,
+                "event_id": it.event_id,
+                "tool_name": it.tool_name,
+                "tool_version": it.tool_version,
+                "args_digest": it.args_digest,
+                "auth_ref": it.auth_ref,
+                "effect": it.effect,
+                "recovery": it.recovery,
+            }
+            db.add(row := _new_action(tenant_id, run_id, committed_step_id, _S.PREPARED.value, **kw))
             by_seq[int(it.step_seq)] = row
         ordered.append(row)
     await db.flush()
@@ -258,8 +220,9 @@ async def _find_blocking_unknown(
         .order_by(_A.create_time.asc(), _A.step_seq.asc())
         .execution_options(populate_existing=True)
     )
-    rows = [r for r in (await db.scalars(stmt)).all() if r.id != exclude_id]
-    return next((r for r in rows if r.run_id == run_id), next((r for r in rows if not (r.state == _S.UNKNOWN.value and is_action_reconciled(r))), None))
+    rows = (await db.scalars(stmt)).all()
+    rows_f = [r for r in rows if r.id != exclude_id]
+    return next((r for r in rows_f if r.run_id == run_id), next((r for r in rows_f if not (r.state == _S.UNKNOWN.value and is_action_reconciled(r))), None))
 
 
 def _run_matches_attempt(run: AgentRun | None, attempt: AttemptRef, *, allowed: tuple[_er.RunState, ...] = (_RS.RUNNING,)) -> bool:
@@ -394,19 +357,15 @@ async def acquire_action_dispatch(db: AsyncSession, action_id: str, *, attempt: 
         rej = tracker.format_action_budget_rejection("工具操作")
         raise RootBudgetExceededError(str(rej["message"]), budget_status=str(rej["budget_status"]))
     now = shanghai_now(naive=True)
-    if not await _cas_act(
-        db,
-        act,
-        attempt.tenant_id,
-        _A.state.in_((_S.PREPARED.value, _S.AUTHORIZED.value)),
-        now=now,
-        state=_S.DISPATCHING.value,
-        dispatch_epoch=attempt.epoch,
-        dispatch_worker_id=attempt.worker_id,
-        dispatch_attempt_token=attempt.token,
-        dispatched_at=now,
+    dkw: dict[str, Any] = {
+        "state": _S.DISPATCHING.value,
+        "dispatch_epoch": attempt.epoch,
+        "dispatch_worker_id": attempt.worker_id,
+        "dispatch_attempt_token": attempt.token,
+        "dispatched_at": now,
         **({"auth_ref": auth_ref} if auth_ref is not None else {}),
-    ):
+    }
+    if not await _cas_act(db, act, attempt.tenant_id, _A.state.in_((_S.PREPARED.value, _S.AUTHORIZED.value)), now=now, **dkw):
         raise RunConflictError("工具操作派发权竞争失败，已被其他尝试占用")
     await db.refresh(act)
     return act
@@ -428,6 +387,13 @@ async def complete_action_dispatch(
         raise RunConflictError("目标工具操作记录不存在")
     now, cs = shanghai_now(naive=True), (_RS.RUNNING, _RS.CANCEL_REQUESTED)
     fence = (*attempt_fencing_predicates(AgentRun, attempt), AgentRun.state.in_(cs), AgentRun.is_deleted == 0)
+    ckw: dict[str, Any] = {
+        "state": outcome.value,
+        "failure_disposition": failure_disposition.value if failure_disposition else None,
+        "finished_at": now if outcome in (_S.SUCCEEDED, _S.FAILED) else None,
+        **({"external_receipt": {**(act.external_receipt or {}), **dict(external_receipt)}} if external_receipt is not None else {}),
+        **({"result_ref": dict(result_ref)} if result_ref is not None else {}),
+    }
     if (
         _run_matches_attempt(await db.get(AgentRun, attempt.run_id), attempt, allowed=cs)
         and int(act.dispatch_epoch or 0) == attempt.epoch
@@ -442,11 +408,7 @@ async def complete_action_dispatch(
             _A.dispatch_attempt_token == attempt.token,
             exists(select(1).where(*fence)),
             now=now,
-            state=outcome.value,
-            failure_disposition=failure_disposition.value if failure_disposition else None,
-            finished_at=now if outcome in (_S.SUCCEEDED, _S.FAILED) else None,
-            **({"external_receipt": {**(act.external_receipt or {}), **dict(external_receipt)}} if external_receipt is not None else {}),
-            **({"result_ref": dict(result_ref)} if result_ref is not None else {}),
+            **ckw,
         )
     ):
         await db.refresh(act)
@@ -527,23 +489,19 @@ async def reconcile_unknown_action(
         rec |= {"retry_requested": bool(retry_requested), "acknowledge_risk": bool(acknowledge_risk)}
         rref["retry_requested"] = bool(retry_requested)
         if retry_requested and new_step_id:
-            superseded = _new_action(
-                act.tenant_id,
-                act.run_id,
-                new_step_id,
-                act.step_seq,
-                act.tool_call_id,
-                act.event_id,
-                act.tool_name,
-                act.tool_version,
-                act.args_digest,
-                f"reconciliation:{interrupt_id or act.id}",
-                act.effect,
-                act.recovery,
-                _S.AUTHORIZED.value,
-                {"retry_of_action_id": act.id, "acknowledge_risk": True},
-            )
-            db.add(superseded)
+            skw: dict[str, Any] = {
+                "step_seq": int(act.step_seq),
+                "tool_call_id": act.tool_call_id,
+                "event_id": act.event_id,
+                "tool_name": act.tool_name,
+                "tool_version": act.tool_version,
+                "args_digest": act.args_digest,
+                "auth_ref": f"reconciliation:{interrupt_id or act.id}",
+                "effect": act.effect,
+                "recovery": act.recovery,
+                "external_receipt": {"retry_of_action_id": act.id, "acknowledge_risk": True},
+            }
+            db.add(superseded := _new_action(act.tenant_id, act.run_id, new_step_id, _S.AUTHORIZED.value, **skw))
             rec["superseded_by_action_id"] = rref["superseded_by_action_id"] = superseded.id
     if not await _cas_act(
         db,
@@ -993,11 +951,10 @@ async def run_governed_tool_call(
                     args_digest,
                 )
             tool_runtime = _td.ToolExecutionRuntime(tool_call_id, verified_snapshot, active_run_verified, action_id, auth_inv)
-            with bind_tool_context(
-                ToolContext(
-                    sessions, run_id, resolved_owner_id, lease_token, settings=settings, active_call_id=tool_call_id, runtime=tool_runtime, principal=principal
-                )
-            ):
+            ctx = ToolContext(
+                sessions, run_id, resolved_owner_id, lease_token, settings, active_call_id=tool_call_id, runtime=tool_runtime, principal=principal
+            )
+            with bind_tool_context(ctx):
                 outer_to = call_timeout + 10 if (spec is not None and spec.definition.timeout_cap is not None) else call_timeout
                 raw_output = await asyncio.wait_for(handler(args_dict), timeout=outer_to)
         except (CallDeferred, ApprovalRequired) as deferred_exc:
@@ -1005,21 +962,17 @@ async def run_governed_tool_call(
                 receipt, kind, payload = extract_deferred_call_metadata(deferred_exc, runtime=tool_runtime)
                 with suppress(Exception):
                     base_d = {"deferred": type(deferred_exc).__name__}
-                    await (
-                        _finish(
-                            _S.SUCCEEDED,
-                            receipt=receipt,
-                            ref={
-                                **base_d,
-                                "requires_wait_interrupt": True,
-                                "receipt": receipt,
-                                **({"interrupt_kind": kind} if kind else {}),
-                                **({"wait_payload": payload} if payload is not None else {}),
-                            },
-                        )
-                        if receipt is not None
-                        else _finish(_S.FAILED, disp=_D.NOT_SENT, ref=base_d)
-                    )
+                    if receipt is not None:
+                        dref = {
+                            **base_d,
+                            "requires_wait_interrupt": True,
+                            "receipt": receipt,
+                            **({"interrupt_kind": kind} if kind else {}),
+                            **({"wait_payload": payload} if payload is not None else {}),
+                        }
+                        await _finish(_S.SUCCEEDED, receipt=receipt, ref=dref)
+                    else:
+                        await _finish(_S.FAILED, disp=_D.NOT_SENT, ref=base_d)
             raise
         except BaseException as exc:
             u = exc.__cause__ if isinstance(exc, ToolRetryError) and isinstance(exc.__cause__, BaseException) else exc
