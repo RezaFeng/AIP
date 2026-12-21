@@ -104,7 +104,7 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
             await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(lease_expires_at=past))
 
         async with sessions.begin() as db:
-            await record_run_usage(db, run_id, old_attempt, model_calls_delta=1, total_tokens_delta=100)
+            await record_run_usage(db, old_attempt, model_calls_delta=1, total_tokens_delta=100)
             assert await set_run_execution_phase(db, run_id, old_attempt, RunExecutionPhase.THINKING) is True
             await append_running_events(db, run_id, old_attempt, [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="ok")])
             await persist_run_task_list(db, run_id, old_attempt, {"version": 1, "items": [{"id": "1", "title": "ch1", "status": "in_progress"}]})
@@ -320,7 +320,7 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
         returns = extract_tool_returns(write_seen)
         assert len(returns) == 1
         assert returns[0].tool_call_id == "tc-write-1"
-        assert "系统故障转移恢复回执" in str(returns[0].content)
+        assert "[工具执行中断]" in str(returns[0].content)
 
         # 健康 Worker 续跑只读工具半步：按 Stage 2D 安全读策略经授权复核后自动重试并回填 ToolReturnPart
         read_model = ScriptedChatModel(responses=[ai_text("已重新查询并完成汇报")])
