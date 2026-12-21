@@ -69,56 +69,10 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 4;
-
-/** 轻量并发闸门：避免一次性添加最多 20 个附件时占满浏览器同源连接池。 */
-function createConcurrencyLimiter(limit: number) {
-  let active = 0;
-  const queue: Array<() => void> = [];
-
-  const release = () => {
-    active = Math.max(0, active - 1);
-    const next = queue.shift();
-    if (next) {
-      active += 1;
-      next();
-    }
-  };
-
-  return async function run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (signal?.aborted) {
-      throw new DOMException('上传已取消', 'AbortError');
-    }
-    if (active < limit) {
-      active += 1;
-    } else {
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => {
-          const idx = queue.indexOf(grant);
-          if (idx >= 0) queue.splice(idx, 1);
-          reject(new DOMException('上传已取消', 'AbortError'));
-        };
-        const grant = () => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        };
-        queue.push(grant);
-        signal?.addEventListener('abort', onAbort, { once: true });
-      });
-    }
-    try {
-      return await task();
-    } finally {
-      release();
-    }
-  };
-}
-
 export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
   const controllers = new Map<string, AbortController>();
-  const runWithLimit = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
   let limits: UploadLimits = {
     uploadMaxBytes: DEFAULT_UPLOAD_MAX_BYTES,
     imageUploadMaxBytes: DEFAULT_IMAGE_UPLOAD_MAX_BYTES,
@@ -187,31 +141,29 @@ export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
         fn?.();
       };
 
-      const uploadPromise = runWithLimit(
-        () =>
-          artifactApi.uploadFile(file, {
-            signal: controller.signal,
-            onProgress: ({ percent }) => {
-              if (percent > latestProgress) {
-                latestProgress = percent;
-                hasProgressUpdate = true;
-                wake();
-              }
-            },
-          }),
-        controller.signal,
-      ).then(
-        (result) => {
-          artifact = result;
-          done = true;
-          wake();
-        },
-        (error) => {
-          uploadError = error;
-          done = true;
-          wake();
-        },
-      );
+      const uploadPromise = artifactApi
+        .uploadFile(file, {
+          signal: controller.signal,
+          onProgress: ({ percent }) => {
+            if (percent > latestProgress) {
+              latestProgress = percent;
+              hasProgressUpdate = true;
+              wake();
+            }
+          },
+        })
+        .then(
+          (result) => {
+            artifact = result;
+            done = true;
+            wake();
+          },
+          (error) => {
+            uploadError = error;
+            done = true;
+            wake();
+          },
+        );
 
       try {
         while (!done) {

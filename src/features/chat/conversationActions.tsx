@@ -1,7 +1,21 @@
-import { useCallback } from 'react';
+import { Fragment, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { sessionApi, type Session } from '@/api/chat';
 import { confirmDialog, promptDialog } from '@/components/ConfirmDialog';
+import {
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+} from '@/components/ui/context-menu';
+import {
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from '@/components/ui/dropdown-menu';
 import { useAction } from '@/hooks/useAction';
 import { useProjectCache, useProjects } from './projects/queries';
 import { useChatCache } from './queries';
@@ -106,5 +120,79 @@ export function useConversationMenu() {
       ];
     },
     [projects, rename, update, remove],
+  );
+}
+
+export function ConversationDropdownItems({ items }: { items: ConversationMenuItem[] }) {
+  return (
+    <>
+      {items.map((m, idx) => (
+        <Fragment key={m.key}>
+          {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+          {m.children ? (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>{m.label}</DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-h-64 w-52">
+                {m.children.map((child) => (
+                  <DropdownMenuItem
+                    key={child.key}
+                    disabled={child.disabled}
+                    variant={child.destructive ? 'destructive' : 'default'}
+                    onClick={child.onSelect}
+                  >
+                    <span className="truncate">{child.label}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          ) : (
+            <DropdownMenuItem
+              disabled={m.disabled}
+              variant={m.destructive ? 'destructive' : 'default'}
+              onClick={m.onSelect}
+            >
+              {m.label}
+            </DropdownMenuItem>
+          )}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+export function ConversationContextItems({ items }: { items: ConversationMenuItem[] }) {
+  return (
+    <>
+      {items.map((m, idx) => (
+        <Fragment key={m.key}>
+          {m.destructive && idx > 0 && <ContextMenuSeparator />}
+          {m.children ? (
+            <ContextMenuSub>
+              <ContextMenuSubTrigger>{m.label}</ContextMenuSubTrigger>
+              <ContextMenuSubContent className="max-h-64 w-52">
+                {m.children.map((child) => (
+                  <ContextMenuItem
+                    key={child.key}
+                    disabled={child.disabled}
+                    variant={child.destructive ? 'destructive' : 'default'}
+                    onClick={child.onSelect}
+                  >
+                    <span className="truncate">{child.label}</span>
+                  </ContextMenuItem>
+                ))}
+              </ContextMenuSubContent>
+            </ContextMenuSub>
+          ) : (
+            <ContextMenuItem
+              disabled={m.disabled}
+              variant={m.destructive ? 'destructive' : 'default'}
+              onClick={m.onSelect}
+            >
+              {m.label}
+            </ContextMenuItem>
+          )}
+        </Fragment>
+      ))}
+    </>
   );
 }

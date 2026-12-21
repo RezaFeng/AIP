@@ -1,12 +1,11 @@
-import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { Sparkles } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import { createContext, lazy, Suspense, useContext } from 'react';
 import type { Agent, DefaultAgentSummary, ThinkingMode } from '@/api/agents';
 import type { TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
+import { ApprovalDock } from './ApprovalDock';
 import { ComposerStartControls } from './Composer';
 import { ComposerMentionInput } from './MentionInput';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
@@ -106,27 +105,16 @@ function SessionComposerTop() {
     onOpenSubagent,
     onOpenSubagentList,
   } = useContext(ChatComposerTopContext);
-  const reduce = useShouldReduceMotion();
-  const popTransition = useTempoTransition(spring.pop);
 
   return (
     <>
-      <AnimatePresence initial={false}>
+      <ApprovalDock dockKey={pendingApproval?.id}>
         {pendingApproval && (
-          <motion.div
-            key={pendingApproval.id}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-            animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-            transition={popTransition}
-            className="relative z-10 mb-2 origin-bottom"
-          >
-            <Suspense fallback={null}>
-              <ApprovalCard approval={pendingApproval} />
-            </Suspense>
-          </motion.div>
+          <Suspense fallback={null}>
+            <ApprovalCard approval={pendingApproval} />
+          </Suspense>
         )}
-      </AnimatePresence>
+      </ApprovalDock>
 
       {activeTaskList && (
         <PinnedTaskList

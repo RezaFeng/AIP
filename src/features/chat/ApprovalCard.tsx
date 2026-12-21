@@ -123,6 +123,94 @@ export function ApprovalCard({
   );
 }
 
+function useApprovalSubmit<T extends string>(
+  onDecide?: (decision: ApprovalDecision) => Promise<void>,
+) {
+  const { decide: contextDecide } = useChatActions();
+  const decide = onDecide ?? contextDecide;
+  const [pending, setPending] = useState<T>();
+
+  const submit = async (kind: T, decision: ApprovalDecision) => {
+    setPending(kind);
+    try {
+      await decide(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
+    } finally {
+      setPending(undefined);
+    }
+  };
+
+  return { pending, submit };
+}
+
+function ApprovalCardShell({
+  icon,
+  iconClassName,
+  borderClassName = 'border-border',
+  title,
+  subtitle,
+  headerBadge,
+  readOnlyMessage,
+  readOnlyClassName = 'flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]',
+  actions,
+  children,
+}: {
+  icon: ReactNode;
+  iconClassName: string;
+  borderClassName?: string;
+  title: ReactNode;
+  subtitle?: ReactNode;
+  headerBadge?: ReactNode;
+  readOnlyMessage?: string;
+  readOnlyClassName?: string;
+  actions: ReactNode;
+  children?: ReactNode;
+}) {
+  const titleId = useId();
+  return (
+    <div
+      role="group"
+      data-slot="approval-card"
+      aria-labelledby={titleId}
+      className={cn(
+        'flex w-full flex-col gap-3 rounded-2xl border bg-card p-4 shadow-[var(--nw-composer-shadow)]',
+        borderClassName,
+      )}
+    >
+      <div className="flex items-center gap-3">
+        <span
+          aria-hidden
+          className={cn(
+            'flex size-9 shrink-0 items-center justify-center rounded-xl',
+            iconClassName,
+          )}
+        >
+          {icon}
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <p
+            id={titleId}
+            className={cn('text-sm font-medium text-foreground', subtitle ? 'truncate' : 'min-w-0')}
+          >
+            {title}
+          </p>
+          {subtitle && <p className="text-xs text-muted-foreground">{subtitle}</p>}
+        </div>
+        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
+      </div>
+
+      {children}
+
+      {readOnlyMessage ? (
+        <div className={readOnlyClassName}>{readOnlyMessage}</div>
+      ) : (
+        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">{actions}</div>
+      )}
+    </div>
+  );
+}
+
 function ToolApprovalCard({
   approval,
   onDecide,
@@ -136,25 +224,11 @@ function ToolApprovalCard({
   identityNote?: string;
   readOnlyMessage?: string;
 }) {
-  const titleId = useId();
-  const { decide: contextDecide } = useChatActions();
-  const decide = onDecide ?? contextDecide;
   const callLabel = useCallLabel();
-  const [pending, setPending] = useState<Pending>();
+  const { pending, submit } = useApprovalSubmit<Pending>(onDecide);
   const [scope, setScope] = useState<ApprovalScope>(approval.allowedScopes[0] ?? 'once');
   const itemized = approval.actions.length > 1 && approval.actions.every((a) => a.call_id);
   const [allowed, setAllowed] = useState(() => new Set(approval.actions.map((_, i) => i)));
-
-  const submit = async (kind: Pending, decision: ApprovalDecision) => {
-    setPending(kind);
-    try {
-      await decide(decision);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
-    } finally {
-      setPending(undefined);
-    }
-  };
 
   const confirmItemized = () => {
     if (allowed.size === approval.actions.length) {
@@ -187,100 +261,15 @@ function ToolApprovalCard({
   const showScopes = approval.allowedScopes.length > 1;
 
   return (
-    <div
-      role="group"
-      data-slot="approval-card"
-      aria-labelledby={titleId}
-      className="flex w-full flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--nw-composer-shadow)]"
-    >
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
-        >
-          <ShieldAlert className="size-4" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <p id={titleId} className="truncate text-sm font-medium text-foreground">
-            {title}
-          </p>
-          <p className="text-xs text-muted-foreground">{identityNote || subtitle}</p>
-        </div>
-        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
-      </div>
-
-      {itemized ? (
-        <div className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-xl bg-muted/60 p-2">
-          {approval.actions.map((action, index) => {
-            const detail = formatActionDetail(action);
-            return (
-              <label
-                key={action.call_id!}
-                className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-background/80"
-              >
-                <Checkbox
-                  checked={allowed.has(index)}
-                  disabled={Boolean(pending)}
-                  onCheckedChange={(checked) =>
-                    setAllowed((prev) => toggled(prev, index, Boolean(checked)))
-                  }
-                  className="mt-0.5"
-                />
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-xs font-medium text-foreground">
-                    {callLabel(action.name)}
-                  </span>
-                  {detail && (
-                    <span className="text-xs break-words text-muted-foreground">{detail}</span>
-                  )}
-                </div>
-              </label>
-            );
-          })}
-        </div>
-      ) : (
-        details.length > 0 && (
-          <dl className="flex flex-col gap-2 rounded-xl bg-muted/60 px-4 py-3">
-            {details.map((detail, index) => (
-              <div
-                key={`${detail.label}-${index}`}
-                className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-4 text-xs"
-              >
-                <dt className="truncate font-mono text-muted-foreground">{detail.label}</dt>
-                <dd className="break-words text-foreground">{detail.value}</dd>
-              </div>
-            ))}
-          </dl>
-        )
-      )}
-
-      {!readOnlyMessage && showScopes && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {approval.allowedScopes.map((item) => (
-            <button
-              key={item}
-              type="button"
-              disabled={Boolean(pending)}
-              onClick={() => setScope(item)}
-              className={cn(
-                'cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors',
-                scope === item
-                  ? 'border-primary bg-[var(--nw-primary-subtle)] font-medium text-primary'
-                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
-              )}
-            >
-              {SCOPE_LABELS[item]}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {readOnlyMessage ? (
-        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
-          {readOnlyMessage}
-        </div>
-      ) : (
-        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+    <ApprovalCardShell
+      icon={<ShieldAlert className="size-4" />}
+      iconClassName="bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
+      title={title}
+      subtitle={identityNote || subtitle}
+      headerBadge={headerBadge}
+      readOnlyMessage={readOnlyMessage}
+      actions={
+        <>
           <Button
             type="button"
             variant="ghost"
@@ -352,9 +341,75 @@ function ToolApprovalCard({
               </Button>
             </>
           )}
+        </>
+      }
+    >
+      {itemized ? (
+        <div className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-xl bg-muted/60 p-2">
+          {approval.actions.map((action, index) => {
+            const detail = formatActionDetail(action);
+            return (
+              <label
+                key={action.call_id!}
+                className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-background/80"
+              >
+                <Checkbox
+                  checked={allowed.has(index)}
+                  disabled={Boolean(pending)}
+                  onCheckedChange={(checked) =>
+                    setAllowed((prev) => toggled(prev, index, Boolean(checked)))
+                  }
+                  className="mt-0.5"
+                />
+                <div className="flex min-w-0 flex-col gap-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {callLabel(action.name)}
+                  </span>
+                  {detail && (
+                    <span className="text-xs break-words text-muted-foreground">{detail}</span>
+                  )}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      ) : (
+        details.length > 0 && (
+          <dl className="flex flex-col gap-2 rounded-xl bg-muted/60 px-4 py-3">
+            {details.map((detail, index) => (
+              <div
+                key={`${detail.label}-${index}`}
+                className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-4 text-xs"
+              >
+                <dt className="truncate font-mono text-muted-foreground">{detail.label}</dt>
+                <dd className="break-words text-foreground">{detail.value}</dd>
+              </div>
+            ))}
+          </dl>
+        )
+      )}
+
+      {!readOnlyMessage && showScopes && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {approval.allowedScopes.map((item) => (
+            <button
+              key={item}
+              type="button"
+              disabled={Boolean(pending)}
+              onClick={() => setScope(item)}
+              className={cn(
+                'cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors',
+                scope === item
+                  ? 'border-primary bg-[var(--nw-primary-subtle)] font-medium text-primary'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {SCOPE_LABELS[item]}
+            </button>
+          ))}
         </div>
       )}
-    </div>
+    </ApprovalCardShell>
   );
 }
 
@@ -369,47 +424,54 @@ function QuestionCard({
   headerBadge?: ReactNode;
   readOnlyMessage?: string;
 }) {
-  const titleId = useId();
-  const { decide: contextDecide } = useChatActions();
-  const decide = onDecide ?? contextDecide;
   const question = approval.question!;
-  const [pending, setPending] = useState<Pending>();
+  const { pending, submit } = useApprovalSubmit<Pending>(onDecide);
   const [selected, setSelected] = useState<string[]>([]);
   const [customText, setCustomText] = useState('');
-
-  const submit = async (kind: Pending, decision: ApprovalDecision) => {
-    setPending(kind);
-    try {
-      await decide(decision);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
-    } finally {
-      setPending(undefined);
-    }
-  };
 
   const canAnswer = selected.length > 0 || customText.trim().length > 0;
 
   return (
-    <div
-      role="group"
-      data-slot="approval-card"
-      aria-labelledby={titleId}
-      className="flex w-full flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    <ApprovalCardShell
+      icon={<HelpCircle className="size-4" />}
+      iconClassName="bg-[var(--nw-primary-subtle)] text-primary"
+      title={question.question}
+      headerBadge={headerBadge}
+      readOnlyMessage={readOnlyMessage}
+      readOnlyClassName="rounded-xl bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'user_question', decision: 'stop' })}
+          >
+            停止本轮
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="rounded-full px-4"
+            disabled={Boolean(pending) || !canAnswer}
+            loading={pending === 'confirm'}
+            onClick={() =>
+              void submit('confirm', {
+                kind: 'user_question',
+                decision: 'answer',
+                answer: { selected, custom_text: customText.trim() || null },
+              })
+            }
+          >
+            提交回答
+          </Button>
+        </>
+      }
     >
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-primary-subtle)] text-primary"
-        >
-          <HelpCircle className="size-4" />
-        </span>
-        <p id={titleId} className="min-w-0 flex-1 text-sm font-medium text-foreground">
-          {question.question}
-        </p>
-        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
-      </div>
-
       {question.options.length > 0 &&
         (question.allow_multiple ? (
           <div className="flex flex-col gap-1.5 rounded-xl bg-muted/60 p-2">
@@ -471,44 +533,7 @@ function QuestionCard({
           onChange={(e) => setCustomText(e.target.value)}
         />
       )}
-
-      {readOnlyMessage ? (
-        <div className="rounded-xl bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
-          {readOnlyMessage}
-        </div>
-      ) : (
-        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="rounded-full text-muted-foreground hover:text-foreground"
-            disabled={Boolean(pending)}
-            loading={pending === 'stop'}
-            onClick={() => void submit('stop', { kind: 'user_question', decision: 'stop' })}
-          >
-            停止本轮
-          </Button>
-          <Button
-            type="button"
-            variant="default"
-            size="sm"
-            className="rounded-full px-4"
-            disabled={Boolean(pending) || !canAnswer}
-            loading={pending === 'confirm'}
-            onClick={() =>
-              void submit('confirm', {
-                kind: 'user_question',
-                decision: 'answer',
-                answer: { selected, custom_text: customText.trim() || null },
-              })
-            }
-          >
-            提交回答
-          </Button>
-        </div>
-      )}
-    </div>
+    </ApprovalCardShell>
   );
 }
 
@@ -523,10 +548,7 @@ function StagnationAlertCard({
   headerBadge?: ReactNode;
   readOnlyMessage?: string;
 }) {
-  const titleId = useId();
-  const { decide: contextDecide } = useChatActions();
-  const decide = onDecide ?? contextDecide;
-  const [pending, setPending] = useState<Pending>();
+  const { pending, submit } = useApprovalSubmit<Pending>(onDecide);
   const [guidance, setGuidance] = useState('');
 
   const stagnation = approval.stagnation;
@@ -536,40 +558,49 @@ function StagnationAlertCard({
   );
   const suggestedPrompts = stagnation?.suggestedPrompts ?? [];
 
-  const submit = async (kind: Pending, decision: ApprovalDecision) => {
-    setPending(kind);
-    try {
-      await decide(decision);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
-    } finally {
-      setPending(undefined);
-    }
-  };
-
   return (
-    <div
-      role="group"
-      data-slot="approval-card"
-      aria-labelledby={titleId}
-      className="flex w-full flex-col gap-3 rounded-2xl border border-[var(--nw-warning-border)] bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    <ApprovalCardShell
+      icon={<AlertTriangle className="size-4" />}
+      iconClassName="bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
+      borderClassName="border-[var(--nw-warning-border)]"
+      title="执行停滞，等待你的确认"
+      subtitle="可补充纠偏指导后继续执行，或停止当前轮次"
+      headerBadge={headerBadge}
+      readOnlyMessage={readOnlyMessage}
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'stagnation_alert', decision: 'stop' })}
+          >
+            停止
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="rounded-full px-4"
+            disabled={Boolean(pending)}
+            loading={pending === 'confirm'}
+            onClick={() => {
+              const trimmed = guidance.trim();
+              void submit('confirm', {
+                kind: 'stagnation_alert',
+                decision: 'approve',
+                answer: trimmed ? { guidance: trimmed } : undefined,
+              });
+            }}
+          >
+            继续执行
+          </Button>
+        </>
+      }
     >
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
-        >
-          <AlertTriangle className="size-4" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <p id={titleId} className="truncate text-sm font-medium text-foreground">
-            执行停滞，等待你的确认
-          </p>
-          <p className="text-xs text-muted-foreground">可补充纠偏指导后继续执行，或停止当前轮次</p>
-        </div>
-        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
-      </div>
-
       <div className="flex flex-col gap-2 rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs">
         <p className="leading-relaxed break-words text-foreground">{reason}</p>
         {diagnosticEntries.length > 0 && (
@@ -608,45 +639,7 @@ function StagnationAlertCard({
           onChange={(e) => setGuidance(e.target.value)}
         />
       )}
-
-      {readOnlyMessage ? (
-        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
-          {readOnlyMessage}
-        </div>
-      ) : (
-        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="rounded-full text-muted-foreground hover:text-foreground"
-            disabled={Boolean(pending)}
-            loading={pending === 'stop'}
-            onClick={() => void submit('stop', { kind: 'stagnation_alert', decision: 'stop' })}
-          >
-            停止
-          </Button>
-          <Button
-            type="button"
-            variant="default"
-            size="sm"
-            className="rounded-full px-4"
-            disabled={Boolean(pending)}
-            loading={pending === 'confirm'}
-            onClick={() => {
-              const trimmed = guidance.trim();
-              void submit('confirm', {
-                kind: 'stagnation_alert',
-                decision: 'approve',
-                answer: trimmed ? { guidance: trimmed } : undefined,
-              });
-            }}
-          >
-            继续执行
-          </Button>
-        </div>
-      )}
-    </div>
+    </ApprovalCardShell>
   );
 }
 
@@ -680,15 +673,12 @@ function ToolReconciliationCard({
   headerBadge?: ReactNode;
   readOnlyMessage?: string;
 }) {
-  const titleId = useId();
-  const { decide: contextDecide } = useChatActions();
-  const decide = onDecide ?? contextDecide;
   const callLabel = useCallLabel();
+  const { pending, submit } = useApprovalSubmit<'stop' | 'confirm'>(onDecide);
   const actions = approval.reconciliationActions ?? [];
   const defaultOptions = approval.reconciliationOptions?.length
     ? approval.reconciliationOptions
     : DEFAULT_RECONCILIATION_OUTCOMES;
-  const [pending, setPending] = useState<'stop' | 'confirm'>();
   const [drafts, setDrafts] = useState<Record<string, ReconciliationDraft>>(() => {
     const init: Record<string, ReconciliationDraft> = {};
     for (const action of actions) {
@@ -725,17 +715,6 @@ function ToolReconciliationCard({
       delete next[actionId];
       return next;
     });
-  };
-
-  const submit = async (kind: 'stop' | 'confirm', decision: ApprovalDecision) => {
-    setPending(kind);
-    try {
-      await decide(decision);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
-    } finally {
-      setPending(undefined);
-    }
   };
 
   const handleConfirm = () => {
@@ -787,28 +766,43 @@ function ToolReconciliationCard({
   };
 
   return (
-    <div
-      role="group"
-      data-slot="approval-card"
-      aria-labelledby={titleId}
-      className="flex w-full flex-col gap-3 rounded-2xl border border-[var(--nw-warning-border)] bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    <ApprovalCardShell
+      icon={<ClipboardCheck className="size-4" />}
+      iconClassName="bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
+      borderClassName="border-[var(--nw-warning-border)]"
+      title="核对外部操作结果"
+      subtitle="以下操作执行结果未确认，请逐项核对后提交"
+      headerBadge={headerBadge}
+      readOnlyMessage={readOnlyMessage}
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'tool_reconciliation', decision: 'stop' })}
+          >
+            停止本轮
+          </Button>
+          {actions.length > 0 && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              className="rounded-full px-4"
+              disabled={Boolean(pending)}
+              loading={pending === 'confirm'}
+              onClick={handleConfirm}
+            >
+              提交核对结论
+            </Button>
+          )}
+        </>
+      }
     >
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
-        >
-          <ClipboardCheck className="size-4" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <p id={titleId} className="truncate text-sm font-medium text-foreground">
-            核对外部操作结果
-          </p>
-          <p className="text-xs text-muted-foreground">以下操作执行结果未确认，请逐项核对后提交</p>
-        </div>
-        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
-      </div>
-
       {actions.length === 0 ? (
         <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs text-muted-foreground">
           暂未获取到待核对操作明细，请停止本轮后检查远端执行状态。
@@ -875,16 +869,6 @@ function ToolReconciliationCard({
                       ))}
                     </RadioGroup>
 
-                    {draft.outcome === 'confirm_succeeded' && (
-                      <Input
-                        value={draft.note}
-                        disabled={Boolean(pending)}
-                        aria-invalid={Boolean(error)}
-                        placeholder="请输入凭据、单号或核对说明（必填）"
-                        onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
-                      />
-                    )}
-
                     {draft.outcome === 'confirm_not_executed' && (
                       <div className="flex flex-col gap-2">
                         <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
@@ -914,20 +898,19 @@ function ToolReconciliationCard({
                             <span>我已确认重复执行风险</span>
                           </label>
                         )}
-                        <Input
-                          value={draft.note}
-                          disabled={Boolean(pending)}
-                          placeholder="核对备注（可选）"
-                          onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
-                        />
                       </div>
                     )}
 
-                    {draft.outcome === 'close_unresolved' && (
+                    {draft.outcome && (
                       <Input
                         value={draft.note}
                         disabled={Boolean(pending)}
-                        placeholder="核对备注（可选）"
+                        aria-invalid={draft.outcome === 'confirm_succeeded' && Boolean(error)}
+                        placeholder={
+                          draft.outcome === 'confirm_succeeded'
+                            ? '请输入凭据、单号或核对说明（必填）'
+                            : '核对备注（可选）'
+                        }
                         onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
                       />
                     )}
@@ -940,39 +923,6 @@ function ToolReconciliationCard({
           })}
         </div>
       )}
-
-      {readOnlyMessage ? (
-        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
-          {readOnlyMessage}
-        </div>
-      ) : (
-        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="rounded-full text-muted-foreground hover:text-foreground"
-            disabled={Boolean(pending)}
-            loading={pending === 'stop'}
-            onClick={() => void submit('stop', { kind: 'tool_reconciliation', decision: 'stop' })}
-          >
-            停止本轮
-          </Button>
-          {actions.length > 0 && (
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              className="rounded-full px-4"
-              disabled={Boolean(pending)}
-              loading={pending === 'confirm'}
-              onClick={handleConfirm}
-            >
-              提交核对结论
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
+    </ApprovalCardShell>
   );
 }

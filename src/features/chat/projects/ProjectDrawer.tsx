@@ -14,7 +14,6 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import { z } from 'zod';
-import { artifactApi } from '@/api/chat';
 import { projectApi, type Project, type ProjectFile } from '@/api/projects';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
@@ -45,13 +44,13 @@ import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
 import { formatBytes, formatTime } from '@/utils/format';
-import { saveBlob } from '../download';
+import { downloadFile } from '../download';
 import { useChatAgents, useDefaultAgent, useSessionModels } from '../queries';
+import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
 import { useProject, useProjectCache, useProjectFiles, useProjectFileVersions } from './queries';
 
 const FORM_ID = 'project-workspace-form';
 const DEFAULT_OPTION = '__default__';
-import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
 
 const projectFormSchema = z.object({
   name: z.string().trim().min(1, '请输入项目名称').max(128, '最多 128 个字'),
@@ -677,7 +676,7 @@ function ProjectFilesPane({
 
   const handleDownload = async (file: ProjectFile) => {
     try {
-      saveBlob(await artifactApi.download(file.artifact_id), file.filename);
+      await downloadFile(file);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '文件下载失败');
     }

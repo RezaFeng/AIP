@@ -1,5 +1,4 @@
 import {
-  ArrowRightLeft,
   ChevronDown,
   ChevronRight,
   CircleAlert,
@@ -8,9 +7,9 @@ import {
   Pencil,
   RotateCcw,
 } from 'lucide-react';
-import { useMemo, useState, type FormEvent, type UIEvent } from 'react';
+import { useMemo, useState, type UIEvent } from 'react';
 import { toast } from 'sonner';
-import { runApi, terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
+import { terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
 import {
   spaceApi,
   type SpaceAgent,
@@ -21,22 +20,14 @@ import {
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { MemberAvatar } from '@/components/EntityAvatar';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatDuration, formatListTime } from '@/utils/format';
+import { EditQueuedRunDialog } from '../EditQueuedRunDialog';
+import { HandoffBadge } from '../HandoffBadge';
 import { failureLabel } from '../labels';
 import { blackboardIndicatorDotClass, BlackboardPanelView } from '../BlackboardPanel';
 import {
@@ -313,7 +304,6 @@ export function SpaceTasksPanel({
   const [filterCollapsed, setFilterCollapsed] = useState<Record<string, boolean>>({});
   const [editingRun, setEditingRun] = useState<SpaceRunSummary | null>(null);
   const [draftInput, setDraftInput] = useState('');
-  const [savingQueued, setSavingQueued] = useState(false);
   const [editedInputs, setEditedInputs] = useState<Record<string, string>>({});
 
   const groups = useMemo(() => aggregateSpaceAgentTasks(agents, runs), [agents, runs]);
@@ -379,29 +369,6 @@ export function SpaceTasksPanel({
         : undefined;
     setEditingRun(run);
     setDraftInput(editedInputs[run.run_id] ?? triggerText ?? '');
-  };
-
-  const handleSaveQueuedEdit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editingRun || savingQueued) return;
-    const trimmed = draftInput.trim();
-    if (!trimmed) {
-      toast.error('任务指令正文不能为空');
-      return;
-    }
-    setSavingQueued(true);
-    try {
-      await runApi.updateQueued(editingRun.run_id, trimmed, editingRun.version);
-      setEditedInputs((prev) => ({ ...prev, [editingRun.run_id]: trimmed }));
-      await Promise.all([cache.refreshRuns(spaceId), cache.refreshSessions(spaceId)]);
-      toast.success('已更新排队任务指令');
-      setEditingRun(null);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新排队任务指令失败');
-      await cache.refreshRuns(spaceId);
-    } finally {
-      setSavingQueued(false);
-    }
   };
 
   return (
@@ -483,46 +450,25 @@ export function SpaceTasksPanel({
         )}
       </div>
 
-      <Dialog
-        open={editingRun !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen && !savingQueued) setEditingRun(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>编辑排队任务指令</DialogTitle>
-            <DialogDescription>
-              该任务当前处于排队待执行状态，保存后将按最新内容发起运行（版本号 v
-              {editingRun?.version ?? 0}）。
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={(e) => void handleSaveQueuedEdit(e)} className="flex flex-col gap-4">
-            <Textarea
-              value={draftInput}
-              onChange={(e) => setDraftInput(e.target.value)}
-              rows={5}
-              placeholder="输入更新后的任务指令正文…"
-              disabled={savingQueued}
-              className="min-h-28 resize-y"
-              autoFocus
-            />
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setEditingRun(null)}
-                disabled={savingQueued}
-              >
-                取消
-              </Button>
-              <Button type="submit" loading={savingQueued} disabled={!draftInput.trim()}>
-                保存修改
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      {editingRun && (
+        <EditQueuedRunDialog
+          key={editingRun.run_id}
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setEditingRun(null);
+          }}
+          runId={editingRun.run_id}
+          version={editingRun.version}
+          initialText={draftInput}
+          title="编辑排队任务指令"
+          description={`该任务当前处于排队待执行状态，保存后将按最新内容发起运行（版本号 v${editingRun.version ?? 0}）。`}
+          onSaved={async (trimmed) => {
+            setEditedInputs((prev) => ({ ...prev, [editingRun.run_id]: trimmed }));
+            await Promise.all([cache.refreshRuns(spaceId), cache.refreshSessions(spaceId)]);
+          }}
+          onErrorRefresh={() => cache.refreshRuns(spaceId)}
+        />
+      )}
     </div>
   );
 }
@@ -1052,17 +998,6 @@ function SpaceRunRow({
   const handoffReason = run.handoff_reason?.trim() || undefined;
   const children = run.children ?? [];
 
-  const handoffBadge = handoffFromName ? (
-    <Badge
-      variant="outline"
-      data-handoff-badge="true"
-      className="h-4 shrink-0 gap-1 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
-    >
-      <ArrowRightLeft aria-hidden="true" className="size-2.5 shrink-0" />
-      <span>由 {handoffFromName} 转交</span>
-    </Badge>
-  ) : null;
-
   return (
     <div
       data-space-run-row={run.run_id}
@@ -1102,17 +1037,7 @@ function SpaceRunRow({
             >
               {statusText}
             </span>
-            {handoffBadge &&
-              (handoffReason ? (
-                <Tooltip>
-                  <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
-                    {handoffBadge}
-                  </TooltipTrigger>
-                  <TooltipContent>{handoffReason}</TooltipContent>
-                </Tooltip>
-              ) : (
-                handoffBadge
-              ))}
+            {handoffFromName && <HandoffBadge fromName={handoffFromName} reason={handoffReason} />}
           </div>
           <span className="shrink-0 text-[10px] text-[var(--nw-text-tertiary)] tabular-nums">
             {run.elapsed_ms != null ? `用时 ${formatDuration(run.elapsed_ms)} · ` : ''}

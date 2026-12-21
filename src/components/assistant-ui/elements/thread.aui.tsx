@@ -13,7 +13,7 @@ import {
   ThreadPrimitive,
   useAuiState,
 } from '@assistant-ui/react';
-import { ArrowUpIcon, MicIcon, PlayIcon, SquareIcon } from 'lucide-react';
+import { ArrowUpIcon, SquareIcon } from 'lucide-react';
 import {
   createContext,
   useContext,
@@ -27,13 +27,9 @@ import {
   type UIEventHandler,
 } from 'react';
 import { ComposerAttachments } from '@/components/assistant-ui/elements/attachment.aui';
-import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
-
-const shouldShowComposerResume = (s: AssistantState) =>
-  !!s.thread.canResume && s.composer.type === 'thread' && s.composer.isEmpty;
 
 /**
  * Thread 可覆盖插槽，供接入自定义消息气泡、滚底按钮与输入框扩展；
@@ -362,38 +358,6 @@ const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = 
       )}
       <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
         {ComposerActionEnd && <ComposerActionEnd />}
-        <AuiIf condition={(s) => s.thread.capabilities.dictation}>
-          <AuiIf condition={(s) => s.composer.dictation == null}>
-            <ComposerPrimitive.Dictate asChild>
-              <TooltipIconButton
-                tooltip="语音输入"
-                side="bottom"
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="aui-composer-dictate shrink-0 rounded-full text-muted-foreground hover:text-foreground"
-                aria-label="开始语音输入"
-              >
-                <MicIcon className="aui-composer-dictate-icon size-4" />
-              </TooltipIconButton>
-            </ComposerPrimitive.Dictate>
-          </AuiIf>
-          <AuiIf condition={(s) => s.composer.dictation != null}>
-            <ComposerPrimitive.StopDictation asChild>
-              <TooltipIconButton
-                tooltip="停止录音"
-                side="bottom"
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="aui-composer-stop-dictation shrink-0 rounded-full text-destructive"
-                aria-label="停止语音输入"
-              >
-                <SquareIcon className="aui-composer-stop-dictation-icon size-3.5 animate-pulse fill-current motion-reduce:animate-none" />
-              </TooltipIconButton>
-            </ComposerPrimitive.StopDictation>
-          </AuiIf>
-        </AuiIf>
         {showSteerCancel && cancelAction ? (
           <Button
             type="button"
@@ -410,13 +374,7 @@ const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = 
           </Button>
         ) : (
           <>
-            <AuiIf
-              condition={(s) =>
-                (!s.composer.canCancel ||
-                  (s.thread.voice !== undefined && s.composer.submission === undefined)) &&
-                !shouldShowComposerResume(s)
-              }
-            >
+            <AuiIf condition={(s) => !s.composer.canCancel}>
               <ComposerPrimitive.Send asChild disabled={!hasText || hasUploadingAttachment}>
                 <Button
                   type="button"
@@ -429,27 +387,7 @@ const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = 
                 </Button>
               </ComposerPrimitive.Send>
             </AuiIf>
-            <AuiIf condition={shouldShowComposerResume}>
-              <ComposerPrimitive.Resume asChild>
-                <TooltipIconButton
-                  tooltip="继续生成"
-                  side="bottom"
-                  type="button"
-                  variant="default"
-                  size="icon-sm"
-                  className="aui-composer-resume shrink-0 rounded-full"
-                  aria-label="继续生成"
-                >
-                  <PlayIcon className="aui-composer-resume-icon size-4" />
-                </TooltipIconButton>
-              </ComposerPrimitive.Resume>
-            </AuiIf>
-            <AuiIf
-              condition={(s) =>
-                s.composer.canCancel &&
-                (s.thread.voice === undefined || s.composer.submission !== undefined)
-              }
-            >
+            <AuiIf condition={(s) => s.composer.canCancel}>
               <ComposerPrimitive.Cancel asChild>
                 <Button
                   type="button"

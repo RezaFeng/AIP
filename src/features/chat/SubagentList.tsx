@@ -1,10 +1,11 @@
 import { Bot, ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useIncrementalList } from '@/hooks/useIncrementalList';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { blackboardIndicatorDotClass, BlackboardPanelView } from './BlackboardPanel';
@@ -77,13 +78,6 @@ export function SubagentList({
 }: Props) {
   const [activeTab, setActiveTab] = useState<SubagentPanelTab>('all');
   const [filter, setFilter] = useState<SubagentFilter>('all');
-  const [batch, setBatch] = useState<{ filter: SubagentFilter; limit: number }>({
-    filter: 'all',
-    limit: SUBAGENT_BATCH_SIZE,
-  });
-
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const sentinelRef = useRef<HTMLDivElement>(null);
 
   const agg = useMemo(() => aggregateSubagentStatus(threads), [threads]);
 
@@ -94,33 +88,11 @@ export function SubagentList({
     );
   }, [filter, threads]);
 
-  const visibleLimit = batch.filter === filter ? batch.limit : SUBAGENT_BATCH_SIZE;
-  const visible = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
-  const hasMore = visible.length < filtered.length;
-
-  useEffect(() => {
-    if (activeTab === 'blackboard') return;
-    const root = scrollRef.current;
-    const target = sentinelRef.current;
-    if (!root || !target || !hasMore) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setBatch((prev) => {
-            const current = prev.filter === filter ? prev.limit : SUBAGENT_BATCH_SIZE;
-            return {
-              filter,
-              limit: Math.min(filtered.length, current + SUBAGENT_BATCH_SIZE),
-            };
-          });
-        }
-      },
-      { root, rootMargin: '120px' },
-    );
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [activeTab, filter, filtered.length, hasMore, visible.length]);
+  const { visible, hasMore, scrollRef, sentinelRef, loadMore } = useIncrementalList(
+    filtered,
+    filter,
+    SUBAGENT_BATCH_SIZE,
+  );
 
   const blackboardDotClass = useMemo(() => blackboardIndicatorDotClass(blackboard), [blackboard]);
 
@@ -335,12 +307,7 @@ export function SubagentList({
                   type="button"
                   variant="ghost"
                   size="xs"
-                  onClick={() =>
-                    setBatch({
-                      filter,
-                      limit: Math.min(filtered.length, visibleLimit + SUBAGENT_BATCH_SIZE),
-                    })
-                  }
+                  onClick={loadMore}
                   className="text-xs text-muted-foreground tabular-nums hover:text-foreground"
                 >
                   加载更多（已显示 {visible.length} / {filtered.length}）

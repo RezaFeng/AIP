@@ -1,5 +1,5 @@
 import { Bot, Download, Eye, MoreHorizontal } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { FileTypeIcon } from '@/components/fileType';
@@ -20,6 +20,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useIncrementalList } from '@/hooks/useIncrementalList';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
@@ -56,13 +57,6 @@ export function SessionFiles({
   const prefetch = useFilePrefetcher();
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<SessionFileFilter>('all');
-  const [batch, setBatch] = useState<{ key: string; limit: number }>({
-    key: 'all:',
-    limit: FILE_BATCH_SIZE,
-  });
-
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const sentinelRef = useRef<HTMLDivElement>(null);
 
   const allItems = useMemo<SessionFileItem[]>(() => {
     const seen = new Set<string>();
@@ -91,32 +85,11 @@ export function SessionFiles({
   );
 
   const batchKey = `${filter}:${keyword.trim()}`;
-  const visibleLimit = batch.key === batchKey ? batch.limit : FILE_BATCH_SIZE;
-  const visible = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
-  const hasMore = visible.length < filtered.length;
-
-  useEffect(() => {
-    const root = scrollRef.current;
-    const target = sentinelRef.current;
-    if (!root || !target || !hasMore) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setBatch((prev) => {
-            const current = prev.key === batchKey ? prev.limit : FILE_BATCH_SIZE;
-            return {
-              key: batchKey,
-              limit: Math.min(filtered.length, current + FILE_BATCH_SIZE),
-            };
-          });
-        }
-      },
-      { root, rootMargin: '120px' },
-    );
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [batchKey, filtered.length, hasMore, visible.length]);
+  const { visible, hasMore, scrollRef, sentinelRef, loadMore } = useIncrementalList(
+    filtered,
+    batchKey,
+    FILE_BATCH_SIZE,
+  );
 
   const filterItems: Array<{ key: SessionFileFilter; label: string }> = [
     { key: 'all', label: '全部' },
@@ -313,12 +286,7 @@ export function SessionFiles({
                   type="button"
                   variant="ghost"
                   size="xs"
-                  onClick={() =>
-                    setBatch({
-                      key: batchKey,
-                      limit: Math.min(filtered.length, visibleLimit + FILE_BATCH_SIZE),
-                    })
-                  }
+                  onClick={loadMore}
                   className="text-xs text-muted-foreground tabular-nums hover:text-foreground"
                 >
                   加载更多（已显示 {visible.length} / {filtered.length}）

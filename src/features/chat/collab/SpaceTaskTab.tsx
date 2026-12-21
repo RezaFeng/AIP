@@ -1,9 +1,7 @@
-import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowRightLeft,
   ArrowUp,
   Bot,
   FolderOpen,
@@ -16,7 +14,6 @@ import {
   Timer,
   Upload,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
@@ -32,26 +29,19 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Textarea } from '@/components/ui/textarea';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
+import { ApprovalDock } from '../ApprovalDock';
+import { EditQueuedRunDialog } from '../EditQueuedRunDialog';
 import { FileChips } from '../FileChip';
+import { HandoffBadge } from '../HandoffBadge';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
 import { PinnedTaskList } from '../PinnedTaskList';
@@ -129,8 +119,6 @@ export function SpaceTaskTab({
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
-  const reduce = useShouldReduceMotion();
-  const popTransition = useTempoTransition(spring.pop);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -139,7 +127,6 @@ export function SpaceTaskTab({
   const [steerings, setSteerings] = useState<RunSteerResult[]>([]);
   const [queuedEditOpen, setQueuedEditOpen] = useState(false);
   const [queuedDraft, setQueuedDraft] = useState('');
-  const [savingQueued, setSavingQueued] = useState(false);
   const [queuedEditedText, setQueuedEditedText] = useState<string | null>(null);
   const liveEntry = useSpaceLiveRuns((s) => s.entries[runId]);
 
@@ -346,31 +333,6 @@ export function SpaceTaskTab({
   const showThinking =
     isRunning && !isQueued && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
 
-  const handleSaveQueuedInput = async () => {
-    const trimmed = queuedDraft.trim();
-    if (!trimmed || savingQueued) return;
-    setSavingQueued(true);
-    try {
-      await runApi.updateQueued(runId, trimmed, runVersion);
-      setQueuedEditedText(trimmed);
-      setQueuedEditOpen(false);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
-        cache.refreshRuns(spaceId),
-        cache.refreshSessions(spaceId),
-      ]);
-      toast.success('已更新排队任务指令');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新排队任务指令失败');
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
-        cache.refreshRuns(spaceId),
-      ]);
-    } finally {
-      setSavingQueued(false);
-    }
-  };
-
   const handleDecide = async (decision: ApprovalDecision) => {
     if (!approval || !canApprove) return;
     await resolveInterrupt(runId, approval.id, decision);
@@ -550,31 +512,9 @@ export function SpaceTaskTab({
                 )}
               </span>
               <span className="text-sm font-semibold text-foreground">{agentName}</span>
-              {handoffFromName &&
-                (handoffReason ? (
-                  <Tooltip>
-                    <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
-                      <Badge
-                        variant="outline"
-                        data-handoff-badge="true"
-                        className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-xs font-medium text-[var(--nw-type-accent)]"
-                      >
-                        <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
-                        <span>由 {handoffFromName} 转交</span>
-                      </Badge>
-                    </TooltipTrigger>
-                    <TooltipContent>{handoffReason}</TooltipContent>
-                  </Tooltip>
-                ) : (
-                  <Badge
-                    variant="outline"
-                    data-handoff-badge="true"
-                    className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-xs font-medium text-[var(--nw-type-accent)]"
-                  >
-                    <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
-                    <span>由 {handoffFromName} 转交</span>
-                  </Badge>
-                ))}
+              {handoffFromName && (
+                <HandoffBadge fromName={handoffFromName} reason={handoffReason} />
+              )}
               {runSummary?.execution_identity && (
                 <span className="text-xs text-[var(--nw-text-tertiary)]">
                   · {runSummary.execution_identity}
@@ -656,33 +596,30 @@ export function SpaceTaskTab({
       </div>
 
       <div className="shrink-0 border-t border-border bg-background p-3">
-        <AnimatePresence initial={false}>
+        <ApprovalDock
+          dockKey={
+            canApprove && approval && isHumanInterrupt(state, interruptKind)
+              ? approval.id
+              : undefined
+          }
+          className="mb-2.5"
+        >
           {canApprove && approval && isHumanInterrupt(state, interruptKind) && (
-            <motion.div
-              key={approval.id}
-              data-task-approval-dock={runId}
-              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-              exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-              transition={popTransition}
-              className="relative z-10 mb-2.5 origin-bottom"
-            >
-              <ApprovalCard
-                approval={approval}
-                onDecide={handleDecide}
-                headerBadge={
-                  <Badge
-                    variant="outline"
-                    className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                  >
-                    待你审批
-                  </Badge>
-                }
-                identityNote={runSummary?.execution_identity}
-              />
-            </motion.div>
+            <ApprovalCard
+              approval={approval}
+              onDecide={handleDecide}
+              headerBadge={
+                <Badge
+                  variant="outline"
+                  className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                >
+                  待你审批
+                </Badge>
+              }
+              identityNote={runSummary?.execution_identity}
+            />
           )}
-        </AnimatePresence>
+        </ApprovalDock>
 
         <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-[var(--nw-composer-shadow)] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)]">
           <textarea
@@ -768,48 +705,32 @@ export function SpaceTaskTab({
         </div>
       </div>
 
-      <Dialog
-        open={queuedEditOpen}
-        onOpenChange={(next) => {
-          if (!next && !savingQueued) setQueuedEditOpen(false);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>编辑排队任务指令</DialogTitle>
-            <DialogDescription>
-              修改尚未开始执行的任务指令（版本号 v{runVersion}）。
-            </DialogDescription>
-          </DialogHeader>
-          <Textarea
-            value={queuedDraft}
-            onChange={(e) => setQueuedDraft(e.target.value)}
-            rows={5}
-            disabled={savingQueued}
-            placeholder="输入更新后的任务指令正文…"
-            className="min-h-28 resize-y"
-            autoFocus
-          />
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setQueuedEditOpen(false)}
-              disabled={savingQueued}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              loading={savingQueued}
-              disabled={!queuedDraft.trim()}
-              onClick={() => void handleSaveQueuedInput()}
-            >
-              保存修改
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {queuedEditOpen && (
+        <EditQueuedRunDialog
+          key={`${runId}-${runVersion}`}
+          open
+          onOpenChange={setQueuedEditOpen}
+          runId={runId}
+          version={runVersion}
+          initialText={queuedDraft}
+          title="编辑排队任务指令"
+          description={`修改尚未开始执行的任务指令（版本号 v${runVersion}）。`}
+          onSaved={async (trimmed) => {
+            setQueuedEditedText(trimmed);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
+              cache.refreshRuns(spaceId),
+              cache.refreshSessions(spaceId),
+            ]);
+          }}
+          onErrorRefresh={async () => {
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
+              cache.refreshRuns(spaceId),
+            ]);
+          }}
+        />
+      )}
     </div>
   );
 }

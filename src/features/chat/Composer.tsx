@@ -13,20 +13,11 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import {
-  memo,
-  useCallback,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ChangeEvent,
-  type RefObject,
-} from 'react';
+import { memo, useCallback, useRef, type ChangeEvent } from 'react';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
-import { breakpoints } from '@/app/breakpoints';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -39,44 +30,44 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { toggleInlineToken, type MentionSpaceAssistant } from './MentionInput';
 import { filterUploadFiles, useUploadLimits } from './uploadLimits';
 
-const COMPACT_WORKSPACE_WIDTH = 480;
+/** 共用的输入框附件选择 hook，供主对话与子智能体标签页复用。 */
+export function useComposerFilePicker() {
+  const aui = useAui();
+  const attachmentCount = useAuiState((s) => s.composer.attachments.length);
+  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
+  const pickerRef = useRef<HTMLInputElement>(null);
 
-function useCompactContainer(
-  anchorRef: RefObject<HTMLElement | null>,
-  maxWidth: number,
-  fallback: boolean,
-) {
-  const [compact, setCompact] = useState(fallback);
+  const onChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const list = Array.from(event.target.files ?? []);
+      event.target.value = '';
+      if (!list.length) return;
+      const accepted = filterUploadFiles(list, {
+        maxBytes: uploadMaxBytes,
+        imageMaxBytes: imageUploadMaxBytes,
+        maxFiles,
+        existingCount: attachmentCount,
+      });
+      accepted.forEach((file) => {
+        void aui.composer().addAttachment(file);
+      });
+    },
+    [aui, attachmentCount, imageUploadMaxBytes, maxFiles, uploadMaxBytes],
+  );
 
-  useLayoutEffect(() => {
-    const target = anchorRef.current?.closest<HTMLElement>('[data-slot="aui_composer-shell"]');
-    if (!target) {
-      setCompact(fallback);
-      return;
-    }
-    const sync = (width: number) => {
-      const next = width < maxWidth;
-      setCompact((prev) => (prev === next ? prev : next));
-    };
-    sync(target.clientWidth);
-    const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? target.clientWidth;
-      sync(width);
-    });
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [anchorRef, maxWidth, fallback]);
-
-  return compact;
+  return {
+    pickerRef,
+    openPicker: useCallback(() => pickerRef.current?.click(), []),
+    inputProps: { ref: pickerRef, type: 'file' as const, multiple: true, hidden: true, onChange },
+  };
 }
 
-/** 输入框左侧通用操作区：+ 菜单、@ AI员工 选择器与可选工作区按钮。 */
+/** 输入框左侧通用操作区：+ 菜单、@ AI员工 选择器与基于 CSS 容器查询的工作区按钮。 */
 export function ComposerStartControls({
   spaceAssistant = null,
   mentionSpaceAssistant = false,
@@ -103,24 +94,14 @@ export function ComposerStartControls({
   onCreateProject?: () => void;
 }) {
   const aui = useAui();
-  const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
-  const pickerRef = useRef<HTMLInputElement>(null);
-  const controlsRef = useRef<HTMLDivElement>(null);
-  const isTabletUp = useMinWidth(breakpoints.tablet);
-  const compactWorkspace = useCompactContainer(controlsRef, COMPACT_WORKSPACE_WIDTH, !isTabletUp);
-
-  const openFilePicker = useCallback(() => {
-    pickerRef.current?.click();
-  }, []);
+  const filePicker = useComposerFilePicker();
 
   const toggleSpaceAssistant = useCallback(() => {
     if (!spaceAssistant) return;
-    const active = Boolean(mentionSpaceAssistant);
     const next = toggleInlineToken(
       aui.composer().getState().text,
       `@${spaceAssistant.name}`,
-      !active,
+      !mentionSpaceAssistant,
     );
     aui.composer().setText(next);
   }, [aui, mentionSpaceAssistant, spaceAssistant]);
@@ -147,24 +128,9 @@ export function ComposerStartControls({
     [aui, selectedSkillIds],
   );
 
-  const pick = (event: ChangeEvent<HTMLInputElement>) => {
-    const list = Array.from(event.target.files ?? []);
-    event.target.value = '';
-    if (!list.length) return;
-    const accepted = filterUploadFiles(list, {
-      maxBytes: uploadMaxBytes,
-      imageMaxBytes: imageUploadMaxBytes,
-      maxFiles,
-      existingCount: attachmentCount,
-    });
-    accepted.forEach((file) => {
-      void aui.composer().addAttachment(file);
-    });
-  };
-
   return (
-    <div ref={controlsRef} className="flex shrink-0 items-center gap-1.5">
-      <input ref={pickerRef} type="file" multiple hidden onChange={pick} />
+    <div className="flex shrink-0 items-center gap-1.5">
+      <input {...filePicker.inputProps} />
       <ComposerPlusMenu
         spaceAssistant={spaceAssistant}
         mentionSpaceAssistant={mentionSpaceAssistant}
@@ -175,8 +141,8 @@ export function ComposerStartControls({
         skills={skills}
         selectedSkillIds={selectedSkillIds}
         onToggleSkill={toggleSkill}
-        onPickFiles={openFilePicker}
-        showWorkspace={Boolean(showWorkspace && compactWorkspace)}
+        onPickFiles={filePicker.openPicker}
+        showWorkspace={showWorkspace}
         projects={projects}
         projectId={projectId}
         onProjectChange={onProjectChange}
@@ -190,15 +156,109 @@ export function ComposerStartControls({
         mentionedAgentIds={mentionedAgentIds}
         onToggleEmployee={toggleEmployee}
       />
-      {showWorkspace && !compactWorkspace && (
-        <WorkspacePicker
-          projects={projects}
-          projectId={projectId}
-          onProjectChange={onProjectChange}
-          onCreateProject={onCreateProject}
-        />
+      {showWorkspace && (
+        <div className="hidden @[480px]/composer:inline-flex">
+          <WorkspacePicker
+            projects={projects}
+            projectId={projectId}
+            onProjectChange={onProjectChange}
+            onCreateProject={onCreateProject}
+          />
+        </div>
       )}
     </div>
+  );
+}
+
+function WorkspaceMenuItems({
+  projects,
+  projectId,
+  onProjectChange,
+  onCreateProject,
+  withIcons = false,
+}: {
+  projects: Project[];
+  projectId: string | null;
+  onProjectChange?: (projectId: string | null) => void;
+  onCreateProject?: () => void;
+  withIcons?: boolean;
+}) {
+  return (
+    <>
+      <DropdownMenuItem onClick={() => onProjectChange?.(null)}>
+        {withIcons && <Folder className="size-4 text-muted-foreground" />}
+        <span className="flex-1 truncate">默认工作区</span>
+        {projectId == null && <Check className="size-4 text-primary" />}
+      </DropdownMenuItem>
+      {projects.length > 0 && <DropdownMenuSeparator />}
+      {projects.map((project) => (
+        <DropdownMenuItem key={project.id} onClick={() => onProjectChange?.(project.id)}>
+          {withIcons && <Folder className="size-4 text-[var(--nw-folder)]" />}
+          <span className="flex-1 truncate">{project.name}</span>
+          {projectId === project.id && <Check className="size-4 text-primary" />}
+        </DropdownMenuItem>
+      ))}
+      {onCreateProject && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={onCreateProject}>
+            <Plus className="size-4 text-primary" />
+            <span>新建项目</span>
+          </DropdownMenuItem>
+        </>
+      )}
+    </>
+  );
+}
+
+function AgentMenuItems({
+  spaceAssistant,
+  mentionSpaceAssistant,
+  onToggleSpaceAssistant,
+  employees,
+  mentionedAgentIds,
+  onToggleEmployee,
+  showBuiltinBadge = false,
+}: {
+  spaceAssistant?: MentionSpaceAssistant | null;
+  mentionSpaceAssistant?: boolean;
+  onToggleSpaceAssistant?: () => void;
+  employees: Agent[];
+  mentionedAgentIds: number[];
+  onToggleEmployee: (employee: Agent) => void;
+  showBuiltinBadge?: boolean;
+}) {
+  return (
+    <>
+      {spaceAssistant && (
+        <>
+          <DropdownMenuCheckboxItem
+            checked={Boolean(mentionSpaceAssistant)}
+            onCheckedChange={() => onToggleSpaceAssistant?.()}
+          >
+            <Sparkles className="size-3.5 shrink-0 text-primary" />
+            <span className="truncate">{spaceAssistant.name}</span>
+            {showBuiltinBadge && (
+              <span className="ml-auto text-[10px] text-[var(--nw-text-tertiary)]">内置</span>
+            )}
+          </DropdownMenuCheckboxItem>
+          {employees.length > 0 && <DropdownMenuSeparator />}
+        </>
+      )}
+      {employees.length === 0 && !spaceAssistant ? (
+        <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
+      ) : (
+        employees.map((employee) => (
+          <DropdownMenuCheckboxItem
+            key={employee.id}
+            checked={mentionedAgentIds.includes(employee.id)}
+            onCheckedChange={() => onToggleEmployee(employee)}
+          >
+            <span className="truncate">{employee.name}</span>
+          </DropdownMenuCheckboxItem>
+        ))
+      )}
+    </>
   );
 }
 
@@ -243,34 +303,18 @@ const WorkspacePicker = memo(function WorkspacePicker({
         align="start"
         className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
       >
-        <DropdownMenuItem onClick={() => onProjectChange?.(null)}>
-          <Folder className="size-4 text-muted-foreground" />
-          <span className="flex-1 truncate">默认工作区</span>
-          {projectId == null && <Check className="size-4 text-primary" />}
-        </DropdownMenuItem>
-        {projects.length > 0 && <DropdownMenuSeparator />}
-        {projects.map((project) => (
-          <DropdownMenuItem key={project.id} onClick={() => onProjectChange?.(project.id)}>
-            <Folder className="size-4 text-[var(--nw-folder)]" />
-            <span className="flex-1 truncate">{project.name}</span>
-            {projectId === project.id && <Check className="size-4 text-primary" />}
-          </DropdownMenuItem>
-        ))}
-        {onCreateProject && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={onCreateProject}>
-              <Plus className="size-4 text-primary" />
-              <span>新建项目</span>
-            </DropdownMenuItem>
-          </>
-        )}
+        <WorkspaceMenuItems
+          projects={projects}
+          projectId={projectId}
+          onProjectChange={onProjectChange}
+          onCreateProject={onCreateProject}
+          withIcons
+        />
       </DropdownMenuContent>
     </DropdownMenu>
   );
 });
 
-/** 快捷 @ AI员工 下拉选择器：选中后在输入框内主题色内联高亮。 */
 const MentionAgentPicker = memo(function MentionAgentPicker({
   spaceAssistant,
   mentionSpaceAssistant,
@@ -313,32 +357,15 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
         align="start"
         className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
       >
-        {spaceAssistant && (
-          <>
-            <DropdownMenuCheckboxItem
-              checked={Boolean(mentionSpaceAssistant)}
-              onCheckedChange={() => onToggleSpaceAssistant?.()}
-            >
-              <Sparkles className="size-3.5 shrink-0 text-primary" />
-              <span className="truncate">{spaceAssistant.name}</span>
-              <span className="ml-auto text-[10px] text-[var(--nw-text-tertiary)]">内置</span>
-            </DropdownMenuCheckboxItem>
-            {employees.length > 0 && <DropdownMenuSeparator />}
-          </>
-        )}
-        {employees.length === 0 && !spaceAssistant ? (
-          <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
-        ) : (
-          employees.map((employee) => (
-            <DropdownMenuCheckboxItem
-              key={employee.id}
-              checked={mentionedAgentIds.includes(employee.id)}
-              onCheckedChange={() => onToggleEmployee(employee)}
-            >
-              <span className="truncate">{employee.name}</span>
-            </DropdownMenuCheckboxItem>
-          ))
-        )}
+        <AgentMenuItems
+          spaceAssistant={spaceAssistant}
+          mentionSpaceAssistant={mentionSpaceAssistant}
+          onToggleSpaceAssistant={onToggleSpaceAssistant}
+          employees={employees}
+          mentionedAgentIds={mentionedAgentIds}
+          onToggleEmployee={onToggleEmployee}
+          showBuiltinBadge
+        />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -402,34 +429,22 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
           附件
         </DropdownMenuItem>
         {showWorkspace && (
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <Folder className="size-4" />
-              {projects.find((p) => p.id === projectId)?.name ?? '默认工作区'}
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
-              <DropdownMenuItem onClick={() => onProjectChange?.(null)}>
-                <span className="flex-1 truncate">默认工作区</span>
-                {projectId == null && <Check className="size-4 text-primary" />}
-              </DropdownMenuItem>
-              {projects.length > 0 && <DropdownMenuSeparator />}
-              {projects.map((project) => (
-                <DropdownMenuItem key={project.id} onClick={() => onProjectChange?.(project.id)}>
-                  <span className="flex-1 truncate">{project.name}</span>
-                  {projectId === project.id && <Check className="size-4 text-primary" />}
-                </DropdownMenuItem>
-              ))}
-              {onCreateProject && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={onCreateProject}>
-                    <Plus className="size-4 text-primary" />
-                    新建项目
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
+          <div className="@[480px]/composer:hidden">
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <Folder className="size-4" />
+                {projects.find((p) => p.id === projectId)?.name ?? '默认工作区'}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
+                <WorkspaceMenuItems
+                  projects={projects}
+                  projectId={projectId}
+                  onProjectChange={onProjectChange}
+                  onCreateProject={onCreateProject}
+                />
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          </div>
         )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={pending}>
@@ -446,31 +461,14 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             AI员工
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
-            {spaceAssistant && (
-              <>
-                <DropdownMenuCheckboxItem
-                  checked={Boolean(mentionSpaceAssistant)}
-                  onCheckedChange={() => onToggleSpaceAssistant?.()}
-                >
-                  <Sparkles className="size-3.5 shrink-0 text-primary" />
-                  <span className="truncate">{spaceAssistant.name}</span>
-                </DropdownMenuCheckboxItem>
-                {employees.length > 0 && <DropdownMenuSeparator />}
-              </>
-            )}
-            {employees.length === 0 && !spaceAssistant ? (
-              <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
-            ) : (
-              employees.map((employee) => (
-                <DropdownMenuCheckboxItem
-                  key={employee.id}
-                  checked={mentionedAgentIds.includes(employee.id)}
-                  onCheckedChange={() => onToggleEmployee(employee)}
-                >
-                  <span className="truncate">{employee.name}</span>
-                </DropdownMenuCheckboxItem>
-              ))
-            )}
+            <AgentMenuItems
+              spaceAssistant={spaceAssistant}
+              mentionSpaceAssistant={mentionSpaceAssistant}
+              onToggleSpaceAssistant={onToggleSpaceAssistant}
+              employees={employees}
+              mentionedAgentIds={mentionedAgentIds}
+              onToggleEmployee={onToggleEmployee}
+            />
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSub>

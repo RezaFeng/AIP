@@ -1,13 +1,6 @@
-import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
-import {
-  AssistantRuntimeProvider,
-  useAui,
-  useAuiState,
-  useExternalStoreRuntime,
-} from '@assistant-ui/react';
+import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react';
 import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, ArrowLeft, Paperclip } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   createContext,
   useCallback,
@@ -16,7 +9,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
 } from 'react';
 import { toast } from 'sonner';
 import {
@@ -38,8 +30,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { ApprovalCard } from './ApprovalCard';
+import { ApprovalDock } from './ApprovalDock';
 import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
-import { filterUploadFiles, useUploadLimits } from './uploadLimits';
+import { useComposerFilePicker } from './Composer';
+import { useUploadLimits } from './uploadLimits';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { PinnedTaskList } from './PinnedTaskList';
 import { useChatCache, useSubagentDetail } from './queries';
@@ -176,25 +170,14 @@ function SubagentScrollToBottom() {
 function SubagentComposerTop() {
   const { pendingApproval, taskList, queued, onClearQueue, onDecideInterrupt } =
     useContext(SubagentSlotContext);
-  const reduce = useShouldReduceMotion();
-  const popTransition = useTempoTransition(spring.pop);
 
   return (
     <>
-      <AnimatePresence initial={false}>
+      <ApprovalDock dockKey={pendingApproval?.id}>
         {pendingApproval && (
-          <motion.div
-            key={pendingApproval.id}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-            animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-            transition={popTransition}
-            className="relative z-10 mb-2 origin-bottom"
-          >
-            <ApprovalCard approval={pendingApproval} onDecide={onDecideInterrupt} />
-          </motion.div>
+          <ApprovalCard approval={pendingApproval} onDecide={onDecideInterrupt} />
         )}
-      </AnimatePresence>
+      </ApprovalDock>
 
       {taskList?.items?.length ? <PinnedTaskList taskList={taskList} className="mx-0" /> : null}
 
@@ -223,30 +206,12 @@ function SubagentComposerTop() {
 
 /** 子智能体对话框左侧操作区：仅保留上传附件按钮，样式与主对话保持一致。 */
 function SubagentComposerStart() {
-  const aui = useAui();
-  const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
   const { canSteer, disabled } = useContext(SubagentSlotContext);
-  const pickerRef = useRef<HTMLInputElement>(null);
-
-  const pick = (event: ChangeEvent<HTMLInputElement>) => {
-    const list = Array.from(event.target.files ?? []);
-    event.target.value = '';
-    if (!list.length) return;
-    const accepted = filterUploadFiles(list, {
-      maxBytes: uploadMaxBytes,
-      imageMaxBytes: imageUploadMaxBytes,
-      maxFiles,
-      existingCount: attachmentCount,
-    });
-    accepted.forEach((file) => {
-      void aui.composer().addAttachment(file);
-    });
-  };
+  const filePicker = useComposerFilePicker();
 
   return (
     <>
-      <input ref={pickerRef} type="file" multiple hidden onChange={pick} />
+      <input {...filePicker.inputProps} />
       <TooltipIconButton
         tooltip={canSteer ? '运行中补充引导暂不支持附件' : '上传附件'}
         side="top"
@@ -255,7 +220,7 @@ function SubagentComposerStart() {
         size="icon-sm"
         disabled={disabled || canSteer}
         aria-label="上传附件"
-        onClick={() => pickerRef.current?.click()}
+        onClick={filePicker.openPicker}
         className="shrink-0 rounded-full"
       >
         <Paperclip className="size-4" />

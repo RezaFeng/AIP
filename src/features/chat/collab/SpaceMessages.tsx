@@ -1,7 +1,6 @@
 import { MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import {
   AlertCircle,
-  ArrowRightLeft,
   ArrowUpRight,
   CheckCircle2,
   ChevronRight,
@@ -45,6 +44,7 @@ import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 import { formatDuration, formatTime } from '@/utils/format';
 import { FileChips } from '../FileChip';
+import { HandoffBadge } from '../HandoffBadge';
 import { failureDisplay } from '../labels';
 import { ChatMarkdownText, Markdown } from '../Markdown';
 import { PinnedTaskList } from '../PinnedTaskList';
@@ -184,26 +184,6 @@ function resolveHandoffMeta(
     fromName: fromName || '前置 AI员工',
     reason,
   };
-}
-
-function HandoffBadge({ fromName, reason }: { fromName: string; reason?: string }) {
-  const badge = (
-    <Badge
-      variant="outline"
-      data-handoff-badge="true"
-      className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
-    >
-      <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
-      <span>由 {fromName} 转交</span>
-    </Badge>
-  );
-  if (!reason) return badge;
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<span className="inline-flex shrink-0" />}>{badge}</TooltipTrigger>
-      <TooltipContent>{reason}</TooltipContent>
-    </Tooltip>
-  );
 }
 
 function AutoSensedBadge({ msg, actions }: { msg: SpaceMessage; actions: SpaceMessageActions }) {

@@ -81,3 +81,6 @@ export function formatDurationSeconds(totalSeconds: number): string {
 export function formatDuration(ms: number): string {
   return formatDurationSeconds(Math.max(1, Math.round(ms / 1000)));
 }
+
+/** token 用量：27000 → “27K tok”。 */
+export const formatTokens = (tokens: number) => `${formatCompact(tokens)} tok`;

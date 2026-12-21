@@ -1,13 +1,12 @@
-import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Bot, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import { useMemo, useState } from 'react';
 import { runApi } from '@/api/chat';
 import type { SpaceRunSummary } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ApprovalCard } from '../ApprovalCard';
+import { ApprovalDock } from '../ApprovalDock';
 import { approvalFromInterrupt } from '../reply';
 import { isHumanInterrupt, type SubagentTone } from '../subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
@@ -52,8 +51,6 @@ export function selectApprovablePendingRuns(runs: SpaceRunSummary[]): SpaceRunSu
 export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
-  const reduce = useShouldReduceMotion();
-  const popTransition = useTempoTransition(spring.pop);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
   const pendingRuns = useMemo(() => selectApprovablePendingRuns(runs), [runs]);
@@ -122,18 +119,13 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
     setSelectedRunId(pendingRuns[nextIdx]?.run_id ?? null);
   };
 
+  const dockKey =
+    activeRun && approval && canApprove ? `${activeRun.run_id}-${approval.id}` : undefined;
+
   return (
-    <AnimatePresence initial={false}>
+    <ApprovalDock dockKey={dockKey} dataAttr={activeRun?.run_id} className="flex flex-col gap-1.5">
       {activeRun && approval && canApprove && (
-        <motion.div
-          key={`${activeRun.run_id}-${approval.id}`}
-          data-space-approval-dock={activeRun.run_id}
-          initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-          animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-          exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-          transition={popTransition}
-          className="relative z-10 mb-2 flex origin-bottom flex-col gap-1.5"
-        >
+        <>
           <div className="flex items-center justify-between gap-2 px-1 text-xs">
             <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
               <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
@@ -196,8 +188,8 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
             }
             identityNote={activeRun.execution_identity}
           />
-        </motion.div>
+        </>
       )}
-    </AnimatePresence>
+    </ApprovalDock>
   );
 }

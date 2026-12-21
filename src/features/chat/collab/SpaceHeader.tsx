@@ -5,9 +5,9 @@ import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
 import { useChatLayout } from '../ChatPage';
-import { TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
+import type { SubagentTone } from '../subagentStatus';
+import { HeaderIconButton } from '../WorkspaceDrawerShell';
 import type { SpaceRootTab } from './SpaceWorkspace';
 
 interface Props {
@@ -41,8 +41,7 @@ export function SpaceHeader({
   onToggleSection,
 }: Props) {
   const { openConversations } = useChatLayout();
-  const groupInfoActive =
-    workspaceOpen && (activeSection === 'members' || activeSection === 'settings');
+  const groupInfoActive = workspaceOpen && activeSection === 'members';
 
   return (
     <header className="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-5">
@@ -144,60 +143,5 @@ export function SpaceHeader({
         />
       </div>
     </header>
-  );
-}
-
-function HeaderIconButton({
-  icon,
-  ariaLabel,
-  tooltip,
-  active,
-  tone,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  ariaLabel: string;
-  tooltip: string;
-  active: boolean;
-  tone?: SubagentTone;
-  onClick: () => void;
-}) {
-  const showDot = tone === 'warning' || tone === 'running' || tone === 'error';
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label={ariaLabel}
-            aria-pressed={active}
-            onClick={onClick}
-            className={cn(
-              'relative size-8 rounded-lg shadow-none',
-              active
-                ? 'border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]'
-                : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-            )}
-          />
-        }
-      >
-        {icon}
-        {showDot && tone && (
-          <span
-            aria-hidden="true"
-            className={cn(
-              'absolute top-1 right-1 size-1.5 rounded-full',
-              TONE_DOT_CLASS[tone],
-              (tone === 'running' || tone === 'warning') &&
-                'animate-pulse motion-reduce:animate-none',
-            )}
-          />
-        )}
-      </TooltipTrigger>
-      <TooltipContent>{tooltip}</TooltipContent>
-    </Tooltip>
   );
 }

@@ -17,8 +17,6 @@ import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
@@ -59,6 +57,7 @@ import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
+import { WorkspaceSplitLayout } from './WorkspaceDrawerShell';
 import { useYPointRuntime } from './yPointRuntime';
 
 const SessionFiles = lazy(() =>
@@ -175,7 +174,6 @@ function ChatConversation({
   const [searchParams] = useSearchParams();
   const cache = useChatCache();
   const isDesktop = useMinWidth(breakpoints.desktop);
-  const isTablet = useMinWidth(breakpoints.tablet);
   const workspaceWidth = useUiStore((s) => s.chatPanels.workspace);
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
   const tabs = useWorkspaceTabs();
@@ -213,7 +211,6 @@ function ChatConversation({
   const turns = useTurns(effectiveSessionId);
   const sessionFilesQuery = useSessionFiles(effectiveSessionId);
   const subagentsQuery = useSessionSubagents(effectiveSessionId);
-  const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
   const unmountedRef = useRef(false);
   const rewindingRef = useRef(false);
@@ -835,58 +832,17 @@ function ChatConversation({
       <ChatActionsContext.Provider value={actions}>
         <ChatComposerContext.Provider value={composerState}>
           <ChatComposerTopContext.Provider value={composerTopState}>
-            {isDesktop ? (
-              <ResizablePanelGroup
-                orientation="horizontal"
-                className="h-full min-h-0"
-                onLayoutChanged={() => {
-                  if (tabs.open) resizeChatPanel('workspace', workspaceWidthRef.current);
-                }}
-              >
-                <ResizablePanel id="chat-main" minSize={480} style={{ overflow: 'hidden' }}>
-                  {main}
-                </ResizablePanel>
-                {effectiveSession && tabs.open && (
-                  <>
-                    <ResizableHandle />
-                    <ResizablePanel
-                      id="workspace"
-                      defaultSize={workspaceWidth}
-                      minSize={360}
-                      style={{ overflow: 'hidden' }}
-                      onResize={(size) => {
-                        workspaceWidthRef.current = size.inPixels;
-                      }}
-                    >
-                      {renderWorkspace()}
-                    </ResizablePanel>
-                  </>
-                )}
-              </ResizablePanelGroup>
-            ) : (
-              <>
-                {main}
-                {effectiveSession && (
-                  <Sheet open={tabs.open} onOpenChange={(next) => !next && tabs.collapse()}>
-                    <SheetContent
-                      side="right"
-                      showCloseButton={false}
-                      className={
-                        isTablet
-                          ? 'w-full gap-0 p-0 sm:max-w-[min(720px,92vw)]'
-                          : 'w-full max-w-full gap-0 p-0 sm:max-w-full'
-                      }
-                    >
-                      <SheetTitle className="sr-only">对话工作区</SheetTitle>
-                      <SheetDescription className="sr-only">
-                        查看和预览当前对话的文件与交付物
-                      </SheetDescription>
-                      {renderWorkspace()}
-                    </SheetContent>
-                  </Sheet>
-                )}
-              </>
-            )}
+            <WorkspaceSplitLayout
+              open={Boolean(effectiveSession && tabs.open)}
+              onCollapse={tabs.collapse}
+              width={workspaceWidth}
+              onWidthCommit={(next) => resizeChatPanel('workspace', next)}
+              panelId="workspace"
+              sheetTitle="对话工作区"
+              sheetDescription="查看和预览当前对话的文件与交付物"
+              main={main}
+              renderDrawer={renderWorkspace}
+            />
           </ChatComposerTopContext.Provider>
         </ChatComposerContext.Provider>
       </ChatActionsContext.Provider>

@@ -15,31 +15,29 @@ import { readRunStream } from './sse';
 export type Session = components['schemas']['SessionOut'];
 export type SessionMessage = components['schemas']['SessionMessageOut'];
 export type SessionMessagesPage = components['schemas']['SessionMessagesPageOut'];
-export type SessionRewindInput = components['schemas']['SessionRewindIn'];
+type SessionRewindInput = components['schemas']['SessionRewindIn'];
 export type SessionRewindResult = components['schemas']['SessionRewindOut'];
-export type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
-export type SessionCancelResult = components['schemas']['SessionCancelOut'];
+type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
+type SessionCancelResult = components['schemas']['SessionCancelOut'];
 export type SubagentRunSummary = components['schemas']['SubagentRunSummaryOut'];
 export type SubagentThreadSummary = components['schemas']['SubagentThreadSummaryOut'];
 export type SubagentThreadTurn = components['schemas']['SubagentThreadTurnOut'];
-export type SubagentThreadDetail = components['schemas']['SubagentThreadDetailOut'];
-export type SubagentRunSubmitInput = components['schemas']['SubagentRunSubmitIn'];
+type SubagentThreadDetail = components['schemas']['SubagentThreadDetailOut'];
+type SubagentRunSubmitInput = components['schemas']['SubagentRunSubmitIn'];
 export type MentionedAgent = components['schemas']['MentionedAgentOut'];
-export type ApprovalPolicy = components['schemas']['SessionApprovalPolicyOut'];
 export type ApprovalScope = components['schemas']['SessionApprovalScope'];
 export type TaskListSnapshot = components['schemas']['TaskListSnapshotOut'];
 export type BlackboardSnapshot = components['schemas']['BlackboardSnapshotOut'];
 export type BlackboardTopicDigest = components['schemas']['BlackboardTopicDigestOut'];
 export type BlackboardTaskItem = components['schemas']['BlackboardTaskItemOut'];
-export type BlackboardSignalItem = components['schemas']['BlackboardSignalItemOut'];
 export type BlackboardRelatedTopic = components['schemas']['BlackboardRelatedTopicOut'];
 export type BlackboardSharedFile = components['schemas']['BlackboardSharedFileOut'];
-export type RuntimeLimits = components['schemas']['RuntimeLimitsOut'];
+type RuntimeLimits = components['schemas']['RuntimeLimitsOut'];
 export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
 export type TriggerSource = components['schemas']['RunTriggerSource'];
 export type ExecutionMode = components['schemas']['RunExecutionMode'];
 export type ArtifactVisibility = components['schemas']['ArtifactVisibility'];
-export type SessionFile = components['schemas']['SessionFileOut'];
+type SessionFile = components['schemas']['SessionFileOut'];
 
 export type RunState = components['schemas']['RunState'];
 export type InterruptKind = components['schemas']['InterruptKind'];
@@ -47,33 +45,31 @@ export type CallKind = 'skill' | 'tool' | 'mcp' | 'plan';
 export type CallStatus = 'running' | 'succeeded' | 'failed' | 'interrupted';
 export type { ThinkingMode };
 export type RunSummary = components['schemas']['RunOut'];
-export type RunQueuedUpdateInput = components['schemas']['RunQueuedUpdateIn'];
+type RunQueuedUpdateInput = components['schemas']['RunQueuedUpdateIn'];
 export type RunInterrupt = components['schemas']['InterruptOut'];
 export type RunSteerResult = components['schemas']['RunSteerOut'];
-export type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
+type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
 export type ToolReconciliationItemInput = components['schemas']['ToolReconciliationItemIn'];
-export type ToolReconciliationResolveInput = components['schemas']['ToolReconciliationResolveIn'];
-export type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
-export type StagnationAlertResolveInput = components['schemas']['StagnationAlertResolveIn'];
+type ToolReconciliationResolveInput = components['schemas']['ToolReconciliationResolveIn'];
+type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
+type StagnationAlertResolveInput = components['schemas']['StagnationAlertResolveIn'];
 export type InterruptResolveInput =
   | ToolApprovalResolveInput
   | ToolReconciliationResolveInput
   | UserQuestionResolveInput
   | StagnationAlertResolveInput;
-export type RunExternalEventInput = components['schemas']['RunExternalEventIn'];
-export type RunExternalEventResult = components['schemas']['RunExternalEventOut'];
 export type Artifact = components['schemas']['ArtifactOut'];
-export type ArtifactUploadInitInput = components['schemas']['ArtifactUploadInitIn'];
-export type ArtifactUploadInitResult = components['schemas']['ArtifactUploadInitOut'];
+type ArtifactUploadInitInput = components['schemas']['ArtifactUploadInitIn'];
+type ArtifactUploadInitResult = components['schemas']['ArtifactUploadInitOut'];
 
-export interface ArtifactUploadProgress {
+interface ArtifactUploadProgress {
   loaded: number;
   total: number;
   /** 上传进度百分比（0–100）。 */
   percent: number;
 }
 
-export interface ArtifactUploadOptions {
+interface ArtifactUploadOptions {
   signal?: AbortSignal;
   onProgress?: (progress: ArtifactUploadProgress) => void;
 }
@@ -172,7 +168,7 @@ async function openStreamRun(
   return { runId, after, events: readRunStream(response.body, runId) };
 }
 
-export interface SessionListOptions {
+interface SessionListOptions {
   archived?: boolean;
   projectId?: string;
   unassigned?: boolean;
@@ -181,8 +177,7 @@ export interface SessionListOptions {
 }
 
 export const sessionApi = {
-  list: (options: boolean | SessionListOptions = false) => {
-    const opts: SessionListOptions = typeof options === 'boolean' ? { archived: options } : options;
+  list: (opts: SessionListOptions = {}) => {
     const query = new URLSearchParams({
       page: '1',
       page_size: String(opts.pageSize ?? 100),
@@ -280,13 +275,6 @@ export const sessionApi = {
       body,
       options,
     ),
-  approvalGrants: (sessionId: string) =>
-    request<ApprovalPolicy>(`${sessionPath(sessionId)}/approval-grants`),
-  revokeApprovalGrants: (sessionId: string, version: number, toolId?: number) =>
-    request<void>(
-      `${sessionPath(sessionId)}/approval-grants${toolId !== undefined ? `/${toolId}` : ''}/revoke`,
-      { method: 'POST', headers: ifMatch(version) },
-    ),
   models: () =>
     request<Page<Model>>('/models?available_only=true&model_kind=chat&page=1&page_size=100').then(
       (p) =>
@@ -329,13 +317,6 @@ export const runApi = {
       `/runs/${encodeURIComponent(runId)}/interrupts/${encodeURIComponent(interruptId)}/resolve`,
       { method: 'POST', json: body },
     ),
-  /** 投递外部事件回调并唤醒挂起中的关联运行。 */
-  triggerExternalEvent: (correlationKey: string, body: RunExternalEventInput = {}, key?: string) =>
-    request<RunExternalEventResult>(`/runs/events/${encodeURIComponent(correlationKey)}`, {
-      method: 'POST',
-      json: body,
-      headers: idempotencyKey(key),
-    }),
   children: (runId: string, signal?: AbortSignal) =>
     request<RunSummary[]>(`/runs/${encodeURIComponent(runId)}/children`, { signal }),
   artifacts: (runId: string, includeChildren = true, signal?: AbortSignal) =>
@@ -458,33 +439,64 @@ function putPresignedBlob(
   });
 }
 
-/** 单文件 S3 预签名两阶段直传：init -> PUT 对象存储 -> complete 校验入库。 */
-export async function uploadArtifactDirect(
+let activeUploadCount = 0;
+const uploadWaitQueue: Array<() => void> = [];
+
+async function withUploadSlot<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw createAbortError();
+  if (activeUploadCount < DEFAULT_UPLOAD_CONCURRENCY) {
+    activeUploadCount += 1;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = uploadWaitQueue.indexOf(grant);
+        if (idx >= 0) uploadWaitQueue.splice(idx, 1);
+        reject(createAbortError());
+      };
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      uploadWaitQueue.push(grant);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  try {
+    return await task();
+  } finally {
+    activeUploadCount = Math.max(0, activeUploadCount - 1);
+    const next = uploadWaitQueue.shift();
+    if (next) {
+      activeUploadCount += 1;
+      next();
+    }
+  }
+}
+
+/** 单文件 S3 预签名两阶段直传：内置全局 4 并发闸门，执行 init -> PUT -> complete。 */
+export function uploadArtifactDirect(
   file: File,
   { signal, onProgress }: ArtifactUploadOptions = {},
 ): Promise<Artifact> {
-  if (signal?.aborted) throw createAbortError();
-  if (file.size <= 0) {
-    throw new ApiError('空文件无法上传', 422);
-  }
-
-  const initBody: ArtifactUploadInitInput = {
-    filename: file.name,
-    byte_size: file.size,
-    content_type: file.type || null,
-  };
-  const session = await artifactApi.initUpload(initBody, signal);
-
-  if (signal?.aborted) throw createAbortError();
-  await putPresignedBlob(session.upload_url, session.method, session.headers, file, {
-    signal,
-    onProgress,
-  });
-
-  if (signal?.aborted) throw createAbortError();
-  const artifact = await artifactApi.completeUpload(session.artifact_id, signal);
-  onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
-  return artifact;
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  if (file.size <= 0) return Promise.reject(new ApiError('空文件无法上传', 422));
+  return withUploadSlot(async () => {
+    const initBody: ArtifactUploadInitInput = {
+      filename: file.name,
+      byte_size: file.size,
+      content_type: file.type || null,
+    };
+    const session = await artifactApi.initUpload(initBody, signal);
+    if (signal?.aborted) throw createAbortError();
+    await putPresignedBlob(session.upload_url, session.method, session.headers, file, {
+      signal,
+      onProgress,
+    });
+    if (signal?.aborted) throw createAbortError();
+    const artifact = await artifactApi.completeUpload(session.artifact_id, signal);
+    onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    return artifact;
+  }, signal);
 }
 
 /** 多文件并发 S3 预签名直传：按输入顺序返回已就绪的 Artifact 列表，支持并发上限、进度回调与取消。 */
@@ -594,7 +606,6 @@ export const artifactApi = {
       signal,
     }),
   uploadFile: uploadArtifactDirect,
-  upload: uploadArtifactsDirect,
   download: async (id: string) => {
     const response = await authorizedFetch(
       `/artifacts/${encodeURIComponent(id)}/content?disposition=attachment`,

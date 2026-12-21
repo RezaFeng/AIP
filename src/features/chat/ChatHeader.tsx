@@ -1,23 +1,19 @@
 import { Bot, Ellipsis, Folder, FolderOpen, Menu, Search } from 'lucide-react';
-import { Fragment, memo, type ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useChatLayout } from './ChatPage';
-import type { ConversationMenuItem } from './conversationActions';
-import { TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
+import { ConversationDropdownItems, type ConversationMenuItem } from './conversationActions';
+import type { SubagentTone } from './subagentStatus';
 import type { ChatWorkspaceSection } from './Workspace';
+import { HeaderIconButton } from './WorkspaceDrawerShell';
 
 export interface HeaderSubagentSummary {
   count: number;
@@ -162,36 +158,7 @@ export const ChatHeader = memo(function ChatHeader({
                   <Ellipsis className="size-4" />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  {menu.map((item, idx) => (
-                    <Fragment key={item.key}>
-                      {item.destructive && idx > 0 && <DropdownMenuSeparator />}
-                      {item.children ? (
-                        <DropdownMenuSub>
-                          <DropdownMenuSubTrigger>{item.label}</DropdownMenuSubTrigger>
-                          <DropdownMenuSubContent className="max-h-64 w-52">
-                            {item.children.map((child) => (
-                              <DropdownMenuItem
-                                key={child.key}
-                                disabled={child.disabled}
-                                variant={child.destructive ? 'destructive' : 'default'}
-                                onClick={child.onSelect}
-                              >
-                                <span className="truncate">{child.label}</span>
-                              </DropdownMenuItem>
-                            ))}
-                          </DropdownMenuSubContent>
-                        </DropdownMenuSub>
-                      ) : (
-                        <DropdownMenuItem
-                          disabled={item.disabled}
-                          variant={item.destructive ? 'destructive' : 'default'}
-                          onClick={item.onSelect}
-                        >
-                          {item.label}
-                        </DropdownMenuItem>
-                      )}
-                    </Fragment>
-                  ))}
+                  <ConversationDropdownItems items={menu} />
                 </DropdownMenuContent>
               </DropdownMenu>
             </>
@@ -201,58 +168,3 @@ export const ChatHeader = memo(function ChatHeader({
     </header>
   );
 });
-
-function HeaderIconButton({
-  icon,
-  ariaLabel,
-  tooltip,
-  active,
-  tone,
-  onClick,
-}: {
-  icon: ReactNode;
-  ariaLabel: string;
-  tooltip: string;
-  active: boolean;
-  tone?: SubagentTone;
-  onClick: () => void;
-}) {
-  const showDot = tone === 'warning' || tone === 'running' || tone === 'error';
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label={ariaLabel}
-            aria-pressed={active}
-            onClick={onClick}
-            className={cn(
-              'relative size-8 rounded-lg shadow-none',
-              active
-                ? 'border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]'
-                : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-            )}
-          />
-        }
-      >
-        {icon}
-        {showDot && tone && (
-          <span
-            aria-hidden="true"
-            className={cn(
-              'absolute top-1 right-1 size-1.5 rounded-full',
-              TONE_DOT_CLASS[tone],
-              (tone === 'running' || tone === 'warning') &&
-                'animate-pulse motion-reduce:animate-none',
-            )}
-          />
-        )}
-      </TooltipTrigger>
-      <TooltipContent>{tooltip}</TooltipContent>
-    </Tooltip>
-  );
-}

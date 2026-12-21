@@ -41,17 +41,13 @@ import {
   type SpaceSession,
   type SpaceStreamEvent,
 } from '@/api/spaces';
-import { breakpoints } from '@/app/breakpoints';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
 import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
-import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { notifyGlobalMessage } from '@/utils/desktopNotify';
 import { randomUuid } from '@/utils/id';
@@ -113,6 +109,7 @@ import {
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
+import { WorkspaceSplitLayout } from '../WorkspaceDrawerShell';
 import { useSpaceEvents } from './useSpaceEvents';
 import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 
@@ -584,11 +581,8 @@ export function SpaceView() {
 function SpaceConversation({ spaceId }: { spaceId: string }) {
   const navigate = useNavigate();
   const cache = useSpaceCache();
-  const isDesktop = useMinWidth(breakpoints.desktop);
-  const isTablet = useMinWidth(breakpoints.tablet);
   const workspaceWidth = useUiStore((s) => s.chatPanels.workspace);
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
-  const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
   const fileUploadInputRef = useRef<HTMLInputElement>(null);
   const [uploadingSpaceFiles, setUploadingSpaceFiles] = useState(false);
@@ -1880,56 +1874,17 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       <ChatActionsContext.Provider value={chatActions}>
         <SpaceMessageActionsContext.Provider value={messageActions}>
           <SpaceComposerContext.Provider value={composerCtx}>
-            {isDesktop ? (
-              <ResizablePanelGroup
-                orientation="horizontal"
-                className="h-full min-h-0"
-                onLayoutChanged={() => {
-                  if (tabs.open) resizeChatPanel('workspace', workspaceWidthRef.current);
-                }}
-              >
-                <ResizablePanel id="space-main" minSize={480} style={{ overflow: 'hidden' }}>
-                  {mainPane}
-                </ResizablePanel>
-                {tabs.open && (
-                  <>
-                    <ResizableHandle />
-                    <ResizablePanel
-                      id="space-workspace"
-                      defaultSize={workspaceWidth}
-                      minSize={340}
-                      style={{ overflow: 'hidden' }}
-                      onResize={(size) => {
-                        workspaceWidthRef.current = size.inPixels;
-                      }}
-                    >
-                      {renderWorkspace()}
-                    </ResizablePanel>
-                  </>
-                )}
-              </ResizablePanelGroup>
-            ) : (
-              <>
-                {mainPane}
-                <Sheet open={tabs.open} onOpenChange={(next) => !next && tabs.collapse()}>
-                  <SheetContent
-                    side="right"
-                    showCloseButton={false}
-                    className={
-                      isTablet
-                        ? 'w-full gap-0 p-0 sm:max-w-[min(720px,92vw)]'
-                        : 'w-full max-w-full gap-0 p-0 sm:max-w-full'
-                    }
-                  >
-                    <SheetTitle className="sr-only">协作工作区</SheetTitle>
-                    <SheetDescription className="sr-only">
-                      查看协作群任务、群文件、自动任务与成员治理
-                    </SheetDescription>
-                    {renderWorkspace()}
-                  </SheetContent>
-                </Sheet>
-              </>
-            )}
+            <WorkspaceSplitLayout
+              panelId="space-workspace"
+              open={tabs.open}
+              onCollapse={tabs.collapse}
+              width={workspaceWidth}
+              onWidthCommit={(w) => resizeChatPanel('workspace', w)}
+              sheetTitle="协作工作区"
+              sheetDescription="查看协作群任务、群文件、自动任务与成员治理"
+              main={mainPane}
+              renderDrawer={renderWorkspace}
+            />
           </SpaceComposerContext.Provider>
         </SpaceMessageActionsContext.Provider>
       </ChatActionsContext.Provider>

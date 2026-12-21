@@ -9,32 +9,19 @@ import {
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
-import { Fragment, lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
+import { useShallow } from 'zustand/react/shallow';
 import type { Session } from '@/api/chat';
 import type { Project } from '@/api/projects';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-  ContextMenuTrigger,
-} from '@/components/ui/context-menu';
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -42,7 +29,11 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import { useChatLayout } from './ChatPage';
-import { useConversationMenu, type ConversationMenuItem } from './conversationActions';
+import {
+  ConversationContextItems,
+  ConversationDropdownItems,
+  useConversationMenu,
+} from './conversationActions';
 import { useLiveRuns } from './liveRuns';
 import { isSystemWaitInterrupt } from './subagentStatus';
 import { ProjectSidebarSection } from './projects/ProjectSidebarSection';
@@ -165,13 +156,13 @@ function PersonalConversationList() {
                 <Ellipsis className="size-3.5" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItems items={menuItems} />
+                <ConversationDropdownItems items={menuItems} />
               </DropdownMenuContent>
             </DropdownMenu>
           </ContextMenuTrigger>
         </HighlightItem>
         <ContextMenuContent>
-          <ContextMenuItems items={menuItems} />
+          <ConversationContextItems items={menuItems} />
         </ContextMenuContent>
       </ContextMenu>
     );
@@ -304,84 +295,14 @@ function PersonalConversationList() {
   );
 }
 
-function DropdownMenuItems({ items }: { items: ConversationMenuItem[] }) {
-  return (
-    <>
-      {items.map((m, idx) => (
-        <Fragment key={m.key}>
-          {m.destructive && idx > 0 && <DropdownMenuSeparator />}
-          {m.children ? (
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>{m.label}</DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="max-h-64 w-52">
-                {m.children.map((child) => (
-                  <DropdownMenuItem
-                    key={child.key}
-                    disabled={child.disabled}
-                    variant={child.destructive ? 'destructive' : 'default'}
-                    onClick={child.onSelect}
-                  >
-                    <span className="truncate">{child.label}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-          ) : (
-            <DropdownMenuItem
-              disabled={m.disabled}
-              variant={m.destructive ? 'destructive' : 'default'}
-              onClick={m.onSelect}
-            >
-              {m.label}
-            </DropdownMenuItem>
-          )}
-        </Fragment>
-      ))}
-    </>
-  );
-}
-
-function ContextMenuItems({ items }: { items: ConversationMenuItem[] }) {
-  return (
-    <>
-      {items.map((m, idx) => (
-        <Fragment key={m.key}>
-          {m.destructive && idx > 0 && <ContextMenuSeparator />}
-          {m.children ? (
-            <ContextMenuSub>
-              <ContextMenuSubTrigger>{m.label}</ContextMenuSubTrigger>
-              <ContextMenuSubContent className="max-h-64 w-52">
-                {m.children.map((child) => (
-                  <ContextMenuItem
-                    key={child.key}
-                    disabled={child.disabled}
-                    variant={child.destructive ? 'destructive' : 'default'}
-                    onClick={child.onSelect}
-                  >
-                    <span className="truncate">{child.label}</span>
-                  </ContextMenuItem>
-                ))}
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-          ) : (
-            <ContextMenuItem
-              disabled={m.disabled}
-              variant={m.destructive ? 'destructive' : 'default'}
-              onClick={m.onSelect}
-            >
-              {m.label}
-            </ContextMenuItem>
-          )}
-        </Fragment>
-      ))}
-    </>
-  );
-}
-
 /** 对话图标：回答进行中显示加载圈，等待审批显示提醒，其余显示对话图标。 */
 function ConversationIcon({ sessionId }: { sessionId: string }) {
-  const state = useLiveRuns((s) => s.runs[sessionId]?.state);
-  const interruptKind = useLiveRuns((s) => s.runs[sessionId]?.interruptKind);
+  const { state, interruptKind } = useLiveRuns(
+    useShallow((s) => ({
+      state: s.runs[sessionId]?.state,
+      interruptKind: s.runs[sessionId]?.interruptKind,
+    })),
+  );
   if (state === 'interrupted' && !isSystemWaitInterrupt(state, interruptKind)) {
     return (
       <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" aria-label="等待你的确认" />

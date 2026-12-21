@@ -18,21 +18,13 @@ import { MemberAvatar } from '@/components/EntityAvatar';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
+import { formatTime, formatTokens } from '@/utils/format';
 import { useChatActions } from './chatContext';
+import { EditQueuedRunDialog } from './EditQueuedRunDialog';
 import { FileChips } from './FileChip';
-import { formatTokens } from './format';
+import { HandoffBadge } from './HandoffBadge';
 import { failureLabel } from './labels';
 import { ChatMarkdownText } from './Markdown';
 import { useChatCache } from './queries';
@@ -219,33 +211,7 @@ const QueuedStatusBar = memo(function QueuedStatusBar({ data }: { data: QueuedPa
   const { sessionId } = useChatActions();
   const cache = useChatCache();
   const [editOpen, setEditOpen] = useState(false);
-  const [draftText, setDraftText] = useState(data.initialText);
-  const [saving, setSaving] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-
-  const handleOpenEdit = () => {
-    setDraftText(data.initialText);
-    setEditOpen(true);
-  };
-
-  const handleSave = async () => {
-    const trimmed = draftText.trim();
-    if (!trimmed) {
-      toast.warning('请输入指令内容');
-      return;
-    }
-    setSaving(true);
-    try {
-      await runApi.updateQueued(data.runId, trimmed, data.version);
-      if (sessionId) await cache.refreshSession(sessionId);
-      setEditOpen(false);
-      toast.success('已更新排队指令');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新排队指令失败');
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const handleCancelQueued = async () => {
     setCancelling(true);
@@ -278,7 +244,7 @@ const QueuedStatusBar = memo(function QueuedStatusBar({ data }: { data: QueuedPa
               size="xs"
               disabled={cancelling}
               aria-label="编辑排队指令"
-              onClick={handleOpenEdit}
+              onClick={() => setEditOpen(true)}
             >
               <PencilLine className="size-3" aria-hidden="true" />
               编辑指令
@@ -289,7 +255,6 @@ const QueuedStatusBar = memo(function QueuedStatusBar({ data }: { data: QueuedPa
             variant="ghost"
             size="xs"
             loading={cancelling}
-            disabled={saving}
             aria-label="取消排队"
             className="text-muted-foreground hover:text-destructive"
             onClick={() => void handleCancelQueued()}
@@ -300,36 +265,16 @@ const QueuedStatusBar = memo(function QueuedStatusBar({ data }: { data: QueuedPa
         </div>
       </div>
 
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>编辑排队指令</DialogTitle>
-            <DialogDescription>
-              修改尚未开始执行的指令内容，保存后将按新指令自动排队执行。
-            </DialogDescription>
-          </DialogHeader>
-          <Textarea
-            rows={5}
-            value={draftText}
-            disabled={saving}
-            onChange={(e) => setDraftText(e.target.value)}
-            placeholder="请输入修改后的问题或指令"
-          />
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={saving}
-              onClick={() => setEditOpen(false)}
-            >
-              取消
-            </Button>
-            <Button type="button" loading={saving} onClick={() => void handleSave()}>
-              保存
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {editOpen && (
+        <EditQueuedRunDialog
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          runId={data.runId}
+          version={data.version}
+          initialText={data.initialText}
+          onSaved={() => (sessionId ? cache.refreshSession(sessionId) : undefined)}
+        />
+      )}
     </>
   );
 });
@@ -343,17 +288,6 @@ const AnswerHeader = memo(function AnswerHeader({ reply, turn }: { reply?: Reply
       : undefined) ||
     agentName;
   const isHandoff = Boolean(reply?.handoffFromRunId || reply?.handoffFromAgentName);
-  const handoffLabel = `由 ${reply?.handoffFromAgentName || '专职 AI员工'} 转交`;
-
-  const handoffBadge = (
-    <Badge
-      variant="outline"
-      className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-primary"
-    >
-      <ArrowRightLeft className="mr-1 size-3" aria-hidden="true" />
-      {handoffLabel}
-    </Badge>
-  );
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -365,17 +299,12 @@ const AnswerHeader = memo(function AnswerHeader({ reply, turn }: { reply?: Reply
         className="size-7 rounded-lg"
       />
       <span className="text-ui font-semibold text-foreground">{responderName}</span>
-      {isHandoff &&
-        (reply?.handoffReason ? (
-          <Tooltip>
-            <TooltipTrigger render={<span className="inline-flex" />}>
-              {handoffBadge}
-            </TooltipTrigger>
-            <TooltipContent>{reply.handoffReason}</TooltipContent>
-          </Tooltip>
-        ) : (
-          handoffBadge
-        ))}
+      {isHandoff && (
+        <HandoffBadge
+          fromName={reply?.handoffFromAgentName || '专职 AI员工'}
+          reason={reply?.handoffReason || undefined}
+        />
+      )}
     </div>
   );
 });
