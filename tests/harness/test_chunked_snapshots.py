@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from uuid import uuid4
 
 from pydantic import BaseModel
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
@@ -177,7 +176,6 @@ async def test_chunk_snapshot_single_track_fork_and_crash_recovery(tmp_path: Pat
             ModelRequest(parts=[UserPromptPart(content="分块快照提问")]),
             ModelResponse(parts=[TextPart(content="分块快照完整回复")]),
         ]
-        cp_id = str(uuid4())
         async with sessions.begin() as db:
             run = await create_run(db, 1, input_text="分块快照提问")
             claimed = await claim_run(db, run.id, lease_seconds=1)
@@ -190,9 +188,9 @@ async def test_chunk_snapshot_single_track_fork_and_crash_recovery(tmp_path: Pat
                 node_name="model",
                 step_index=1,
                 state=HarnessState(messages=msgs),
-                snapshot_id=cp_id,
                 tenant_id=1,
             )
+            cp_id = snap.id
             claimed.checkpoint_id = snap.id
 
         async with sessions() as db:

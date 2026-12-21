@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
-from app.core.security import ExecutionPrincipal
+from app.core.security import ExecutionPrincipal, PrincipalResourceScope
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
@@ -376,7 +376,16 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
             state=HarnessState(),
             settings=AppSettings(),
             tool_timeout_seconds=30,
-            principal=ExecutionPrincipal(tenant_id=1, actor_user_id=1, principal_type="user"),
+            principal=ExecutionPrincipal(
+                tenant_id=1,
+                initiator_user_id=1,
+                effective_principal_id=1,
+                run_owner_id=1,
+                delegated_agent_id=None,
+                delegation_chain=("user:1",),
+                trigger_source="user",
+                resource_scope=PrincipalResourceScope(scope_kind="personal"),
+            ),
         )
         from app.services.auth.approvals import build_action_binding_payload
 
