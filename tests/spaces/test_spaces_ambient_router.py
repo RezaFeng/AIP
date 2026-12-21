@@ -26,11 +26,12 @@ from app.services.sessions.service import create_space_topic_session
 from app.services.spaces import router as space_router
 from app.services.spaces.router import (
     AmbientRouteOut,
-    AmbientTargetDecision,
     _build_router_model_and_output,
     _fence_untrusted,
-    build_space_blackboard_snapshot,
-    evaluate_ambient_space_routing,
+    build_space_blackboard_out,
+    invoke_ambient_routing_model,
+    prepare_ambient_space_routing_context,
+    resolve_ambient_routing_decision,
     should_skip_ambient_prefilter,
 )
 from app.services.spaces.service import (
@@ -129,68 +130,37 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
         assert msg_resp.status_code == 201, msg_resp.text
         msg_seq = msg_resp.json()["message"]["seq"]
 
-        # 1) 单响应者结构化决策路由给负荷分析专家 -> 调用 dispatch_fn 派发
-        dispatched_calls: list[tuple[int | None, str | None]] = []
-
-        async def _fake_dispatch(db, space, trigger_msg, targets):
-            for decision in targets:
-                dispatched_calls.append((decision.agent_id, decision.topic_title))
-            return []
-
+        # 1) 单响应者结构化决策路由给负荷分析专家
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
+            msg_row = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == msg_seq))
+            assert msg_row is not None
+            dec = await resolve_ambient_routing_decision(
+                db, space_id, msg_row,
+                AmbientRouteOut(
                     scene_analysis="用户明确提出明天的华东负荷预测调整问题，属于负荷分析专家职责",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref=f"agent:{spec_id}",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="华东负荷预测调整",
+                    intent_kind="task_for_ai", should_respond=True, target_ref=f"agent:{spec_id}",
+                    session_action="new", session_id=None, topic_title="华东负荷预测调整",
                 ),
             )
-        assert dispatched_calls == [(spec_id, "华东负荷预测调整")]
+            assert dec is not None and (dec.agent_id, dec.topic_title) == (spec_id, "华东负荷预测调整")
 
-        # 2) 非可行动意图（uncertain）或编造的封闭名册外 target_ref -> 自动抑制不介入
-        dispatched_calls.clear()
-        async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="意图尚不明确，保守静默",
-                    intent_kind="uncertain",
-                    should_respond=True,
-                    target_ref="space_assistant",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="不应触发",
+            # 2) 非可行动意图（uncertain）或编造的封闭名册外 target_ref -> 自动抑制
+            assert await resolve_ambient_routing_decision(
+                db, space_id, msg_row,
+                AmbientRouteOut(
+                    scene_analysis="意图尚不明确，保守静默", intent_kind="uncertain", should_respond=True,
+                    target_ref="space_assistant", session_action="new", session_id=None, topic_title="不应触发",
                 ),
-            )
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="模型幻觉输出不存在的专家ID",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref="agent:999999",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="不应触发",
+            ) is None
+            assert await resolve_ambient_routing_decision(
+                db, space_id, msg_row,
+                AmbientRouteOut(
+                    scene_analysis="模型幻觉输出不存在的专家ID", intent_kind="task_for_ai", should_respond=True,
+                    target_ref="agent:999999", session_action="new", session_id=None, topic_title="不应触发",
                 ),
-            )
-        assert dispatched_calls == []
+            ) is None
 
-        # 3) 验证无锁防抖语义：发送更新的人类消息 msg2 后，旧 seq 评估自动安静退出，仅最新 seq 触发派发
+        # 3) 发送更新的人类消息 msg2 后，旧 seq 上下文准备自动退出，仅最新 seq 有效
         msg2 = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**alice_h, "Idempotency-Key": str(uuid4())},
@@ -198,44 +168,11 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
         )
         assert msg2.status_code == 201, msg2.text
         msg2_seq = msg2.json()["message"]["seq"]
-        dispatched_calls.clear()
         async with env.sessions() as db:
-            stale = await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="stale",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref="space_assistant",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="旧消息",
-                ),
-            )
-            fresh = await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg2_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="fresh",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref="space_assistant",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="最新消息",
-                ),
-            )
-        assert stale == []
-        assert fresh == []
-        assert dispatched_calls == [(None, "最新消息")]
+            assert await prepare_ambient_space_routing_context(db, space_id, msg_seq) is None
+            assert await prepare_ambient_space_routing_context(db, space_id, msg2_seq) is not None
 
-        # 4) 切换为 mention_only 后 -> 立即跳过，不派发
-        dispatched_calls.clear()
+        # 4) 切换为 mention_only 后 -> 立即跳过
         upd = await client.post(
             f"/api/v2/spaces/{space_id}/update",
             headers={**alice_h, "If-Match": created.headers["etag"]},
@@ -244,23 +181,7 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
         assert upd.status_code == 200, upd.text
         assert upd.json()["auto_respond_mode"] == "mention_only"
         async with env.sessions() as db:
-            runs_skipped = await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg2_seq,
-                dispatch_fn=_fake_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="test",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref="space_assistant",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="",
-                ),
-            )
-        assert runs_skipped == []
-        assert dispatched_calls == []
+            assert await prepare_ambient_space_routing_context(db, space_id, msg2_seq) is None
 
 
 @pytest.mark.slow
@@ -335,22 +256,17 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
         assert msg_unmentioned.status_code == 201, msg_unmentioned.text
         unmentioned_seq = msg_unmentioned.json()["message"]["seq"]
 
-        dispatched: list[int | None] = []
-
-        async def _capture_dispatch(db, space, trigger_msg, targets):
-            dispatched.extend(t.agent_id for t in targets)
-            return []
-
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=unmentioned_seq,
-                dispatch_fn=_capture_dispatch,
-            )
+            ctx = await prepare_ambient_space_routing_context(db, space_id, unmentioned_seq)
+            assert ctx is not None
+            decision = await invoke_ambient_routing_model(ctx)
+            assert decision is not None
+            msg_row = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == unmentioned_seq))
+            assert msg_row is not None
+            resolved = await resolve_ambient_routing_decision(db, space_id, msg_row, decision, runnable_agent_ids=ctx.runnable_agent_ids)
         assert captured_thinking_modes == [ModelThinkingMode.DISABLED]
         assert captured_temperatures == [0.0]
-        assert dispatched == [spec_id]
+        assert resolved is not None and resolved.agent_id == spec_id
 
         # 1b) 更新空间 router_thinking_mode 为 low 后，路由器使用新强度档位且不传 temperature=0.0
         upd_router = await client.post(
@@ -368,12 +284,9 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
         )
         assert msg_unmentioned_2.status_code == 201, msg_unmentioned_2.text
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=msg_unmentioned_2.json()["message"]["seq"],
-                dispatch_fn=_capture_dispatch,
-            )
+            ctx2 = await prepare_ambient_space_routing_context(db, space_id, msg_unmentioned_2.json()["message"]["seq"])
+            assert ctx2 is not None
+            await invoke_ambient_routing_model(ctx2)
         assert captured_thinking_modes[-1] == ModelThinkingMode.LOW
         assert captured_temperatures[-1] is None
 
@@ -565,18 +478,18 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
 
         monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_capture_router))
 
-        dispatched: list[AmbientTargetDecision] = []
-
-        async def _record_dispatch(db, space, trigger_msg, targets):
-            dispatched.extend(targets)
-            return []
-
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(db, space_id, trigger_seq=cur_seq, dispatch_fn=_record_dispatch)
+            ctx = await prepare_ambient_space_routing_context(db, space_id, cur_seq)
+            assert ctx is not None
+            decision = await invoke_ambient_routing_model(ctx)
+            assert decision is not None
+            msg_row = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == cur_seq))
+            assert msg_row is not None
+            resolved = await resolve_ambient_routing_decision(db, space_id, msg_row, decision, runnable_agent_ids=ctx.runnable_agent_ids)
 
-        assert len(dispatched) == 1
-        assert dispatched[0].kind == "space_assistant"
-        assert dispatched[0].agent_id is None
+        assert resolved is not None
+        assert resolved.kind == "space_assistant"
+        assert resolved.agent_id is None
 
         full_prompt = "\n".join(captured_prompts)
         hist_start = full_prompt.index("<historical_context>")
@@ -610,24 +523,8 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
             )
             await db.commit()
 
-        dispatched.clear()
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=suppressed_seq,
-                dispatch_fn=_record_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="should be skipped before override",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref=f"agent:{spec_id}",
-                    session_action="new",
-                    session_id=None,
-                    topic_title="合同分析",
-                ),
-            )
-        assert dispatched == []
+            assert await prepare_ambient_space_routing_context(db, space_id, suppressed_seq) is None
 
         # 5) INTERRUPTED 会话：黑板标明 waiting_approval(等待人工审批，不可直接续接)，且路由器强制降级 continue -> new
         async with env.sessions() as db:
@@ -671,29 +568,22 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
             )
             await db.commit()
 
-            snap = await build_space_blackboard_snapshot(db, space_id)
-            assert snap.busy_session_states.get(interrupted_sess.id) == RunState.INTERRUPTED.value
-            assert any("waiting_approval(等待人工审批，不可直接续接)" in line for line in snap.topic_lines)
+            bb = await build_space_blackboard_out(db, space_id, 1)
+            topic = next(t for t in bb.related_topics if t.session_id == interrupted_sess.id)
+            assert topic.state == "waiting_approval"
 
-            dispatched.clear()
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=followup_seq,
-                dispatch_fn=_record_dispatch,
-                decision_override=AmbientRouteOut(
-                    scene_analysis="尝试错误续接等待审批的会话",
-                    intent_kind="task_for_ai",
-                    should_respond=True,
-                    target_ref=f"agent:{spec_id}",
-                    session_action="continue",
-                    session_id=interrupted_sess.id,
-                    topic_title="",
+            f_msg = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_id, CollabMessage.seq == followup_seq))
+            assert f_msg is not None
+            resolved_f = await resolve_ambient_routing_decision(
+                db, space_id, f_msg,
+                AmbientRouteOut(
+                    scene_analysis="尝试错误续接等待审批的会话", intent_kind="task_for_ai", should_respond=True,
+                    target_ref=f"agent:{spec_id}", session_action="continue", session_id=interrupted_sess.id, topic_title="",
                 ),
             )
-        assert len(dispatched) == 1
-        assert dispatched[0].kind == "specialist"
-        assert dispatched[0].agent_id == spec_id
-        assert dispatched[0].session_action == "new"
-        assert dispatched[0].session_id is None
-        assert dispatched[0].topic_title
+        assert resolved_f is not None
+        assert resolved_f.kind == "specialist"
+        assert resolved_f.agent_id == spec_id
+        assert resolved_f.session_action == "new"
+        assert resolved_f.session_id is None
+        assert resolved_f.topic_title

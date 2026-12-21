@@ -36,8 +36,10 @@ from app.services.mcp.tool_source import (
     mcp_session_grant_token,
 )
 from app.services.runtime.attempts import claim_run
-from app.services.spaces.router import AmbientTargetDecision, build_space_blackboard_snapshot
-from app.services.spaces.timeline import dispatch_ambient_space_targets
+from app.core.enums.run import RunTriggerSource
+from app.services.sessions.service import create_space_topic_session
+from app.services.spaces.router import prepare_ambient_space_routing_context
+from app.services.spaces.timeline import launch_space_task_run, resolve_space_execution_target
 from app.services.sessions.delegation import _make_dispatch_workspace_task_tool
 from app.services.tools.bindings import ToolContext, bind_tool_context
 from tests.spaces._helpers import publish_to_tenant
@@ -249,11 +251,16 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
         assert space_resp.status_code == 201, space_resp.text
         space_id = space_resp.json()["id"]
 
-        # 验证黑板快照对 Alice 暴露专职智能体的已装备工具
+        # 验证智能感知路由提示词对 Alice 暴露专职智能体的已装备工具
         async with env.sessions() as db:
-            alice_bb = await build_space_blackboard_snapshot(db, space_id, caller_actor_id=_ALICE_ID)
-            pm_line = next(line for line in alice_bb.roster_lines if f"agent:{pm_agent_id}" in line)
-            assert "MCP=" in pm_line
+            m_probe = await env.client.post(
+                f"/api/v2/spaces/{space_id}/messages",
+                headers={**alice_h, "Idempotency-Key": str(uuid4())},
+                json={"content": "探测名册"},
+            )
+            probe_ctx = await prepare_ambient_space_routing_context(db, space_id, m_probe.json()["message"]["seq"])
+            assert probe_ctx is not None
+            pm_line = next(line for line in probe_ctx.prompt.splitlines() if f"agent:{pm_agent_id}" in line)
             assert "PublicBrowser/browser_tab_open" in pm_line
             assert "SharedBrowser/browser_click" in pm_line
             assert "StaticService/query_metrics" in pm_line
@@ -323,21 +330,15 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
             space = await db.get(CollabSpace, space_id)
             trigger_msg = await db.get(CollabMessage, ambient_msg_id)
             assert space is not None and trigger_msg is not None
-            ambient_runs = await dispatch_ambient_space_targets(
-                db,
-                space,
-                trigger_msg,
-                [
-                    AmbientTargetDecision(
-                        kind="specialist",
-                        agent_id=pm_agent_id,
-                        session_action="new",
-                        topic_title="打开原型页",
-                    )
-                ],
+            exec_t = await resolve_space_execution_target(db, space, pm_agent_id)
+            topic = await create_space_topic_session(
+                db, space_id=space_id, creator_id=_ALICE_ID, agent_id=pm_agent_id, model_id=exec_t.model.id, title="打开原型页"
             )
-            assert len(ambient_runs) == 1
-            ambient_run = ambient_runs[0]
+            ambient_run = await launch_space_task_run(
+                db, space, target=exec_t, actor_id=_ALICE_ID, actor_display_name="Alice",
+                input_text=trigger_msg.content, request_key=f"amb-mcp-{uuid4().hex}",
+                topic_session=topic, trigger_message_seq=int(trigger_msg.seq), trigger_source=RunTriggerSource.AMBIENT.value,
+            )
             ambient_run_id = ambient_run.id
 
         async with env.sessions() as db:
@@ -477,10 +478,16 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
         assert space_resp.status_code == 201
         space_id = space_resp.json()["id"]
 
-        # 黑板快照对 Carol 不暴露 Bob 私有未共享的 per-user 工具
+        # 智能感知路由提示词对 Carol 不暴露 Bob 私有未共享的 per-user 工具
         async with env.sessions() as db:
-            carol_bb = await build_space_blackboard_snapshot(db, space_id, caller_actor_id=_CAROL_ID)
-            pm_line = next(line for line in carol_bb.roster_lines if f"agent:{pm_agent_id}" in line)
+            carol_probe = await env.client.post(
+                f"/api/v2/spaces/{space_id}/messages",
+                headers={**carol_h, "Idempotency-Key": str(uuid4())},
+                json={"content": "探测 Carol 名册"},
+            )
+            probe_ctx = await prepare_ambient_space_routing_context(db, space_id, carol_probe.json()["message"]["seq"])
+            assert probe_ctx is not None
+            pm_line = next(line for line in probe_ctx.prompt.splitlines() if f"agent:{pm_agent_id}" in line)
             assert "PublicBrowser/browser_tab_open" in pm_line
             assert "StaticService/query_metrics" in pm_line
             assert "BobPrivateBrowser/private_browser_exec" not in pm_line

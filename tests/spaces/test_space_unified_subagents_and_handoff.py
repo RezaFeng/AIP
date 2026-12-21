@@ -489,7 +489,7 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
             json={"content": "第一条占位任务", "mention_agent_ids": [agent_b_id]},
         )
         assert q1.status_code == 201, q1.text
-        await flush_pending_space_routing_tasks()
+        await flush_pending_space_routing_tasks(sessions=env.sessions)
         q1_seq = q1.json()["message"]["seq"]
         q1_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
         r1 = next(r for r in q1_runs if r["trigger_message_seq"] == q1_seq)

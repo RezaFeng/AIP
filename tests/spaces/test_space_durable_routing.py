@@ -518,7 +518,7 @@ async def test_member_for_update_lock_and_flush_drain(tmp_path: Path) -> None:
         assert post_resp.status_code == 201, post_resp.text
         msg_id = post_resp.json()["message"]["id"]
 
-        drained = await flush_pending_space_routing_tasks()
+        drained = await flush_pending_space_routing_tasks(sessions=env.sessions)
         assert drained == 1
         with system_cross_tenant_scope("verify_flush_done"):
             async with env.sessions() as db:

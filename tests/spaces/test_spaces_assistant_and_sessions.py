@@ -354,8 +354,6 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
     from app.models.mcp import RunMcpTool
     from app.models.skill import RunSkill
     from app.models.space import CollabMessage, CollabSpace
-    from app.services.spaces.router import AmbientTargetDecision
-    from app.services.spaces.timeline import dispatch_ambient_space_targets
 
     users = (
         TestUserSpec(id=1, username="alice", role=UserRole.ADMIN, nickname="Alice"),
@@ -512,6 +510,9 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
         )
         assert m_ambient.status_code == 201, m_ambient.text
         ambient_seq = m_ambient.json()["message"]["seq"]
+        from app.services.sessions.service import create_space_topic_session
+        from app.services.spaces.timeline import launch_space_task_run, resolve_space_execution_target
+        from app.core.enums.run import RunTriggerSource
         async with env.sessions() as db:
             sp = await db.get(CollabSpace, space_a)
             tmsg = await db.scalar(
@@ -519,15 +520,17 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             )
             assert sp is not None and tmsg is not None
             sp.ambient_access_tier = "read_only"
-            ambient_runs = await dispatch_ambient_space_targets(
-                db,
-                sp,
-                tmsg,
-                [AmbientTargetDecision(kind="space_assistant", topic_title="查接口文档")],
+            exec_t = await resolve_space_execution_target(db, sp, None)
+            topic = await create_space_topic_session(
+                db, space_id=space_a, creator_id=3, agent_id=None, model_id=exec_t.model.id, title="查接口文档"
             )
-            assert len(ambient_runs) == 1
+            amb_run = await launch_space_task_run(
+                db, sp, target=exec_t, actor_id=3, actor_display_name="Carol",
+                input_text=tmsg.content, request_key=f"amb-test-{uuid4().hex}",
+                topic_session=topic, trigger_message_seq=ambient_seq, trigger_source=RunTriggerSource.AMBIENT.value,
+            )
             amb_mcp_rows = list(
-                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == ambient_runs[0].id))).all()
+                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == amb_run.id))).all()
             )
             amb_by_name = {r.remote_name: r for r in amb_mcp_rows}
             assert set(amb_by_name) == {"search_kb", "create_ticket"}
@@ -552,7 +555,7 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             json={"content": "继续帮我用公开模板整理纪要", "mention_space_assistant": True},
         )
         assert m_degraded.status_code == 201, m_degraded.text
-        await flush_pending_space_routing_tasks()
+        await flush_pending_space_routing_tasks(sessions=env.sessions)
         degraded_seq = m_degraded.json()["message"]["seq"]
         degraded_runs = (await client.get(f"/api/v2/spaces/{space_a}/runs", headers=carol_h)).json()
         degraded_run_id = next(r["run_id"] for r in degraded_runs if r["trigger_message_seq"] == degraded_seq)
@@ -679,7 +682,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             json={"content": "修改并取消我自己的排队任务", "mention_space_assistant": True},
         )
         assert alice_ctl.status_code == 201, alice_ctl.text
-        await flush_pending_space_routing_tasks()
+        await flush_pending_space_routing_tasks(sessions=env.sessions)
         alice_ctl_seq = alice_ctl.json()["message"]["seq"]
         alice_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
         alice_ctl_run_id = next(r["run_id"] for r in alice_runs if r["trigger_message_seq"] == alice_ctl_seq)
@@ -718,7 +721,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             json={"content": "修改并取消我自己的任务", "mention_space_assistant": True},
         )
         assert b_ctl.status_code == 201, b_ctl.text
-        await flush_pending_space_routing_tasks()
+        await flush_pending_space_routing_tasks(sessions=env.sessions)
         b_ctl_seq = b_ctl.json()["message"]["seq"]
         bob_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=bob_h)).json()
         b_ctl_run_id = next(r["run_id"] for r in bob_runs if r["trigger_message_seq"] == b_ctl_seq)
