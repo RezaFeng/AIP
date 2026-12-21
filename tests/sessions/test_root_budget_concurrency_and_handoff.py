@@ -18,6 +18,7 @@ from app.core.concurrency import RootBudgetSnapshot
 from app.core.config import BaseConfig, get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode, RunState
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import RunRuntimeSettings
 from app.models.auth import Admin
 from app.models.base import Base
@@ -33,7 +34,8 @@ from app.services.runtime.attempts import (
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.lifecycle import create_run
 from app.services.sessions.delegation import register_delegation_plugins, transfer_pending_delivery_targets
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns, make_test_tool, resolved_toolset
+from tests.support.postgres import isolated_postgres_db
 from tests.support.v2 import create_test_sqlite_engine, initialize_root_budget
 
 
@@ -220,6 +222,34 @@ async def test_p1_05_handoff_reparents_child_settlement_to_target_root(tmp_path:
             assert t_final.settled_total_tokens == 42
     finally:
         await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_pg_tool_turn_settles_and_releases_reserved_actions() -> None:
+    async def save_note() -> str:
+        return "已保存"
+
+    async def resolve_tools(_db, _run):
+        tool = make_test_tool("save_note", save_note, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
+        return resolved_toolset([tool])
+
+    async with isolated_postgres_db("yp_tool_turn") as (_, sessions, _):
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="tool-turn", password="x", role=UserRole.USER))
+            run = await create_run(db, 1, input_text="保存笔记", root_max_total_actions=2)
+
+        model = ScriptedChatModel(responses=[ai_tool_calls([{"id": "save", "name": "save_note", "args": {}}]), ai_text("笔记已保存")])
+        result = await execute_text_run(sessions, run.id, model, resolve_tools=resolve_tools)
+        assert result.state == RunState.COMPLETED
+        assert extract_tool_returns(model.seen_messages[-1])[-1].content == "已保存"
+        async with sessions.begin() as db:
+            budget = await load_root_budget_tracker(db, run_id=run.id)
+            assert budget is not None and (budget.settled_actions, budget.reserved_actions) == (1, 0)
+            reserved, _ = await reserve_root_budget_action(db, run_id=run.id, action_id="not-sent")
+            assert reserved
+            released = await release_root_budget_action(db, run_id=run.id, action_id="not-sent")
+            assert released is not None and (released.settled_actions, released.reserved_actions) == (1, 0)
 
 
 @pytest.mark.slow

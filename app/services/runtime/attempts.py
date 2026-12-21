@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from ag_ui.core import EventType
-from sqlalchemy import and_, event, func, or_, select, update
+from sqlalchemy import and_, case, event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
@@ -576,13 +576,18 @@ async def reserve_root_budget_action(
     return res.rowcount == 1, _snap_from_row(row)
 
 
+def _remaining_reserved_actions(units: int) -> ColumnElement[int]:
+    reserved = AgentRun.root_reserved_actions
+    return case((reserved >= units, reserved - units), else_=0)
+
+
 async def settle_root_budget_action(
     db: AsyncSession, *, run_id: str, action_id: str, actual_units: int = 1, unknown: bool = False
 ) -> RootBudgetSnapshot | None:
     del unknown
     root_id, n = await resolve_root_run_id(db, run_id), max(0, int(actual_units))
     vals: dict[str, Any] = {
-        "root_reserved_actions": func.max(0, AgentRun.root_reserved_actions - n),
+        "root_reserved_actions": _remaining_reserved_actions(n),
         "root_settled_actions": AgentRun.root_settled_actions + n,
         "root_budget_version": AgentRun.root_budget_version + 1,
     }
@@ -599,7 +604,7 @@ async def release_root_budget_action(db: AsyncSession, *, run_id: str, action_id
     await db.execute(
         update(AgentRun)
         .where(AgentRun.id == root_id)
-        .values(root_reserved_actions=func.max(0, AgentRun.root_reserved_actions - 1), root_budget_version=AgentRun.root_budget_version + 1)
+        .values(root_reserved_actions=_remaining_reserved_actions(1), root_budget_version=AgentRun.root_budget_version + 1)
         .execution_options(synchronize_session=False)
     )
     row = await db.scalar(select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True))
