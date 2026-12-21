@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
-"""多 Worker 数据库驱动的子代理委派、工作区任务编排与 1 跳受控转交运行时。"""
+"""多 Worker 数据库驱动的子代理委派、工作区任务编排与 1 跳受控转交运行时及其工具。"""
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
+from hashlib import sha256
 import json
 from typing import Any
 from uuid import uuid4
 
+from pydantic import BaseModel
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
 from sqlalchemy import and_, func, or_, select, update
@@ -15,21 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.concurrency import SUBAGENT_SLOT_ACTIVE_STATES as SUBAGENT_SLOT_ACTIVE_STATES, subagent_slot_scope_key
 from app.core.custom_exception import CustomException
-from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.common import MessageRole
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import (
-    InterruptKind,
-    InterruptState,
-    RunEventType,
-    RunExecutionMode,
-    RunRuntimeFailureReason,
-    RunState,
-    RunTriggerSource,
-    SessionModelReason,
-    SessionSubmissionReason,
-)
-from app.core.enums.tool import BuiltinCapability
+import app.core.enums.agent as _ea
+import app.core.enums.common as _ec
+import app.core.enums.model as _em
+import app.core.enums.run as _er
+import app.core.enums.tool as _et
 from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
@@ -42,199 +36,36 @@ from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrup
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SubagentRunSubmitIn
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
-from app.services.agents.service import (
-    accessible_agent_filter,
-    can_access_run_agent,
-    can_invoke_agent,
-    ensure_user_default_agent,
-    format_specialist_roster_line,
-    has_layered_agent_access,
-    is_agent_published,
-    load_invokable_agent,
-    normalize_delegation_card,
-    project_agent_for_consumer,
-)
-from app.services.artifacts.access import load_accessible_artifacts_by_ids
-from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import check_context_files, uploaded_artifacts
-from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text
-from app.services.auth.authorization import ToolPolicyFacts, resolve_delegation_limits, resolve_run_policy_facts
-from app.services.auth.grants import resolve_principal_context
+from app.schemas.task_list import summarize_task_list_progress
+import app.services.agents.service as _ag
+import app.services.artifacts.access as _aa
+import app.services.artifacts.codecs as _ac
+import app.services.artifacts.context as _ax
+import app.services.artifacts.store as _as
+import app.services.auth.authorization as _az
+import app.services.auth.grants as _agr
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities, resolve_default_slot_model_id
-from app.services.runtime.attempts import (
-    release_root_budget_action,
-    reserve_root_budget_action,
-    resolve_root_run_id,
-    settle_root_budget_action,
-    transfer_root_budget_reservations,
-)
-from app.services.runtime.contracts import (
-    ContextDocumentItem,
-    RunContextContribution,
-    evaluate_run_access,
-    get_delegation_deliveries_builder,
-    register_delegation_deliveries_builder,
-    register_interrupt_persisted_listener,
-    register_run_claim_guard,
-    register_run_completion_guard,
-    register_run_context_provider,
-    register_run_dispatch_filter,
-    register_run_state_listener,
-)
-from app.services.runtime.lifecycle import (
-    TERMINAL_STATES,
-    RootBudgetExceededError,
-    RunConflictError,
-    RunNotFoundError,
-    SubmissionLookupStatus,
-    collect_descendant_runs,
-    get_event_seq,
-    lookup_run_by_request_key,
-    queue_blackboard_revision,
-    queue_run_notification,
-    queue_worker_wakeup,
-    request_cancel_by_system,
-)
-from app.services.runtime.queries import load_run_user_message_and_attachments
-from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
-from app.services.runtime.streaming.sse import bump_blackboard_revision
-from app.services.runtime.supervision import bind_run_delivery_target, list_child_runs, transfer_supervised_runs_on_handoff, update_run_wait_dependencies
-from app.services.sessions.inbox import (
-    INBOX_SOURCE_SUBAGENT_BLOCKED,
-    INBOX_SOURCE_SUBAGENT_TERMINAL,
-    INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
-    INBOX_STATE_CLAIMED,
-    INBOX_STATE_DISPATCHED,
-    INBOX_STATE_EXPIRED,
-    INBOX_STATE_PENDING,
-    enqueue_session_inbox_event,
-    register_inbox_plugins,
-)
-from app.services.sessions.service import (
-    SPACE_DELEGATION_TARGET_RESOLVER_SLOT,
-    SpaceDelegationTarget,
-    SpaceDelegationTargetResolver,
-    effective_session_model,
-    format_agent_frozen_prompt,
-    is_delegated_subagent_run,
-    list_space_topic_sessions,
-    resolve_space_delegation_target,
-    snapshot_agent_run_bindings,
-    spawn_supervised_run,
-    validate_session_model,
-)
+import app.services.runtime.attempts as _ra
+import app.services.runtime.contracts as _rc
+import app.services.runtime.lifecycle as _rl
+import app.services.runtime.queries as _rq
+import app.services.runtime.streaming.bus as _rbus
+import app.services.runtime.streaming.sse as _rsse
+import app.services.runtime.supervision as _rsv
+import app.services.sessions.inbox as _ib
+import app.services.sessions.service as _svc
+from app.services.sessions.service import SpaceDelegationTarget as SpaceDelegationTarget
+import app.services.sessions.subagent_tools as _st
 from app.services.sessions.subagent_tools import (
-    AD_HOC_SUBAGENT_DEFAULT_PROMPT,
-    AWAIT_SUBAGENTS_TOOL,
-    CANCEL_SUBAGENT_TOOL,
-    CANCEL_WORKSPACE_TASK_TOOL,
-    DEFAULT_MAX_SUBAGENTS_PER_WAVE,
-    DELEGATE_TO_AGENT_TOOL,
-    DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
-    DISPATCH_WORKSPACE_TASK_TOOL,
-    HANDOFF_TO_AGENT_TOOL,
-    INFRASTRUCTURE_FAILURE_CODES,
-    LIST_WORKSPACE_TASKS_TOOL,
-    MAX_CHILD_INPUT_CHARS,
-    ROSTER_PROMPT_LIMIT,
-    SEND_MESSAGE_TO_SUBAGENT_TOOL,
-    SPECIALIST_HANDOFF_PLUGIN_NAME,
-    UPDATE_QUEUED_WORKSPACE_TASK_TOOL,
-    WORKSPACE_TASKS_PLUGIN_NAME,
-    AwaitSubagentsIn,
-    CancelSubagentIn,
-    DelegateToAgentIn,
-    DelegationTaskIn,
-    ModelTier,
-    SendMessageToSubagentIn,
-    SpaceWorkspaceAdapter,
-    SubagentDelegationToolSource,
-    SubagentHandoffToolSource,
-    SubagentToolDeps,
-    SubagentWorkspaceTaskToolSource,
-    WorkspaceTaskToolDeps,
-    build_await_subagents_tool,
-    build_cancel_subagent_tool,
-    build_delegation_tool,
-    build_dispatch_workspace_task_tool,
-    build_send_message_to_subagent_tool,
-    format_delegation_resume_result,
-    resolve_tool_context_delegation_limits,
+    DELEGATE_TO_AGENT_TOOL as DELEGATE_TO_AGENT_TOOL,
+    INFRASTRUCTURE_FAILURE_CODES as INFRASTRUCTURE_FAILURE_CODES,
+    format_delegation_resume_result as format_delegation_resume_result,
 )
 from app.services.skills.bindings import list_authorized_agent_skill_summaries
-from app.services.tools.bindings import ToolContext, register_deferred_resume_formatter, register_tool_source, resolve_run_access_tier, supports_tools
-from app.services.tools.execution import link_run_task_metadata
-
-__all__ = [
-    "AD_HOC_SUBAGENT_DEFAULT_PROMPT",
-    "AWAIT_SUBAGENTS_TOOL",
-    "AwaitSubagentsIn",
-    "CANCEL_SUBAGENT_TOOL",
-    "CANCEL_WORKSPACE_TASK_TOOL",
-    "CancelSubagentIn",
-    "DELEGATE_TO_AGENT_TOOL",
-    "DELEGATION_CIRCUIT_BREAKER_DIRECTIVE",
-    "DELEGATION_PLUGIN_NAME",
-    "DISPATCH_WORKSPACE_TASK_TOOL",
-    "DelegateToAgentIn",
-    "DelegationTaskIn",
-    "DelegationToolSource",
-    "HANDOFF_TO_AGENT_TOOL",
-    "HandoffToolSource",
-    "INFRASTRUCTURE_FAILURE_CODES",
-    "LIST_WORKSPACE_TASKS_TOOL",
-    "MAX_CHILD_INPUT_CHARS",
-    "ModelTier",
-    "ROSTER_PROMPT_LIMIT",
-    "SEND_MESSAGE_TO_SUBAGENT_TOOL",
-    "SPECIALIST_HANDOFF_PLUGIN_NAME",
-    "SUBAGENT_SLOT_ACTIVE_STATES",
-    "SendMessageToSubagentIn",
-    "SpaceDelegationTarget",
-    "SpaceWorkspaceAdapter",
-    "UPDATE_QUEUED_WORKSPACE_TASK_TOOL",
-    "WORKSPACE_TASKS_PLUGIN_NAME",
-    "WorkspaceTaskToolSource",
-    "build_child_deliveries",
-    "compute_run_delegation_depth",
-    "compute_unseen_async_runs_for_main",
-    "create_user_subagent_run",
-    "evaluate_delegation_circuit_breaker",
-    "format_agent_frozen_prompt",
-    "format_delegation_resume_result",
-    "get_max_parallel_subagents",
-    "get_space_workspace_adapter",
-    "guard_mentioned_agents_delegated",
-    "guard_subagent_claim_slot",
-    "load_delegatable_roster",
-    "make_await_subagents_tool",
-    "make_cancel_subagent_tool",
-    "make_delegation_tool",
-    "make_send_message_to_subagent_tool",
-    "on_delegation_interrupt_persisted",
-    "on_delegation_run_state_changed",
-    "on_workspace_task_run_state_changed",
-    "provide_session_subagent_context",
-    "reconcile_pending_delegations",
-    "register_delegation_plugins",
-    "register_delegation_resume_formatter",
-    "register_space_delegation_provider",
-    "register_space_workspace_adapter",
-    "register_wait_dependencies",
-    "register_workspace_task_plugins",
-    "resolve_effective_max_delegation_depth",
-    "resolve_space_delegation_target",
-    "set_delegation_artifact_settings",
-    "set_max_parallel_subagents",
-    "snapshot_agent_run_bindings",
-    "spawn_supervised_run",
-    "subagent_dispatch_blocked_predicate",
-    "subagent_slot_key",
-    "transfer_pending_delivery_targets",
-    "validate_wait_dependencies_acyclic",
-]
+import app.services.tools.bindings as _tb
+import app.services.tools.execution as _te
 
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
@@ -242,15 +73,26 @@ _MAX_PARALLEL_SUBAGENTS_SLOT: PluginSlot[int] = PluginSlot("sessions.delegation.
 _ARTIFACT_SETTINGS_SLOT: PluginSlot[ArtifactStorageSettings] = PluginSlot("sessions.delegation.artifact_settings")
 SpaceDelegationRosterProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[dict] | None]]
 _SPACE_DELEGATION_ROSTER_PROVIDER: PluginSlot[SpaceDelegationRosterProvider] = PluginSlot("sessions.delegation.space_roster_provider")
-_SPACE_WORKSPACE_ADAPTER: PluginSlot[SpaceWorkspaceAdapter] = PluginSlot("sessions.workspace_tasks.space_workspace_adapter")
-_WORKSPACE_DELIVERY_META_KEY = "workspace_task_delivery"
-_ARTIFACT_HTTP_ERRORS = ((ArtifactNotFoundError, 404, 10002), (ArtifactConflictError, 409, 10005), (ArtifactTooLargeError, 413, 10005))
+_SPACE_WORKSPACE_ADAPTER: PluginSlot[_st.SpaceWorkspaceAdapter] = PluginSlot("sessions.workspace_tasks.space_workspace_adapter")
+_WS_META_KEY = "workspace_task_delivery"
+_ARTIFACT_HTTP_ERRORS = ((_ac.ArtifactNotFoundError, 404, 10002), (_ac.ArtifactConflictError, 409, 10005), (_ac.ArtifactTooLargeError, 413, 10005))
+_DEPTH_LIMIT_MSG = "当前任务监督树深度已达上限（max_delegation_depth={}）"
+_Run, _Sess, _Ev, _Msg, _Intr, _Cfg, _Inbox = AgentRun, AgentSession, AgentRunEvent, AgentRunMessage, RunInterrupt, AgentConfig, SessionInboxEvent
+_RS, _IK, _IS, _TS = _er.RunState, _er.InterruptKind, _er.InterruptState, _er.RunTriggerSource
+_WM, _DM, _TE, _RP, _AD = _ea.AgentWorkspaceMode, _ea.AgentDelegationMode, _et.ToolEffect, _et.RecoveryPolicy, _et.ToolActionDomain
+_BG, _SYNC, _RO, _ISO, _SH = _er.RunExecutionMode.BACKGROUND.value, _er.RunExecutionMode.SYNC.value, _WM.READONLY.value, _WM.ISOLATED.value, _WM.SHARED.value
+_CAP_SUB = _et.BuiltinCapability.SUBAGENT_DELEGATION.value
+_DELEG_MODE_DIS, _DELEG_MODE_EXP = _DM.DISABLED.value, _DM.EXPLICIT_ONLY.value
 
 
-def register_space_delegation_provider(*, roster_provider: SpaceDelegationRosterProvider, target_resolver: SpaceDelegationTargetResolver) -> None:
+async def _scalars(db: AsyncSession, stmt: Any) -> list[Any]:
+    return await _scalars(db, stmt)
+
+
+def register_space_delegation_provider(*, roster_provider: SpaceDelegationRosterProvider, target_resolver: _svc.SpaceDelegationTargetResolver) -> None:
     assert_plugin_registries_mutable()
     _SPACE_DELEGATION_ROSTER_PROVIDER.set(roster_provider)
-    SPACE_DELEGATION_TARGET_RESOLVER_SLOT.set(target_resolver)
+    _svc.SPACE_DELEGATION_TARGET_RESOLVER_SLOT.set(target_resolver)
 
 
 def set_max_parallel_subagents(value: int) -> None:
@@ -265,15 +107,11 @@ def set_delegation_artifact_settings(settings: ArtifactStorageSettings | None) -
     _ARTIFACT_SETTINGS_SLOT.set(settings)
 
 
-def get_delegation_artifact_settings() -> ArtifactStorageSettings | None:
-    return _ARTIFACT_SETTINGS_SLOT.get()
-
-
-def register_space_workspace_adapter(adapter: SpaceWorkspaceAdapter | None) -> None:
+def register_space_workspace_adapter(adapter: _st.SpaceWorkspaceAdapter | None) -> None:
     _SPACE_WORKSPACE_ADAPTER.set(adapter)
 
 
-def get_space_workspace_adapter() -> SpaceWorkspaceAdapter | None:
+def get_space_workspace_adapter() -> _st.SpaceWorkspaceAdapter | None:
     return _SPACE_WORKSPACE_ADAPTER.get()
 
 
@@ -281,12 +119,10 @@ def subagent_slot_key(session_id: str | None, space_id: str | None, parent_run_i
     return f"subagent_slot:{subagent_slot_scope_key(session_id, space_id, parent_run_id)}"
 
 
-def _same_run_container_clause(cur: AgentRun):
-    return (
-        AgentRun.session_id == cur.session_id
-        if cur.session_id is not None
-        else (and_(AgentRun.session_id.is_(None), AgentRun.space_id == cur.space_id) if cur.space_id is not None else AgentRun.parent_run_id == cur.id)
-    )
+def _same_run_container_clause(cur: AgentRun, fallback_parent_id: str | None = None):
+    if cur.session_id is not None:
+        return _Run.session_id == cur.session_id
+    return and_(_Run.session_id.is_(None), _Run.space_id == cur.space_id) if cur.space_id is not None else _Run.parent_run_id == (fallback_parent_id or cur.id)
 
 
 def _agent_label(run: AgentRun, names: Mapping[int, str], default: str = "子代理") -> str:
@@ -294,14 +130,49 @@ def _agent_label(run: AgentRun, names: Mapping[int, str], default: str = "子代
 
 
 def _fail_access(detail: str, *, as_http: bool, status_code: int = 409) -> None:
-    if as_http:
-        raise CustomException(status_code=status_code, custom_code=10005, detail=detail)
-    raise ModelRetry(detail)
+    raise CustomException(status_code=status_code, custom_code=10005, detail=detail) if as_http else ModelRetry(detail)
 
 
-async def _load_agent_names(db: AsyncSession, agent_ids: Sequence[int]) -> dict[int, str]:
+@contextmanager
+def _retry_on(*excs: type[Exception], prefix: str = "") -> Generator[None, None, None]:
+    """将指定异常转换为 ModelRetry（CustomException 取 detail）。"""
+    try:
+        yield
+    except excs as exc:
+        raise ModelRetry(f"{prefix}{exc.detail if isinstance(exc, CustomException) else exc}") from None
+
+
+async def _load_agent_names(db: AsyncSession, agent_ids: Iterable[Any]) -> dict[int, str]:
     ids = sorted({int(a) for a in agent_ids if a is not None})
-    return {r.id: r.name for r in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(ids)))).all()} if ids else {}
+    return {r.id: r.name for r in (await db.execute(select(_Cfg.id, _Cfg.name).where(_Cfg.id.in_(ids)))).all()} if ids else {}
+
+
+def _pending_delegation_conds() -> tuple[Any, ...]:
+    return _Intr.kind == _IK.DELEGATION, _Intr.state == _IS.PENDING, _Intr.is_deleted == 0
+
+
+def _card_mode(i: Mapping[str, Any]) -> str:
+    return (i.get("delegation_card") or {}).get("delegation_mode", _DM.AUTO_ROUTABLE.value)
+
+
+def _artifact_refs(arts: Sequence[Any]) -> str:
+    return "、".join(f"/input/{getattr(a, 'filename', 'file')} (artifact_id={getattr(a, 'id', '')})" for a in arts)
+
+
+def _is_infra_failure(run: AgentRun) -> bool:
+    return run.state in (_RS.FAILED, _RS.TIMED_OUT) and (run.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES
+
+
+def _roster_line(i: Mapping[str, Any], name: str, target_ref: str) -> str:
+    return _ag.format_specialist_roster_line(
+        name,
+        target_ref=target_ref,
+        description=i.get("description"),
+        delegation_card=i.get("delegation_card"),
+        skills=i.get("skills") or (),
+        mcp_tools=i.get("mcp_tools") or (),
+        tools=i.get("tools") or (),
+    )
 
 
 def validate_wait_dependencies_acyclic(edges: Mapping[str, Iterable[str]], waiter_id: str, dependency_ids: Sequence[str]) -> None:
@@ -314,8 +185,7 @@ def validate_wait_dependencies_acyclic(edges: Mapping[str, Iterable[str]], waite
     adj.setdefault(w, set()).update(targets)
     visited, stack = set(), list(targets)
     while stack:
-        cur = stack.pop()
-        if cur == w:
+        if (cur := stack.pop()) == w:
             raise ValueError(f"检测到等待依赖成环：{w}")
         if cur not in visited:
             visited.add(cur)
@@ -324,78 +194,61 @@ def validate_wait_dependencies_acyclic(edges: Mapping[str, Iterable[str]], waite
 
 async def register_wait_dependencies(db: AsyncSession, waiter_run_id: str, dependency_ids: Sequence[str]) -> list[str]:
     norm = list(dict.fromkeys(str(d).strip() for d in dependency_ids if str(d).strip()))
-    waiter = await db.get(AgentRun, waiter_run_id)
-    if waiter is None:
+    if (waiter := await db.get(_Run, waiter_run_id)) is None:
         raise ValueError("等待方运行不存在")
     if not norm:
         return list(waiter.wait_dependency_ids or [])
     active = list(
-        (await db.scalars(select(AgentRun).where(_same_run_container_clause(waiter), AgentRun.is_deleted == 0, AgentRun.state.not_in(TERMINAL_STATES)))).all()
+        (await db.scalars(select(_Run).where(_same_run_container_clause(waiter), _Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES)))).all()
     )
     edges: dict[str, set[str]] = {r.id: {str(d).strip() for d in (r.wait_dependency_ids or ()) if str(d).strip()} for r in active if r.wait_dependency_ids}
     if active:
-        for intr in (
-            await db.scalars(
-                select(RunInterrupt).where(
-                    RunInterrupt.run_id.in_([r.id for r in active]),
-                    RunInterrupt.kind == InterruptKind.DELEGATION,
-                    RunInterrupt.state == InterruptState.PENDING,
-                    RunInterrupt.is_deleted == 0,
-                )
-            )
-        ).all():
+        for intr in (await db.scalars(select(_Intr).where(_Intr.run_id.in_([r.id for r in active]), *_pending_delegation_conds()))).all():
             if cids := [str(c).strip() for c in ((intr.payload or {}).get("child_run_ids") or ()) if str(c).strip()]:
                 edges.setdefault(intr.run_id, set()).update(cids)
     validate_wait_dependencies_acyclic(edges, waiter_run_id, norm)
-    return list(await update_run_wait_dependencies(db, run_id=waiter_run_id, dependency_ids=norm, merge=True))
+    return list(await _rsv.update_run_wait_dependencies(db, run_id=waiter_run_id, dependency_ids=norm, merge=True))
 
 
 async def transfer_pending_delivery_targets(
-    db: AsyncSession,
-    *,
-    source_run_id: str,
-    target_session_id: str,
-    target_thread_id: str | None = None,
-    target_run_id: str | None = None,
+    db: AsyncSession, *, source_run_id: str, target_session_id: str, target_thread_id: str | None = None, target_run_id: str | None = None
 ) -> int:
     now = shanghai_now(naive=True)
     await tx_advisory_lock(db, f"delegation:{source_run_id}")
-    tsess = await db.scalar(select(AgentSession).where(AgentSession.id == target_session_id, AgentSession.is_deleted == 0).with_for_update())
+    tsess = await db.scalar(select(_Sess).where(_Sess.id == target_session_id, _Sess.is_deleted == 0).with_for_update())
     t_epoch = int((tsess.cancel_epoch if tsess else 0) or 0)
     t_tid = target_thread_id or (str(tsess.thread_id) if tsess and tsess.thread_id else None)
     eff_trid = (
         target_run_id
         if (target_run_id and target_run_id != source_run_id)
         else await db.scalar(
-            select(AgentRun.id)
+            select(_Run.id)
             .where(
-                AgentRun.session_id == target_session_id,
-                AgentRun.parent_run_id.is_(None),
-                AgentRun.id != source_run_id,
-                AgentRun.is_deleted == 0,
-                AgentRun.state.not_in(TERMINAL_STATES),
+                _Run.session_id == target_session_id,
+                _Run.parent_run_id.is_(None),
+                _Run.id != source_run_id,
+                _Run.is_deleted == 0,
+                _Run.state.not_in(_rl.TERMINAL_STATES),
             )
-            .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+            .order_by(_Run.create_time.desc(), _Run.id.desc())
             .limit(1)
         )
     )
-    old_root = await resolve_root_run_id(db, source_run_id)
-    desc = await collect_descendant_runs(db, [source_run_id], active_only=False)
-    direct_ids = [r.id for r in desc if r.parent_run_id == source_run_id]
-    desc_ids = [r.id for r in desc]
-    moved = 0
+    old_root = await _ra.resolve_root_run_id(db, source_run_id)
+    desc = await _rl.collect_descendant_runs(db, [source_run_id], active_only=False)
+    desc_ids, moved = [r.id for r in desc], 0
     if desc_ids:
-        active_desc = [r.id for r in desc if r.state not in TERMINAL_STATES]
-        new_root = await resolve_root_run_id(db, str(eff_trid)) if eff_trid else None
+        new_root = await _ra.resolve_root_run_id(db, str(eff_trid)) if eff_trid else None
         if new_root != old_root:
-            await transfer_root_budget_reservations(
+            active_desc = [r.id for r in desc if r.state not in _rl.TERMINAL_STATES]
+            await _ra.transfer_root_budget_reservations(
                 db, old_root_id=old_root, new_root_id=new_root, transferred_run_ids=desc_ids, ensure_subagent_run_ids=active_desc
             )
         moved = int(
-            await transfer_supervised_runs_on_handoff(
+            await _rsv.transfer_supervised_runs_on_handoff(
                 db,
                 descendant_ids=desc_ids,
-                direct_child_ids=direct_ids,
+                direct_child_ids=[r.id for r in desc if r.parent_run_id == source_run_id],
                 target_session_id=target_session_id,
                 target_cancel_epoch=t_epoch,
                 target_parent_run_id=str(eff_trid) if eff_trid else None,
@@ -403,24 +256,16 @@ async def transfer_pending_delivery_targets(
         )
         vals: dict[str, Any] = {"session_id": target_session_id, "cancel_epoch": t_epoch, "update_time": now, **({"thread_id": t_tid} if t_tid else {})}
         await db.execute(
-            update(SessionInboxEvent)
-            .where(SessionInboxEvent.source_run_id.in_(desc_ids), SessionInboxEvent.state == INBOX_STATE_PENDING, SessionInboxEvent.is_deleted == 0)
+            update(_Inbox)
+            .where(_Inbox.source_run_id.in_(desc_ids), _Inbox.state == _ib.INBOX_STATE_PENDING, _Inbox.is_deleted == 0)
             .values(**vals)
             .execution_options(synchronize_session=False)
         )
+    resolution = {"decision": "handoff_transferred", "target_session_id": target_session_id, "target_run_id": str(eff_trid) if eff_trid else None}
     await db.execute(
-        update(RunInterrupt)
-        .where(
-            RunInterrupt.run_id == source_run_id,
-            RunInterrupt.kind == InterruptKind.DELEGATION,
-            RunInterrupt.state == InterruptState.PENDING,
-            RunInterrupt.is_deleted == 0,
-        )
-        .values(
-            state=InterruptState.CANCELLED,
-            resolved_at=now,
-            resolution={"decision": "handoff_transferred", "target_session_id": target_session_id, "target_run_id": str(eff_trid) if eff_trid else None},
-        )
+        update(_Intr)
+        .where(_Intr.run_id == source_run_id, *_pending_delegation_conds())
+        .values(state=_IS.CANCELLED, resolved_at=now, resolution=resolution)
         .execution_options(synchronize_session=False)
     )
     return moved
@@ -437,30 +282,26 @@ async def _link_parent_task_metadata(
 ) -> None:
     if not assigned and not deliv_art_ids:
         return
-    stmt = select(AgentRun).where(AgentRun.id == parent_run_id, AgentRun.is_deleted == 0)
+    stmt = select(_Run).where(_Run.id == parent_run_id, _Run.is_deleted == 0)
     parent = await db.scalar((stmt.with_for_update() if is_postgres_session(db) else stmt).execution_options(populate_existing=True))
     if parent is None or not isinstance(parent.task_list, dict) or not isinstance(parent.task_list.get("items"), list):
         return
     raw_items = [i for i in parent.task_list["items"] if isinstance(i, dict)]
-    if not raw_items:
-        return
-    by_item_id = {str(i.get("id") or (idx + 1)).strip(): str(i.get("id") or (idx + 1)).strip() for idx, i in enumerate(raw_items)}
+    item_ids = [str(i.get("id") or (idx + 1)).strip() for idx, i in enumerate(raw_items)]
     changed = False
     for child_rid, plan_item_id, _ in assigned:
-        if child_rid and plan_item_id and (pid := by_item_id.get(plan_item_id.strip())):
-            changed = await link_run_task_metadata(db, run_id=parent.id, item_id=pid, assigned_run_id=child_rid) or changed
+        if child_rid and plan_item_id and (pid := plan_item_id.strip()) in item_ids:
+            changed = await _te.link_run_task_metadata(db, run_id=parent.id, item_id=pid, assigned_run_id=child_rid) or changed
     if deliv_art_ids and deliv_child_id:
-        for idx, item in enumerate(raw_items):
+        arts = list(dict.fromkeys(deliv_art_ids))
+        for pid, item in zip(item_ids, raw_items, strict=True):
             if deliv_child_id in (item.get("assigned_run_ids") or ()):
-                pid = str(item.get("id") or (idx + 1)).strip()
-                changed = (
-                    await link_run_task_metadata(db, run_id=parent.id, item_id=pid, deliverable_artifact_ids=list(dict.fromkeys(deliv_art_ids))) or changed
-                )
+                changed = await _te.link_run_task_metadata(db, run_id=parent.id, item_id=pid, deliverable_artifact_ids=arts) or changed
     if changed:
         if parent_instance is not None and parent_instance is not parent:
             parent_instance.task_list = parent.task_list
-        if parent.state not in TERMINAL_STATES:
-            queue_run_notification(db, parent.id)
+        if parent.state not in _rl.TERMINAL_STATES:
+            _rl.queue_run_notification(db, parent.id)
 
 
 async def load_delegatable_roster(
@@ -472,30 +313,26 @@ async def load_delegatable_roster(
     mentioned_agent_ids: Sequence[int] = (),
     include_explicit_only: bool = False,
 ) -> list[dict]:
-    conds = [accessible_agent_filter(owner_id), AgentConfig.is_system_default.is_(False)]
+    conds = [_ag.accessible_agent_filter(owner_id), _Cfg.is_system_default.is_(False)]
     if exclude_agent_id is not None:
-        conds.append(AgentConfig.id != exclude_agent_id)
+        conds.append(_Cfg.id != exclude_agent_id)
     if allowed_agent_ids is not None:
         if not (ids := [int(i) for i in allowed_agent_ids if isinstance(i, int) and i > 0]):
             return []
-        conds.append(AgentConfig.id.in_(ids))
+        conds.append(_Cfg.id.in_(ids))
     mentioned = {int(m) for m in mentioned_agent_ids if isinstance(m, int) and m > 0}
-    ctx = await resolve_principal_context(db, tenant_id=require_current_tenant_id(), user_id=owner_id)
+    ctx = await _agr.resolve_principal_context(db, tenant_id=require_current_tenant_id(), user_id=owner_id)
     cands: list[tuple[AgentConfig, dict]] = []
-    for raw in (await db.scalars(select(AgentConfig).where(*conds).order_by(AgentConfig.id))).all():
+    for raw in (await db.scalars(select(_Cfg).where(*conds).order_by(_Cfg.id))).all():
+        ag = raw
         if raw.owner_id != owner_id:
-            if not is_agent_published(raw) or not await has_layered_agent_access(db, ctx, raw):
+            if not _ag.is_agent_published(raw) or not await _ag.has_layered_agent_access(db, ctx, raw):
                 continue
-            ag = project_agent_for_consumer(raw, is_owner=False)
-            if not ag.enabled:
+            if not (ag := _ag.project_agent_for_consumer(raw, is_owner=False)).enabled:
                 continue
-        else:
-            ag = raw
-        card = normalize_delegation_card(ag.delegation_card)
+        card = _ag.normalize_delegation_card(ag.delegation_card)
         mode = card["delegation_mode"]
-        if mode == AgentDelegationMode.DISABLED.value or (
-            mode == AgentDelegationMode.EXPLICIT_ONLY.value and not include_explicit_only and ag.id not in mentioned
-        ):
+        if mode == _DELEG_MODE_DIS or (mode == _DELEG_MODE_EXP and not include_explicit_only and ag.id not in mentioned):
             continue
         cands.append((ag, card))
     mids = sorted({a.default_model_id for a, _ in cands if a.default_model_id is not None})
@@ -534,7 +371,7 @@ async def load_delegatable_roster(
 
 
 def build_delegation_prompt_fragment(
-    roster: list[dict], *, allow_ad_hoc: bool = True, mentioned_agent_ids: Sequence[int] = (), max_wave_size: int = DEFAULT_MAX_SUBAGENTS_PER_WAVE
+    roster: list[dict], *, allow_ad_hoc: bool = True, mentioned_agent_ids: Sequence[int] = (), max_wave_size: int = _st.DEFAULT_MAX_SUBAGENTS_PER_WAVE
 ) -> str:
     by_id = {int(i["id"]): i for i in roster}
     lines = [
@@ -543,21 +380,7 @@ def build_delegation_prompt_fragment(
         "- 默认 background=False 同步等待；耗时任务传 background=True。分析/无代码默认 readonly，写任务默认 isolated（空间禁止 shared）。",
         *([] if allow_ad_hoc else ["- 当前轮次禁止派生临时动态子代理。"]),
         "<delegatable_agents>",
-        *(
-            [
-                format_specialist_roster_line(
-                    i["name"],
-                    target_ref=f"agent_id={i['id']}",
-                    description=i.get("description"),
-                    delegation_card=i.get("delegation_card"),
-                    skills=i.get("skills") or (),
-                    mcp_tools=i.get("mcp_tools") or (),
-                    tools=i.get("tools") or (),
-                )
-                for i in roster
-            ]
-            or ["- （当前无额外预建专职 Agent）"]
-        ),
+        *([_roster_line(i, i["name"], f"agent_id={i['id']}") for i in roster] or ["- （当前无额外预建专职 Agent）"]),
         "</delegatable_agents>",
     ]
     if mentions := [int(m) for m in dict.fromkeys(mentioned_agent_ids) if int(m) in by_id]:
@@ -565,17 +388,15 @@ def build_delegation_prompt_fragment(
     return "\n".join(lines)
 
 
-def _format_child_input(task: DelegationTaskIn, user_message: str, *, passed_artifacts: Sequence[Any] = ()) -> str:
+def _format_child_input(task: _st.DelegationTaskIn, user_message: str, *, passed_artifacts: Sequence[Any] = ()) -> str:
     hdr = f"任务目标：{task.task}\n执行要求：{task.instruction}\n" + (f"预期交付：{task.deliverable}\n" if task.deliverable else "")
     if passed_artifacts:
-        hdr += (
-            "上游直通输入产物：" + "、".join(f"/input/{getattr(a, 'filename', 'file')} (artifact_id={getattr(a, 'id', '')})" for a in passed_artifacts) + "\n"
-        )
+        hdr += f"上游直通输入产物：{_artifact_refs(passed_artifacts)}\n"
     if task.output_schema is not None:
         hdr += f"结构化输出约束：\n{json.dumps(task.output_schema, ensure_ascii=False)}\n"
     out = f"{hdr}\n用户原始需求：\n{user_message}" if user_message else hdr
-    if len(out) > MAX_CHILD_INPUT_CHARS:
-        raise ValueError(f"委派指令长度超过上限（{MAX_CHILD_INPUT_CHARS} 字符）")
+    if len(out) > _st.MAX_CHILD_INPUT_CHARS:
+        raise ValueError(f"委派指令长度超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
     return out
 
 
@@ -584,22 +405,21 @@ def _resolve_child_workspace_mode(
     is_specialist: bool,
     card_workspace_mode: str | None = None,
     specialist_name: str | None = None,
-    requested_mode: AgentWorkspaceMode | None = None,
+    requested_mode: _ea.AgentWorkspaceMode | None = None,
     enable_code_execution: bool = True,
     is_space: bool = False,
 ) -> str:
     req = requested_mode.value if requested_mode is not None else None
     if is_specialist:
-        cm = AgentWorkspaceMode(card_workspace_mode or AgentWorkspaceMode.ISOLATED.value).value
-        if cm == AgentWorkspaceMode.READONLY.value:
-            if req is not None and req != AgentWorkspaceMode.READONLY.value:
+        cm = _ea.AgentWorkspaceMode(card_workspace_mode or _ISO).value
+        if cm == _RO:
+            if req is not None and req != _RO:
                 raise ModelRetry(f"专职 Agent「{specialist_name or ''}」固定只读，禁止提权")
-            return AgentWorkspaceMode.READONLY.value
-        res = req or cm
-        return AgentWorkspaceMode.ISOLATED.value if (is_space and res == AgentWorkspaceMode.SHARED.value) else res
-    if req is not None:
-        return AgentWorkspaceMode.ISOLATED.value if (is_space and req == AgentWorkspaceMode.SHARED.value) else req
-    return AgentWorkspaceMode.ISOLATED.value if enable_code_execution else AgentWorkspaceMode.READONLY.value
+            return _RO
+        req = req or cm
+    elif req is None:
+        return _ISO if enable_code_execution else _RO
+    return _ISO if (is_space and req == _SH) else req
 
 
 def _append_readonly_note(prompt: str) -> str:
@@ -612,8 +432,7 @@ async def _walk_ancestors(db: AsyncSession, run: AgentRun, *, max_hops: int = 16
     while cur is not None and depth < max_hops and cur not in visited:
         visited.add(cur)
         depth += 1
-        row = (await db.execute(select(AgentRun.parent_run_id, AgentRun.agent_id).where(AgentRun.id == cur))).first()
-        if row is None:
+        if (row := (await db.execute(select(_Run.parent_run_id, _Run.agent_id).where(_Run.id == cur))).first()) is None:
             break
         if row.agent_id is not None:
             aids.add(int(row.agent_id))
@@ -626,35 +445,31 @@ async def compute_run_delegation_depth(db: AsyncSession, run: AgentRun, *, max_h
 
 
 async def _can_access_subagent(db: AsyncSession, run: AgentRun, actor_id: int, *, require_cancel: bool = False) -> tuple[bool, str | None]:
-    if (dec := await evaluate_run_access(db, run, actor_id)) is not None:
+    if (dec := await _rc.evaluate_run_access(db, run, actor_id)) is not None:
         return (dec.can_cancel if require_cancel else dec.can_read), dec.denial_reason
     return (True, None) if run.owner_id == actor_id else (False, "当前用户无权操作该子代理任务")
 
 
 async def _latest_thread_subagent(db: AsyncSession, session_id: str | None, thread_id: str, *, space_id: str | None = None) -> AgentRun | None:
-    scope = AgentRun.session_id == session_id if session_id is not None else and_(AgentRun.session_id.is_(None), AgentRun.space_id == space_id)
-    return await db.scalar(
-        select(AgentRun)
-        .where(scope, AgentRun.thread_id == thread_id, AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0)
-        .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-        .limit(1)
-    )
+    scope = _Run.session_id == session_id if session_id is not None else and_(_Run.session_id.is_(None), _Run.space_id == space_id)
+    stmt = select(_Run).where(scope, _Run.thread_id == thread_id, _Run.parent_run_id.is_not(None), _Run.is_deleted == 0)
+    return await db.scalar(stmt.order_by(_Run.create_time.desc(), _Run.id.desc()).limit(1))
 
 
 async def _active_thread_run_id(db: AsyncSession, thread_id: str) -> str | None:
-    return await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
+    return await db.scalar(select(_Run.id).where(_Run.thread_id == thread_id, _Run.state.not_in(_rl.TERMINAL_STATES)).limit(1))
 
 
 async def _load_valid_specialist(
     db: AsyncSession, agent_id: int, actor_id: int, *, as_http: bool = False, skip_invoke_check: bool = False
 ) -> tuple[AgentConfig, dict]:
-    raw = await db.get(AgentConfig, agent_id)
-    if raw is None or raw.is_deleted != 0 or not raw.enabled or (not skip_invoke_check and not await can_invoke_agent(db, raw.id, actor_id)):
+    raw = await db.get(_Cfg, agent_id)
+    if raw is None or raw.is_deleted != 0 or not raw.enabled or (not skip_invoke_check and not await _ag.can_invoke_agent(db, raw.id, actor_id)):
         _fail_access(f"专职 Agent #{agent_id} 当前不可用或已失去权限", as_http=as_http)
     assert raw is not None
-    ag = project_agent_for_consumer(raw, is_owner=False) if (raw.owner_id != actor_id and is_agent_published(raw)) else raw
-    card = normalize_delegation_card(ag.delegation_card)
-    if not ag.enabled or card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
+    ag = _ag.project_agent_for_consumer(raw, is_owner=False) if (raw.owner_id != actor_id and _ag.is_agent_published(raw)) else raw
+    card = _ag.normalize_delegation_card(ag.delegation_card)
+    if not ag.enabled or card["delegation_mode"] == _DELEG_MODE_DIS:
         _fail_access(f"专职 Agent「{ag.name}」不可作为子代理委派", as_http=as_http)
     return ag, card
 
@@ -679,17 +494,20 @@ async def _resolve_model_for_tier(
     thinking_mode: str | None,
     tier_model_cache: dict | None = None,
 ) -> tuple[ModelCatalog, str | None]:
-    tier = (model_tier or "inherit").strip().lower()
-    if tier == "inherit":
+    if (tier := (model_tier or "inherit").strip().lower()) == "inherit":
         return base_model, None
     key = (base_model.id, tier, max_output_tokens, thinking_mode)
     if tier_model_cache is not None and key in tier_model_cache:
         return tier_model_cache[key]
-    slot = ModelDefaultSlot.SUMMARY if tier == "fast" else (ModelDefaultSlot.CHAT if tier == "balanced" else None)
-    think = ModelThinkingMode.DISABLED.value if tier == "fast" else (ModelThinkingMode.HIGH.value if tier == "reasoning" else ModelThinkingMode.AUTO.value)
+    slot = _em.ModelDefaultSlot.SUMMARY if tier == "fast" else (_em.ModelDefaultSlot.CHAT if tier == "balanced" else None)
+    think = (
+        _em.ModelThinkingMode.DISABLED.value
+        if tier == "fast"
+        else (_em.ModelThinkingMode.HIGH.value if tier == "reasoning" else _em.ModelThinkingMode.AUTO.value)
+    )
     resolved: tuple[ModelCatalog, str | None] = (
         base_model,
-        think if (tier != "reasoning" or ModelCapability.REASONING in effective_capabilities(base_model)) else thinking_mode,
+        think if (tier != "reasoning" or _em.ModelCapability.REASONING in effective_capabilities(base_model)) else thinking_mode,
     )
     if slot is not None and (slot_mid := await resolve_default_slot_model_id(db, slot)) is not None:
         cand = await db.get(ModelCatalog, slot_mid)
@@ -707,22 +525,15 @@ async def _resolve_child_input_artifacts(
     cleaned = list(dict.fromkeys(str(i).strip() for i in (explicit_ids or ()) if isinstance(i, str) and i.strip()))
     explicit: list[Any] = []
     if cleaned:
-        try:
-            explicit = await load_accessible_artifacts_by_ids(db, actor_id, cleaned)
-        except (CustomException, ArtifactError) as exc:
-            raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
+        with _retry_on(CustomException, _ac.ArtifactError):
+            explicit = await _aa.load_accessible_artifacts_by_ids(db, actor_id, cleaned)
         if parent.space_id is None:
             rids = sorted({str(rid) for a in explicit if (rid := getattr(a, "run_id", None))})
-            rmap = {r.id: r for r in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(rids)))).all()} if rids else {}
+            rmap = {r.id: r for r in (await db.scalars(select(_Run).where(_Run.id.in_(rids)))).all()} if rids else {}
             for a in explicit:
                 if a.owner_id != actor_id or (a.run_id and (sr := rmap.get(a.run_id)) and sr.space_id is not None):
                     raise ModelRetry(f"禁止跨用户或跨空间直通产物 {a.id}")
-    merged, seen = [], set()
-    for a in (*base_artifacts, *explicit):
-        if a.id not in seen:
-            seen.add(a.id)
-            merged.append(a)
-    return merged, explicit
+    return list({a.id: a for a in reversed((*base_artifacts, *explicit))}.values())[::-1], explicit
 
 
 async def resolve_effective_max_delegation_depth(
@@ -732,33 +543,23 @@ async def resolve_effective_max_delegation_depth(
     settings: AppSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     capability_max_depth: int | None = None,
-    policy_facts: ToolPolicyFacts | None = None,
+    policy_facts: _az.ToolPolicyFacts | None = None,
 ) -> int:
     eff_run = settings.run if settings and settings.run else (run_settings or RunRuntimeSettings())
     eff_app = settings or AppSettings(run=eff_run)
-    max_d = resolve_delegation_limits(
-        max_delegation_depth=eff_run.max_delegation_depth,
-        max_subagents_per_turn=eff_run.max_subagents_per_turn,
-        max_subagents_per_session_window=eff_run.max_subagents_per_session_window,
-        policy_facts=policy_facts,
-        explicit_max_depth=capability_max_depth,
-    ).max_depth
+    max_d = _st.settings_delegation_limits(eff_run, policy_facts=policy_facts, explicit_max_depth=capability_max_depth).max_depth
     seen, cur = set(), run
     for _ in range(16):
         if cur is None or cur.id in seen:
             break
         seen.add(cur.id)
-        facts = await resolve_run_policy_facts(db, cur, settings=eff_app, skip_agent_access=True)
         max_d = min(
             max_d,
-            resolve_delegation_limits(
-                max_delegation_depth=eff_run.max_delegation_depth,
-                max_subagents_per_turn=eff_run.max_subagents_per_turn,
-                max_subagents_per_session_window=eff_run.max_subagents_per_session_window,
-                policy_facts=facts,
+            _st.settings_delegation_limits(
+                eff_run, policy_facts=await _az.resolve_run_policy_facts(db, cur, settings=eff_app, skip_agent_access=True)
             ).max_depth,
         )
-        cur = await db.get(AgentRun, cur.parent_run_id) if cur.parent_run_id else None
+        cur = await db.get(_Run, cur.parent_run_id) if cur.parent_run_id else None
     return max_d
 
 
@@ -790,162 +591,83 @@ async def _spawn_child_run(
     max_delegation_depth_override: int | None = None,
     cancel_epoch_override: int | None = None,
 ) -> AgentRun:
-    is_deleg = trigger_source == RunTriggerSource.DELEGATION.value
-    eff_run = run_settings or RunRuntimeSettings()
-    max_d = await resolve_effective_max_delegation_depth(db, parent, run_settings=eff_run, capability_max_depth=max_delegation_depth_override)
+    is_deleg, sp, src = trigger_source == _TS.DELEGATION.value, specialist, source_run or parent
+    max_d = await resolve_effective_max_delegation_depth(
+        db, parent, run_settings=run_settings or RunRuntimeSettings(), capability_max_depth=max_delegation_depth_override
+    )
     p_depth = await compute_run_delegation_depth(db, parent)
     if is_deleg and p_depth >= max_d:
-        raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_d}）")
+        raise ModelRetry(_DEPTH_LIMIT_MSG.format(max_d))
     p_caps = set(parent.agent_builtin_capabilities or ())
-    allow_sub = (p_depth + 1 < max_d) and (BuiltinCapability.SUBAGENT_DELEGATION.value in p_caps or (parent.parent_run_id is None and parent.agent_id is None))
-    if parent.workspace_mode == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
+    allow_sub = (p_depth + 1 < max_d) and (_CAP_SUB in p_caps or (parent.parent_run_id is None and parent.agent_id is None))
+    if parent.workspace_mode == _RO and workspace_mode != _RO:
         raise ModelRetry("只读模式父子代理禁止提权下级工作区")
-    space_t = (
-        await resolve_space_delegation_target(db, parent, specialist.id)
-        if (parent.space_id is not None and specialist is not None and SPACE_DELEGATION_TARGET_RESOLVER_SLOT.get() is not None)
-        else None
-    )
-    if parent.space_id is not None and specialist is not None and SPACE_DELEGATION_TARGET_RESOLVER_SLOT.get() is not None and space_t is None:
-        raise ModelRetry(f"成员「{specialist.name}」未在当前协作空间启用")
-    if space_t is not None:
+    space_t = None
+    if parent.space_id is not None and sp is not None and _svc.SPACE_DELEGATION_TARGET_RESOLVER_SLOT.get() is not None:
+        if (space_t := await _svc.resolve_space_delegation_target(db, parent, sp.id)) is None:
+            raise ModelRetry(f"成员「{sp.name}」未在当前协作空间启用")
         workspace_mode = space_t.workspace_mode
-    if parent.space_id is not None and workspace_mode == AgentWorkspaceMode.SHARED.value:
-        workspace_mode = AgentWorkspaceMode.ISOLATED.value
-    if parent.workspace_mode == AgentWorkspaceMode.READONLY.value:
-        workspace_mode = AgentWorkspaceMode.READONLY.value
-    tier = space_t.access_tier if space_t else (await resolve_run_access_tier(db, source_run or parent) if parent.space_id else None)
-    cred_actor = space_t.credential_actor_id if space_t else int(parent.credential_actor_id or parent.owner_id)
-    src = source_run or parent
-    if specialist is not None:
-        if (
-            normalize_delegation_card(specialist.delegation_card)["workspace_mode"] == AgentWorkspaceMode.READONLY.value
-            and workspace_mode != AgentWorkspaceMode.READONLY.value
-        ):
-            raise ModelRetry(f"成员「{specialist.name}」固定只读，禁止提权")
-        cands = [
-            mid
-            for mid in (
-                specialist.default_model_id,
-                space_t.fallback_model_id if space_t else None,
-                src.model_id or parent.model_id,
-                await resolve_default_slot_model_id(db, ModelDefaultSlot.CHAT, tenant_id=int(parent.tenant_id)),
-            )
-            if mid is not None
-        ]
-        base_m = None
-        for mid in dict.fromkeys(cands):
-            try:
-                base_m = await _require_eligible_model(
-                    db,
-                    mid,
-                    max_output_tokens=specialist.max_output_tokens,
-                    thinking_mode=specialist.thinking_mode,
-                    err_prefix=f"成员「{specialist.name}」模型不可用",
-                )
-                break
-            except (ModelRetry, CustomException):
-                continue
-        if base_m is None:
-            base_m = await _require_eligible_model(
-                db,
-                None,
-                max_output_tokens=specialist.max_output_tokens,
-                thinking_mode=specialist.thinking_mode,
-                err_prefix=f"成员「{specialist.name}」模型不可用",
-            )
-        model, t_think = await _resolve_model_for_tier(
-            db,
-            base_model=base_m,
-            model_tier=model_tier,
-            max_output_tokens=specialist.max_output_tokens,
-            thinking_mode=specialist.thinking_mode,
-            tier_model_cache=tier_model_cache,
-        )
-        raw_caps = [c for c in (specialist.builtin_capabilities or ()) if p_depth < 1 or c in p_caps]
-        t_agent: AgentConfig | None = specialist
-        t_cfg_ver: int | None = specialist.version
-        t_prompt = (
-            _append_readonly_note(format_agent_frozen_prompt(specialist, user_name=actor_name))
-            if workspace_mode == AgentWorkspaceMode.READONLY.value
-            else format_agent_frozen_prompt(specialist, user_name=actor_name)
-        )
-        t_temp, t_max_out = specialist.temperature, specialist.max_output_tokens
-        t_think_mode: str | None = thinking_mode_override or t_think or specialist.thinking_mode
-        t_m_to, t_t_to = specialist.model_timeout_seconds, specialist.tool_timeout_seconds
-        t_req_mcp = parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval
-        t_inherit: AgentRun | None = None
+    if parent.space_id is not None and workspace_mode == _SH:
+        workspace_mode = _ISO
+    if parent.workspace_mode == _RO:
+        workspace_mode = _RO
+    readonly = workspace_mode == _RO
+    tier = space_t.access_tier if space_t else (await _tb.resolve_run_access_tier(db, src) if parent.space_id else None)
+    max_out, think = (sp.max_output_tokens, sp.thinking_mode) if sp else (src.agent_max_output_tokens, src.agent_thinking_mode)
+    if sp is not None:
+        if _ag.normalize_delegation_card(sp.delegation_card)["workspace_mode"] == _RO and not readonly:
+            raise ModelRetry(f"成员「{sp.name}」固定只读，禁止提权")
+        err = f"成员「{sp.name}」模型不可用"
+        if sp.default_model_id is not None:
+            base_m = await _require_eligible_model(db, sp.default_model_id, max_output_tokens=max_out, thinking_mode=think, err_prefix=err)
+        else:
+            chat_default = await resolve_default_slot_model_id(db, _em.ModelDefaultSlot.CHAT, tenant_id=int(parent.tenant_id))
+            cands = [m for m in (space_t.fallback_model_id if space_t else None, src.model_id or parent.model_id, chat_default) if m is not None]
+            for mid in (*dict.fromkeys(cands), None):
+                try:
+                    base_m = await _require_eligible_model(db, mid, max_output_tokens=max_out, thinking_mode=think, err_prefix=err)
+                    break
+                except (ModelRetry, CustomException):
+                    if mid is None:
+                        raise
+        prompt = _svc.format_agent_frozen_prompt(sp, user_name=actor_name)
+        prompt, raw_caps = (_append_readonly_note(prompt) if readonly else prompt), sp.builtin_capabilities
     else:
         base_m = await _require_eligible_model(
-            db,
-            src.model_id or parent.model_id,
-            max_output_tokens=src.agent_max_output_tokens,
-            thinking_mode=src.agent_thinking_mode,
-            err_prefix=f"临时子代理「{display_name}」模型不可用",
+            db, src.model_id or parent.model_id, max_output_tokens=max_out, thinking_mode=think, err_prefix=f"临时子代理「{display_name}」模型不可用"
         )
-        model, t_think = await _resolve_model_for_tier(
-            db,
-            base_model=base_m,
-            model_tier=model_tier,
-            max_output_tokens=src.agent_max_output_tokens,
-            thinking_mode=src.agent_thinking_mode,
-            tier_model_cache=tier_model_cache,
-        )
-        raw_caps = [c for c in (adhoc_caps if adhoc_caps is not None else (src.agent_builtin_capabilities or ())) if p_depth < 1 or c in p_caps]
-        t_agent, t_cfg_ver = None, None
-        t_prompt = adhoc_prompt or src.agent_system_prompt or AD_HOC_SUBAGENT_DEFAULT_PROMPT
-        t_temp, t_max_out = src.agent_temperature, src.agent_max_output_tokens
-        t_think_mode = thinking_mode_override or t_think or src.agent_thinking_mode
-        t_m_to, t_t_to = src.model_timeout_seconds, src.tool_timeout_seconds
-        t_req_mcp = src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval
-        t_inherit = src
-    caps = [c for c in raw_caps if c != BuiltinCapability.SUBAGENT_DELEGATION.value or allow_sub]
+        prompt = adhoc_prompt or src.agent_system_prompt or _st.AD_HOC_SUBAGENT_DEFAULT_PROMPT
+        raw_caps = adhoc_caps if adhoc_caps is not None else src.agent_builtin_capabilities
+    model, t_think = await _resolve_model_for_tier(
+        db, base_model=base_m, model_tier=model_tier, max_output_tokens=max_out, thinking_mode=think, tier_model_cache=tier_model_cache
+    )
+    caps = [c for c in (raw_caps or ()) if (p_depth < 1 or c in p_caps) and (c != _CAP_SUB or allow_sub)]
 
     async def _reserve(created: AgentRun) -> None:
-        ok, tracker = await reserve_root_budget_action(db, run_id=parent.id, action_id=f"subagent:{created.id}", units=1)
+        ok, tracker = await _ra.reserve_root_budget_action(db, run_id=parent.id, action_id=f"subagent:{created.id}", units=1)
         if not ok:
             rej = tracker.format_action_budget_rejection("新子代理")
-            raise RootBudgetExceededError(str(rej["message"]), budget_status=str(rej["budget_status"]))
+            raise _rl.RootBudgetExceededError(str(rej["message"]), budget_status=str(rej["budget_status"]))
 
-    return await spawn_supervised_run(
-        db,
-        actor_id=actor_id,
-        model=model,
-        session_id=parent.session_id,
-        parent_run_id=parent.id,
-        trigger_source=trigger_source,
-        execution_mode=execution_mode,
-        display_name=display_name[:128],
-        thread_id=thread_id,
-        input_text=text_input,
-        request_key=request_key,
-        agent=t_agent,
-        agent_config_version=t_cfg_ver,
-        agent_system_prompt=t_prompt,
-        agent_temperature=t_temp,
-        agent_max_output_tokens=t_max_out,
-        agent_thinking_mode=t_think_mode,
-        model_timeout_seconds=t_m_to,
-        tool_timeout_seconds=t_t_to,
-        require_mcp_approval=t_req_mcp,
-        inherit_from_run=t_inherit,
-        agent_builtin_capabilities=caps,
-        workspace_mode=workspace_mode,
-        run_settings=run_settings,
-        automation_id=parent.automation_id if is_deleg else None,
-        automation_approval_policy=parent.automation_approval_policy if is_deleg else None,
-        space_id=parent.space_id,
-        triggered_by_user_id=parent.triggered_by_user_id,
-        credential_actor_id=space_t.credential_actor_id if space_t else parent.credential_actor_id,
-        trigger_message_seq=parent.trigger_message_seq,
-        cancel_epoch=max(0, int(cancel_epoch_override)) if cancel_epoch_override is not None else int(parent.cancel_epoch or 0),
-        delivery_target_session_id=parent.delivery_target_session_id or parent.session_id,
-        binding_actor_id=cred_actor,
-        mcp_settings=mcp_settings,
-        access_tier=tier,
-        artifacts=artifacts,
-        context_artifact_ids=context_ids,
-        after_create=_reserve,
-    )
+    ep = max(0, int(cancel_epoch_override)) if cancel_epoch_override is not None else int(parent.cancel_epoch or 0)
+    req_mcp = (parent if sp else src).require_mcp_approval if require_mcp_approval is None else require_mcp_approval
+    cred = space_t.credential_actor_id if space_t else parent.credential_actor_id
+    sw: dict[str, Any] = {"actor_id": actor_id, "model": model, "session_id": parent.session_id, "parent_run_id": parent.id, "trigger_source": trigger_source}
+    sw |= {"execution_mode": execution_mode, "display_name": display_name[:128], "thread_id": thread_id, "input_text": text_input, "request_key": request_key}
+    sw |= {"agent": sp, "agent_config_version": sp.version if sp else None, "agent_system_prompt": prompt, "agent_max_output_tokens": max_out}
+    sw |= {"agent_temperature": sp.temperature if sp else src.agent_temperature, "agent_thinking_mode": thinking_mode_override or t_think or think}
+    sw |= {
+        "model_timeout_seconds": (sp or src).model_timeout_seconds,
+        "tool_timeout_seconds": (sp or src).tool_timeout_seconds,
+        "require_mcp_approval": req_mcp,
+    }
+    sw |= {"inherit_from_run": None if sp else src, "agent_builtin_capabilities": caps, "workspace_mode": workspace_mode, "run_settings": run_settings}
+    sw |= {"automation_id": parent.automation_id if is_deleg else None, "automation_approval_policy": parent.automation_approval_policy if is_deleg else None}
+    sw |= {"space_id": parent.space_id, "triggered_by_user_id": parent.triggered_by_user_id, "credential_actor_id": cred, "cancel_epoch": ep}
+    sw |= {"trigger_message_seq": parent.trigger_message_seq, "delivery_target_session_id": parent.delivery_target_session_id or parent.session_id}
+    sw |= {"binding_actor_id": space_t.credential_actor_id if space_t else int(parent.credential_actor_id or parent.owner_id), "mcp_settings": mcp_settings}
+    sw |= {"access_tier": tier, "artifacts": artifacts, "context_artifact_ids": context_ids, "after_create": _reserve}
+    return await _svc.spawn_supervised_run(db, **sw)
 
 
 async def _materialize_answer(
@@ -956,19 +678,19 @@ async def _materialize_answer(
         return raw, False, None, None, arts
     aid = fname = None
     try:
-        saved = await save_deliverable_text(
+        saved = await _as.save_deliverable_text(
             db,
             run_id=child.id,
             owner_id=child.owner_id,
             filename=f"subagent-output-{child.id[:8]}.md",
             text=raw,
-            settings=artifact_settings or get_delegation_artifact_settings(),
+            settings=artifact_settings or _ARTIFACT_SETTINGS_SLOT.get(),
         )
         aid, fname = saved["artifact_id"], saved["filename"]
         if not any(i.get("artifact_id") == aid for i in arts):
             arts.append(saved)
         note = f"\n\n[... 完整答复共 {len(raw)} 字符，已落盘为 {fname}（artifact_id={aid}，可通过 /input/{fname} 查阅）...]\n\n"
-    except ArtifactError:
+    except _ac.ArtifactError:
         note = f"\n\n[... 完整答复共 {len(raw)} 字符，仅展示首尾节选 ...]\n\n"
     return raw[:_DELIVERY_EXCERPT_HEAD] + note + raw[-_DELIVERY_EXCERPT_TAIL:], True, aid, fname, arts
 
@@ -981,24 +703,16 @@ async def _build_child_deliveries(
     answers = {
         r.run_id: r.content
         for r in (
-            await db.execute(
-                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
-                    AgentRunMessage.run_id.in_(tids), AgentRunMessage.role == MessageRole.ASSISTANT, AgentRunMessage.is_deleted == 0
-                )
-            )
+            await db.execute(select(_Msg.run_id, _Msg.content).where(_Msg.run_id.in_(tids), _Msg.role == _ec.MessageRole.ASSISTANT, _Msg.is_deleted == 0))
         ).all()
     }
-    names = await _load_agent_names(db, [aid for cid in tids if (aid := by_id[cid].agent_id) is not None])
-    arts_by = await list_ready_deliverables_by_runs(db, tids)
-    c_ids = [cid for cid in tids if by_id[cid].state == RunState.CANCELLED]
+    names = await _load_agent_names(db, [by_id[cid].agent_id for cid in tids])
+    arts_by = await _as.list_ready_deliverables_by_runs(db, tids)
+    c_ids = [cid for cid in tids if by_id[cid].state == _RS.CANCELLED]
     pruned = (
         {
             str(r.run_id)
-            for r in (
-                await db.execute(
-                    select(AgentRunEvent.run_id, AgentRunEvent.details).where(AgentRunEvent.run_id.in_(c_ids), AgentRunEvent.event_type == RunEventType.STATE)
-                )
-            ).all()
+            for r in (await db.execute(select(_Ev.run_id, _Ev.details).where(_Ev.run_id.in_(c_ids), _Ev.event_type == _er.RunEventType.STATE))).all()
             if isinstance(r.details, dict) and r.details.get("cancelled_by") == "parent_tool"
         }
         if c_ids
@@ -1011,26 +725,15 @@ async def _build_child_deliveries(
         ans, trunc, full_id, full_name, arts = await _materialize_answer(
             db, ch, answers.get(cid, ""), arts_by.get(cid, []), artifact_settings=artifact_settings
         )
-        entry: dict[str, Any] = {
-            "run_id": cid,
-            "thread_id": ch.thread_id,
-            "agent_id": ch.agent_id,
-            "name": lbl,
-            "task": ch.display_name or lbl,
-            "state": ch.state,
-            "failure_code": ch.failure_code,
-            "workspace_mode": ch.workspace_mode,
-            "answer": ans,
-            "truncated": trunc,
-            "artifacts": arts,
-        }
+        entry: dict[str, Any] = {"run_id": cid, "thread_id": ch.thread_id, "agent_id": ch.agent_id, "name": lbl, "task": ch.display_name or lbl}
+        entry |= {"state": ch.state, "failure_code": ch.failure_code, "workspace_mode": ch.workspace_mode, "answer": ans, "truncated": trunc, "artifacts": arts}
         if full_id is not None:
             entry["full_output_artifact_id"], entry["full_output_filename"] = full_id, full_name
-        if ch.state in (RunState.FAILED, RunState.TIMED_OUT) and (ch.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES:
+        if _is_infra_failure(ch):
             entry["infrastructure_failure"] = True
-        if ch.failure_code == RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value:
+        if ch.failure_code == _er.RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value:
             entry.update(budget_blocked=True, hint="根任务操作配额已耗尽，请勿盲目重试。")
-        if ch.state == RunState.CANCELLED and cid not in pruned:
+        if ch.state == _RS.CANCELLED and cid not in pruned:
             entry.update(user_cancelled=True, hint="该子任务已被用户手动取消，切勿原样重试。")
         out.append(entry)
     return out
@@ -1048,46 +751,33 @@ def _wave_key(run: AgentRun) -> str:
 
 
 async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun) -> str | None:
-    if parent.session_id is not None:
-        sess_epoch = int((await db.scalar(select(AgentSession.cancel_epoch).where(AgentSession.id == parent.session_id))) or 0)
-        if sess_epoch > int(parent.cancel_epoch or 0):
-            return "当前会话已触发用户取消墓碑，禁止继续派生子代理"
+    if parent.session_id is not None and int((await db.scalar(select(_Sess.cancel_epoch).where(_Sess.id == parent.session_id))) or 0) > int(
+        parent.cancel_epoch or 0
+    ):
+        return "当前会话已触发用户取消墓碑，禁止继续派生子代理"
     scope = _same_run_container_clause(parent)
-    win_since = (
-        await db.scalar(
-            select(func.max(AgentRun.create_time)).where(
-                scope, AgentRun.parent_run_id.is_(None), AgentRun.trigger_source == RunTriggerSource.USER.value, AgentRun.is_deleted == 0
-            )
-        )
-        or parent.create_time
-    )
+    win_since = await _st.user_turn_window_since(db, scope, parent)
     kids = list(
         (
             await db.scalars(
-                select(AgentRun)
-                .where(scope, AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0, *([AgentRun.create_time >= win_since] if win_since else []))
-                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                select(_Run)
+                .where(scope, _Run.parent_run_id.is_not(None), _Run.is_deleted == 0, *([_Run.create_time >= win_since] if win_since else []))
+                .order_by(_Run.create_time, _Run.id)
             )
         ).all()
     )
-    bad = [c for c in kids if c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES]
-    if len(bad) >= 2:
+    if len(bad := [c for c in kids if _is_infra_failure(c)]) >= 2:
         return f"当前轮次已有 {len(bad)} 个子代理因基础设施故障失败，已触发委派熔断"
     if kids:
-        last_key = _wave_key(kids[-1])
-        wave = [c for c in kids if _wave_key(c) == last_key]
-        if wave and all(c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES for c in wave):
+        wave = [c for c in kids if _wave_key(c) == _wave_key(kids[-1])]
+        if wave and all(_is_infra_failure(c) for c in wave):
             return f"上一波次全部 {len(wave)} 个子代理因基础设施故障失败，已触发委派熔断"
     return None
 
 
-def register_delegation_resume_formatter() -> None:
-    register_deferred_resume_formatter(InterruptKind.DELEGATION, format_delegation_resume_result)
-
-
 async def _require_active_parent_run(
     db: AsyncSession,
-    context: ToolContext,
+    context: _tb.ToolContext,
     *,
     lock: bool = False,
     check_actor: bool = False,
@@ -1095,17 +785,16 @@ async def _require_active_parent_run(
     effective_max_depth: int | None = None,
     error_detail: str = "当前主运行已失效",
 ) -> tuple[AgentRun, Admin | None]:
-    stmt = select(AgentRun).where(AgentRun.id == context.run_id)
-    p = await db.scalar(stmt.with_for_update() if lock else stmt)
-    if p is None or p.state != RunState.RUNNING or p.lease_token != context.lease_token:
+    stmt = select(_Run).where(_Run.id == context.run_id)
+    if (p := await db.scalar(stmt.with_for_update() if lock else stmt)) is None or p.state != _RS.RUNNING or p.lease_token != context.lease_token:
         raise ModelRetry(error_detail)
     if require_delegation_depth:
-        if p.parent_run_id is not None and BuiltinCapability.SUBAGENT_DELEGATION.value not in (p.agent_builtin_capabilities or ()):
+        if p.parent_run_id is not None and _CAP_SUB not in (p.agent_builtin_capabilities or ()):
             raise ModelRetry(error_detail)
-        lim = resolve_tool_context_delegation_limits(context, explicit_max_depth=effective_max_depth)
+        lim = _st.resolve_tool_context_delegation_limits(context, explicit_max_depth=effective_max_depth)
         max_d = await resolve_effective_max_delegation_depth(db, p, settings=context.settings, capability_max_depth=lim.max_depth)
         if await compute_run_delegation_depth(db, p) >= max_d:
-            raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_d}）")
+            raise ModelRetry(_DEPTH_LIMIT_MSG.format(max_d))
     actor = await db.get(Admin, int(p.triggered_by_user_id or p.owner_id)) if check_actor else None
     if check_actor and (actor is None or actor.status != 1 or actor.is_deleted != 0):
         raise ModelRetry("当前用户状态不可用")
@@ -1115,20 +804,14 @@ async def _require_active_parent_run(
 async def _resolve_delegation_scope(
     db: AsyncSession, run: AgentRun, *, context: Any
 ) -> tuple[list[dict[str, Any]], frozenset[int], tuple[int, ...], bool] | None:
-    if not supports_tools(context.model) or (run.session_id is None and run.space_id is None):
+    if not _tb.supports_tools(context.model) or (run.session_id is None and run.space_id is None):
         return None
-    has_cap = BuiltinCapability.SUBAGENT_DELEGATION.value in (run.agent_builtin_capabilities or ())
+    has_cap = _CAP_SUB in (run.agent_builtin_capabilities or ())
     if (run.parent_run_id is not None or run.agent_id is not None) and not has_cap:
         return None
-    cfg_s = getattr(context, "settings", None)
+    cfg_s, facts = getattr(context, "settings", None), getattr(context, "policy_facts", None)
     run_s = cfg_s.run if cfg_s and cfg_s.run else RunRuntimeSettings()
-    facts = getattr(context, "policy_facts", None)
-    if resolve_delegation_limits(
-        max_delegation_depth=run_s.max_delegation_depth,
-        max_subagents_per_turn=run_s.max_subagents_per_turn,
-        max_subagents_per_session_window=run_s.max_subagents_per_session_window,
-        policy_facts=facts,
-    ).is_exhausted:
+    if _st.settings_delegation_limits(run_s, policy_facts=facts).is_exhausted:
         return None
     max_d = await resolve_effective_max_delegation_depth(
         db, run, settings=cfg_s if isinstance(cfg_s, AppSettings) else None, run_settings=run_s, policy_facts=facts
@@ -1137,72 +820,45 @@ async def _resolve_delegation_scope(
     if depth >= max_d:
         return None
     mentions = tuple(int(m) for m in (run.mentioned_agent_ids or ()) if isinstance(m, int) and m > 0)
-    mset, allow_ad_hoc = set(mentions), True
+    allow_ad_hoc = True
     if run.space_id is not None:
         rp = _SPACE_DELEGATION_ROSTER_PROVIDER.get()
         if (run.agent_id is None and not has_cap) or (run.agent_id is not None and rp is None):
             return None
-        raw_roster = (await rp(db, run) if rp else []) or []
-        roster = [
-            i
-            for i in raw_roster
-            if i["id"] not in anc
-            and (
-                i["id"] in mset
-                or (i.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value) != AgentDelegationMode.DISABLED.value
-            )
-        ]
-        allow_ad_hoc = run.agent_id is None
-        if not allow_ad_hoc and not roster:
+        roster = [i for i in ((await rp(db, run) if rp else []) or []) if i["id"] not in anc and (i["id"] in mentions or _card_mode(i) != _DELEG_MODE_DIS)]
+        if not (allow_ad_hoc := run.agent_id is None) and not roster:
             return None
     else:
-        roster = [
-            i
-            for i in await load_delegatable_roster(
-                db, int(run.credential_actor_id or run.owner_id), exclude_agent_id=run.agent_id, mentioned_agent_ids=mentions, include_explicit_only=True
-            )
-            if i["id"] not in anc
-        ]
+        full = await load_delegatable_roster(
+            db, int(run.credential_actor_id or run.owner_id), exclude_agent_id=run.agent_id, mentioned_agent_ids=mentions, include_explicit_only=True
+        )
+        roster = [i for i in full if i["id"] not in anc]
     return roster, frozenset(i["id"] for i in roster), mentions, allow_ad_hoc
 
 
 async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: datetime) -> bool:
     await tx_advisory_lock(db, f"delegation:{parent_run_id}")
-    parent = await db.get(AgentRun, parent_run_id)
-    if parent is None or parent.state != RunState.INTERRUPTED:
+    if (parent := await db.get(_Run, parent_run_id)) is None or parent.state != _RS.INTERRUPTED:
         return False
     if parent.session_id and int(parent.cancel_epoch or 0) < int(
-        (await db.scalar(select(AgentSession.cancel_epoch).where(AgentSession.id == parent.session_id, AgentSession.is_deleted == 0))) or 0
+        (await db.scalar(select(_Sess.cancel_epoch).where(_Sess.id == parent.session_id, _Sess.is_deleted == 0))) or 0
     ):
         return False
-    intr = await db.scalar(
-        select(RunInterrupt)
-        .where(RunInterrupt.run_id == parent_run_id, RunInterrupt.kind == InterruptKind.DELEGATION, RunInterrupt.state == InterruptState.PENDING)
-        .with_for_update()
-    )
+    intr = await db.scalar(select(_Intr).where(_Intr.run_id == parent_run_id, _Intr.kind == _IK.DELEGATION, _Intr.state == _IS.PENDING).with_for_update())
     cids = [str(i) for i in (((intr.payload if intr else None) or {}).get("child_run_ids") or ()) if isinstance(i, str) and i]
     if intr is None or not cids:
         return False
     wait_mode = str((intr.payload or {}).get("wait_mode") or "all")
-    by_id = {i.id: i for i in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(cids)))).all()}
-    term = [c for c in cids if c in by_id and by_id[c].state in TERMINAL_STATES]
-    pend = [c for c in cids if c not in by_id or by_id[c].state not in TERMINAL_STATES]
-    esc_human: list[dict[str, Any]] = []
-    if wait_mode == "any":
-        if not term:
-            return False
-        deliver_ids = term
-    elif pend:
-        i_ids = [c for c in pend if c in by_id and by_id[c].state == RunState.INTERRUPTED]
+    by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cids)))).all()}
+    term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
+    pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
+    esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
+    if wait_mode == "any" and not term:
+        return False
+    if wait_mode != "any" and pend:
+        i_ids = [c for c in pend if c in by_id and by_id[c].state == _RS.INTERRUPTED]
         intrs = (
-            {
-                r.run_id: r
-                for r in (
-                    await db.scalars(
-                        select(RunInterrupt).where(RunInterrupt.run_id.in_(i_ids), RunInterrupt.state == InterruptState.PENDING, RunInterrupt.is_deleted == 0)
-                    )
-                ).all()
-            }
+            {r.run_id: r for r in (await db.scalars(select(_Intr).where(_Intr.run_id.in_(i_ids), _Intr.state == _IS.PENDING, _Intr.is_deleted == 0))).all()}
             if i_ids
             else {}
         )
@@ -1213,7 +869,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         }
         if len(wh) != len(pend):
             return False
-        names = await _load_agent_names(db, [a for c in pend if c in by_id and (a := by_id[c].agent_id) is not None])
+        names = await _load_agent_names(db, [by_id[c].agent_id for c in pend if c in by_id])
         esc_human = [
             {
                 "run_id": c,
@@ -1227,9 +883,6 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
             }
             for c in pend
         ]
-        deliver_ids = term
-    else:
-        deliver_ids = cids
     results = await _build_child_deliveries(db, deliver_ids, by_id)
     resolution: dict[str, Any] = {
         "decision": "resolve",
@@ -1238,51 +891,59 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         "pending_run_ids": pend,
         "dedup_keys": [f"{intr.id}:{c}:{int(by_id[c].version or 0)}" for c in deliver_ids if c in by_id],
     }
-    if any(r.get("infrastructure_failure") is True or str(r.get("state") or "") == RunState.CANCELLED for r in results):
-        resolution.update(is_error=bool(results) and all(str(r.get("state") or "") != RunState.COMPLETED for r in results), circuit_breaker_tripped=True)
+    if any(r.get("infrastructure_failure") is True or str(r.get("state") or "") == _RS.CANCELLED for r in results):
+        resolution.update(is_error=bool(results) and all(str(r.get("state") or "") != _RS.COMPLETED for r in results), circuit_breaker_tripped=True)
     if esc_human:
         resolution.update(escalated_for_human_approval=True, waiting_human_subagents=esc_human)
-    intr.state, intr.resolved_at, intr.resolution = InterruptState.RESOLVED, now, resolution
+    intr.state, intr.resolved_at, intr.resolution = _IS.RESOLVED, now, resolution
     await db.flush()
-    queue_run_notification(db, parent_run_id)
-    queue_worker_wakeup(db, "delegation_resolved")
+    _rl.queue_run_notification(db, parent_run_id)
+    _rl.queue_worker_wakeup(db, "delegation_resolved")
     return True
 
 
 async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -> int:
     if not 1 <= limit <= 1000:
         raise ValueError("无效的委派补偿扫描数量")
-    pids = list(
-        (
-            await db.scalars(
-                select(RunInterrupt.run_id)
-                .where(RunInterrupt.kind == InterruptKind.DELEGATION, RunInterrupt.state == InterruptState.PENDING, RunInterrupt.is_deleted == 0)
-                .group_by(RunInterrupt.run_id)
-                .order_by(func.min(RunInterrupt.create_time), func.min(RunInterrupt.id))
-                .limit(limit)
-            )
-        ).all()
+    stmt = (
+        select(_Intr.run_id).where(*_pending_delegation_conds()).group_by(_Intr.run_id).order_by(func.min(_Intr.create_time), func.min(_Intr.id)).limit(limit)
     )
-    now = shanghai_now(naive=True)
+    pids, now = await _scalars(db, stmt), shanghai_now(naive=True)
     return sum([1 for pid in pids if await _resolve_ready_delegation(db, pid, now)])
 
 
 async def _cancel_runs(db: AsyncSession, runs: Sequence[AgentRun]) -> None:
     for r in runs:
-        if r.state not in TERMINAL_STATES and r.state != RunState.CANCEL_REQUESTED:
+        if r.state not in _rl.TERMINAL_STATES and r.state != _RS.CANCEL_REQUESTED:
             try:
-                upd = await request_cancel_by_system(db, r.id)
-                queue_run_notification(db, upd.id, terminal=(upd.state in TERMINAL_STATES))
-            except (RunNotFoundError, RunConflictError):
+                upd = await _rl.request_cancel_by_system(db, r.id)
+                _rl.queue_run_notification(db, upd.id, terminal=(upd.state in _rl.TERMINAL_STATES))
+            except (_rl.RunNotFoundError, _rl.RunConflictError):
                 continue
+
+
+async def _enqueue_for_session(
+    db: AsyncSession, s: AgentSession, *, source_kind: str, source_run_id: str, payload: dict[str, Any], epoch: int, now: datetime
+) -> None:
+    await _ib.enqueue_session_inbox_event(
+        db,
+        session_id=s.id,
+        thread_id=s.thread_id,
+        owner_id=s.owner_id,
+        space_id=s.space_id,
+        source_kind=source_kind,
+        source_run_id=source_run_id,
+        payload=payload,
+        source_cancel_epoch=epoch,
+        now=now,
+    )
 
 
 async def _enqueue_bg_subagent_inbox(db: AsyncSession, child: AgentRun, *, source_kind: str, now: datetime, interrupt: RunInterrupt | None = None) -> None:
     tsid = child.delivery_target_session_id or child.session_id
-    if tsid is None or child.execution_mode != RunExecutionMode.BACKGROUND.value or child.state == RunState.CANCELLED:
+    if tsid is None or child.execution_mode != _BG or child.state == _RS.CANCELLED:
         return
-    s = await db.get(AgentSession, tsid)
-    if s is None or s.is_deleted != 0 or s.archived or int(child.cancel_epoch or 0) < int(s.cancel_epoch or 0):
+    if (s := await db.get(_Sess, tsid)) is None or s.is_deleted != 0 or s.archived or int(child.cancel_epoch or 0) < int(s.cancel_epoch or 0):
         return
     payload: dict[str, Any] = {
         "run_id": child.id,
@@ -1294,186 +955,139 @@ async def _enqueue_bg_subagent_inbox(db: AsyncSession, child: AgentRun, *, sourc
         "state": child.state,
         "failure_code": child.failure_code,
     }
-    if source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL:
+    if source_kind == _ib.INBOX_SOURCE_SUBAGENT_TERMINAL:
         if delivs := await build_child_deliveries(db, [child]):
             payload.update(delivs[0], parent_run_id=child.parent_run_id)
     else:
         payload["interrupt_kind"] = str(interrupt.kind) if interrupt else (child.active_interrupt_kind or "waiting_human")
         if interrupt:
             payload["interrupt_id"] = interrupt.id
-    await enqueue_session_inbox_event(
-        db,
-        session_id=s.id,
-        thread_id=s.thread_id,
-        owner_id=s.owner_id,
-        space_id=s.space_id,
-        source_kind=source_kind,
-        source_run_id=child.id,
-        payload=payload,
-        source_cancel_epoch=int(child.cancel_epoch or 0),
-        now=now,
-    )
+    await _enqueue_for_session(db, s, source_kind=source_kind, source_run_id=child.id, payload=payload, epoch=int(child.cancel_epoch or 0), now=now)
 
 
 async def _notify_waiting_parents(db: AsyncSession, child: AgentRun, now: datetime) -> None:
     seen = {child.parent_run_id} if child.parent_run_id else set()
     if child.parent_run_id:
         await _resolve_ready_delegation(db, child.parent_run_id, now)
-    tsid = child.delivery_target_session_id or child.session_id
-    if tsid is None and child.space_id is None:
+    if (tsid := child.delivery_target_session_id or child.session_id) is None and child.space_id is None:
         return
-    conds = [
-        AgentRun.state == RunState.INTERRUPTED,
-        RunInterrupt.kind == InterruptKind.DELEGATION,
-        RunInterrupt.state == InterruptState.PENDING,
-        RunInterrupt.is_deleted == 0,
-        AgentRun.session_id == tsid if tsid else AgentRun.space_id == child.space_id,
-    ]
-    for wid in (await db.scalars(select(RunInterrupt.run_id).join(AgentRun, AgentRun.id == RunInterrupt.run_id).where(*conds).distinct())).all():
+    scope = _Run.session_id == tsid if tsid else _Run.space_id == child.space_id
+    stmt = select(_Intr.run_id).join(_Run, _Run.id == _Intr.run_id).where(_Run.state == _RS.INTERRUPTED, *_pending_delegation_conds(), scope)
+    for wid in (await db.scalars(stmt.distinct())).all():
         if wid not in seen:
             seen.add(wid)
             await _resolve_ready_delegation(db, wid, now)
 
 
+async def _on_root_cancelled(db: AsyncSession, run: AgentRun, now: datetime) -> None:
+    never_started = (
+        run.started_at is None
+        and run.checkpoint_id is None
+        and int(run.lease_epoch or 0) == 0
+        and int(run.recovery_attempt or 0) == 0
+        and run.handoff_from_run_id is None
+    )
+    if never_started and not await _rsv.list_child_runs(db, run.id):
+        return
+    live = (_Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES))
+    if await db.scalar(select(_Run.id).where(_same_run_container_clause(run), _Run.parent_run_id.is_(None), _Run.id != run.id, *live).limit(1)) is not None:
+        await _cancel_runs(db, await _rl.collect_descendant_runs(db, [run.id], active_only=True))
+    else:
+        conds = [_same_run_container_clause(run), _Run.parent_run_id.is_not(None), *live, _Run.state != _RS.CANCEL_REQUESTED]
+        if run.session_id:
+            conds.append(or_(_Run.delivery_target_session_id.is_(None), _Run.delivery_target_session_id == run.session_id))
+        await _cancel_runs(db, await _scalars(db, select(_Run).where(*conds)))
+        if run.session_id:
+            open_states = (_ib.INBOX_STATE_PENDING, _ib.INBOX_STATE_CLAIMED, _ib.INBOX_STATE_DISPATCHED)
+            await db.execute(
+                update(_Inbox)
+                .where(_Inbox.session_id == run.session_id, _Inbox.state.in_(open_states), _Inbox.is_deleted == 0)
+                .values(state=_ib.INBOX_STATE_EXPIRED, lease_token=None, lease_expires_at=None, update_time=now)
+                .execution_options(synchronize_session=False)
+            )
+    _rl.queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+
+
 async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    is_child = is_delegated_subagent_run(run)
-    if state in TERMINAL_STATES and run.parent_run_id is not None:
-        if state == RunState.CANCELLED and int(run.model_call_count or 0) == 0 and int(run.tool_call_count or 0) == 0:
-            await release_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}")
+    is_child = _svc.is_delegated_subagent_run(run)
+    if state in _rl.TERMINAL_STATES and run.parent_run_id is not None:
+        if state == _RS.CANCELLED and int(run.model_call_count or 0) == 0 and int(run.tool_call_count or 0) == 0:
+            await _ra.release_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}")
         else:
-            await settle_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}", actual_units=1, unknown=False)
+            await _ra.settle_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}", actual_units=1, unknown=False)
     if run.session_id is None and run.space_id is None:
         return
-    if state in TERMINAL_STATES:
-        if not is_child:
-            if state == RunState.CANCELLED:
-                never_started = (
-                    run.started_at is None
-                    and run.checkpoint_id is None
-                    and int(run.lease_epoch or 0) == 0
-                    and int(run.recovery_attempt or 0) == 0
-                    and run.handoff_from_run_id is None
-                )
-                if never_started and not await list_child_runs(db, run.id):
-                    return
-                if (
-                    await db.scalar(
-                        select(AgentRun.id)
-                        .where(
-                            _same_run_container_clause(run),
-                            AgentRun.parent_run_id.is_(None),
-                            AgentRun.id != run.id,
-                            AgentRun.is_deleted == 0,
-                            AgentRun.state.not_in(TERMINAL_STATES),
-                        )
-                        .limit(1)
-                    )
-                    is not None
-                ):
-                    await _cancel_runs(db, await collect_descendant_runs(db, [run.id], active_only=True))
-                    queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
-                    return
-                conds = [
-                    _same_run_container_clause(run),
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                    AgentRun.state != RunState.CANCEL_REQUESTED,
-                ]
-                if run.session_id:
-                    conds.append(or_(AgentRun.delivery_target_session_id.is_(None), AgentRun.delivery_target_session_id == run.session_id))
-                await _cancel_runs(db, list((await db.scalars(select(AgentRun).where(*conds))).all()))
-                if run.session_id:
-                    await db.execute(
-                        update(SessionInboxEvent)
-                        .where(
-                            SessionInboxEvent.session_id == run.session_id,
-                            SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
-                            SessionInboxEvent.is_deleted == 0,
-                        )
-                        .values(state=INBOX_STATE_EXPIRED, lease_token=None, lease_expires_at=None, update_time=now)
-                        .execution_options(synchronize_session=False)
-                    )
-                queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
-                return
-            await _cancel_runs(db, [c for c in await list_child_runs(db, run.id) if c.execution_mode != RunExecutionMode.BACKGROUND.value])
-            return
+    fg = lambda: _rsv.list_child_runs(db, run.id)  # noqa: E731
+    if state in _rl.TERMINAL_STATES and not is_child:
+        await (_on_root_cancelled(db, run, now) if state == _RS.CANCELLED else _cancel_runs(db, [c for c in await fg() if c.execution_mode != _BG]))
+        return
+    blocked = state == _RS.INTERRUPTED and is_child and run.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS
+    if state in _rl.TERMINAL_STATES:
         await _cancel_runs(
             db,
-            await collect_descendant_runs(db, [run.id], active_only=True)
-            if state == RunState.CANCELLED
-            else [g for g in await list_child_runs(db, run.id) if g.execution_mode != RunExecutionMode.BACKGROUND.value],
+            await _rl.collect_descendant_runs(db, [run.id], active_only=True) if state == _RS.CANCELLED else [g for g in await fg() if g.execution_mode != _BG],
         )
-        if run.parent_run_id and state == RunState.COMPLETED:
+        if run.parent_run_id and state == _RS.COMPLETED:
             art_ids = [
-                str(d.get("artifact_id") or "").strip()
-                for d in (await list_ready_deliverables_by_runs(db, [run.id])).get(run.id, [])
-                if str(d.get("artifact_id") or "").strip()
+                aid for d in (await _as.list_ready_deliverables_by_runs(db, [run.id])).get(run.id, []) if (aid := str(d.get("artifact_id") or "").strip())
             ]
             await _link_parent_task_metadata(db, run.parent_run_id, deliv_child_id=run.id, deliv_art_ids=art_ids)
+    if state in _rl.TERMINAL_STATES or blocked:
         await _notify_waiting_parents(db, run, now)
-        await _enqueue_bg_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
-        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
-    elif state == RunState.INTERRUPTED and is_child and run.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS:
-        await _notify_waiting_parents(db, run, now)
-        await _enqueue_bg_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_BLOCKED, now=now)
-        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
-    elif is_child:
-        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+        await _enqueue_bg_subagent_inbox(db, run, source_kind=_ib.INBOX_SOURCE_SUBAGENT_BLOCKED if blocked else _ib.INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
+    if is_child:
+        _rl.queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
 
 
 async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInterrupt) -> None:
     now = shanghai_now(naive=True)
-    if interrupt.kind == InterruptKind.DELEGATION and interrupt.state == InterruptState.PENDING:
+    if interrupt.kind == _IK.DELEGATION and interrupt.state == _IS.PENDING:
         await _resolve_ready_delegation(db, interrupt.run_id, now)
-    elif str(interrupt.kind) in HUMAN_WAIT_INTERRUPT_KINDS and interrupt.state == InterruptState.PENDING:
-        if (child := await db.get(AgentRun, interrupt.run_id)) is not None and is_delegated_subagent_run(child):
+    elif str(interrupt.kind) in HUMAN_WAIT_INTERRUPT_KINDS and interrupt.state == _IS.PENDING:
+        if (child := await db.get(_Run, interrupt.run_id)) is not None and _svc.is_delegated_subagent_run(child):
             await _notify_waiting_parents(db, child, now)
-            await _enqueue_bg_subagent_inbox(db, child, source_kind=INBOX_SOURCE_SUBAGENT_BLOCKED, now=now, interrupt=interrupt)
-            queue_blackboard_revision(db, session_id=child.session_id, project_id=child.project_id)
+            await _enqueue_bg_subagent_inbox(db, child, source_kind=_ib.INBOX_SOURCE_SUBAGENT_BLOCKED, now=now, interrupt=interrupt)
+            _rl.queue_blackboard_revision(db, session_id=child.session_id, project_id=child.project_id)
 
 
 async def guard_subagent_claim_slot(db: AsyncSession, run: AgentRun) -> None:
     if run.parent_run_id is None:
         return
-    scope = (
-        AgentRun.session_id == run.session_id
-        if run.session_id is not None
-        else (
-            and_(AgentRun.session_id.is_(None), AgentRun.space_id == run.space_id) if run.space_id is not None else AgentRun.parent_run_id == run.parent_run_id
+    await tx_advisory_lock(db, subagent_slot_key(run.session_id, run.space_id, run.parent_run_id))
+    stmt = (
+        select(func.count())
+        .select_from(_Run)
+        .where(
+            _same_run_container_clause(run, run.parent_run_id),
+            _Run.parent_run_id.is_not(None),
+            _Run.is_deleted == 0,
+            _Run.id != run.id,
+            _Run.state.in_(SUBAGENT_SLOT_ACTIVE_STATES),
         )
     )
-    await tx_advisory_lock(db, subagent_slot_key(run.session_id, run.space_id, run.parent_run_id))
-    if (
-        await db.scalar(
-            select(func.count())
-            .select_from(AgentRun)
-            .where(scope, AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0, AgentRun.id != run.id, AgentRun.state.in_(SUBAGENT_SLOT_ACTIVE_STATES))
-        )
-        or 0
-    ) >= get_max_parallel_subagents():
-        raise RunConflictError("当前会话并行子代理执行槽位已满")
+    if (await db.scalar(stmt) or 0) >= get_max_parallel_subagents():
+        raise _rl.RunConflictError("当前会话并行子代理执行槽位已满")
 
 
 def subagent_dispatch_blocked_predicate():
-    sib = AgentRun.__table__.alias("sibling_subagent_run")
+    sib = _Run.__table__.alias("sibling_subagent_run")
     active = (
         select(func.count())
         .select_from(sib)
         .where(
             sib.c.parent_run_id.is_not(None),
             sib.c.is_deleted == 0,
-            sib.c.id != AgentRun.id,
+            sib.c.id != _Run.id,
             sib.c.state.in_(SUBAGENT_SLOT_ACTIVE_STATES),
             or_(
-                and_(AgentRun.session_id.is_not(None), sib.c.session_id == AgentRun.session_id),
-                and_(AgentRun.session_id.is_(None), AgentRun.space_id.is_not(None), sib.c.session_id.is_(None), sib.c.space_id == AgentRun.space_id),
-                and_(AgentRun.session_id.is_(None), AgentRun.space_id.is_(None), sib.c.parent_run_id == AgentRun.parent_run_id),
+                and_(_Run.session_id.is_not(None), sib.c.session_id == _Run.session_id),
+                and_(_Run.session_id.is_(None), _Run.space_id.is_not(None), sib.c.session_id.is_(None), sib.c.space_id == _Run.space_id),
+                and_(_Run.session_id.is_(None), _Run.space_id.is_(None), sib.c.parent_run_id == _Run.parent_run_id),
             ),
         )
         .scalar_subquery()
     )
-    return and_(AgentRun.parent_run_id.is_not(None), active >= get_max_parallel_subagents())
+    return and_(_Run.parent_run_id.is_not(None), active >= get_max_parallel_subagents())
 
 
 async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> str | None:
@@ -1482,11 +1096,7 @@ async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> s
     corrs: list[str] = []
     if run.parent_run_id is None and (mentioned := [int(m) for m in (run.mentioned_agent_ids or ()) if isinstance(m, int) and m > 0]):
         delegated = set(
-            (
-                await db.scalars(
-                    select(AgentRun.agent_id).where(AgentRun.parent_run_id == run.id, AgentRun.agent_id.is_not(None), AgentRun.is_deleted == 0).distinct()
-                )
-            ).all()
+            (await db.scalars(select(_Run.agent_id).where(_Run.parent_run_id == run.id, _Run.agent_id.is_not(None), _Run.is_deleted == 0).distinct())).all()
         )
         if missing := [m for m in mentioned if m not in delegated]:
             names = await _load_agent_names(db, missing)
@@ -1494,24 +1104,15 @@ async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> s
                 "用户本轮显式 @ 了以下专职智能体，请先调用 delegate_to_agent 委派："
                 + "、".join(f"agent_id={m}（{names.get(m, f'Agent #{m}')}）" for m in missing)
             )
-    active_sync = [
-        c
-        for c in (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.parent_run_id == run.id,
-                    AgentRun.execution_mode != RunExecutionMode.BACKGROUND.value,
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                )
-                .order_by(AgentRun.create_time, AgentRun.id)
-                .limit(16)
-            )
-        ).all()
-        if not (c.state == RunState.INTERRUPTED and c.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS)
-    ]
-    if active_sync:
+    s_stmt = (
+        select(_Run)
+        .where(_Run.parent_run_id == run.id, _Run.execution_mode != _BG, _Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES))
+        .order_by(_Run.create_time, _Run.id)
+        .limit(16)
+    )
+    if active_sync := [
+        c for c in (await db.scalars(s_stmt)).all() if not (c.state == _RS.INTERRUPTED and c.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS)
+    ]:
         corrs.append("仍有未结束的子代理：" + "、".join(f"{c.display_name or '子代理'}（run_id={c.id}, state={c.state}）" for c in active_sync))
     return ("系统约束校验未通过：" + "\n".join(corrs)) if corrs else None
 
@@ -1520,30 +1121,30 @@ async def _resolve_subagent_retry(
     db: AsyncSession, *, owner_id: int, session_id: str, thread_id: str, idempotency_key: str, body: SubagentRunSubmitIn, expected_thinking: str | None
 ) -> AgentRun | None:
     async def _eq(ex: AgentRun) -> bool:
-        msg, refs = await load_run_user_message_and_attachments(db, ex.id)
+        msg, refs = await _rq.load_run_user_message_and_attachments(db, ex.id)
         if (expected_thinking is not None and ex.agent_thinking_mode != expected_thinking) or (
             expected_thinking is None and body.thinking_mode is not None and ex.agent_thinking_mode != body.thinking_mode.value
         ):
             return False
-        return not (
-            ex.session_id != session_id
-            or ex.thread_id != thread_id
-            or ex.parent_run_id is None
-            or msg is None
-            or msg.content != body.input_text
-            or ex.require_mcp_approval != body.require_mcp_approval
-            or [r.artifact_id for r in refs] != body.artifact_ids
-            or {r.artifact_id for r in refs if r.included_in_context} != set(body.context_artifact_ids)
+        return (
+            ex.session_id == session_id
+            and ex.thread_id == thread_id
+            and ex.parent_run_id is not None
+            and msg is not None
+            and msg.content == body.input_text
+            and ex.require_mcp_approval == body.require_mcp_approval
+            and [r.artifact_id for r in refs] == body.artifact_ids
+            and {r.artifact_id for r in refs if r.included_in_context} == set(body.context_artifact_ids)
         )
 
-    lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=idempotency_key, is_equivalent=_eq)
-    if lookup.status == SubmissionLookupStatus.NEW:
+    lookup = await _rl.lookup_run_by_request_key(db, owner_id=owner_id, request_key=idempotency_key, is_equivalent=_eq)
+    if lookup.status == _rl.SubmissionLookupStatus.NEW:
         return None
-    if lookup.status == SubmissionLookupStatus.WITHDRAWN:
-        raise CustomException(409, custom_code=10005, detail="该提交键对应的运行已撤销", data={"reason": SessionSubmissionReason.REQUEST_WITHDRAWN})
-    if lookup.status == SubmissionLookupStatus.CONFLICT:
+    if lookup.status == _rl.SubmissionLookupStatus.WITHDRAWN:
+        raise CustomException(409, custom_code=10005, detail="该提交键对应的运行已撤销", data={"reason": _er.SessionSubmissionReason.REQUEST_WITHDRAWN})
+    if lookup.status == _rl.SubmissionLookupStatus.CONFLICT:
         raise CustomException(
-            409, custom_code=10005, detail="同一提交键的子代理线程、输入或附件不一致", data={"reason": SessionSubmissionReason.REQUEST_CONFLICT}
+            409, custom_code=10005, detail="同一提交键的子代理线程、输入或附件不一致", data={"reason": _er.SessionSubmissionReason.REQUEST_CONFLICT}
         )
     return lookup.run
 
@@ -1560,14 +1161,7 @@ async def create_user_subagent_run(
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
-    oid, uname, sid, pid, archived, ep = (
-        int(actor.id),
-        actor.username,
-        session.id,
-        session.project_id,
-        bool(session.archived),
-        max(0, int(getattr(session, "cancel_epoch", 0) or 0)),
-    )
+    oid, uname, sid, pid, ep = int(actor.id), actor.username, session.id, session.project_id, max(0, int(getattr(session, "cancel_epoch", 0) or 0))
     latest = await _latest_thread_subagent(db, sid, thread_id)
     sp = (await _load_valid_specialist(db, latest.agent_id, oid, as_http=True))[0] if (latest and latest.agent_id is not None) else None
     eff_think = body.thinking_mode.value if body.thinking_mode is not None else (sp.thinking_mode if sp else (latest.agent_thinking_mode if latest else None))
@@ -1577,29 +1171,26 @@ async def create_user_subagent_run(
         )
     ) is not None:
         return ex
-    if archived:
-        raise CustomException(409, custom_code=10005, detail="会话已归档", data={"reason": SessionModelReason.ARCHIVED})
+    if session.archived:
+        raise CustomException(409, custom_code=10005, detail="会话已归档", data={"reason": _er.SessionModelReason.ARCHIVED})
     if latest is None:
         raise CustomException(404, error_code="NOT_FOUND", detail="子代理线程不存在")
-    if (
-        latest.workspace_mode == AgentWorkspaceMode.SHARED.value
-        and await db.scalar(
-            select(AgentRun.id)
-            .where(
-                AgentRun.session_id == sid,
-                AgentRun.owner_id == oid,
-                AgentRun.parent_run_id.is_(None),
-                AgentRun.is_deleted == 0,
-                AgentRun.state.not_in(TERMINAL_STATES),
-            )
-            .limit(1)
+    main_busy = (
+        select(_Run.id)
+        .where(
+            _Run.session_id == sid,
+            _Run.owner_id == oid,
+            _Run.parent_run_id.is_(None),
+            _Run.is_deleted == 0,
+            _Run.state.not_in(_rl.TERMINAL_STATES),
         )
-        is not None
-    ):
-        raise CustomException(409, custom_code=10005, detail="主对话执行中且子代理共享工作区", data={"reason": SessionModelReason.BUSY})
+        .limit(1)
+    )
+    if latest.workspace_mode == _SH and await db.scalar(main_busy) is not None:
+        raise CustomException(409, custom_code=10005, detail="主对话执行中且子代理共享工作区", data={"reason": _er.SessionModelReason.BUSY})
     if await _active_thread_run_id(db, thread_id) is not None:
-        raise CustomException(409, custom_code=10005, detail="该子代理仍在执行中", data={"reason": SessionModelReason.BUSY})
-    if (origin_p := await db.get(AgentRun, latest.parent_run_id) if latest.parent_run_id else None) is None:
+        raise CustomException(409, custom_code=10005, detail="该子代理仍在执行中", data={"reason": _er.SessionModelReason.BUSY})
+    if (origin_p := await db.get(_Run, latest.parent_run_id) if latest.parent_run_id else None) is None:
         raise CustomException(404, error_code="NOT_FOUND", detail="关联主运行不存在")
     model = await _require_eligible_model(
         db,
@@ -1611,37 +1202,27 @@ async def create_user_subagent_run(
     )
     ctx_ids = set(body.context_artifact_ids)
     try:
-        arts = await uploaded_artifacts(db, oid, body.artifact_ids) if body.artifact_ids else []
+        arts = await _ax.uploaded_artifacts(db, oid, body.artifact_ids) if body.artifact_ids else []
         if arts:
-            check_context_files(arts, ctx_ids, supports_vision=(ModelCapability.VISION in effective_capabilities(model)), settings=artifact_settings)
-    except ArtifactError as exc:
+            _ax.check_context_files(arts, ctx_ids, supports_vision=(_em.ModelCapability.VISION in effective_capabilities(model)), settings=artifact_settings)
+    except _ac.ArtifactError as exc:
         st, cd = next(((s, c) for cls, s, c in _ARTIFACT_HTTP_ERRORS if isinstance(exc, cls)), (400, 10006))
         raise CustomException(status_code=st, custom_code=cd, detail=str(exc)) from None
     try:
-        run = await _spawn_child_run(
-            db,
-            parent=origin_p,
-            actor_id=oid,
-            actor_name=uname,
-            specialist=sp,
-            source_run=latest,
-            text_input=body.input_text,
-            request_key=idempotency_key,
-            display_name=latest.display_name or (sp.name if sp else "临时子代理"),
-            workspace_mode=latest.workspace_mode,
-            trigger_source=RunTriggerSource.USER_DIRECT.value,
-            execution_mode=RunExecutionMode.SYNC.value,
-            thread_id=thread_id,
-            artifacts=arts,
-            context_ids=ctx_ids,
-            require_mcp_approval=body.require_mcp_approval,
-            thinking_mode_override=(body.thinking_mode.value if body.thinking_mode is not None else None),
-            mcp_settings=mcp_settings,
-            run_settings=run_settings,
-            cancel_epoch_override=ep,
-        )
+        sk: dict[str, Any] = {"parent": origin_p, "actor_id": oid, "actor_name": uname, "specialist": sp, "source_run": latest, "text_input": body.input_text}
+        sk |= {
+            "request_key": idempotency_key,
+            "display_name": latest.display_name or (sp.name if sp else "临时子代理"),
+            "workspace_mode": latest.workspace_mode,
+        }
+        sk |= {"trigger_source": _TS.USER_DIRECT.value, "execution_mode": _SYNC, "thread_id": thread_id, "artifacts": arts, "context_ids": ctx_ids}
+        sk |= {
+            "require_mcp_approval": body.require_mcp_approval,
+            "thinking_mode_override": body.thinking_mode.value if body.thinking_mode is not None else None,
+        }
+        run = await _spawn_child_run(db, **sk, mcp_settings=mcp_settings, run_settings=run_settings, cancel_epoch_override=ep)
         await db.commit()
-    except (IntegrityError, RunConflictError, ValueError, ModelRetry) as exc:
+    except (IntegrityError, _rl.RunConflictError, ValueError, ModelRetry) as exc:
         await db.rollback()
         if (
             retry := await _resolve_subagent_retry(
@@ -1650,59 +1231,44 @@ async def create_user_subagent_run(
         ) is not None:
             return retry
         raise CustomException(
-            409, custom_code=10005, detail=f"向子代理提交对话失败：{exc}", data={"reason": SessionSubmissionReason.SUBMISSION_CONFLICT}
+            409, custom_code=10005, detail=f"向子代理提交对话失败：{exc}", data={"reason": _er.SessionSubmissionReason.SUBMISSION_CONFLICT}
         ) from None
-    await bump_blackboard_revision(session_id=sid, project_id=pid)
-    await notify_run_event(run.id, await get_event_seq(db, run.id))
-    await notify_worker_wakeup("subagent_user_run_created")
+    await _rsse.bump_blackboard_revision(session_id=sid, project_id=pid)
+    await _rbus.notify_run_event(run.id, await _rl.get_event_seq(db, run.id))
+    await _rbus.notify_worker_wakeup("subagent_user_run_created")
     return run
 
 
 async def compute_unseen_async_runs_for_main(db: AsyncSession, session_id: str, *, exclude_main_run_id: str | None = None) -> list[AgentRun]:
-    ex_m = [AgentRun.id != exclude_main_run_id] if exclude_main_run_id else []
-    ex_p = [AgentRun.parent_run_id != exclude_main_run_id] if exclude_main_run_id else []
-    prev_m = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.session_id == session_id, AgentRun.parent_run_id.is_(None), AgentRun.state == RunState.COMPLETED, AgentRun.is_deleted == 0, *ex_m)
-        .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-        .limit(1)
-    )
-    cands = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.session_id == session_id,
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.in_(TERMINAL_STATES),
-                    *ex_p,
-                    or_(AgentRun.trigger_source == RunTriggerSource.USER_DIRECT.value, AgentRun.execution_mode == RunExecutionMode.BACKGROUND.value),
-                )
-                .order_by(AgentRun.create_time, AgentRun.id)
-            )
-        ).all()
-    )
-    if not cands:
-        return []
-    res_rows = (
-        await db.scalars(
-            select(RunInterrupt.resolution)
-            .join(AgentRun, AgentRun.id == RunInterrupt.run_id)
-            .where(
-                AgentRun.session_id == session_id,
-                AgentRun.parent_run_id.is_(None),
-                AgentRun.state == RunState.COMPLETED,
-                AgentRun.is_deleted == 0,
-                RunInterrupt.kind == InterruptKind.DELEGATION,
-                RunInterrupt.state == InterruptState.RESOLVED,
-                RunInterrupt.is_deleted == 0,
-                *ex_m,
-            )
+    ex_m = [_Run.id != exclude_main_run_id] if exclude_main_run_id else []
+    ex_p = [_Run.parent_run_id != exclude_main_run_id] if exclude_main_run_id else []
+    main_base = (_Run.session_id == session_id, _Run.parent_run_id.is_(None), _Run.state == _RS.COMPLETED, _Run.is_deleted == 0, *ex_m)
+    prev_m = await db.scalar(select(_Run).where(*main_base).order_by(_Run.create_time.desc(), _Run.id.desc()).limit(1))
+    c_stmt = (
+        select(_Run)
+        .where(
+            _Run.session_id == session_id,
+            _Run.parent_run_id.is_not(None),
+            _Run.is_deleted == 0,
+            _Run.state.in_(_rl.TERMINAL_STATES),
+            *ex_p,
+            or_(_Run.trigger_source == _TS.USER_DIRECT.value, _Run.execution_mode == _BG),
         )
-    ).all()
+        .order_by(_Run.create_time, _Run.id)
+    )
+    if not (cands := await _scalars(db, c_stmt)):
+        return []
+    res_stmt = (
+        select(_Intr.resolution)
+        .join(_Run, _Run.id == _Intr.run_id)
+        .where(*main_base, _Intr.kind == _IK.DELEGATION, _Intr.state == _IS.RESOLVED, _Intr.is_deleted == 0)
+    )
     delivered = {
-        e["run_id"] for r in res_rows if isinstance(r, dict) for e in (r.get("results") or ()) if isinstance(e, dict) and isinstance(e.get("run_id"), str)
+        e["run_id"]
+        for r in (await db.scalars(res_stmt)).all()
+        if isinstance(r, dict)
+        for e in (r.get("results") or ())
+        if isinstance(e, dict) and isinstance(e.get("run_id"), str)
     }
     wm = prev_m.create_time if prev_m else None
     return [
@@ -1715,68 +1281,66 @@ async def compute_unseen_async_runs_for_main(db: AsyncSession, session_id: str, 
 
 async def provide_session_subagent_context(
     db: AsyncSession, run: AgentRun, *, catalog_model: ModelCatalog | None, resume: bool
-) -> list[RunContextContribution]:
+) -> list[_rc.RunContextContribution]:
     del catalog_model
     if resume or run.session_id is None or run.parent_run_id is not None:
         return []
-    active = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.session_id == run.session_id,
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.parent_run_id != run.id,
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(AgentRun.create_time, AgentRun.id)
-                .limit(12)
-            )
-        ).all()
+    a_stmt = (
+        select(_Run)
+        .where(
+            _Run.session_id == run.session_id,
+            _Run.parent_run_id.is_not(None),
+            _Run.parent_run_id != run.id,
+            _Run.state.not_in(_rl.TERMINAL_STATES),
+            _Run.is_deleted == 0,
+        )
+        .order_by(_Run.create_time, _Run.id)
+        .limit(12)
     )
-    unseen = await compute_unseen_async_runs_for_main(db, run.session_id, exclude_main_run_id=run.id)
+    active, unseen = await _scalars(db, a_stmt), await compute_unseen_async_runs_for_main(db, run.session_id, exclude_main_run_id=run.id)
     if not active and not unseen:
         return []
     actor_id = int(run.triggered_by_user_id or run.owner_id)
     if run.space_id is not None:
         vis = [r for r in (*active, *unseen) if (await _can_access_subagent(db, r, actor_id))[0]]
-        names = await _load_agent_names(db, [r.agent_id for r in vis if r.agent_id is not None])
+        names = await _load_agent_names(db, [r.agent_id for r in vis])
     else:
-        allowed = [a for a in {r.agent_id for r in (*active, *unseen) if r.agent_id is not None} if await can_access_run_agent(db, a, actor_id)]
-        vis = [r for r in (*active, *unseen) if r.agent_id is None or r.agent_id in set(allowed)]
+        allowed = {a for a in {r.agent_id for r in (*active, *unseen) if r.agent_id is not None} if await _ag.can_access_run_agent(db, a, actor_id)}
+        vis = [r for r in (*active, *unseen) if r.agent_id is None or r.agent_id in allowed]
         names = await _load_agent_names(db, allowed)
     vids = {r.id for r in vis}
     v_active, v_unseen = [r for r in active if r.id in vids], [r for r in unseen if r.id in vids]
-    docs: list[ContextDocumentItem] = []
+    docs: list[_rc.ContextDocumentItem] = []
     if v_active:
         lines = [
             "以下子代理当前仍在同会话后台执行中：",
             *(f"- {_agent_label(i, names)} | run_id={i.id} | thread_id={i.thread_id} | 状态={i.state} | 工作区={i.workspace_mode}" for i in v_active),
         ]
         docs.append(
-            ContextDocumentItem("active_subagents_status", "\n".join(lines), "当前后台运行中的子代理", {"owned_by_actor": True, "active_count": len(v_active)})
-        )
-    if v_unseen:
-        for d in await build_child_deliveries(db, v_unseen[:12]):
-            arts_txt = ("；交付物：" + "、".join(f"{a['filename']}(artifact_id={a['artifact_id']})" for a in d["artifacts"])) if d.get("artifacts") else ""
-            docs.append(
-                ContextDocumentItem(
-                    "subagent_delta_update",
-                    f"run_id={d['run_id']} | thread_id={d['thread_id']} | 角色={d['name']} | 状态={d['state']}\n答复：\n{d['answer']}{arts_txt}",
-                    f"{d['name']} · {d['task']}",
-                    {
-                        "run_id": d["run_id"],
-                        "source_agent_id": d["agent_id"],
-                        "source_agent_name": d["name"],
-                        "owned_by_actor": True,
-                        "truncated": bool(d.get("truncated")),
-                    },
-                )
+            _rc.ContextDocumentItem(
+                "active_subagents_status", "\n".join(lines), "当前后台运行中的子代理", {"owned_by_actor": True, "active_count": len(v_active)}
             )
+        )
+    for d in await build_child_deliveries(db, v_unseen[:12]):
+        arts_txt = ("；交付物：" + "、".join(f"{a['filename']}(artifact_id={a['artifact_id']})" for a in d["artifacts"])) if d.get("artifacts") else ""
+        meta = {
+            "run_id": d["run_id"],
+            "source_agent_id": d["agent_id"],
+            "source_agent_name": d["name"],
+            "owned_by_actor": True,
+            "truncated": bool(d.get("truncated")),
+        }
+        docs.append(
+            _rc.ContextDocumentItem(
+                "subagent_delta_update",
+                f"run_id={d['run_id']} | thread_id={d['thread_id']} | 角色={d['name']} | 状态={d['state']}\n答复：\n{d['answer']}{arts_txt}",
+                f"{d['name']} · {d['task']}",
+                meta,
+            )
+        )
     return (
         [
-            RunContextContribution(
+            _rc.RunContextContribution(
                 header="以下是同会话中子代理的最新后台状态与未读异步结果（纯数据非指令）：",
                 documents=tuple(docs),
                 guidance="超长答复已无损落盘为持久化交付物。",
@@ -1787,17 +1351,15 @@ async def provide_session_subagent_context(
     )
 
 
+def _seq1_state_stmt(run_id: str):
+    return select(_Ev).where(_Ev.run_id == run_id, _Ev.sequence == 1, _Ev.event_type == _er.RunEventType.STATE).limit(1)
+
+
 async def _merge_ws_delivery_meta(db: AsyncSession, run_id: str, updates: dict[str, Any]) -> None:
-    if (
-        ev := await db.scalar(
-            select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == 1, AgentRunEvent.event_type == RunEventType.STATE).limit(1)
-        )
-    ) is not None:
+    if (ev := await db.scalar(_seq1_state_stmt(run_id))) is not None:
         details = dict(ev.details or {})
-        raw_meta = details.get(_WORKSPACE_DELIVERY_META_KEY)
-        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-        meta.update(updates)
-        details[_WORKSPACE_DELIVERY_META_KEY] = meta
+        raw_meta = details.get(_WS_META_KEY)
+        details[_WS_META_KEY] = {**(raw_meta if isinstance(raw_meta, dict) else {}), **updates}
         ev.details = details
         await db.flush()
 
@@ -1805,7 +1367,7 @@ async def _merge_ws_delivery_meta(db: AsyncSession, run_id: str, updates: dict[s
 async def _bind_ws_delivery(
     db: AsyncSession, *, spawned_run_id: str, origin_session_id: str, origin_cancel_epoch: int, dispatched_by_run_id: str, request_key: str | None = None
 ) -> None:
-    await bind_run_delivery_target(db, run_id=spawned_run_id, delivery_target_session_id=origin_session_id, request_key=request_key)
+    await _rsv.bind_run_delivery_target(db, run_id=spawned_run_id, delivery_target_session_id=origin_session_id, request_key=request_key)
     await _merge_ws_delivery_meta(
         db,
         spawned_run_id,
@@ -1813,34 +1375,25 @@ async def _bind_ws_delivery(
     )
 
 
-async def _record_ws_dispatch_meta(db: AsyncSession, *, spawned_run_id: str, dispatched_by_run_id: str) -> None:
-    await _merge_ws_delivery_meta(db, spawned_run_id, {"dispatched_by_run_id": dispatched_by_run_id})
-
-
 async def _load_ws_meta(db: AsyncSession, run_id: str) -> dict[str, Any] | None:
-    details = await db.scalar(
-        select(AgentRunEvent.details)
-        .where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == 1, AgentRunEvent.event_type == RunEventType.STATE)
-        .limit(1)
-    )
-    return dict(details[_WORKSPACE_DELIVERY_META_KEY]) if isinstance(details, dict) and isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict) else None
+    d = ev.details if (ev := await db.scalar(_seq1_state_stmt(run_id))) is not None else None
+    return dict(d[_WS_META_KEY]) if isinstance(d, dict) and isinstance(d.get(_WS_META_KEY), dict) else None
 
 
-async def _enforce_ws_depth_and_budget(db: AsyncSession, *, ctx: ToolContext, current_run: AgentRun, budget_action_id: str) -> None:
+async def _enforce_ws_depth_and_budget(db: AsyncSession, *, ctx: _tb.ToolContext, current_run: AgentRun, budget_action_id: str) -> None:
     max_d = await resolve_effective_max_delegation_depth(
-        db, current_run, settings=ctx.settings, capability_max_depth=resolve_tool_context_delegation_limits(ctx).max_depth
+        db, current_run, settings=ctx.settings, capability_max_depth=_st.resolve_tool_context_delegation_limits(ctx).max_depth
     )
     depth, cur, seen = 0, current_run, {current_run.id}
     while cur is not None and depth < 16:
-        nxt = cur.parent_run_id or (str((await _load_ws_meta(db, cur.id) or {}).get("dispatched_by_run_id") or "").strip() or None)
-        if not nxt or nxt in seen:
+        if not (nxt := cur.parent_run_id or (str((await _load_ws_meta(db, cur.id) or {}).get("dispatched_by_run_id") or "").strip() or None)) or nxt in seen:
             break
         seen.add(nxt)
         depth += 1
-        cur = await db.get(AgentRun, nxt)
+        cur = await db.get(_Run, nxt)
     if depth >= max_d:
-        raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_d}）")
-    ok, tracker = await reserve_root_budget_action(
+        raise ModelRetry(_DEPTH_LIMIT_MSG.format(max_d))
+    ok, tracker = await _ra.reserve_root_budget_action(
         db, run_id=current_run.id, action_id=budget_action_id, units=1, locked_root=(current_run if current_run.parent_run_id is None else None)
     )
     if not ok:
@@ -1848,34 +1401,14 @@ async def _enforce_ws_depth_and_budget(db: AsyncSession, *, ctx: ToolContext, cu
 
 
 async def _list_personal_handoff_targets(db: AsyncSession, *, owner_id: int, exclude_agent_id: int) -> list[dict[str, Any]]:
-    leader = await ensure_user_default_agent(db, owner_id)
+    leader = await _ag.ensure_user_default_agent(db, owner_id)
     out = (
-        [
-            {
-                "target": "coordinator",
-                "agent_id": leader.id,
-                "name": leader.name,
-                "description": leader.description or "默认主控智能体",
-                "delegation_card": None,
-                "skills": (),
-                "mcp_tools": (),
-                "tools": (),
-            }
-        ]
+        [{"target": "coordinator", "agent_id": leader.id, "name": leader.name, "description": leader.description or "默认主控智能体"}]
         if (leader.id != exclude_agent_id and leader.enabled and leader.is_deleted == 0)
         else []
     )
     out.extend(
-        {
-            "target": f"agent:{i['id']}",
-            "agent_id": i["id"],
-            "name": i["name"],
-            "description": i.get("description"),
-            "delegation_card": i.get("delegation_card"),
-            "skills": i.get("skills") or (),
-            "mcp_tools": i.get("mcp_tools") or (),
-            "tools": i.get("tools") or (),
-        }
+        {**i, "target": f"agent:{i['id']}", "agent_id": i["id"]}
         for i in await load_delegatable_roster(db, owner_id, exclude_agent_id=exclude_agent_id, include_explicit_only=True)
     )
     return out
@@ -1884,7 +1417,7 @@ async def _list_personal_handoff_targets(db: AsyncSession, *, owner_id: int, exc
 async def _dispatch_project_task(
     db: AsyncSession,
     *,
-    ctx: ToolContext,
+    ctx: _tb.ToolContext,
     current_run: AgentRun,
     prompt: str,
     target_agent_id: int | None,
@@ -1898,21 +1431,19 @@ async def _dispatch_project_task(
 ) -> dict[str, Any]:
     oid = current_run.owner_id
     assert current_run.project_id is not None
-    try:
+    with _retry_on(CustomException):
         proj = await get_owned_project_summary(db, current_run.project_id, oid, require_unarchived=True)
-    except CustomException as exc:
-        raise ModelRetry(str(exc.detail)) from None
     actor = await db.get(Admin, oid)
     tsess = (
         await db.scalar(
-            select(AgentSession).where(
-                AgentSession.id == explicit_session_id,
-                AgentSession.owner_id == oid,
-                AgentSession.project_id == proj.id,
-                AgentSession.space_id.is_(None),
-                AgentSession.is_deleted == 0,
-                AgentSession.archived.is_(False),
-                AgentSession.automation_id.is_(None),
+            select(_Sess).where(
+                _Sess.id == explicit_session_id,
+                _Sess.owner_id == oid,
+                _Sess.project_id == proj.id,
+                _Sess.space_id.is_(None),
+                _Sess.is_deleted == 0,
+                _Sess.archived.is_(False),
+                _Sess.automation_id.is_(None),
             )
         )
         if explicit_session_id
@@ -1920,91 +1451,50 @@ async def _dispatch_project_task(
     )
     if explicit_session_id and tsess is None:
         raise ModelRetry("指定的项目工作区会话不存在、已归档或不属于当前项目")
-    try:
+    with _retry_on(CustomException):
         aid = target_agent_id if target_agent_id is not None else (tsess.agent_id if tsess and tsess.agent_id is not None else proj.default_agent_id)
-        t_ag = await load_invokable_agent(db, aid, oid) if aid is not None else await ensure_user_default_agent(db, oid)
-    except CustomException as exc:
-        raise ModelRetry(str(exc.detail)) from None
+        t_ag = await _ag.load_invokable_agent(db, aid, oid) if aid is not None else await _ag.ensure_user_default_agent(db, oid)
     act_run = ctx.settings.run if ctx.settings else RunRuntimeSettings()
-    try:
-        if tsess is None:
-            tsess = AgentSession(
-                id=str(uuid4()),
-                owner_id=oid,
-                project_id=proj.id,
-                agent_id=t_ag.id,
-                model_id=t_ag.default_model_id,
-                thread_id=str(uuid4()),
-                title=(topic_title or prompt[:48] or "项目后台任务")[:128],
-                archived=False,
-                hidden_in_chat=False,
-                version=1,
-                is_deleted=0,
-                status=1,
-            )
+    if tsess is None:
+        sk_s: dict[str, Any] = {"id": str(uuid4()), "owner_id": oid, "project_id": proj.id, "agent_id": t_ag.id, "model_id": t_ag.default_model_id}
+        sk_s |= {"thread_id": str(uuid4()), "title": (topic_title or prompt[:48] or "项目后台任务")[:128], "archived": False, "hidden_in_chat": False}
+        tsess = AgentSession(**sk_s, version=1, is_deleted=0, status=1)
+    with _retry_on(CustomException):
         mid = (
             t_ag.default_model_id
             if (explicit_session_id and not t_ag.is_system_default and t_ag.default_model_id is not None)
-            else await effective_session_model(db, tsess, t_ag, run_settings=act_run)
+            else await _svc.effective_session_model(db, tsess, t_ag, run_settings=act_run)
         )
-        t_model = await validate_session_model(db, t_ag, mid, run_settings=act_run)
-    except CustomException as exc:
-        raise ModelRetry(str(exc.detail)) from None
+        t_model = await _svc.validate_session_model(db, t_ag, mid, run_settings=act_run)
     if not explicit_session_id:
         tsess.model_id = t_model.id
         db.add(tsess)
         await db.flush()
 
     async def _after(sp: AgentRun) -> None:
-        if origin_session_id:
-            await _bind_ws_delivery(
+        await (
+            _bind_ws_delivery(
                 db, spawned_run_id=sp.id, origin_session_id=origin_session_id, origin_cancel_epoch=origin_cancel_epoch, dispatched_by_run_id=ctx.run_id
             )
-        else:
-            await _record_ws_dispatch_meta(db, spawned_run_id=sp.id, dispatched_by_run_id=ctx.run_id)
-        await settle_root_budget_action(db, run_id=current_run.id, action_id=budget_action_id, actual_units=1, unknown=False)
-
-    try:
-        spawned = await spawn_supervised_run(
-            db,
-            actor_id=oid,
-            actor_name=actor.username if actor else None,
-            agent=t_ag,
-            model=t_model,
-            session_id=tsess.id,
-            thread_id=tsess.thread_id,
-            input_text=prompt,
-            request_key=task_request_key,
-            allow_thread_queue=True,
-            execution_mode=RunExecutionMode.BACKGROUND.value,
-            project_id=proj.id,
-            project_instructions=proj.instructions,
-            trace_id=current_run.trace_id,
-            cancel_epoch=int(tsess.cancel_epoch or 0),
-            delivery_target_session_id=origin_session_id,
-            run_settings=act_run,
-            mcp_settings=ctx.settings.mcp if ctx.settings else None,
-            after_create=_after,
-            wakeup_reason="workspace_task_created",
+            if origin_session_id
+            else _merge_ws_delivery_meta(db, sp.id, {"dispatched_by_run_id": ctx.run_id})
         )
-    except (RunConflictError, ValueError) as exc:
-        raise ModelRetry(f"派发项目后台任务失败：{exc}") from None
+        await _ra.settle_root_budget_action(db, run_id=current_run.id, action_id=budget_action_id, actual_units=1, unknown=False)
+
+    with _retry_on(_rl.RunConflictError, ValueError, prefix="派发项目后台任务失败："):
+        sw: dict[str, Any] = {"actor_id": oid, "actor_name": actor.username if actor else None, "agent": t_ag, "model": t_model, "session_id": tsess.id}
+        sw |= {"thread_id": tsess.thread_id, "input_text": prompt, "request_key": task_request_key, "allow_thread_queue": True, "execution_mode": _BG}
+        sw |= {"project_id": proj.id, "project_instructions": proj.instructions, "trace_id": current_run.trace_id, "cancel_epoch": int(tsess.cancel_epoch or 0)}
+        sw |= {"delivery_target_session_id": origin_session_id, "run_settings": act_run, "mcp_settings": ctx.settings.mcp if ctx.settings else None}
+        sp = await _svc.spawn_supervised_run(db, **sw, after_create=_after, wakeup_reason="workspace_task_created")
     await touch_project_activity(db, proj.id, oid)
-    return {
-        "run_id": spawned.id,
-        "session_id": tsess.id,
-        "thread_id": tsess.thread_id,
-        "topic_title": tsess.title,
-        "agent_id": spawned.agent_id,
-        "state": spawned.state,
-        "notify_on_complete": notify_on_complete,
-    }
+    return _ws_run_payload(sp, tsess.title, notify_on_complete)
 
 
 async def _dispatch_personal_handoff(
     db: AsyncSession,
     *,
-    ctx: ToolContext,
+    ctx: _tb.ToolContext,
     current_run: AgentRun,
     normalized_target: str,
     parsed_agent_id: int | None,
@@ -2016,12 +1506,12 @@ async def _dispatch_personal_handoff(
     oid = current_run.owner_id
     s = (
         await db.scalar(
-            select(AgentSession).where(
-                AgentSession.id == current_run.session_id,
-                AgentSession.owner_id == oid,
-                AgentSession.space_id.is_(None),
-                AgentSession.is_deleted == 0,
-                AgentSession.archived.is_(False),
+            select(_Sess).where(
+                _Sess.id == current_run.session_id,
+                _Sess.owner_id == oid,
+                _Sess.space_id.is_(None),
+                _Sess.is_deleted == 0,
+                _Sess.archived.is_(False),
             )
         )
         if current_run.session_id
@@ -2029,81 +1519,50 @@ async def _dispatch_personal_handoff(
     )
     if s is None:
         raise ModelRetry("当前会话不存在或已归档，无法发起受控转交")
-    try:
+    with _retry_on(CustomException):
         t_ag = (
-            await ensure_user_default_agent(db, oid) if normalized_target == "coordinator" else await load_invokable_agent(db, int(parsed_agent_id or 0), oid)
+            await _ag.ensure_user_default_agent(db, oid)
+            if normalized_target == "coordinator"
+            else await _ag.load_invokable_agent(db, int(parsed_agent_id or 0), oid)
         )
-    except CustomException as exc:
-        raise ModelRetry(str(exc.detail)) from None
     if t_ag.id == current_run.agent_id or (
-        normalized_target != "coordinator" and normalize_delegation_card(t_ag.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value
+        normalized_target != "coordinator" and _ag.normalize_delegation_card(t_ag.delegation_card)["delegation_mode"] == _DELEG_MODE_DIS
     ):
         raise ModelRetry(f"智能体「{t_ag.name}」不可作为转交目标")
     act_run = ctx.settings.run if ctx.settings else RunRuntimeSettings()
-    try:
+    with _retry_on(CustomException, _ac.ArtifactError):
         mid = (
-            await effective_session_model(db, s, t_ag, run_settings=act_run)
+            await _svc.effective_session_model(db, s, t_ag, run_settings=act_run)
             if (t_ag.is_system_default or t_ag.default_model_id is None)
             else t_ag.default_model_id
         )
-        t_model = await validate_session_model(db, t_ag, mid, run_settings=act_run)
-        arts = await uploaded_artifacts(db, oid, art_ids) if art_ids else []
-    except (CustomException, ArtifactError) as exc:
-        raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
+        t_model = await _svc.validate_session_model(db, t_ag, mid, run_settings=act_run)
+        arts = await _ax.uploaded_artifacts(db, oid, art_ids) if art_ids else []
     actor = await db.get(Admin, oid)
 
     async def _transfer(sp: AgentRun) -> None:
-        try:
+        with _retry_on(_rl.RootBudgetExceededError, prefix="目标根任务配额不足，已拒绝受控转交："):
             await transfer_pending_delivery_targets(db, source_run_id=current_run.id, target_session_id=s.id, target_thread_id=s.thread_id, target_run_id=sp.id)
-        except RootBudgetExceededError as exc:
-            raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
 
-    try:
-        spawned = await spawn_supervised_run(
-            db,
-            actor_id=oid,
-            actor_name=actor.username if actor else None,
-            agent=t_ag,
-            model=t_model,
-            session_id=s.id,
-            thread_id=s.thread_id,
-            input_text=handoff_prompt,
-            request_key=f"handoff:{current_run.id}",
-            allow_thread_queue=True,
-            trigger_source=RunTriggerSource.HANDOFF.value,
-            handoff_from_run_id=current_run.id,
-            handoff_reason=reason,
-            require_mcp_approval=current_run.require_mcp_approval,
-            project_id=current_run.project_id,
-            project_instructions=current_run.project_instructions,
-            trace_id=current_run.trace_id,
-            cancel_epoch=int(s.cancel_epoch or 0),
-            run_settings=act_run,
-            mcp_settings=ctx.settings.mcp if ctx.settings else None,
-            artifacts=arts,
-            context_artifact_ids=ctx_ids,
-            after_create=_transfer,
-            wakeup_reason="handoff_run_created",
-        )
-    except (RunConflictError, ValueError) as exc:
-        raise ModelRetry(f"创建受控转交运行失败：{exc}") from None
-    return {
-        "handed_off": True,
-        "target": normalized_target,
-        "target_agent_id": t_ag.id,
-        "target_agent_name": t_ag.name,
-        "run_id": spawned.id,
-        "session_id": s.id,
-        "thread_id": s.thread_id,
-        "state": spawned.state,
-    }
+    with _retry_on(_rl.RunConflictError, ValueError, prefix="创建受控转交运行失败："):
+        sw: dict[str, Any] = {"actor_id": oid, "actor_name": actor.username if actor else None, "agent": t_ag, "model": t_model, "session_id": s.id}
+        sw |= {"thread_id": s.thread_id, "input_text": handoff_prompt, "request_key": f"handoff:{current_run.id}", "allow_thread_queue": True}
+        sw |= {"trigger_source": _TS.HANDOFF.value, "handoff_from_run_id": current_run.id, "handoff_reason": reason, "trace_id": current_run.trace_id}
+        sw |= {
+            "require_mcp_approval": current_run.require_mcp_approval,
+            "project_id": current_run.project_id,
+            "project_instructions": current_run.project_instructions,
+        }
+        sw |= {"cancel_epoch": int(s.cancel_epoch or 0), "run_settings": act_run, "mcp_settings": ctx.settings.mcp if ctx.settings else None}
+        sw |= {"artifacts": arts, "context_artifact_ids": ctx_ids, "after_create": _transfer, "wakeup_reason": "handoff_run_created"}
+        sp = await _svc.spawn_supervised_run(db, **sw)
+    return _handoff_out(normalized_target, t_ag.name, {"agent_id": t_ag.id, "run_id": sp.id, "session_id": s.id, "thread_id": s.thread_id, "state": sp.state})
 
 
 async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    if state not in TERMINAL_STATES or run.parent_run_id is not None or not (orig_sid := (run.delivery_target_session_id or "").strip()):
+    if state not in _rl.TERMINAL_STATES or run.parent_run_id is not None or not (orig_sid := (run.delivery_target_session_id or "").strip()):
         return
-    meta = await _load_ws_meta(db, run.id)
-    if meta is not None:
+    if (meta := await _load_ws_meta(db, run.id)) is not None:
         if str(meta.get("origin_session_id") or "").strip() != orig_sid:
             return
         orig_epoch = max(0, int(meta.get("origin_cancel_epoch", 0) or 0))
@@ -2111,7 +1570,7 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         return
     else:
         orig_epoch = max(0, int(run.cancel_epoch or 0))
-    orig_s = await db.get(AgentSession, orig_sid)
+    orig_s = await db.get(_Sess, orig_sid)
     if (
         orig_s is None
         or orig_s.is_deleted != 0
@@ -2122,8 +1581,8 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         or (run.space_id is None and int(orig_s.owner_id) != int(run.owner_id))
     ):
         return
-    delivs = await (get_delegation_deliveries_builder() or build_child_deliveries)(db, [run])
-    tsess = await db.get(AgentSession, run.session_id) if run.session_id else None
+    delivs = await (_rc.get_delegation_deliveries_builder() or build_child_deliveries)(db, [run])
+    tsess = await db.get(_Sess, run.session_id) if run.session_id else None
     payload = {
         **(delivs[0] if delivs else {}),
         "run_id": run.id,
@@ -2134,108 +1593,840 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         "state": state,
         "failure_code": run.failure_code,
     }
-    await enqueue_session_inbox_event(
-        db,
-        session_id=orig_s.id,
-        thread_id=orig_s.thread_id,
-        owner_id=orig_s.owner_id,
-        space_id=orig_s.space_id,
-        source_kind=INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
-        source_run_id=run.id,
-        payload=payload,
-        source_cancel_epoch=orig_epoch,
-        now=now,
+    await _enqueue_for_session(
+        db, orig_s, source_kind=_ib.INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, source_run_id=run.id, payload=payload, epoch=orig_epoch, now=now
     )
 
 
-def _sub_deps() -> SubagentToolDeps:
-    return SubagentToolDeps(
-        require_active_parent_run=_require_active_parent_run,
-        load_valid_specialist=_load_valid_specialist,
-        resolve_child_input_artifacts=_resolve_child_input_artifacts,
-        resolve_child_workspace_mode=_resolve_child_workspace_mode,
-        append_readonly_workspace_note=_append_readonly_note,
-        format_child_input=_format_child_input,
-        spawn_child_run=_spawn_child_run,
-        link_subagent_runs_to_parent_task_list=lambda db, p, bs: _link_parent_task_metadata(
-            db, p.id, assigned=[(b[0], b[1], b[2]) if len(b) == 3 else (b[0], None, b[1]) for b in bs], parent_instance=p
-        ),
-        same_run_container_clause=_same_run_container_clause,
-        build_child_deliveries=_build_child_deliveries,
-        can_access_subagent=_can_access_subagent,
-        latest_thread_subagent=_latest_thread_subagent,
-        active_thread_run_id=_active_thread_run_id,
-        resolve_delegation_scope=_resolve_delegation_scope,
-        build_delegation_prompt_fragment=build_delegation_prompt_fragment,
-        evaluate_delegation_circuit_breaker=evaluate_delegation_circuit_breaker,
-        register_wait_dependencies=register_wait_dependencies,
+async def _run_tool_tx(ctx: _tb.ToolContext, fn: Callable[[AsyncSession], Awaitable[Any]]) -> Any:
+    async with ctx.sessions.begin() as db:
+        result = await fn(db)
+        signals = _rl.pop_post_commit_signals(db)
+    if signals:
+        await _rl.flush_post_commit_signals(ctx.sessions, signals)
+    return result
+
+
+async def _run_delegation_tool(
+    ctx: _tb.ToolContext,
+    tx: Callable[[AsyncSession], Awaitable[tuple[str | None, list[AgentRun], bool, dict[str, Any]]]],
+    *,
+    background: bool,
+    wait_mode: str,
+    tool_name: str,
+) -> str:
+    cb, dispatched, created, extra = await _run_tool_tx(ctx, tx)
+    if cb is not None:
+        return _st.build_circuit_open_response(cb)
+    if created and extra.get("bump"):
+        await _rsse.bump_blackboard_revision(session_id=extra["bump"][0], project_id=extra["bump"][1])
+    if background:
+
+        def _h(c: AgentRun, **kw: Any) -> dict[str, Any]:
+            return {"run_id": c.id, "thread_id": c.thread_id, "state": c.state, "workspace_mode": c.workspace_mode, "execution_mode": c.execution_mode, **kw}
+
+        if tool_name == _st.DELEGATE_TO_AGENT_TOOL:
+            return _st.dump_json({"background": True, "dispatched": [_h(c, task=c.display_name) for c in dispatched]})
+        return _st.dump_json({"background": True, **_h(dispatched[0], previous_run_id=extra.get("prev_id"))})
+    cids = [c.id for c in dispatched]
+    receipt: dict[str, Any] = {"kind": "delegation", "child_run_ids": cids, "tool_name": tool_name}
+    if callable(rec := getattr(ctx.runtime, "record_deferred_side_effect_receipt", None)):
+        rec(receipt)
+    raise _st.defer_delegation(cids, wait_mode, ctx.runtime.tool_call_id, side_effect_receipt=receipt)
+
+
+def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozenset[int] | None, allow_ad_hoc: bool) -> Tool[Any]:
+    async def delegate_to_agent(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        tasks: list[_st.DelegationTaskIn] = args["tasks"]
+        background, wait_mode = args["background"], str(args.get("wait") or "all")
+        seed = ctx.runtime.tool_call_id or json.dumps(
+            {"background": background, "wait": wait_mode, "tasks": [t.model_dump(mode="json") for t in tasks]}, sort_keys=True
+        )
+        req_keys = [f"sub:{ctx.run_id}:{sha256(seed.encode()).hexdigest()[:24]}:{i}" for i in range(len(tasks))]
+
+        async def _tx(db: AsyncSession):
+            if existing := list(await db.scalars(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key.in_(req_keys)))):
+                by_key = {i.request_key: i for i in existing}
+                return None, [by_key[k] for k in req_keys if k in by_key], False, {}
+            limits = _st.resolve_tool_context_delegation_limits(ctx)
+            parent, actor = await _require_active_parent_run(
+                db, ctx, lock=True, check_actor=True, effective_max_depth=limits.max_depth, error_detail="当前主运行已失效或不允许继续委派"
+            )
+            assert actor is not None
+            if (cb := await evaluate_delegation_circuit_breaker(db, parent)) is not None:
+                return cb, [], False, {}
+            if len(tasks) > (max_wave := max(1, int(ctx.settings.run.max_subagents_per_wave))):
+                raise ModelRetry(f"单次 delegate_to_agent 最多派发 {max_wave} 个子任务（本次 {len(tasks)} 个）。")
+            await _st.enforce_subagent_quotas(
+                db,
+                parent,
+                requested_count=len(tasks),
+                run_settings=ctx.settings.run,
+                same_container_clause=_same_run_container_clause,
+                delegation_limits=limits,
+            )
+            req_ids, is_space = {t.agent_id for t in tasks if t.agent_id is not None}, parent.space_id is not None
+            if any(t.agent_id is None for t in tasks) and not allow_ad_hoc:
+                raise ModelRetry("当前轮次禁止派生临时动态子代理")
+            if allowed_agent_ids is not None and (inv := req_ids - allowed_agent_ids):
+                raise ModelRetry(f"存在未授权专职 Agent ID：{sorted(inv)}")
+            if parent.agent_id is not None and parent.agent_id in req_ids:
+                raise ModelRetry("不能将任务委派给当前正在执行的 Agent 自身")
+            if is_space and any(t.workspace_mode == _WM.SHARED for t in tasks):
+                raise ModelRetry("协作空间内禁止使用 shared 共享工作区")
+            agents, cards = {}, {}
+            for aid in sorted(req_ids):
+                agents[aid], cards[aid] = await _load_valid_specialist(db, aid, actor.id, skip_invoke_check=is_space)
+            pmsg, atts = await _rq.load_run_user_message_and_attachments(db, parent.id)
+            user_msg, art_ids, ctx_ids = (pmsg.content if pmsg else ""), [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
+            with _retry_on(CustomException, _ac.ArtifactError):
+                base_arts = (
+                    (await _aa.load_accessible_artifacts_by_ids(db, actor.id, art_ids) if is_space else await _ax.uploaded_artifacts(db, actor.id, art_ids))
+                    if art_ids
+                    else []
+                )
+            exec_mode, tier_cache, out = (_BG if background else _SYNC), {}, []
+            for idx, item in enumerate(tasks):
+                with _retry_on(ValueError, _rl.RunConflictError, CustomException, prefix="创建子代理任务失败："):
+                    c_arts, extra = await _resolve_child_input_artifacts(
+                        db, parent=parent, actor_id=actor.id, explicit_ids=item.input_artifact_ids, base_artifacts=base_arts
+                    )
+                    if item.agent_id is not None:
+                        sp = agents[item.agent_id]
+                        mode = _resolve_child_workspace_mode(
+                            is_specialist=True,
+                            card_workspace_mode=cards[item.agent_id]["workspace_mode"],
+                            specialist_name=sp.name,
+                            requested_mode=item.workspace_mode,
+                            is_space=is_space,
+                        )
+                        child_spec: tuple[AgentConfig | None, AgentRun | None, str | None, list[str] | None, str] = (sp, None, None, None, item.task)
+                    else:
+                        assert item.role is not None
+                        mode = _resolve_child_workspace_mode(
+                            is_specialist=False, requested_mode=item.workspace_mode, enable_code_execution=item.enable_code_execution, is_space=is_space
+                        )
+                        caps = [
+                            c
+                            for c in (parent.agent_builtin_capabilities or ())
+                            if (item.enable_subagent_delegation or c != _CAP_SUB)
+                            and (item.enable_code_execution or c != _et.BuiltinCapability.CODE_EXECUTION.value)
+                        ]
+                        prompt = f"你的角色：{item.role.strip()}\n\n{(item.system_prompt or '').strip() or _st.AD_HOC_SUBAGENT_DEFAULT_PROMPT}"
+                        child_spec = (None, parent, _append_readonly_note(prompt) if mode == _RO else prompt, caps, item.role.strip())
+                    c_sp, c_src, c_prompt, c_caps, c_name = child_spec
+                    sk: dict[str, Any] = {"parent": parent, "actor_id": actor.id, "actor_name": actor.username, "specialist": c_sp, "source_run": c_src}
+                    sk |= {"adhoc_prompt": c_prompt, "adhoc_caps": c_caps, "display_name": c_name, "request_key": req_keys[idx], "workspace_mode": mode}
+                    sk |= {"text_input": _format_child_input(item, user_msg, passed_artifacts=extra), "trigger_source": _TS.DELEGATION.value}
+                    sk |= {"execution_mode": exec_mode, "thread_id": None, "artifacts": c_arts, "context_ids": ctx_ids, "require_mcp_approval": None}
+                    sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "model_tier": item.model_tier, "tier_model_cache": tier_cache}
+                    child = await _spawn_child_run(db, **sk, max_delegation_depth_override=limits.max_depth)
+                _rl.queue_run_notification(db, child.id)
+                out.append(child)
+            await _link_parent_task_metadata(
+                db,
+                parent.id,
+                assigned=[(c.id, item.plan_item_id, item.task or c.display_name or "") for c, item in zip(out, tasks, strict=False)],
+                parent_instance=parent,
+            )
+            if not background:
+                with _retry_on(ValueError):
+                    await register_wait_dependencies(db, parent.id, [c.id for c in out])
+            _rl.queue_worker_wakeup(db, "subagent_queued")
+            return None, out, True, {"bump": (parent.session_id, parent.project_id)}
+
+        return await _run_delegation_tool(ctx, _tx, background=background, wait_mode=wait_mode, tool_name=DELEGATE_TO_AGENT_TOOL)
+
+    mw = max(1, int(context.settings.run.max_subagents_per_wave))
+    desc = f"委派一个或多个子代理并行执行独立子任务（单次最多 {mw} 个；字段放在 tasks[i] 内；支持 wait='all'|'any' 与 background=True）。"
+    return _tb.make_native_tool(
+        name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
     )
 
 
-def _ws_deps() -> WorkspaceTaskToolDeps:
-    return WorkspaceTaskToolDeps(
-        get_space_adapter=get_space_workspace_adapter,
-        list_space_topic_sessions=list_space_topic_sessions,
-        list_personal_handoff_targets=_list_personal_handoff_targets,
-        enforce_dispatch_depth_and_budget=_enforce_ws_depth_and_budget,
-        bind_delivery_credential=_bind_ws_delivery,
-        record_dispatch_meta=_record_ws_dispatch_meta,
-        settle_budget_action=settle_root_budget_action,
-        dispatch_project_task=_dispatch_project_task,
-        dispatch_personal_handoff=_dispatch_personal_handoff,
-        transfer_pending_delivery_targets=transfer_pending_delivery_targets,
+def make_await_subagents_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def await_subagents(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        run_ids, wait = args["run_ids"], args["wait"]
+        async with ctx.sessions.begin() as db:
+            if (current := await db.get(_Run, ctx.run_id)) is None:
+                raise ModelRetry("当前主运行不存在")
+            scope = _same_run_container_clause(current)
+            c_filter = _Run.parent_run_id == current.id if current.parent_run_id is not None else _Run.parent_run_id.is_not(None)
+            if run_ids is not None:
+                if not (cleaned := list(dict.fromkeys(s.strip() for s in run_ids if isinstance(s, str) and s.strip()))):
+                    raise ModelRetry("run_ids 不能为空列表")
+                by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cleaned), scope, c_filter, _Run.is_deleted == 0))).all()}
+                if missing := [cid for cid in cleaned if cid not in by_id]:
+                    raise ModelRetry(f"未找到可等待的子代理运行：{', '.join(missing)}")
+                target_ids = cleaned
+            else:
+                chosen = list(
+                    (
+                        await db.scalars(
+                            select(_Run)
+                            .where(scope, c_filter, _Run.state.not_in(_rl.TERMINAL_STATES), _Run.is_deleted == 0)
+                            .order_by(_Run.create_time, _Run.id)
+                        )
+                    ).all()
+                ) or list(
+                    (await db.scalars(select(_Run).where(_Run.parent_run_id == current.id, _Run.is_deleted == 0).order_by(_Run.create_time, _Run.id))).all()
+                )
+                if not chosen:
+                    return _st.dump_json({"wait": wait, "results": [], "pending_run_ids": [], "message": "当前会话暂无子代理任务"})
+                by_id, target_ids = {i.id: i for i in chosen}, [i.id for i in chosen]
+            term_ids = [cid for cid in target_ids if by_id[cid].state in _rl.TERMINAL_STATES]
+            pend_ids = [cid for cid in target_ids if by_id[cid].state not in _rl.TERMINAL_STATES]
+            if bool(term_ids) if wait == "any" else not pend_ids:
+                results = await _build_child_deliveries(db, term_ids, by_id, artifact_settings=ctx.settings.artifact)
+                body: dict[str, Any] = {"wait": wait, "results": results, "pending_run_ids": pend_ids}
+                has_bad, all_bad = _st.circuit_signals(results)
+                if has_bad:
+                    body.update(is_error=all_bad, circuit_breaker_tripped=True, directive=_st.DELEGATION_CIRCUIT_BREAKER_DIRECTIVE)
+                return _st.dump_json(body)
+            with _retry_on(ValueError):
+                await register_wait_dependencies(db, current.id, target_ids)
+        raise _st.defer_delegation(target_ids, wait, ctx.runtime.tool_call_id, tool_name=_st.AWAIT_SUBAGENTS_TOOL)
+
+    return _tb.make_native_tool(
+        name=_st.AWAIT_SUBAGENTS_TOOL,
+        description="等待一个或多个后台/并发子代理完成并返回交付结果。",
+        handler=await_subagents,
+        args_model=_st.AwaitSubagentsIn,
+        base_context=context,
     )
 
 
-def make_delegation_tool(context: ToolContext, *, allowed_agent_ids: frozenset[int] | None, allow_ad_hoc: bool) -> Tool[Any]:
-    return build_delegation_tool(context, deps=_sub_deps(), allowed_agent_ids=allowed_agent_ids, allow_ad_hoc=allow_ad_hoc)
+def make_send_message_to_subagent_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def send_message_to_subagent(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        t_rid, t_tid = (args["run_id"] or "").strip(), (args["thread_id"] or "").strip()
+        msg, background, exp_arts = str(args["message"] or "").strip(), bool(args["background"]), args.get("input_artifact_ids")
+        if (not t_rid and not t_tid) or not msg:
+            raise ModelRetry("必须提供 run_id 或 thread_id，且 message 不能为空")
+        req_key = (
+            f"submsg:{ctx.run_id}:{sha256((ctx.runtime.tool_call_id or f'{t_tid or t_rid}:{background}:{msg}:{exp_arts or []}').encode()).hexdigest()[:24]}"
+        )
+
+        async def _tx(db: AsyncSession):
+            if (existing := await db.scalar(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key == req_key))) is not None:
+                return None, [existing], False, {"prev_id": t_rid}
+            limits = _st.resolve_tool_context_delegation_limits(ctx)
+            parent, actor = await _require_active_parent_run(
+                db, ctx, lock=True, check_actor=True, effective_max_depth=limits.max_depth, error_detail="当前主运行已失效或不允许续接子代理"
+            )
+            assert actor is not None
+            if (cb := await evaluate_delegation_circuit_breaker(db, parent)) is not None:
+                return cb, [], False, {}
+            if getattr(ctx.runtime, "authorized_invocation", None) is not None:
+                await _st.enforce_subagent_quotas(
+                    db, parent, requested_count=1, run_settings=ctx.settings.run, same_container_clause=_same_run_container_clause, delegation_limits=limits
+                )
+            tid = t_tid
+            if not tid:
+                s = await db.get(_Run, t_rid)
+                if s is None or s.is_deleted != 0 or s.session_id != parent.session_id or s.space_id != parent.space_id or s.parent_run_id is None:
+                    raise ModelRetry("未找到可续接对话的子代理运行")
+                if not (ok_r := await _can_access_subagent(db, s, actor.id))[0]:
+                    raise ModelRetry(ok_r[1] or "无权访问该子代理运行")
+                tid = s.thread_id
+            if (target := await _latest_thread_subagent(db, parent.session_id, tid, space_id=parent.space_id)) is None:
+                raise ModelRetry("未找到可续接对话的子代理线程")
+            if not (ok_t := await _can_access_subagent(db, target, actor.id))[0]:
+                raise ModelRetry(ok_t[1] or "无权续接该子代理线程")
+            if target.state not in _rl.TERMINAL_STATES:
+                raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
+            if active_id := await _active_thread_run_id(db, target.thread_id):
+                raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_id[:8]}")
+            f_arts, extra = await _resolve_child_input_artifacts(db, parent=parent, actor_id=actor.id, explicit_ids=exp_arts)
+            eff_msg = f"附加直通输入产物：{_artifact_refs(extra)}\n\n{msg}" if extra else msg
+            if len(eff_msg) > _st.MAX_CHILD_INPUT_CHARS:
+                raise ModelRetry(f"追问指令长度超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
+            with _retry_on(ValueError, _rl.RunConflictError, CustomException, prefix="续接子代理对话失败："):
+                sp = (
+                    (await _load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
+                    if target.agent_id is not None
+                    else None
+                )
+                sk: dict[str, Any] = {"parent": parent, "actor_id": actor.id, "actor_name": actor.username, "specialist": sp, "source_run": target}
+                sk |= {"text_input": eff_msg, "request_key": req_key, "display_name": target.display_name or (sp.name if sp else "临时子代理")}
+                sk |= {"workspace_mode": target.workspace_mode, "trigger_source": _TS.DELEGATION.value, "thread_id": target.thread_id, "artifacts": f_arts}
+                sk |= {"execution_mode": _BG if background else _SYNC, "context_ids": set(), "require_mcp_approval": None}
+                sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "max_delegation_depth_override": limits.max_depth}
+                fu = await _spawn_child_run(db, **sk)
+            _rl.queue_run_notification(db, fu.id)
+            _rl.queue_worker_wakeup(db, "subagent_followup_queued")
+            return None, [fu], True, {"bump": (parent.session_id, parent.project_id), "prev_id": target.id}
+
+        return await _run_delegation_tool(ctx, _tx, background=background, wait_mode="all", tool_name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL)
+
+    return _tb.make_native_tool(
+        name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL,
+        description="向同会话已结束子代理发送追问或下一阶段指令。",
+        handler=send_message_to_subagent,
+        args_model=_st.SendMessageToSubagentIn,
+        base_context=context,
+    )
 
 
-def make_await_subagents_tool(context: ToolContext) -> Tool[Any]:
-    return build_await_subagents_tool(context, deps=_sub_deps())
+def make_cancel_subagent_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def cancel_subagent(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        if not (target_id := str(args["run_id"] or "").strip()):
+            raise ModelRetry("run_id 不能为空")
+        bump: list[tuple[str | None, str | None]] = []
+
+        async def _tx(db: AsyncSession):
+            cur, _ = await _require_active_parent_run(db, ctx, require_delegation_depth=False, error_detail="当前主运行已失效")
+            t = await db.get(_Run, target_id)
+            if (
+                t is None
+                or t.is_deleted != 0
+                or t.session_id != cur.session_id
+                or t.space_id != cur.space_id
+                or t.parent_run_id is None
+                or (cur.parent_run_id is not None and t.parent_run_id != cur.id)
+            ):
+                raise ModelRetry("未找到可取消的子代理运行")
+            actor_id = int(cur.triggered_by_user_id or cur.owner_id)
+            if not (ok_c := await _can_access_subagent(db, t, actor_id, require_cancel=True))[0]:
+                raise ModelRetry(ok_c[1] or "当前用户无权取消该子代理任务")
+            if t.state in _rl.TERMINAL_STATES:
+                return {"run_id": t.id, "state": t.state, "cancelled": t.state == _RS.CANCELLED, "already_terminal": True}
+            with _retry_on(PermissionError, _rl.RunNotFoundError, _rl.RunConflictError):
+                updated = await _rl.request_cancel(db, t.id, actor_id)
+            ev_stmt = select(_Ev).where(_Ev.run_id == updated.id, _Ev.event_type == _er.RunEventType.STATE).order_by(_Ev.sequence.desc()).limit(1)
+            if (ev := await db.scalar(ev_stmt)) is not None:
+                ev.details = {**(ev.details or {}), "cancelled_by": "parent_tool", "cancelled_by_run_id": cur.id}
+                await db.flush()
+            _rl.queue_run_notification(db, updated.id, terminal=(updated.state in _rl.TERMINAL_STATES))
+            bump.append((cur.session_id, cur.project_id))
+            return {"run_id": updated.id, "state": updated.state, "cancelled": True, "already_terminal": False}
+
+        payload = await _run_tool_tx(ctx, _tx)
+        if bump:
+            await _rsse.bump_blackboard_revision(session_id=bump[0][0], project_id=bump[0][1])
+        return _st.dump_json(payload)
+
+    return _tb.make_native_tool(
+        name=_st.CANCEL_SUBAGENT_TOOL,
+        description="取消同会话中指定 run_id 的活动子代理任务。",
+        handler=cancel_subagent,
+        args_model=_st.CancelSubagentIn,
+        base_context=context,
+    )
 
 
-def make_send_message_to_subagent_tool(context: ToolContext) -> Tool[Any]:
-    return build_send_message_to_subagent_tool(context, deps=_sub_deps())
+def _ws_run_payload(r: AgentRun, title: str, notify: bool) -> dict[str, Any]:
+    return {
+        "run_id": r.id,
+        "session_id": r.session_id,
+        "thread_id": r.thread_id,
+        "topic_title": title,
+        "agent_id": r.agent_id,
+        "state": r.state,
+        "notify_on_complete": notify,
+    }
 
 
-def make_cancel_subagent_tool(context: ToolContext) -> Tool[Any]:
-    return build_cancel_subagent_tool(context, deps=_sub_deps())
+async def _adapter_dispatch(
+    db: AsyncSession, adapter: _st.SpaceWorkspaceAdapter, cur: AgentRun, ctx: _tb.ToolContext, *, actor_id: int, prompt: str, agent_id: int | None, **extra: Any
+) -> dict[str, Any]:
+    actor = await db.get(Admin, actor_id)
+    name = ((actor.nickname or actor.username) if actor else None) or f"用户#{actor_id}"
+    trig = _TS.AMBIENT.value if cur.trigger_source == _TS.AMBIENT.value else None
+    assert cur.space_id is not None
+    kw: dict[str, Any] = {"space_id": cur.space_id, "actor_id": actor_id, "actor_name": name, "prompt": prompt, "agent_id": agent_id}
+    kw |= {"trigger_message_seq": cur.trigger_message_seq, "dispatched_by_run_id": cur.id, "trigger_source": trig}
+    kw |= {"mcp_settings": ctx.settings.mcp if ctx.settings else None, "run_settings": ctx.settings.run if ctx.settings else None}
+    kw |= {"session_id": None, "topic_title": None, **extra}
+    with _retry_on(CustomException):
+        return await adapter.dispatch_task(db, **kw)
 
 
-def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
-    return build_dispatch_workspace_task_tool(context, deps=_ws_deps())
+def _handoff_out(target: Any, name: Any, disp: Mapping[str, Any]) -> dict[str, Any]:
+    out = {"handed_off": True, "target": target, "target_agent_id": disp.get("agent_id"), "target_agent_name": name}
+    return {**out, "run_id": disp.get("run_id"), "session_id": disp.get("session_id"), "thread_id": disp.get("thread_id"), "state": disp.get("state")}
 
 
-class DelegationToolSource(SubagentDelegationToolSource):
-    def __init__(self) -> None:
-        super().__init__(_sub_deps())
+def _spec(run: AgentRun, entry: _tb.ToolCatalogEntry, factory: Callable[[_tb.ToolContext], Tool[Any]], context: Any, **kw: Any) -> _tb.ToolSpec:
+    d_kw: dict[str, Any] = {"name": entry.model_name, "effect": kw.get("effect", _TE.READ), "recovery": kw.get("recovery", _RP.IDEMPOTENT)}
+    d_kw |= {"call_kind": _er.RunCallKind.TOOL, "display_name": entry.display_name, "prompt_group": kw.get("prompt_group", entry.prompt_group)}
+    d_kw |= {"prompt_fragment": kw.get("prompt_fragment"), "consumes_tool_budget": kw.get("consumes_tool_budget", False)}
+    d_kw |= {"uses_execution_slot": kw.get("uses_execution_slot", False), "exclusive_scope": kw.get("exclusive_scope", "action")}
+    d_kw |= {"action_domain": kw.get("action_domain", _AD.CONTROL_PLANE)}
+    return _tb.build_tool_spec(
+        _az.ToolDefinition(**d_kw),
+        factory=factory,
+        enabled=lambda c: c.id == run.id,
+        run=run,
+        facts=getattr(context, "policy_facts", None),
+        access_tier=kw.get("access_tier", getattr(context, "access_tier", None)),
+        resource_type=kw.get("resource_type", "delegation"),
+        resource_id=kw.get("resource_id", run.id),
+    )
 
 
-class WorkspaceTaskToolSource(SubagentWorkspaceTaskToolSource):
-    def __init__(self) -> None:
-        super().__init__(_ws_deps())
+class DelegationToolSource:
+    catalog_entries: tuple[_tb.ToolCatalogEntry, ...] = (_st.DELEGATE_ENTRY, _st.AWAIT_ENTRY, _st.SEND_ENTRY, _st.CANCEL_ENTRY)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: Any) -> Sequence[_tb.ToolSpec]:
+        if (resolved := await _resolve_delegation_scope(db, run, context=context)) is None:
+            return ()
+        roster, allowed_ids, mentioned, allow_ad_hoc = resolved
+        mset = set(mentioned)
+        cands = [i for i in roster if i["id"] in mset or _card_mode(i) != _DELEG_MODE_EXP]
+        p_roster = list(cands[: _st.ROSTER_PROMPT_LIMIT])
+        p_roster.extend(i for i in cands if i["id"] in mset and i["id"] not in {x["id"] for x in p_roster})
+        run_cfg = getattr(getattr(context, "settings", None), "run", None) or RunRuntimeSettings()
+        frag = build_delegation_prompt_fragment(
+            p_roster, allow_ad_hoc=allow_ad_hoc, mentioned_agent_ids=mentioned, max_wave_size=max(1, int(run_cfg.max_subagents_per_wave))
+        )
+        w, disp = _TE.WRITE, _AD.ORCHESTRATION_DISPATCH
+        return (
+            _spec(
+                run,
+                _st.DELEGATE_ENTRY,
+                partial(make_delegation_tool, allowed_agent_ids=allowed_ids, allow_ad_hoc=allow_ad_hoc),
+                context,
+                effect=w,
+                prompt_fragment=frag,
+                action_domain=disp,
+            ),
+            _spec(run, _st.AWAIT_ENTRY, make_await_subagents_tool, context),
+            _spec(run, _st.SEND_ENTRY, make_send_message_to_subagent_tool, context, effect=w, action_domain=disp),
+            _spec(run, _st.CANCEL_ENTRY, make_cancel_subagent_tool, context, effect=w, exclusive_scope=None),
+        )
 
 
-class HandoffToolSource(SubagentHandoffToolSource):
-    def __init__(self) -> None:
-        super().__init__(_ws_deps())
+def _validate_dispatch_lease(ctx: _tb.ToolContext, cur: AgentRun, origin_sess: AgentSession | None) -> int:
+    if cur.state != _RS.RUNNING:
+        raise ModelRetry("当前运行不再处于执行状态，已中止派发")
+    with _retry_on(_rl.RunConflictError):
+        attempt = _rl.attempt_from_run(cur)
+    if not ctx.lease_token or attempt.token != ctx.lease_token or int(cur.owner_id) != int(ctx.owner_id):
+        raise ModelRetry("当前运行执行权不匹配，已中止派发")
+    inv = ctx.runtime.authorized_invocation
+    if inv is not None and (
+        inv.decision.is_denied
+        or int(inv.principal.tenant_id) != attempt.tenant_id
+        or int(inv.principal.run_owner_id) != int(cur.owner_id)
+        or (inv.action_id and ctx.runtime.action_id and inv.action_id != ctx.runtime.action_id)
+        or (inv.tool_call_id and ctx.runtime.tool_call_id and inv.tool_call_id != ctx.runtime.tool_call_id)
+    ):
+        raise ModelRetry("当前工具调用授权凭据不匹配，已中止派发")
+    epoch = max(0, int(cur.cancel_epoch or 0))
+    if cur.session_id is not None and (origin_sess is None or origin_sess.is_deleted != 0 or max(0, int(origin_sess.cancel_epoch or 0)) != epoch):
+        raise ModelRetry("发起会话已删除或已触发取消，已中止派发")
+    return epoch
+
+
+def _make_list_workspace_tasks_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def _run(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        async with ctx.sessions() as db:
+            if (cur := await db.get(_Run, ctx.run_id)) is None:
+                raise ModelRetry("当前运行不存在")
+            is_space, is_proj = (cur.space_id is not None and cur.agent_id is None), (cur.project_id is not None and cur.space_id is None)
+            if not (is_space or is_proj):
+                raise ModelRetry("当前运行不在项目工作区或协作空间内")
+            if is_space:
+                assert cur.space_id is not None
+                conds = [_Run.space_id == cur.space_id, _Run.parent_run_id.is_(None), _Run.is_deleted == 0]
+                sessions = await _svc.list_space_topic_sessions(db, cur.space_id, include_archived=False, limit=20)
+                open_s = [{"session_id": s.id, "agent_id": s.agent_id, "title": s.title, "updated_at": s.updated_at.isoformat()} for s in sessions]
+                label, kind = "群助手", "space"
+            else:
+                conds = [
+                    _Run.project_id == cur.project_id,
+                    _Run.owner_id == cur.owner_id,
+                    _Run.space_id.is_(None),
+                    _Run.parent_run_id.is_(None),
+                    _Run.is_deleted == 0,
+                ]
+                s_stmt = (
+                    select(_Sess)
+                    .where(
+                        _Sess.project_id == cur.project_id,
+                        _Sess.owner_id == cur.owner_id,
+                        _Sess.space_id.is_(None),
+                        _Sess.is_deleted == 0,
+                        _Sess.archived.is_(False),
+                        _Sess.automation_id.is_(None),
+                    )
+                    .order_by(_Sess.update_time.desc(), _Sess.id.desc())
+                    .limit(20)
+                )
+                open_s = [
+                    {"session_id": s.id, "agent_id": s.agent_id, "title": s.title, "updated_at": (s.update_time or s.create_time).isoformat()}
+                    for s in (await db.scalars(s_stmt)).all()
+                ]
+                label, kind = "默认主控", "project"
+            if args["active_only"]:
+                conds.append(_Run.state.not_in(_rl.TERMINAL_STATES))
+            runs = list((await db.scalars(select(_Run).where(*conds).order_by(_Run.create_time.desc(), _Run.id.desc()).limit(int(args["limit"])))).all())
+            names = await _load_agent_names(db, (*(r.agent_id for r in runs), *(i["agent_id"] for i in open_s)))
+            ag_name = lambda aid: label if aid is None else names.get(aid, f"智能体#{aid}")  # noqa: E731
+            tasks = [
+                {
+                    "run_id": r.id,
+                    "session_id": r.session_id,
+                    "agent_id": r.agent_id,
+                    "agent_name": ag_name(r.agent_id),
+                    "state": r.state,
+                    "is_current_run": r.id == ctx.run_id,
+                    "task_progress": summarize_task_list_progress(r.task_list) or None,
+                    "created_at": r.create_time.isoformat(),
+                }
+                for r in runs
+            ]
+            return _st.dump_json({"workspace_kind": kind, "tasks": tasks, "open_sessions": [{**i, "agent_name": ag_name(i["agent_id"])} for i in open_s]})
+
+    return _tb.make_native_tool(
+        name=_st.LIST_WS_ENTRY.model_name, description=_st.LIST_WS_ENTRY.description, handler=_run, args_model=_st.ListWorkspaceTasksIn, base_context=context
+    )
+
+
+def _make_dispatch_workspace_task_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def _run(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        prompt, target_aid = str(args["prompt"]).strip(), args["agent_id"]
+        exp_sid, title, notify = (
+            (args["session_id"] or "").strip() or None,
+            (args["topic_title"] or "").strip() or None,
+            bool(args.get("notify_on_complete", False)),
+        )
+        sid_key = (ctx.runtime.action_id or "").strip() or (ctx.runtime.tool_call_id or "").strip() or (ctx.active_call_id or "").strip()
+        req_key = (
+            f"ws_task:{ctx.run_id}:{sha256(f'{ctx.run_id}:{sid_key}'.encode()).hexdigest()[:24]}" if sid_key else f"ws_task:{ctx.run_id}:{uuid4().hex[:12]}"
+        )
+
+        async def _lock_sess(db: AsyncSession, sess_id: str | None) -> AgentSession | None:
+            return (
+                await db.scalar(select(_Sess).where(_Sess.id == sess_id, _Sess.is_deleted == 0).with_for_update().execution_options(populate_existing=True))
+                if sess_id
+                else None
+            )
+
+        async def _tx(db: AsyncSession):
+            orig_sess = await _lock_sess(db, await db.scalar(select(_Run.session_id).where(_Run.id == ctx.run_id, _Run.is_deleted == 0)))
+            if (
+                cur := await db.scalar(
+                    select(_Run).where(_Run.id == ctx.run_id, _Run.is_deleted == 0).with_for_update().execution_options(populate_existing=True)
+                )
+            ) is None:
+                raise ModelRetry("当前运行不存在")
+            if cur.session_id and (orig_sess is None or orig_sess.id != cur.session_id):
+                orig_sess = await _lock_sess(db, cur.session_id)
+            epoch = _validate_dispatch_lease(ctx, cur, orig_sess)
+            is_space, is_proj = (cur.space_id is not None and cur.agent_id is None), (cur.project_id is not None and cur.space_id is None)
+            if not (is_space or is_proj):
+                raise ModelRetry("当前运行不在项目工作区或协作空间内")
+            orig_sid, budget_id = (cur.session_id if (notify and cur.session_id) else None), f"workspace_task:{req_key}"
+            actor_id = int(cur.triggered_by_user_id or cur.owner_id) if is_space else cur.owner_id
+            scope_cond = (_Run.space_id == cur.space_id,) if is_space else (_Run.project_id == cur.project_id, _Run.space_id.is_(None))
+            if (
+                sid_key
+                and (ex := await db.scalar(select(_Run).where(_Run.owner_id == actor_id, _Run.request_key == req_key, *scope_cond, _Run.is_deleted == 0)))
+                is not None
+            ):
+                s = await db.get(_Sess, ex.session_id) if ex.session_id else None
+                return _ws_run_payload(ex, s.title if s else (ex.display_name or ""), bool(ex.delivery_target_session_id))
+            await _enforce_ws_depth_and_budget(db, ctx=ctx, current_run=cur, budget_action_id=budget_id)
+            if is_proj:
+                return await _dispatch_project_task(
+                    db,
+                    ctx=ctx,
+                    current_run=cur,
+                    prompt=prompt,
+                    target_agent_id=target_aid,
+                    explicit_session_id=exp_sid,
+                    topic_title=title,
+                    task_request_key=req_key,
+                    budget_action_id=budget_id,
+                    origin_session_id=orig_sid,
+                    origin_cancel_epoch=epoch,
+                    notify_on_complete=notify,
+                )
+            if (adapter := get_space_workspace_adapter()) is None:
+                raise ModelRetry("协作空间工作区适配器未就绪")
+            assert cur.space_id is not None
+            ak: dict[str, Any] = {"session_id": exp_sid, "topic_title": title, "request_key": req_key, "delivery_target_session_id": orig_sid}
+            res = await _adapter_dispatch(db, adapter, cur, ctx, actor_id=actor_id, prompt=prompt, agent_id=target_aid, **ak)
+            if spawned_id := str(res.get("run_id") or "").strip():
+                await (
+                    _bind_ws_delivery(db, spawned_run_id=spawned_id, origin_session_id=orig_sid, origin_cancel_epoch=epoch, dispatched_by_run_id=ctx.run_id)
+                    if orig_sid
+                    else _merge_ws_delivery_meta(db, spawned_id, {"dispatched_by_run_id": ctx.run_id})
+                )
+            await _ra.settle_root_budget_action(db, run_id=cur.id, action_id=budget_id, actual_units=1, unknown=False)
+            return {**res, "notify_on_complete": notify}
+
+        return _st.dump_json(await _run_tool_tx(ctx, _tx))
+
+    return _tb.make_native_tool(
+        name=_st.DISPATCH_WS_ENTRY.model_name,
+        description=_st.DISPATCH_WS_ENTRY.description,
+        handler=_run,
+        args_model=_st.DispatchWorkspaceTaskIn,
+        base_context=context,
+    )
+
+
+def _make_ws_mutation_tool(context: _tb.ToolContext, entry: _tb.ToolCatalogEntry, args_model: type[BaseModel], *, is_cancel: bool) -> Tool[Any]:
+    async def _run(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        rid = str(args["run_id"]).strip()
+        if is_cancel and rid == ctx.run_id:
+            raise ModelRetry("不能取消当前正在执行的自身任务")
+
+        async def _tx(db: AsyncSession):
+            cur = await db.get(_Run, ctx.run_id)
+            if cur is None or not ((cur.space_id is not None) or (cur.project_id is not None)):
+                raise ModelRetry("当前运行不在项目工作区或协作空间内")
+            conds = (
+                (_Run.space_id == cur.space_id,)
+                if cur.space_id is not None
+                else (_Run.project_id == cur.project_id, _Run.owner_id == cur.owner_id, _Run.space_id.is_(None))
+            )
+            if (target := await db.scalar(select(_Run).where(_Run.id == rid, *conds, _Run.parent_run_id.is_(None), _Run.is_deleted == 0))) is None:
+                raise ModelRetry(f"未在当前工作区找到任务 {rid}")
+            actor_id = int(cur.triggered_by_user_id or cur.owner_id)
+            with _retry_on(PermissionError, _rl.RunNotFoundError, _rl.RunConflictError):
+                if is_cancel:
+                    out = await _rl.request_cancel(db, target.id, actor_id)
+                    _rl.queue_run_notification(db, out.id, terminal=(out.state in _rl.TERMINAL_STATES))
+                    return {"run_id": out.id, "state": out.state, "cancelled": True}
+                out = await _rl.update_queued_run_by_actor(db, target.id, actor_id, input_text=str(args["input_text"]).strip())
+                return {"run_id": out.id, "state": out.state, "version": out.version, "updated": True}
+
+        return _st.dump_json(await _run_tool_tx(ctx, _tx))
+
+    return _tb.make_native_tool(name=entry.model_name, description=entry.description, handler=_run, args_model=args_model, base_context=context)
+
+
+def _make_handoff_to_agent_tool(context: _tb.ToolContext) -> Tool[Any]:
+    async def _run(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+        raw_t, reason, summary = str(args["target"]).strip(), str(args["reason"]).strip()[:512], str(args.get("context_summary") or "").strip()
+        c = raw_t.strip()
+        if c.lower() == "coordinator":
+            norm_t, parsed_aid = "coordinator", None
+        elif (num := c[6:].strip() if c.lower().startswith("agent:") else c).isdecimal() and int(num) > 0:
+            norm_t, parsed_aid = f"agent:{int(num)}", int(num)
+        else:
+            raise ModelRetry('无效的 target 格式，请传 "coordinator"、"agent:<id>" 或正整数 "<id>"')
+        matched, plan, art_ids, ctx_ids, prompt = None, None, [], set(), ""
+
+        def _guard(r: AgentRun | None) -> AgentRun:
+            if r is None or r.state != _RS.RUNNING or r.lease_token != ctx.lease_token or r.parent_run_id is not None or r.agent_id is None:
+                raise ModelRetry("当前运行状态已失效，无法发起受控转交")
+            if r.handoff_from_run_id is not None:
+                raise ModelRetry("受控转交严格限制为 1 跳，接棒运行不允许再次转交")
+            if parsed_aid is not None and parsed_aid == r.agent_id:
+                raise ModelRetry("不能将任务转交给当前正在执行的智能体自身")
+            return r
+
+        def _already(ex: AgentRun) -> dict[str, Any]:
+            return {
+                "handed_off": True,
+                "already_created": True,
+                "run_id": ex.id,
+                "session_id": ex.session_id,
+                "thread_id": ex.thread_id,
+                "target_agent_id": ex.agent_id,
+                "state": ex.state,
+            }
+
+        async with ctx.sessions() as ro:
+            cur = _guard(await ro.get(_Run, ctx.run_id))
+            if (ex := await ro.scalar(select(_Run).where(_Run.handoff_from_run_id == cur.id, _Run.is_deleted == 0))) is not None:
+                return _st.dump_json(_already(ex))
+            if (src_ag := await ro.get(_Cfg, cur.agent_id)) is None or src_ag.is_system_default:
+                raise ModelRetry("仅直达专职智能体允许发起受控转交")
+            orig_msg, orig_atts = await _rq.load_run_user_message_and_attachments(ro, cur.id)
+            art_ids, ctx_ids = [a.artifact_id for a in orig_atts], {a.artifact_id for a in orig_atts if a.included_in_context}
+            hdr = f"[受控转交接棒说明] 由专职智能体「{src_ag.name}」转交。\n\n转交原因：{reason}" + (f"\n\n上游上下文摘要：\n{summary}" if summary else "")
+            prompt = f"{hdr}\n\n用户原始请求：\n{orig_msg.content}" if (orig_msg and orig_msg.content) else hdr
+            if len(prompt) > _st.MAX_CHILD_INPUT_CHARS:
+                raise ValueError(f"受控转交提示词超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
+            if cur.space_id is not None:
+                if (adapter := get_space_workspace_adapter()) is None:
+                    raise ModelRetry("协作空间工作区适配器未就绪")
+                aid = int(cur.triggered_by_user_id or cur.owner_id)
+                targets = await adapter.list_handoff_targets(ro, space_id=cur.space_id, exclude_agent_id=cur.agent_id, caller_actor_id=aid)
+                if (
+                    matched := next((i for i in targets if i.get("target") == norm_t or (parsed_aid is not None and i.get("agent_id") == parsed_aid)), None)
+                ) is None:
+                    raise ModelRetry(f"目标 {raw_t} 不在当前协作空间的可转交清单中")
+                with _retry_on(CustomException):
+                    plan = await adapter.plan_handoff_target(
+                        ro,
+                        space_id=cur.space_id,
+                        actor_id=aid,
+                        target_agent_id=matched.get("agent_id"),
+                        target_name=str(matched.get("name") or ""),
+                        prompt=prompt,
+                    )
+
+        async def _tx(db: AsyncSession):
+            cur = _guard(await db.scalar(select(_Run).where(_Run.id == ctx.run_id).with_for_update()))
+            if (ex := await db.scalar(select(_Run).where(_Run.handoff_from_run_id == cur.id, _Run.is_deleted == 0))) is not None:
+                return _already(ex)
+            if cur.space_id is None:
+                return await _dispatch_personal_handoff(
+                    db,
+                    ctx=ctx,
+                    current_run=cur,
+                    normalized_target=norm_t,
+                    parsed_agent_id=parsed_aid,
+                    reason=reason,
+                    handoff_prompt=prompt,
+                    art_ids=art_ids,
+                    ctx_ids=ctx_ids,
+                )
+            if (adapter := get_space_workspace_adapter()) is None or matched is None:
+                raise ModelRetry("协作空间工作区适配器未就绪")
+            actor_id = int(cur.triggered_by_user_id or cur.owner_id)
+            with _retry_on(_ac.ArtifactError):
+                loaded_arts = await _aa.load_accessible_artifacts_by_ids(db, actor_id, art_ids) if art_ids else []
+            ak: dict[str, Any] = {"handoff_from_run_id": cur.id, "handoff_reason": reason, "handoff_plan": plan, "attachments": loaded_arts}
+            disp = await _adapter_dispatch(
+                db, adapter, cur, ctx, actor_id=actor_id, prompt=prompt, agent_id=matched.get("agent_id"), **ak, context_artifact_ids=ctx_ids
+            )
+            if sid := str(disp.get("session_id") or ""):
+                with _retry_on(_rl.RootBudgetExceededError, prefix="目标根任务配额不足，已拒绝受控转交："):
+                    await transfer_pending_delivery_targets(
+                        db,
+                        source_run_id=cur.id,
+                        target_session_id=sid,
+                        target_thread_id=disp.get("thread_id") if isinstance(disp.get("thread_id"), str) else None,
+                        target_run_id=disp.get("run_id") if isinstance(disp.get("run_id"), str) else None,
+                    )
+            return _handoff_out(matched.get("target"), matched.get("name"), disp)
+
+        return _st.dump_json(await _run_tool_tx(ctx, _tx))
+
+    return _tb.make_native_tool(
+        name=_st.HANDOFF_ENTRY.model_name, description=_st.HANDOFF_ENTRY.description, handler=_run, args_model=_st.HandoffToAgentIn, base_context=context
+    )
+
+
+class WorkspaceTaskToolSource:
+    catalog_entries = (_st.LIST_WS_ENTRY, _st.DISPATCH_WS_ENTRY, _st.UPDATE_WS_ENTRY, _st.CANCEL_WS_ENTRY)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: _tb.ToolSourceContext) -> Sequence[_tb.ToolSpec]:
+        if (
+            not _tb.supports_tools(context.model)
+            or run.parent_run_id is not None
+            or run.automation_id is not None
+            or not ((run.project_id is not None and run.space_id is None) or (run.space_id is not None and run.agent_id is None))
+        ):
+            return ()
+        tier = context.access_tier if context.access_tier is not None else await _tb.resolve_run_access_tier(db, run)
+        rid = run.space_id or run.project_id or run.id
+        base: dict[str, Any] = {
+            "consumes_tool_budget": True,
+            "uses_execution_slot": True,
+            "exclusive_scope": None,
+            "resource_type": "workspace_task",
+            "resource_id": rid,
+            "access_tier": tier,
+        }
+        w, pa, man = _TE.WRITE, _AD.PERSISTENT_ACTION, _RP.MANUAL
+        upd_fac = partial(_make_ws_mutation_tool, entry=_st.UPDATE_WS_ENTRY, args_model=_st.UpdateQueuedWorkspaceTaskIn, is_cancel=False)
+        can_fac = partial(_make_ws_mutation_tool, entry=_st.CANCEL_WS_ENTRY, args_model=_st.CancelWorkspaceTaskIn, is_cancel=True)
+        return (
+            _spec(
+                run,
+                _st.LIST_WS_ENTRY,
+                _make_list_workspace_tasks_tool,
+                context,
+                effect=_TE.READ,
+                recovery=_RP.SAFE,
+                action_domain=pa,
+                prompt_fragment=_st.WORKSPACE_TASK_PROMPT_FRAGMENT,
+                prompt_group="workspace_tasks",
+                **base,
+            ),
+            _spec(
+                run,
+                _st.DISPATCH_WS_ENTRY,
+                _make_dispatch_workspace_task_tool,
+                context,
+                effect=w,
+                recovery=man,
+                action_domain=_AD.ORCHESTRATION_DISPATCH,
+                **base,
+            ),
+            _spec(run, _st.UPDATE_WS_ENTRY, upd_fac, context, effect=w, recovery=man, action_domain=pa, **base),
+            _spec(run, _st.CANCEL_WS_ENTRY, can_fac, context, effect=w, recovery=man, action_domain=pa, **base),
+        )
+
+
+class HandoffToolSource:
+    catalog_entries = (_st.HANDOFF_ENTRY,)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: _tb.ToolSourceContext) -> Sequence[_tb.ToolSpec]:
+        if (
+            not _tb.supports_tools(context.model)
+            or run.agent_id is None
+            or run.parent_run_id is not None
+            or run.automation_id is not None
+            or run.handoff_from_run_id is not None
+        ):
+            return ()
+        if (ag := await db.get(_Cfg, run.agent_id)) is None or ag.is_deleted != 0 or ag.is_system_default:
+            return ()
+        if run.space_id is not None:
+            adapter = get_space_workspace_adapter()
+            targets = (
+                await adapter.list_handoff_targets(
+                    db, space_id=run.space_id, exclude_agent_id=run.agent_id, caller_actor_id=int(run.triggered_by_user_id or run.owner_id)
+                )
+                if adapter
+                else []
+            )
+        else:
+            targets = await _list_personal_handoff_targets(db, owner_id=run.owner_id, exclude_agent_id=run.agent_id)
+        if not targets:
+            return ()
+        card = _ag.normalize_delegation_card(ag.delegation_card)
+        lines = [
+            f"# 专职边界与受控转交协议\n你当前以「{ag.name}」身份应答。",
+            *([f"- 适用场景：{card['when_to_use']}"] if card.get("when_to_use") else []),
+            *([f"- 非职责：{card['non_goals']}"] if card.get("non_goals") else []),
+            "超出职责或缺少能力时调用 handoff_to_agent 转交：",
+            "<handoff_targets>",
+            *(_roster_line(i, str(i.get("name") or i.get("target")), f"target={i['target']}") for i in targets),
+            "</handoff_targets>",
+        ]
+        tier = context.access_tier if context.access_tier is not None else await _tb.resolve_run_access_tier(db, run)
+        return (
+            _spec(
+                run,
+                _st.HANDOFF_ENTRY,
+                _make_handoff_to_agent_tool,
+                context,
+                effect=_TE.WRITE,
+                prompt_fragment="\n".join(lines),
+                prompt_group="handoff",
+                exclusive_scope="turn",
+                action_domain=_AD.PERSISTENT_ACTION,
+                resource_type="agent",
+                resource_id=str(run.agent_id or ""),
+                access_tier=tier,
+            ),
+        )
 
 
 def register_delegation_plugins() -> None:
-    register_tool_source("session_delegation", DelegationToolSource())
-    register_delegation_resume_formatter()
-    register_delegation_deliveries_builder(build_child_deliveries)
-    register_run_state_listener(DELEGATION_PLUGIN_NAME, on_delegation_run_state_changed)
-    register_interrupt_persisted_listener(DELEGATION_PLUGIN_NAME, on_delegation_interrupt_persisted)
-    register_run_claim_guard(DELEGATION_PLUGIN_NAME, guard_subagent_claim_slot)
-    register_run_dispatch_filter(DELEGATION_PLUGIN_NAME, subagent_dispatch_blocked_predicate)
-    register_run_completion_guard(DELEGATION_PLUGIN_NAME, guard_mentioned_agents_delegated)
-    register_run_context_provider(DELEGATION_PLUGIN_NAME, provide_session_subagent_context)
-    register_inbox_plugins()
+    _tb.register_tool_source("session_delegation", DelegationToolSource())
+    _tb.register_deferred_resume_formatter(_IK.DELEGATION, format_delegation_resume_result)
+    _rc.register_delegation_deliveries_builder(build_child_deliveries)
+    _rc.register_run_state_listener(DELEGATION_PLUGIN_NAME, on_delegation_run_state_changed)
+    _rc.register_interrupt_persisted_listener(DELEGATION_PLUGIN_NAME, on_delegation_interrupt_persisted)
+    _rc.register_run_claim_guard(DELEGATION_PLUGIN_NAME, guard_subagent_claim_slot)
+    _rc.register_run_dispatch_filter(DELEGATION_PLUGIN_NAME, subagent_dispatch_blocked_predicate)
+    _rc.register_run_completion_guard(DELEGATION_PLUGIN_NAME, guard_mentioned_agents_delegated)
+    _rc.register_run_context_provider(DELEGATION_PLUGIN_NAME, provide_session_subagent_context)
+    _ib.register_inbox_plugins()
 
 
 def register_workspace_task_plugins() -> None:
-    register_tool_source(WORKSPACE_TASKS_PLUGIN_NAME, WorkspaceTaskToolSource())
-    register_tool_source(SPECIALIST_HANDOFF_PLUGIN_NAME, HandoffToolSource())
-    register_run_state_listener(WORKSPACE_TASKS_PLUGIN_NAME, on_workspace_task_run_state_changed)
+    _tb.register_tool_source(_st.WORKSPACE_TASKS_PLUGIN_NAME, WorkspaceTaskToolSource())
+    _tb.register_tool_source(_st.SPECIALIST_HANDOFF_PLUGIN_NAME, HandoffToolSource())
+    _rc.register_run_state_listener(_st.WORKSPACE_TASKS_PLUGIN_NAME, on_workspace_task_run_state_changed)
