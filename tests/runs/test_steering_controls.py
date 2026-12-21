@@ -89,16 +89,16 @@ async def test_steering_priority_update_promote_withdraw_and_queued_send_now(tmp
             )
             await claim_run(db, active_run.id, worker_id="w-1", lease_seconds=60)
 
-        # 1) 入队 when_idle -> withdraw（update/send-now 路由已随简化退役）
+        # 1) 活跃路由仅保留 POST /api/v2/runs/{run_id}/steer（update/send-now/withdraw 均已退役）
         r1 = await env.client.post(f"/api/v2/runs/{active_run.id}/steer", json={"content": "稍后补充", "priority": "when_idle"}, headers=headers)
         assert r1.status_code == 200
         d1 = r1.json()
         assert d1["priority"] == "when_idle" and d1["pending_count"] == 1
         sid = d1["id"]
 
-        r4 = await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/withdraw", headers=headers)
-        assert r4.status_code == 200 and r4.json()["withdrawn"] is True and r4.json()["pending_count"] == 0
         assert (await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/withdraw", headers=headers)).status_code == 404
+        assert (await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/update", json={"content": "x"}, headers=headers)).status_code == 404
+        assert (await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/send-now", headers=headers)).status_code == 404
 
         assert queued_run.state == RunState.QUEUED
 

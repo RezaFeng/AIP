@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane
-from app.core.context_budget import ContextFragment, ContextLayer
+from app.core.context_budget import ContextFragment, ContextLayer, ProportionalContextBudgeter
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.model import ModelCapability, ModelKind, ProviderAuthType, ProviderKind
 from app.core.enums.run import InterruptDecision, InterruptKind, RunExecutionPhase, RunState
@@ -183,7 +183,7 @@ async def test_detailed_token_usage_interrupt_columns_and_summary_qos_lane(tmp_p
 
         cfg = RuntimeRunConfig.from_run(finished, (), context_window=32_768)
         assert cfg.recursion_limit is None
-        alloc = cfg.context_budget()
+        alloc = ProportionalContextBudgeter().allocate(context_window=cfg.context_window)
         assert alloc.memory_tokens > 0 and alloc.blackboard_tokens > 0 and alloc.timeline_tokens > 0
     finally:
         await engine.dispose()

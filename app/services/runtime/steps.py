@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
@@ -30,6 +31,7 @@ from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl,
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import ClampOversizedMessages, DeduplicateFileReads, DetectLoops, SummarizingCompaction
+from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     CompactOnRequest,
@@ -48,6 +50,7 @@ from app.core.enums.tool import ToolAuthReason
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.db.session import tx_advisory_lock
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -102,6 +105,7 @@ from app.services.runtime.contracts import (
     iter_run_inbox_ack_providers,
     iter_run_inbox_delivery_providers,
     iter_run_source_extraction_listeners,
+    iter_wire_request_enrichers,
     register_run_state_listener,
     write_committed_checkpoint,
 )
@@ -121,6 +125,9 @@ from app.services.tools.invocation import (
 _DENY_UNAPPROVED_MESSAGE = "策略拒绝：当前未获批准执行该工具，请勿重复尝试相同调用。"
 _REJECTED_TOOL_MESSAGE = "用户拒绝执行该操作；请调整方案，勿重复调用。"
 _IN_CONTEXT_COMPACTION_ACTIVE: ContextVar[bool] = ContextVar("in_context_compaction_active", default=False)
+_CHUNK_QUERY_BATCH_SIZE = 200
+_MSG_SERIALIZATION_CACHE_LIMIT = 512
+_MSG_SERIALIZATION_CACHE: OrderedDict[int, tuple[ModelMessage, str, str]] = OrderedDict()
 
 
 @dataclass(slots=True)
@@ -305,6 +312,33 @@ async def load_harness_state(db: AsyncSession, snapshot: RunStepSnapshot) -> Har
     return HarnessState.from_snapshot(snapshot, messages=await load_snapshot_messages(db, snapshot))
 
 
+async def _resolve_snapshot_tenant_id(db: AsyncSession, *, run_id: str, tenant_id: int | None) -> int:
+    if tenant_id is not None:
+        if isinstance(tenant_id, bool) or int(tenant_id) <= 0:
+            raise RuntimeError(f"无效的步骤快照租户上下文: {tenant_id!r}")
+        return int(tenant_id)
+    if run_id and (found := await db.scalar(select(AgentRun.tenant_id).where(AgentRun.id == run_id))) is not None:
+        return int(found)
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None:
+        return int(scope.tenant_id)
+    raise RuntimeError(f"无法解析步骤快照租户上下文 (run_id={run_id!r}, mode={scope.mode.value})")
+
+
+def _serialize_message_cached(msg: ModelMessage) -> tuple[str, str]:
+    key = id(msg)
+    cached = _MSG_SERIALIZATION_CACHE.get(key)
+    if cached is not None and cached[0] is msg:
+        _MSG_SERIALIZATION_CACHE.move_to_end(key)
+        return cached[1], cached[2]
+    raw = serialize_single_message(msg)
+    sha = chunk_sha256(raw)
+    _MSG_SERIALIZATION_CACHE[key] = (msg, raw, sha)
+    while len(_MSG_SERIALIZATION_CACHE) > _MSG_SERIALIZATION_CACHE_LIMIT:
+        _MSG_SERIALIZATION_CACHE.popitem(last=False)
+    return raw, sha
+
+
 async def save_step_snapshot(
     db: AsyncSession,
     *,
@@ -320,46 +354,118 @@ async def save_step_snapshot(
     metadata: dict[str, Any] | None = None,
     tenant_id: int | None = None,
 ) -> RunStepSnapshot:
-    del lease_token
-    eff_tid = int(tenant_id) if tenant_id is not None else int(await db.scalar(select(AgentRun.tenant_id).where(AgentRun.id == run_id)) or 1)
-    await tx_advisory_lock(db, f"thread_chunk:{eff_tid}:{thread_id}")
-    prev_refs: list[int] = []
-    if parent_checkpoint_id and isinstance(
-        raw_prev := await db.scalar(
-            select(RunStepSnapshot.message_refs_json).where(RunStepSnapshot.id == parent_checkpoint_id, RunStepSnapshot.thread_id == thread_id)
-        ),
-        list,
-    ):
-        prev_refs = [int(x) for x in raw_prev]
-    msgs = state.messages
-    refs, tail = (list(prev_refs), msgs[len(prev_refs) :]) if (len(msgs) >= len(prev_refs) and prev_refs) else ([], msgs)
-    if tail:
-        next_seq = (
-            int(
-                await db.scalar(
-                    select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
-                        ThreadMessageChunk.tenant_id == eff_tid, ThreadMessageChunk.thread_id == thread_id
+    if lease_token is not None:
+        fenced_run_id = await db.scalar(
+            select(AgentRun.id).where(
+                AgentRun.id == run_id,
+                AgentRun.lease_token == lease_token,
+                AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+            )
+        )
+        if fenced_run_id is None:
+            raise RunConflictError("运行执行世代围栏已失效，拒绝写入过期快照")
+    eff_tid = await _resolve_snapshot_tenant_id(db, run_id=run_id, tenant_id=tenant_id)
+    serialized_items = [_serialize_message_cached(msg) for msg in state.messages]
+    refs: list[int] = []
+    if serialized_items:
+        sha_to_seq: dict[str, int] = {}
+        if parent_checkpoint_id and isinstance(
+            raw_prev := await db.scalar(
+                select(RunStepSnapshot.message_refs_json).where(
+                    RunStepSnapshot.id == parent_checkpoint_id,
+                    RunStepSnapshot.tenant_id == eff_tid,
+                    RunStepSnapshot.thread_id == thread_id,
+                    RunStepSnapshot.is_deleted == 0,
+                )
+            ),
+            list,
+        ):
+            parent_seqs = list(dict.fromkeys(int(x) for x in raw_prev))
+            for offset in range(0, len(parent_seqs), _CHUNK_QUERY_BATCH_SIZE):
+                batch = parent_seqs[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
+                rows = (
+                    await db.execute(
+                        select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256).where(
+                            ThreadMessageChunk.tenant_id == eff_tid,
+                            ThreadMessageChunk.thread_id == thread_id,
+                            ThreadMessageChunk.is_deleted == 0,
+                            ThreadMessageChunk.chunk_seq.in_(batch),
+                        )
+                    )
+                ).all()
+                for seq, sha in rows:
+                    if isinstance(sha, str) and sha and sha not in sha_to_seq:
+                        sha_to_seq[sha] = int(seq)
+        missing_shas = list(dict.fromkeys(sha for _, sha in serialized_items if sha not in sha_to_seq))
+        for offset in range(0, len(missing_shas), _CHUNK_QUERY_BATCH_SIZE):
+            batch_shas = missing_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
+            rows = (
+                await db.execute(
+                    select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256)
+                    .where(
+                        ThreadMessageChunk.tenant_id == eff_tid,
+                        ThreadMessageChunk.thread_id == thread_id,
+                        ThreadMessageChunk.is_deleted == 0,
+                        ThreadMessageChunk.content_sha256.in_(batch_shas),
+                    )
+                    .order_by(ThreadMessageChunk.chunk_seq.asc())
+                )
+            ).all()
+            for seq, sha in rows:
+                if isinstance(sha, str) and sha and sha not in sha_to_seq:
+                    sha_to_seq[sha] = int(seq)
+        to_insert = [idx for idx, (_, sha) in enumerate(serialized_items) if sha not in sha_to_seq]
+        if to_insert:
+            await tx_advisory_lock(db, f"thread_chunk:{eff_tid}:{thread_id}")
+            recheck_shas = list(dict.fromkeys(serialized_items[idx][1] for idx in to_insert if serialized_items[idx][1] not in sha_to_seq))
+            for offset in range(0, len(recheck_shas), _CHUNK_QUERY_BATCH_SIZE):
+                batch_shas = recheck_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
+                rows = (
+                    await db.execute(
+                        select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256)
+                        .where(
+                            ThreadMessageChunk.tenant_id == eff_tid,
+                            ThreadMessageChunk.thread_id == thread_id,
+                            ThreadMessageChunk.is_deleted == 0,
+                            ThreadMessageChunk.content_sha256.in_(batch_shas),
+                        )
+                        .order_by(ThreadMessageChunk.chunk_seq.asc())
+                    )
+                ).all()
+                for seq, sha in rows:
+                    if isinstance(sha, str) and sha and sha not in sha_to_seq:
+                        sha_to_seq[sha] = int(seq)
+            to_insert = [idx for idx in to_insert if serialized_items[idx][1] not in sha_to_seq]
+        if to_insert:
+            next_seq = (
+                int(
+                    await db.scalar(
+                        select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
+                            ThreadMessageChunk.tenant_id == eff_tid, ThreadMessageChunk.thread_id == thread_id
+                        )
+                    )
+                    or 0
+                )
+                + 1
+            )
+            for idx in to_insert:
+                raw, sha = serialized_items[idx]
+                if sha in sha_to_seq:
+                    continue
+                db.add(
+                    ThreadMessageChunk(
+                        tenant_id=eff_tid,
+                        thread_id=thread_id,
+                        chunk_seq=next_seq,
+                        run_id=run_id,
+                        message_json=raw,
+                        byte_size=len(raw.encode("utf-8")),
+                        content_sha256=sha,
                     )
                 )
-                or 0
-            )
-            + 1
-        )
-        for msg in tail:
-            raw = serialize_single_message(msg)
-            db.add(
-                ThreadMessageChunk(
-                    tenant_id=eff_tid,
-                    thread_id=thread_id,
-                    chunk_seq=next_seq,
-                    run_id=run_id,
-                    message_json=raw,
-                    byte_size=len(raw.encode("utf-8")),
-                    content_sha256=chunk_sha256(raw),
-                )
-            )
-            refs.append(next_seq)
-            next_seq += 1
+                sha_to_seq[sha] = next_seq
+                next_seq += 1
+        refs = [sha_to_seq[sha] for _, sha in serialized_items]
     snap = RunStepSnapshot(
         id=str(uuid4()),
         tenant_id=eff_tid,
@@ -526,6 +632,7 @@ class HarnessDeps:
     pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
     pending_inbox_messages: list[ModelRequest] = field(default_factory=list)
     pending_inbox_ids: list[str] = field(default_factory=list)
+    acked_inbox_ids: set[str] = field(default_factory=set)
     acked_inbox_seq: int = 0
     approved_call_ids: set[str] = field(default_factory=set)
     approved_evidence: dict[str, ApprovedActionEvidence] = field(default_factory=dict)
@@ -586,20 +693,85 @@ class _EnqueuedEventsCapability(AbstractCapability[HarnessDeps]):
 class _InboxTailCapability(AbstractCapability[HarnessDeps]):
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: Any) -> Any:
         deps = ctx.deps
-        if _IN_CONTEXT_COMPACTION_ACTIVE.get() or not (providers := iter_run_inbox_delivery_providers()):
+        providers = iter_run_inbox_delivery_providers()
+        enrichers = iter_wire_request_enrichers()
+        if _IN_CONTEXT_COMPACTION_ACTIVE.get() or (not providers and not enrichers):
             return request_context
         async with deps.sessions() as db:
             if (run := await db.get(AgentRun, deps.run_config.run_id)) is None:
                 return request_context
-            items = [x for p in providers for x in await p(db, run, artifact_settings=deps.settings.artifact)]
-        if items:
-            tail = [ModelRequest.user_text_prompt(format_inbox_event_content(i)) for i in items]
+            items = [x for p in providers for x in await p(db, run, artifact_settings=deps.settings.artifact)] if providers else []
+        wire_msgs: list[ModelRequest] = []
+        if enrichers:
+            expected_scope = f"tenant:{deps.attempt.tenant_id}"
+            for enricher in enrichers:
+                provide_fn = getattr(enricher, "provide_fragments", None)
+                if not callable(provide_fn):
+                    continue
+                try:
+                    frags = await provide_fn(run, tuple(request_context.messages), context_window=deps.run_config.context_window)
+                except Exception as exc:
+                    logger.warning("出站片段来源收集失败 run_id={} err={}", deps.run_config.run_id, type(exc).__name__)
+                    continue
+                for frag in frags or ():
+                    content = getattr(frag, "content", None)
+                    vis = getattr(frag, "visibility_scope", None)
+                    if not isinstance(content, str) or not content.strip():
+                        continue
+                    if isinstance(vis, str) and vis.startswith("tenant:") and vis != expected_scope:
+                        continue
+                    wire_msgs.append(ModelRequest.user_text_prompt(content))
+        tail: list[ModelRequest] = []
+        new_items: list[dict[str, Any]] = []
+        for i in items:
+            iid = str(i["id"]) if i.get("id") else ""
+            if iid and iid in deps.acked_inbox_ids:
+                continue
+            if iid:
+                deps.acked_inbox_ids.add(iid)
+            new_items.append(i)
+        if new_items:
+            tail = [ModelRequest.user_text_prompt(format_inbox_event_content(i)) for i in new_items]
             deps.pending_inbox_messages.extend(tail)
-            deps.pending_inbox_ids.extend(str(i["id"]) for i in items if i.get("id"))
-            deps.acked_inbox_seq = max(deps.acked_inbox_seq, *(int(i.get("seq") or i.get("sequence") or 0) for i in items))
-            request_context.messages = [*request_context.messages, *tail]
+            deps.pending_inbox_ids.extend(str(i["id"]) for i in new_items if i.get("id"))
+            explicit_seqs = [int(i.get("seq") or i.get("sequence") or 0) for i in new_items]
+            if any(s > 0 for s in explicit_seqs):
+                deps.acked_inbox_seq = max(deps.acked_inbox_seq, *explicit_seqs)
+            else:
+                deps.acked_inbox_seq += len(new_items)
             ctx.messages.extend(tail)
+        if wire_msgs or tail:
+            request_context.messages = [*request_context.messages, *wire_msgs, *tail]
         return request_context
+
+
+def _extract_reasoning_tokens(usage_obj: Any) -> int:
+    if usage_obj is None:
+        return 0
+    direct = int(getattr(usage_obj, "output_reasoning_tokens", 0) or 0)
+    if direct > 0:
+        return direct
+    details = getattr(usage_obj, "details", None)
+    if isinstance(details, Mapping):
+        for key in ("reasoning_tokens", "output_reasoning_tokens"):
+            val = details.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                return int(val)
+    return 0
+
+
+def _is_blocked_unconfirmed_write(deps: HarnessDeps, call: ToolCallPart, canonical_name: str, args_digest: str) -> bool:
+    for entry in deps.state.unconfirmed_writes:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("call_id") and str(entry.get("call_id")) == call.tool_call_id:
+            return True
+        entry_name = str(entry.get("tool_name") or entry.get("name") or "")
+        if entry_name and entry_name in (call.tool_name, canonical_name):
+            entry_digest = str(entry.get("args_digest") or "")
+            if not entry_digest or entry_digest == args_digest:
+                return True
+    return False
 
 
 async def _evaluate_action_batch_approval(
@@ -624,6 +796,10 @@ async def _evaluate_action_batch_approval(
             if tc.tool_call_id in deps.approved_call_ids:
                 continue
             name = aliases.get(tc.tool_name, tc.tool_name)
+            _, tc_digest, _ = canonicalize_tool_arguments(tc.args_as_dict())
+            if _is_blocked_unconfirmed_write(deps, tc, name, tc_digest):
+                approval_ids.add(tc.tool_call_id)
+                continue
             spec, allowed = specs.get(name) or specs.get(tc.tool_name), tc.tool_name in deps.session_allowed_names or name in deps.session_allowed_names
             if spec is not None and live_facts is not None:
                 eff = tighten_authorization_decisions(
@@ -884,7 +1060,7 @@ async def run_harness_loop(
     semantic_chain: list[AbstractCapability[Any]] = (
         [_TrackedInContextCompaction(), summarizer, sliding] if deps.summary_model is None else [summarizer, sliding]
     )
-    allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result"})
+    allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result", ASK_USER_TOOL_NAME})
     capabilities: list[AbstractCapability[Any]] = [
         *tuple(getattr(tb, "capabilities", ()) or ()),
         RetryOnModelErrors(),
@@ -935,7 +1111,7 @@ async def run_harness_loop(
         initial_run_checkpoint_id,
         initial_step_index,
         cfg.snapshot_metadata(),
-        (0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0),
     )
     deferred_results = await _build_deferred_tool_results(resume_interrupt[0], resume_interrupt[1], deps) if resume_interrupt is not None else None
 
@@ -1007,6 +1183,7 @@ async def run_harness_loop(
                         int(getattr(u, "input_tokens", 0) or 0),
                         int(getattr(u, "cache_read_tokens", 0) or 0),
                         int(getattr(u, "output_tokens", 0) or 0),
+                        _extract_reasoning_tokens(u),
                     )
                     if u is not None
                     else prev_usage
@@ -1045,6 +1222,7 @@ async def run_harness_loop(
                         input_tokens_delta=deltas[3],
                         cached_input_tokens_delta=deltas[4],
                         output_tokens_delta=deltas[5],
+                        reasoning_tokens_delta=deltas[6],
                     )
                     if (decision.acked_inbox_ids or decision.acked_steer_items) and (run_obj := await db.get(AgentRun, cfg.run_id)) is not None:
                         for ack_p in iter_run_inbox_ack_providers() if decision.acked_inbox_ids else ():

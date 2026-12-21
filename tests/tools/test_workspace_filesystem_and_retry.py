@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunCallFailure, RunState, ToolActionState
+from app.core.enums.run import RunCallFailure, RunState, ToolActionState, ToolFailureDisposition
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.execution import attempt_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
@@ -267,8 +267,11 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
         assert (await ws.read_bytes("/workspace/恢复书稿/第3章/3.1_湖仓一体.md")).decode("utf-8") == "# 3.1 湖仓一体\n崩溃恢复后落盘正文。"
 
         async with env.sessions() as db:
-            act = await db.scalar(select(RunToolAction).where(RunToolAction.run_id == run.id))
-        assert act is not None and act.state == ToolActionState.SUCCEEDED.value
+            acts = list((await db.scalars(select(RunToolAction).where(RunToolAction.run_id == run.id))).all())
+        by_call = {a.tool_call_id: a for a in acts}
+        assert by_call["c-rec-write-retry"].state == ToolActionState.SUCCEEDED.value
+        assert by_call["c-rec-write"].state == ToolActionState.FAILED.value
+        assert by_call["c-rec-write"].failure_disposition == ToolFailureDisposition.NOT_SENT.value
 
 
 @pytest.mark.anyio
