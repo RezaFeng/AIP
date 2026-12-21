@@ -228,10 +228,7 @@ async def test_quota_exceeded_abort_and_reentrant_gc_cleans_staging_and_uncommit
 
     assert not fake_s3.exists(settings.s3_bucket, over_staging_obj)
     # artifacts/ 下不应残留未提交正式对象
-    remaining_formal = [
-        item["Key"]
-        for item in fake_s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=settings.s3_prefix).get("Contents", [])
-    ]
+    remaining_formal = [item["Key"] for item in fake_s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=settings.s3_prefix).get("Contents", [])]
     assert remaining_formal == []
 
     # 2. 可重入 GC 验证 4 类对象

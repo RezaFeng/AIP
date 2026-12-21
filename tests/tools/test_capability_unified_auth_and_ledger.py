@@ -181,10 +181,13 @@ def test_capability_intersection_across_all_seven_domains() -> None:
     )
     assert mcp_inter is not None
     assert mcp_inter.constraint_map()["allowed_tools"] == ("create_order",)
-    assert intersect_capabilities(
-        mcp_capability(connection_id="10", allowed_tools=("list_orders",)),
-        mcp_capability(connection_id="11", allowed_tools=("list_orders",)),
-    ) is None
+    assert (
+        intersect_capabilities(
+            mcp_capability(connection_id="10", allowed_tools=("list_orders",)),
+            mcp_capability(connection_id="11", allowed_tools=("list_orders",)),
+        )
+        is None
+    )
 
     # 5. Agent delegation: 深度、目标 Agent 白名单与预算收紧
     ag_inter = intersect_capabilities(
@@ -205,10 +208,13 @@ def test_capability_intersection_across_all_seven_domains() -> None:
     )
     assert mem_inter is not None
     assert mem_inter.constraint_map()["allowed_scopes"] == ("project:p1",)
-    assert intersect_capabilities(
-        memory_capability(CapabilityOperation.READ, tenant_id=1, allowed_scopes=("personal",)),
-        memory_capability(CapabilityOperation.READ, tenant_id=2, allowed_scopes=("personal",)),
-    ) is None
+    assert (
+        intersect_capabilities(
+            memory_capability(CapabilityOperation.READ, tenant_id=1, allowed_scopes=("personal",)),
+            memory_capability(CapabilityOperation.READ, tenant_id=2, allowed_scopes=("personal",)),
+        )
+        is None
+    )
 
     # 7. Automation: 更严审批策略与 require_human_approval OR
     auto_inter = intersect_capabilities(
@@ -930,7 +936,7 @@ async def test_call_deferred_side_effect_receipt_vs_no_side_effect_ledger(tmp_pa
             assert tracker is not None
             # 只有已产生副作用的委派操作消耗 1 单位，其余两个未发送动作已释放预留
             assert tracker.settled_actions == 1
-            assert tracker.reserved_by_action == {}
+            assert tracker.reserved_actions == 0
 
 
 @pytest.mark.anyio

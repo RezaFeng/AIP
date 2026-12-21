@@ -284,9 +284,7 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
                     tenant_id=1,
                     user_id=bob_out.id,
                     actor_id=admin.id,
-                    body=MemberOrgAffiliationsSetIn(
-                        affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team.id, is_primary=True)]
-                    ),
+                    body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team.id, is_primary=True)]),
                 )
                 assert ("org_changed", 1, bob_out.id) in events
 
@@ -340,9 +338,7 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
                 payload = jwt.decode(tok.access_token, get_config().SECRET_KEY, algorithms=["HS256"])
                 sid = payload["sid"]
 
-                bob_member = await db.scalar(
-                    select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == bob.id)
-                )
+                bob_member = await db.scalar(select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == bob.id))
                 assert bob_member is not None
                 await update_tenant_member(
                     db,

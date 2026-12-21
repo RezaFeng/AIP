@@ -133,9 +133,7 @@ async def _seed_tenant_and_users(
         for uid, uname, role in ((1, "a4_owner", "admin"), (2, "a4_user", "user")):
             if await db.get(Admin, uid) is None:
                 db.add(Admin(id=uid, username=uname, password="x", role=role, status=1, is_deleted=0))
-            member = await db.scalar(
-                select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == uid)
-            )
+            member = await db.scalar(select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == uid))
             if member is None:
                 db.add(
                     TenantMember(
@@ -1170,9 +1168,7 @@ async def test_stage_and_promote_share_acyclic_agent_run_before_owner_quota_lock
 
     def _before_cursor_execute(_conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: Any) -> None:
         normalized = " ".join(statement.lower().split())
-        if "yp_agent_run" in normalized and (
-            normalized.startswith("update yp_agent_run") or "from yp_agent_run" in normalized
-        ):
+        if "yp_agent_run" in normalized and (normalized.startswith("update yp_agent_run") or "from yp_agent_run" in normalized):
             if "where yp_agent_run.id =" in normalized and "yp_agent_run_event" not in normalized:
                 trace.append("agent_run")
         elif "from yp_artifact" in normalized and "yp_artifact.run_id =" in normalized and "yp_artifact.state =" in normalized:

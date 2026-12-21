@@ -257,9 +257,7 @@ async def test_concurrent_delete_stale_revision_and_source_withdrawal_rejected(t
                         .where(MemoryItem.tenant_id == 1, MemoryItem.id == rev_id)
                         .values(revision=2, content="版本 2 新内容", search_text="版本推进\n版本 2 新内容")
                     )
-                    await invalidate_memory_sources(
-                        db, tenant_id=1, source_type=MemorySourceType.RUN_MESSAGE.value, source_ids=["msg-withdraw-1"]
-                    )
+                    await invalidate_memory_sources(db, tenant_id=1, source_type=MemorySourceType.RUN_MESSAGE.value, source_ids=["msg-withdraw-1"])
 
         m.resolver.embedder = SwitchableEmbedder(embedding_key="model-A", on_embed=_mutate_mid_embed)
 

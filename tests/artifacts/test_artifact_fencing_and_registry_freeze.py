@@ -113,6 +113,7 @@ async def test_stage_generated_artifact_enforces_full_lease_epoch_fence(tmp_path
 
 def test_artifact_registries_freeze_and_unfreeze() -> None:
     """artifacts/{access,blob,store} 插件注册表支持粒度与聚合 freeze/unfreeze，冻结后所有写操作抛 RuntimeError。"""
+
     async def _dummy_provider(*_args: Any, **_kwargs: Any) -> Any:
         return set()
 

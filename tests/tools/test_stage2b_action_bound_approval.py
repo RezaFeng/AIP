@@ -138,9 +138,7 @@ def test_canonicalize_args_and_action_binding_tamper_detection() -> None:
     )
     assert verify_action_approval_evidence(evidence, spec=cred_drifted_spec, principal=principal, args_digest=huge_digest) is False
     # Principal drift fails
-    other_principal = build_execution_principal_from_run(
-        AgentRun(id="run-bind-1", tenant_id=1, owner_id=8, thread_id="th-1", state=RunState.RUNNING.value)
-    )
+    other_principal = build_execution_principal_from_run(AgentRun(id="run-bind-1", tenant_id=1, owner_id=8, thread_id="th-1", state=RunState.RUNNING.value))
     assert verify_action_approval_evidence(evidence, spec=spec, principal=other_principal, args_digest=huge_digest) is False
 
 

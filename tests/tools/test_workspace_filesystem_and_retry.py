@@ -242,7 +242,10 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
         recovered_returns: list[tuple[str, str]] = []
 
         def on_model(messages, _model_settings, _params):
-            for part in extract_tool_returns(messages):
+            returns = extract_tool_returns(messages)
+            if not returns:
+                return ai_tool_calls([{"name": "write_file", "args": call_args, "id": "c-rec-write-retry"}])
+            for part in returns:
                 recovered_returns.append((part.outcome, str(part.content)))
             return ai_text("恢复完成")
 

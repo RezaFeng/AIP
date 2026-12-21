@@ -224,6 +224,7 @@ async def test_write_ahead_provisioning_and_hard_admission_rejects_when_full(tmp
 
     ws_root = tmp_path / "ws"
     backend = _LedgerFakeBackend(ws_root=ws_root, on_create=_inspect_ledger)
+
     class _ShortWaitCodeSandboxSettings(CodeSandboxSettings):
         admission_wait_seconds: float = 0.1
 

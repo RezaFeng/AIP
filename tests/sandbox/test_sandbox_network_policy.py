@@ -25,9 +25,7 @@ def test_sandbox_network_policy_defaults_to_follow_host_and_allows_strict_deny()
     follow_host = OpenSandboxBackend(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
     assert follow_host._network_policy() is None
 
-    strict_deny = OpenSandboxBackend(
-        CodeSandboxSettings(service_url="http://127.0.0.1:18090", enable_network_deny_policy=True)
-    )
+    strict_deny = OpenSandboxBackend(CodeSandboxSettings(service_url="http://127.0.0.1:18090", enable_network_deny_policy=True))
     policy = strict_deny._network_policy()
     assert isinstance(policy, NetworkPolicy)
     assert policy.default_action == "deny"

@@ -780,7 +780,5 @@ async def test_bwrap_timeout_error_omits_start_command_hint() -> None:
     assert "start_command" not in str(exc_info.value)
     assert "不支持后台命令" in str(exc_info.value)
 
-    no_bg_err = json.loads(
-        tool_error_content(TimeoutError("boom"), RunCallFailure.TIMEOUT, timeout_seconds=30, has_background_commands=False)
-    )
+    no_bg_err = json.loads(tool_error_content(TimeoutError("boom"), RunCallFailure.TIMEOUT, timeout_seconds=30, has_background_commands=False))
     assert "start_command" not in no_bg_err["message"]

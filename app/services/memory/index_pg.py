@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """同库记忆检索插件：直查 yp_memory_item（PG 真 SQL CTE 双路 RRF；非 PG 测试方言轻量词法查询）。"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -15,33 +16,55 @@ RRF_K, TERM_WEIGHT, TRIGRAM_WEIGHT, EXACT_WEIGHT, TRIGRAM_THRESHOLD = 60, 0.6, 0
 HNSW_VECTOR_DIMS, HNSW_HALFVEC_DIM = frozenset({768, 1024, 1536}), 3072
 _CJK_RE, _WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+"), re.compile(r"[0-9a-z]+")
 _EMPTY_CTE = "{name} AS (SELECT 0::bigint AS scope_id, 0::bigint AS item_id, 0::int AS revision, 0.0::float8 AS {col}, 0::bigint AS rnk WHERE false)"
+
+
 def lexical_terms(query: str, *, max_terms: int) -> tuple[str, ...]:
     norm = (query or "").strip().lower()
     terms = [t for run in _CJK_RE.findall(norm) for t in ([run] if len(run) == 1 else (run[i : i + 2] for i in range(len(run) - 1)))]
     terms.extend(w for w in _WORD_RE.findall(norm) if len(w) >= 2)
     return tuple(dict.fromkeys(terms))[: max(1, max_terms)]
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryIndexDeps:
     sessions: async_sessionmaker[AsyncSession]
     max_query_terms: int = 64
+
+
 def _candidates(rows: Sequence[object]) -> list[ScoredMemoryCandidate]:
-    return [ScoredMemoryCandidate(int(r.scope_id), int(r.item_id), int(r.revision), float(r.lexical_score or 0.0),
-                                  float(r.semantic_score or 0.0), float(r.fused_score or 0.0)) for r in rows]
+    return [
+        ScoredMemoryCandidate(
+            int(r.scope_id), int(r.item_id), int(r.revision), float(r.lexical_score or 0.0), float(r.semantic_score or 0.0), float(r.fused_score or 0.0)
+        )
+        for r in rows
+    ]
+
+
 def build_pg_hybrid_search_sql(
-    query: ScopedSearchQuery, *, has_trgm: bool, has_vector: bool, has_halfvec: bool, max_query_terms: int = 64,
+    query: ScopedSearchQuery, *, has_trgm: bool, has_vector: bool, has_halfvec: bool, max_query_terms: int = 64
 ) -> tuple[str, dict[str, object]]:
     use_vec = has_vector and query.query_embedding is not None and query.embedding_key is not None
     terms = list(lexical_terms(query.text, max_terms=max_query_terms))
-    params: dict[str, object] = {"tenant_id": query.tenant_id, "scope_ids": list(query.scope_ids),
-                                 "rrf_k": RRF_K, "limit": int(query.limit), "candidate_limit": max(int(query.limit) * 4, 32)}
+    params: dict[str, object] = {
+        "tenant_id": query.tenant_id,
+        "scope_ids": list(query.scope_ids),
+        "rrf_k": RRF_K,
+        "limit": int(query.limit),
+        "candidate_limit": max(int(query.limit) * 4, 32),
+    }
     if raw := query.text.strip():
         esc = lambda v: v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")  # noqa: E731
         pats = list(dict.fromkeys([*(f"%{esc(t)}%" for t in terms if t), f"%{esc(raw)}%"]))
         trgm = "word_similarity(:q, s.search_text)" if has_trgm else "0.0"
-        gin = ("AND (:q <% s.search_text OR s.search_text ILIKE ANY(CAST(:ilike_patterns AS text[])))" if has_trgm and pats
-               else "AND (:q <% s.search_text)" if has_trgm
-               else "AND s.search_text ILIKE ANY(CAST(:ilike_patterns AS text[]))" if pats
-               else "AND strpos(lower(s.search_text), lower(:q)) > 0")
+        gin = (
+            "AND (:q <% s.search_text OR s.search_text ILIKE ANY(CAST(:ilike_patterns AS text[])))"
+            if has_trgm and pats
+            else "AND (:q <% s.search_text)"
+            if has_trgm
+            else "AND s.search_text ILIKE ANY(CAST(:ilike_patterns AS text[]))"
+            if pats
+            else "AND strpos(lower(s.search_text), lower(:q)) > 0"
+        )
         lexical_sql = (
             "lex_candidates AS (SELECT s.scope_id, s.id AS item_id, s.revision, s.search_text FROM yp_memory_item s "
             f"WHERE s.tenant_id = :tenant_id AND s.scope_id IN :scope_ids AND s.state = 'active' AND s.is_deleted = 0 {gin}), "
@@ -60,9 +83,13 @@ def build_pg_hybrid_search_sql(
         lexical_sql = _EMPTY_CTE.format(name="lex_ranked", col="lexical_score")
     if use_vec and query.query_embedding is not None:
         qdim = len(query.query_embedding)
-        dist = (f"(s.embedding::vector({qdim})) <=> CAST(:qvec AS vector({qdim}))" if qdim in HNSW_VECTOR_DIMS
-                else f"(s.embedding::halfvec({HNSW_HALFVEC_DIM})) <=> CAST(:qvec AS halfvec({HNSW_HALFVEC_DIM}))"
-                if qdim == HNSW_HALFVEC_DIM and has_halfvec else "s.embedding <=> CAST(:qvec AS vector)")
+        dist = (
+            f"(s.embedding::vector({qdim})) <=> CAST(:qvec AS vector({qdim}))"
+            if qdim in HNSW_VECTOR_DIMS
+            else f"(s.embedding::halfvec({HNSW_HALFVEC_DIM})) <=> CAST(:qvec AS halfvec({HNSW_HALFVEC_DIM}))"
+            if qdim == HNSW_HALFVEC_DIM and has_halfvec
+            else "s.embedding <=> CAST(:qvec AS vector)"
+        )
         semantic_sql = (
             f"sem_top AS (SELECT s.scope_id, s.id AS item_id, s.revision, 1.0 - ({dist}) AS semantic_score, ({dist}) AS dist "
             "FROM yp_memory_item s WHERE s.tenant_id = :tenant_id AND s.scope_id IN :scope_ids AND s.state = 'active' AND s.is_deleted = 0 "
@@ -82,12 +109,20 @@ def build_pg_hybrid_search_sql(
         "SELECT scope_id, item_id, revision, lexical_score, semantic_score, fused_score FROM fused ORDER BY fused_score DESC, item_id ASC LIMIT :limit"
     )
     return sql, params
+
+
 async def search_item_lexical_sqlite(deps: MemoryIndexDeps, query: ScopedSearchQuery) -> list[ScoredMemoryCandidate]:
     if not query.scope_ids or query.limit <= 0 or not (raw := query.text.strip()):
         return []
     terms = lexical_terms(raw, max_terms=deps.max_query_terms)
-    params: dict[str, object] = {"tenant_id": query.tenant_id, "scope_ids": list(query.scope_ids), "q": raw.lower(),
-                                 "rrf_k": RRF_K, "limit": int(query.limit), **{f"t{i}": t for i, t in enumerate(terms)}}
+    params: dict[str, object] = {
+        "tenant_id": query.tenant_id,
+        "scope_ids": list(query.scope_ids),
+        "q": raw.lower(),
+        "rrf_k": RRF_K,
+        "limit": int(query.limit),
+        **{f"t{i}": t for i, t in enumerate(terms)},
+    }
     hit = " + ".join(f"(CASE WHEN instr(lower(search_text), :t{i}) > 0 THEN 1.0 ELSE 0.0 END)" for i in range(len(terms))) or "0.0"
     sql = (
         f"WITH lex AS (SELECT scope_id, id AS item_id, revision, (({hit}) / {max(1, len(terms))}.0) * {TERM_WEIGHT} "
@@ -100,13 +135,22 @@ async def search_item_lexical_sqlite(deps: MemoryIndexDeps, query: ScopedSearchQ
     with tenant_scope(query.tenant_id):
         async with deps.sessions() as db:
             return _candidates((await db.execute(text(sql).bindparams(bindparam("scope_ids", expanding=True)), params)).all())
+
+
 class PgHybridMemoryIndex:
     """单表同库记忆检索实现：PG 走 pg_trgm + pgvector 双路 RRF；非 PG 测试方言走轻量词法查询。"""
+
     name = "pg_hybrid"
+
     def __init__(self, deps: MemoryIndexDeps, *, dialect_name: str = "postgresql") -> None:
         self._deps, self._dialect_name, self._extensions, self._has_halfvec = deps, dialect_name, None, False
-    def build_search_text(self, *, subject: str, content: str, applies_when: str | None) -> str: return build_search_text(subject, content, applies_when)
-    def reset_capabilities(self) -> None: self._extensions, self._has_halfvec = None, False
+
+    def build_search_text(self, *, subject: str, content: str, applies_when: str | None) -> str:
+        return build_search_text(subject, content, applies_when)
+
+    def reset_capabilities(self) -> None:
+        self._extensions, self._has_halfvec = None, False
+
     async def available_extensions(self, tenant_id: int) -> frozenset[str]:
         if self._extensions is None:
             with tenant_scope(tenant_id):
@@ -115,6 +159,7 @@ class PgHybridMemoryIndex:
                     self._extensions = frozenset(str(r[0]) for r in rows)
                     self._has_halfvec = bool(await db.scalar(text("SELECT to_regtype('halfvec') IS NOT NULL"))) if "vector" in self._extensions else False
         return self._extensions
+
     async def search(self, query: ScopedSearchQuery) -> list[ScoredMemoryCandidate]:
         if not query.scope_ids or query.limit <= 0:
             return []
@@ -125,10 +170,12 @@ class PgHybridMemoryIndex:
         if not query.text.strip() and not (has_vec and query.query_embedding is not None and query.embedding_key is not None):
             return []
         sql, params = build_pg_hybrid_search_sql(
-            query, has_trgm=has_trgm, has_vector=has_vec, has_halfvec=self._has_halfvec, max_query_terms=self._deps.max_query_terms,
+            query, has_trgm=has_trgm, has_vector=has_vec, has_halfvec=self._has_halfvec, max_query_terms=self._deps.max_query_terms
         )
         with tenant_scope(query.tenant_id):
             async with self._deps.sessions() as db:
                 return _candidates((await db.execute(text(sql).bindparams(bindparam("scope_ids", expanding=True)), params)).all())
+
+
 def build_same_database_memory_index(deps: MemoryIndexDeps, *, dialect_name: str) -> PgHybridMemoryIndex:
     return PgHybridMemoryIndex(deps, dialect_name=dialect_name)

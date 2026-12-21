@@ -1,9 +1,8 @@
-# -*- coding: utf-8 -*-
 """沙箱挂载计划、工作区策略矩阵、资源契约与单一流式 Tar/Manifest 内核。"""
 
 from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 import hashlib
 import io
@@ -13,19 +12,13 @@ import shutil
 import stat
 import tarfile
 from typing import Any, Literal
-from app.core.enums.agent import (
-    AgentWorkspaceMode as AgentWorkspaceMode,
-    WorkspaceModeLiteral as WorkspaceModeLiteral,
-    resolve_effective_workspace_mode as resolve_effective_workspace_mode,
-)
+from app.core.enums.agent import WorkspaceModeLiteral, resolve_effective_workspace_mode
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 
 MAX_CODE_BYTES, MAX_COMMAND_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES = 64 * 1024, 16 * 1024, 4 * 1024 * 1024, 512 * 1024
 MAX_WORKSPACE_FILES, MAX_WORKSPACE_BYTES, MAX_WORKSPACE_TEXT_BYTES, MAX_WORKSPACE_IMAGE_BYTES = 5000, 1024 * 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024
 _READ_FLAGS, _EMPTY_SHA = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), hashlib.sha256(b"").hexdigest()
-WorkspaceRecoverySource = Literal["local_volume", "snapshot_blob", "parent_fork", "ephemeral"]
-IsolatedWorkspaceMergeStatus = Literal["pending", "merging", "retryable", "pending_retry", "failed", "merged"]
 WORKSPACE_MODE_MATRIX: dict[WorkspaceModeLiteral, bool] = {"shared": True, "isolated": True, "readonly": False}
 
 
@@ -94,26 +87,14 @@ class ProvisioningIdentity:
     scope_key: str
 
     def remote_metadata(self, *, sanitized_scope: str) -> dict[str, str]:
-        return {
-            "y_point_managed": "1",
-            "y_point_deployment": self.deployment_id,
-            "y_point_tenant": str(self.tenant_id),
-            "y_point_scope": sanitized_scope,
-            "y_point_lease_id": str(self.lease_id),
-            "y_point_generation": str(self.generation),
-            "y_point_marker": self.creation_marker,
-        }
+        vals = ("1", self.deployment_id, str(self.tenant_id), sanitized_scope, str(self.lease_id), str(self.generation), self.creation_marker)
+        return dict(
+            zip(("y_point_managed", "y_point_deployment", "y_point_tenant", "y_point_scope", "y_point_lease_id", "y_point_generation", "y_point_marker"), vals)
+        )
 
 
 def _norm(
-    raw: str,
-    *,
-    root: str,
-    allow_root: bool = False,
-    strip_prefix: bool = True,
-    single: bool = False,
-    no_hidden: bool = False,
-    no_internal: bool = False,
+    raw: str, *, root: str, allow_root: bool = False, strip_prefix: bool = True, single: bool = False, no_hidden: bool = False, no_internal: bool = False
 ) -> str:
     if not isinstance(raw, str):
         raise ValueError("path 必须为字符串")
@@ -220,7 +201,7 @@ def iter_tar_gz_members_sync(
                 continue
             if not m.isfile() or m.issym() or m.islnk():
                 raise ValueError(f"快照包含不允许的条目类型：{m.name}")
-            name = m.name.removeprefix("./") if m.name.startswith("./") else m.name
+            name = m.name.removeprefix("./")
             if not name or name.startswith(("/", "\\")) or m.size < 0 or m.size > max_bytes:
                 raise ValueError(f"快照路径或体积非法：{m.name}")
             if (count := count + 1) > max_files:
@@ -296,9 +277,6 @@ class MountEntry:
     max_files: int | None = None
 
 
-MountSpec = MountEntry
-
-
 @dataclass(frozen=True, slots=True)
 class ResourceLimits:
     cpus: float
@@ -340,7 +318,7 @@ class MountPlan:
     limits: ResourceLimits
     resource_spec: SandboxResourceSpec
     node_affinity: str | None
-    recovery_source: WorkspaceRecoverySource
+    recovery_source: Literal["local_volume", "snapshot_blob", "parent_fork", "ephemeral"]
     require_network_deny_enforcement: bool
     allow_workspace_write_tools: bool
     allow_shell_tools: bool
@@ -400,44 +378,25 @@ def intersect_sandbox_execution_constraints(
 ) -> SandboxExecutionConstraints | None:
     if base is None or other is None:
         return other if base is None else base
-    net = (
-        other.network_enabled
-        if base.network_enabled is None
-        else (base.network_enabled if other.network_enabled is None else bool(base.network_enabled and other.network_enabled))
-    )
-    ws = (
-        other.workspace_mode
-        if base.workspace_mode is None
-        else (
-            base.workspace_mode
-            if other.workspace_mode is None
-            else resolve_effective_workspace_mode(base.workspace_mode, delegation_workspace_mode=other.workspace_mode)
-        )
-    )
-    return SandboxExecutionConstraints(
-        _pmin(base.timeout_seconds, other.timeout_seconds, int),
-        net,
-        _pmin(base.max_cpu_cores, other.max_cpu_cores, float),
-        _pmin(base.max_memory_mb, other.max_memory_mb, int),
-        ws,
-    )
+    b, o = base, other
+    bn, on, bw, ow = b.network_enabled, o.network_enabled, b.workspace_mode, o.workspace_mode
+    net = on if bn is None else (bn if on is None else bool(bn and on))
+    ws = ow if bw is None else (bw if ow is None else resolve_effective_workspace_mode(bw, delegation_workspace_mode=ow))
+    t, c, m = _pmin(b.timeout_seconds, o.timeout_seconds, int), _pmin(b.max_cpu_cores, o.max_cpu_cores, float), _pmin(b.max_memory_mb, o.max_memory_mb, int)
+    return SandboxExecutionConstraints(t, net, c, m, ws)
 
 
 def narrow_code_sandbox_settings(settings: CodeSandboxSettings, constraints: SandboxExecutionConstraints | None) -> CodeSandboxSettings:
     if constraints is None:
         return settings
-    eff_net = (not settings.enable_network_deny_policy) and (True if constraints.network_enabled is None else bool(constraints.network_enabled))
-    eff_t = _pmin(max(1, int(settings.timeout_seconds)), constraints.timeout_seconds, int) or max(1, int(settings.timeout_seconds))
-    cl, ml = _pmin(constraints.max_cpu_cores, None, float), _pmin(constraints.max_memory_mb, None, int)
-    return replace(
-        settings,
-        enable_network_deny_policy=not eff_net,
-        timeout_seconds=eff_t,
-        cpus=min(float(settings.cpus), cl) if cl else float(settings.cpus),
-        heavy_cpus=min(float(settings.heavy_cpus), cl) if cl else float(settings.heavy_cpus),
-        memory_mib=min(int(settings.memory_mib), ml) if ml else int(settings.memory_mib),
-        heavy_memory_mib=min(int(settings.heavy_memory_mib), ml) if ml else int(settings.heavy_memory_mib),
-    )
+    s, c = settings, constraints
+    eff_net = (not s.enable_network_deny_policy) and (True if c.network_enabled is None else bool(c.network_enabled))
+    t0 = max(1, int(s.timeout_seconds))
+    cl, ml = _pmin(c.max_cpu_cores, None, float), _pmin(c.max_memory_mb, None, int)
+    kw: dict[str, Any] = {"enable_network_deny_policy": not eff_net, "timeout_seconds": _pmin(t0, c.timeout_seconds, int) or t0}
+    kw |= {k: min(float(getattr(s, k)), cl) if cl else float(getattr(s, k)) for k in ("cpus", "heavy_cpus")}
+    kw |= {k: min(int(getattr(s, k)), ml) if ml else int(getattr(s, k)) for k in ("memory_mib", "heavy_memory_mib")}
+    return replace(s, **kw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,76 +422,47 @@ class ProvisionedSandboxContract:
         skill_mount_hashes: Mapping[str, str] | None = None,
         require_network_deny: bool | None = None,
     ) -> ProvisionedSandboxContract:
-        return cls(
-            int(tenant_id),
-            int(owner_id),
-            str(scope_key),
-            bool(workspace_readonly),
-            bool(mount_plan.network_deny if require_network_deny is None else require_network_deny),
-            float(mount_plan.resource_spec.cpus),
-            int(mount_plan.resource_spec.memory_mib),
-            tuple(sorted((str(k), str(v)) for k, v in skill_mount_hashes.items())) if skill_mount_hashes else (),
-        )
+        h = tuple(sorted((str(k), str(v)) for k, v in skill_mount_hashes.items())) if skill_mount_hashes else ()
+        nd, rs = bool(mount_plan.network_deny if require_network_deny is None else require_network_deny), mount_plan.resource_spec
+        return cls(int(tenant_id), int(owner_id), str(scope_key), bool(workspace_readonly), nd, float(rs.cpus), int(rs.memory_mib), h)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> ProvisionedSandboxContract | None:
         if not isinstance(raw, Mapping):
             return None
         try:
-            sk, cpus, mem = str(raw["scope_key"] or "").strip(), float(raw["cpus"]), int(raw["memory_mib"])
-            rh = raw.get("skill_mount_hashes")
-            return (
-                cls(
-                    int(raw["tenant_id"]),
-                    int(raw["owner_id"]),
-                    sk,
-                    bool(raw.get("workspace_readonly", False)),
-                    bool(raw.get("network_deny", False)),
-                    cpus,
-                    mem,
-                    tuple(sorted((str(k), str(v)) for k, v in rh.items())) if isinstance(rh, Mapping) else (),
-                )
-                if (sk and cpus > 0 and mem > 0)
-                else None
-            )
+            sk, cpus, mem, rh = str(raw["scope_key"] or "").strip(), float(raw["cpus"]), int(raw["memory_mib"]), raw.get("skill_mount_hashes")
+            if not (sk and cpus > 0 and mem > 0):
+                return None
+            h = tuple(sorted((str(k), str(v)) for k, v in rh.items())) if isinstance(rh, Mapping) else ()
+            wr, nd = bool(raw.get("workspace_readonly", False)), bool(raw.get("network_deny", False))
+            return cls(int(raw["tenant_id"]), int(raw["owner_id"]), sk, wr, nd, cpus, mem, h)
         except (KeyError, TypeError, ValueError):
             return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "tenant_id": self.tenant_id,
-            "owner_id": self.owner_id,
-            "scope_key": self.scope_key,
-            "workspace_readonly": self.workspace_readonly,
-            "network_deny": self.network_deny,
-            "cpus": self.cpus,
-            "memory_mib": self.memory_mib,
-            "skill_mount_hashes": dict(self.skill_mount_hashes),
-        }
+        return {**asdict(self), "skill_mount_hashes": dict(self.skill_mount_hashes)}
 
     def is_reusable_for(
         self,
-        required: ProvisionedSandboxContract,
+        req: ProvisionedSandboxContract,
         *,
         max_allowed_cpus: float | None = None,
         max_allowed_memory_mib: int | None = None,
         check_skill_mounts: bool = True,
     ) -> bool:
-        cpu_c = float(max_allowed_cpus) if max_allowed_cpus and max_allowed_cpus > 0 else required.cpus
-        mem_c = int(max_allowed_memory_mib) if max_allowed_memory_mib and max_allowed_memory_mib > 0 else required.memory_mib
-        return (
-            (self.tenant_id, self.owner_id, self.scope_key, self.workspace_readonly)
-            == (required.tenant_id, required.owner_id, required.scope_key, required.workspace_readonly)
-            and not (required.network_deny and not self.network_deny)
-            and required.cpus - 1e-6 <= self.cpus <= cpu_c + 1e-6
-            and required.memory_mib <= self.memory_mib <= mem_c
-            and ((not check_skill_mounts) or self.skill_mount_hashes == required.skill_mount_hashes)
-        )
+        cpu_c = float(max_allowed_cpus) if max_allowed_cpus and max_allowed_cpus > 0 else req.cpus
+        mem_c = int(max_allowed_memory_mib) if max_allowed_memory_mib and max_allowed_memory_mib > 0 else req.memory_mib
+        s, r = self, req
+        same_id = (s.tenant_id, s.owner_id, s.scope_key, s.workspace_readonly) == (r.tenant_id, r.owner_id, r.scope_key, r.workspace_readonly)
+        ok_net = not (r.network_deny and not s.network_deny)
+        ok_res = r.cpus - 1e-6 <= s.cpus <= cpu_c + 1e-6 and r.memory_mib <= s.memory_mib <= mem_c
+        return same_id and ok_net and ok_res and (not check_skill_mounts or s.skill_mount_hashes == r.skill_mount_hashes)
 
 
 def build_isolated_merge_metadata(
     *,
-    status: IsolatedWorkspaceMergeStatus,
+    status: Literal["pending", "merging", "retryable", "pending_retry", "failed", "merged"],
     parent_run_id: str | None,
     checkpoint_id: str | None = None,
     lease_epoch: int | None = None,
@@ -540,36 +470,24 @@ def build_isolated_merge_metadata(
     conflict_paths: Sequence[tuple[str, str] | Sequence[str]] = (),
     artifact_ids: Sequence[str] = (),
     declared_output_paths: Sequence[str] = (),
-    expected_deliverables: Sequence[Mapping[str, Any]] | None = None,
     parent_version: int | None = None,
     attempts: int = 0,
     last_error: str | None = None,
     updated_at: str | None = None,
 ) -> dict[str, Any]:
-    del expected_deliverables
-    return {
-        "status": status,
-        "state": "retryable" if status == "pending_retry" else status,
-        "parent_run_id": parent_run_id,
-        "checkpoint_id": checkpoint_id,
-        "lease_epoch": int(lease_epoch) if lease_epoch is not None else None,
-        "merged_paths": [str(p) for p in merged_paths],
-        "conflict_paths": [[str(p[0]), str(p[1])] for p in conflict_paths if len(p) >= 2],
-        "artifact_ids": [str(a) for a in artifact_ids],
-        "declared_output_paths": [str(p) for p in declared_output_paths],
-        "parent_version": int(parent_version) if parent_version is not None else None,
-        "attempts": max(0, int(attempts)),
-        "last_error": str(last_error)[:500] if last_error else None,
-        "updated_at": updated_at,
-    }
+    st = "retryable" if status == "pending_retry" else status
+    out: dict[str, Any] = {"status": status, "state": st, "parent_run_id": parent_run_id, "checkpoint_id": checkpoint_id}
+    out |= {"lease_epoch": int(lease_epoch) if lease_epoch is not None else None, "parent_version": int(parent_version) if parent_version is not None else None}
+    out |= {"merged_paths": [str(p) for p in merged_paths], "conflict_paths": [[str(p[0]), str(p[1])] for p in conflict_paths if len(p) >= 2]}
+    out |= {"artifact_ids": [str(a) for a in artifact_ids], "declared_output_paths": [str(p) for p in declared_output_paths]}
+    return out | {"attempts": max(0, int(attempts)), "last_error": str(last_error)[:500] if last_error else None, "updated_at": updated_at}
 
 
 def resolve_sandbox_resource_spec(settings: CodeSandboxSettings, *, input_bytes: int = 0) -> SandboxResourceSpec:
-    if settings.heavy_input_threshold_bytes > 0 and input_bytes >= settings.heavy_input_threshold_bytes:
-        return SandboxResourceSpec(
-            "heavy", max(float(settings.cpus), float(settings.heavy_cpus)), max(int(settings.memory_mib), int(settings.heavy_memory_mib))
-        )
-    return SandboxResourceSpec("standard", float(settings.cpus), int(settings.memory_mib))
+    s = settings
+    if s.heavy_input_threshold_bytes > 0 and input_bytes >= s.heavy_input_threshold_bytes:
+        return SandboxResourceSpec("heavy", max(float(s.cpus), float(s.heavy_cpus)), max(int(s.memory_mib), int(s.heavy_memory_mib)))
+    return SandboxResourceSpec("standard", float(s.cpus), int(s.memory_mib))
 
 
 def resolve_mount_plan(
@@ -589,58 +507,28 @@ def resolve_mount_plan(
     node_affinity: str | None = None,
     network_deny_override: bool | None = None,
 ) -> MountPlan:
-    eff_mode = resolve_effective_workspace_mode(workspace_mode, delegation_workspace_mode=delegation_workspace_mode)
-    w, spec, cap_t = WORKSPACE_MODE_MATRIX[eff_mode], resolve_sandbox_resource_spec(settings, input_bytes=input_bytes), max(1, int(settings.timeout_seconds))
+    mode = resolve_effective_workspace_mode(workspace_mode, delegation_workspace_mode=delegation_workspace_mode)
+    w, spec, cap_t = WORKSPACE_MODE_MATRIX[mode], resolve_sandbox_resource_spec(settings, input_bytes=input_bytes), max(1, int(settings.timeout_seconds))
     eff_t = _pmin(cap_t, run_timeout_seconds if isinstance(run_timeout_seconds, int) else None, int) or cap_t
-    net_deny = bool(settings.enable_network_deny_policy if network_deny_override is None else network_deny_override)
-    rec: WorkspaceRecoverySource = "ephemeral" if not persistent else ("parent_fork" if has_parent_fork else "snapshot_blob")
-    bg_cap = (
-        backend_capabilities.supports_background_commands
-        if backend_capabilities
-        else (settings.backend.strip().lower() != "bwrap" and bool(settings.service_url.strip()))
-    )
-    ws_b = max(1, int(settings.workspace_max_bytes))
-    lim = ResourceLimits(
-        spec.cpus,
-        spec.memory_mib,
-        eff_t,
-        512,
-        256,
-        ws_b,
-        max(1, int(settings.workspace_max_files)),
-        max(1, int(settings.max_input_bytes)),
-        min(max(64 * 1024 * 1024, ws_b), 1024 * 1024 * 1024),
-    )
-    return MountPlan(
-        int(tenant_id),
-        scope_key,
-        eff_mode,
-        MountEntry("workspace", "/workspace", workspace_source_scope_key or scope_key, not w, ws_b, lim.max_workspace_files),
-        MountEntry("input", "/input", f"inputs:{scope_key}", True, lim.max_input_bytes),
-        MountEntry("skills", "/skills", "skills:cas" if skill_mounts else None, True),
-        MountEntry("tmp", "/tmp", "tmpfs", False, lim.tmp_max_bytes),
-        tuple(skill_mounts),
-        net_deny,
-        lim,
-        spec,
-        node_affinity,
-        rec,
-        net_deny,
-        w,
-        w,
-        w,
-        bool(w and bg_cap),
-        workspace_source_scope_key,
-    )
+    nd = bool(settings.enable_network_deny_policy if network_deny_override is None else network_deny_override)
+    rec = "ephemeral" if not persistent else ("parent_fork" if has_parent_fork else "snapshot_blob")
+    caps = backend_capabilities
+    bg_cap = caps.supports_background_commands if caps else (settings.backend.strip().lower() != "bwrap" and bool(settings.service_url.strip()))
+    wb, wf, ib = max(1, int(settings.workspace_max_bytes)), max(1, int(settings.workspace_max_files)), max(1, int(settings.max_input_bytes))
+    lim = ResourceLimits(spec.cpus, spec.memory_mib, eff_t, 512, 256, wb, wf, ib, min(max(64 * 1024 * 1024, wb), 1024 * 1024 * 1024))
+    ws_m = MountEntry("workspace", "/workspace", workspace_source_scope_key or scope_key, not w, wb, wf)
+    in_m, sk_m = MountEntry("input", "/input", f"inputs:{scope_key}", True, ib), MountEntry("skills", "/skills", "skills:cas" if skill_mounts else None, True)
+    ms, sk = (ws_m, in_m, sk_m, MountEntry("tmp", "/tmp", "tmpfs", False, lim.tmp_max_bytes)), tuple(skill_mounts)
+    return MountPlan(int(tenant_id), scope_key, mode, *ms, sk, nd, lim, spec, node_affinity, rec, nd, w, w, w, bool(w and bg_cap), workspace_source_scope_key)
 
 
 def validate_mount_plan_against_capabilities(plan: MountPlan, capabilities: BackendCapabilities) -> None:
-    bn = capabilities.backend_name
+    bn, c = capabilities.backend_name, capabilities
     for failed, msg in (
-        (not capabilities.supports_mount_plan, f"沙箱后端 {bn} 不支持受控 MountPlan，拒绝启动"),
-        (plan.workspace_mount.read_only and not capabilities.supports_readonly_workspace, f"沙箱后端 {bn} 无法提供只读 /workspace 隔离，拒绝降级"),
-        (not capabilities.supports_readonly_input, f"沙箱后端 {bn} 无法提供只读 /input 隔离保证，拒绝启动"),
-        (plan.require_network_deny_enforcement and not capabilities.supports_network_deny, f"沙箱后端 {bn} 无法满足无外网隔离约束（network_deny=True）"),
+        (not c.supports_mount_plan, f"沙箱后端 {bn} 不支持受控 MountPlan，拒绝启动"),
+        (plan.workspace_mount.read_only and not c.supports_readonly_workspace, f"沙箱后端 {bn} 无法提供只读 /workspace 隔离，拒绝降级"),
+        (not c.supports_readonly_input, f"沙箱后端 {bn} 无法提供只读 /input 隔离保证，拒绝启动"),
+        (plan.require_network_deny_enforcement and not c.supports_network_deny, f"沙箱后端 {bn} 无法满足无外网隔离约束（network_deny=True）"),
     ):
         if failed:
             raise SandboxConfigurationError(msg)

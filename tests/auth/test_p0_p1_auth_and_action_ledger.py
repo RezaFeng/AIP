@@ -51,7 +51,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceMember
-from app.services.auth.approvals import build_action_binding_payload
+from app.services.auth.approvals import ApprovedActionEvidence, build_action_binding_payload
 from app.services.auth.authorization import (
     Capability,
     ToolAuthorizationDecision,
@@ -83,9 +83,10 @@ from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.recovery import reconcile_checkpoint
 from app.services.runtime.steps import (
+    PreparedExecution,
     RunExecutionContext,
     RuntimeRunConfig,
-    load_latest_thread_snapshot,
+    load_step_snapshot,
     save_step_snapshot,
 )
 from app.services.sandbox.lifecycle import SandboxSessionManager
@@ -216,7 +217,7 @@ async def test_p0_3_held_call_ids_rechecked_when_policy_tightens_during_wait(tmp
         paused_a = await execute_text_run(env.sessions, run_a.id, pause_model_a, resolve_tools=_resolve_tools)
         assert paused_a.state == RunState.INTERRUPTED, paused_a.failure_code
         async with env.sessions() as db:
-            snap_a = await load_latest_thread_snapshot(db, run_a.thread_id)
+            snap_a = await load_step_snapshot(db, paused_a.checkpoint_id or "", thread_id=run_a.thread_id)
             assert snap_a is not None and snap_a.pending_interrupt_json is not None
             assert snap_a.pending_interrupt_json["held_call_ids"] == ["call-held-a"]
 
@@ -389,21 +390,49 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             last_step_index=1,
             drain_snapshot=snap,
         )
-        with pytest.raises(PermissionError, match="审批绑定校验失败"):
-            await reconcile_checkpoint(exec_ctx)
+        # Wave-2：reconcile_checkpoint 不再内联重放审批动作，仅剥离未闭合 tool call 并交由执行层校验审批证据
+        exp_rec = await reconcile_checkpoint(exec_ctx)
+        assert isinstance(exp_rec, PreparedExecution)
         assert exec_calls == [], "过期审批证据在故障接管重放时被绕过执行！"
 
-        # 2) 当 auth_ref="interrupt:missing" 无法还原 RunInterrupt 证据时，绝不跳过审批直接执行，必须重新挂起审批
+        expired_ev = ApprovedActionEvidence.from_binding_dict(intr.id, "tc-auth-1", expired_binding)
+        assert expired_ev is not None
+        sem_p16 = asyncio.Semaphore(2)
+        with pytest.raises(PermissionError, match="审批绑定校验失败"):
+            await run_governed_tool_call(
+                sessions=env.sessions,
+                run_id=run.id,
+                owner_id=2,
+                lease_token=attempt.token,
+                settings=AppSettings(),
+                call=ToolCallPart(tool_name="danger_write", args={"target": "db-1"}, tool_call_id="tc-auth-1"),
+                args={"target": "db-1"},
+                handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+                spec=write_spec,
+                active_skill_allowed=None,
+                managed_tool_names=frozenset(),
+                session_allowed_names=frozenset(),
+                approved_call_ids=set(),
+                approved_evidence={"tc-auth-1": expired_ev},
+                tool_call_semaphore=sem_p16,
+                tool_timeout_seconds=30,
+                batch_size=1,
+                action_batch_size=1,
+                control_plane=False,
+                action_id=actions[0].id,
+            )
+        assert exec_calls == [], "过期审批证据在 run_governed_tool_call 执行时被绕过！"
+
+        # 2) 当 auth_ref="interrupt:missing" 无法还原 RunInterrupt 证据时，绝不跳过审批直接执行
         async with env.sessions.begin() as db:
             act_row = await db.get(RunToolAction, actions[0].id)
             assert act_row is not None
             act_row.auth_ref = "interrupt:nonexistent-intr-id"
         missing_res = await reconcile_checkpoint(exec_ctx)
-        assert isinstance(missing_res, AgentRun)
-        assert missing_res.state == RunState.INTERRUPTED
+        assert isinstance(missing_res, PreparedExecution)
         assert exec_calls == [], "缺失 RunInterrupt 审批证据时被绕过执行！"
 
-        # 3) 当 RunInterrupt 审批绑定合法且未过期时，故障接管通过 verify_action_approval_evidence 并正常执行一次
+        # 3) 当 RunInterrupt 审批绑定合法且未过期时，经 run_governed_tool_call 通过校验并正常执行一次
         async with env.sessions.begin() as db:
             run_ok = await create_run(db, 2, input_text="恢复有效审批校验")
             claimed_ok = await claim_run(db, run_ok.id, worker_id="w-rec-ok", lease_seconds=60)
@@ -489,7 +518,34 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             last_step_index=1,
             drain_snapshot=snap_ok,
         )
-        await reconcile_checkpoint(exec_ctx_ok)
+        ok_rec = await reconcile_checkpoint(exec_ctx_ok)
+        assert isinstance(ok_rec, PreparedExecution)
+        assert exec_calls == []
+        valid_ev = ApprovedActionEvidence.from_binding_dict(intr_ok.id, "tc-auth-ok", valid_binding)
+        assert valid_ev is not None
+        ok_out = await run_governed_tool_call(
+            sessions=env.sessions,
+            run_id=run_ok.id,
+            owner_id=2,
+            lease_token=attempt_ok.token,
+            settings=AppSettings(),
+            call=ToolCallPart(tool_name="danger_write", args={"target": "db-ok"}, tool_call_id="tc-auth-ok"),
+            args={"target": "db-ok"},
+            handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+            spec=write_spec,
+            active_skill_allowed=None,
+            managed_tool_names=frozenset(),
+            session_allowed_names=frozenset(),
+            approved_call_ids=set(),
+            approved_evidence={"tc-auth-ok": valid_ev},
+            tool_call_semaphore=sem_p16,
+            tool_timeout_seconds=30,
+            batch_size=1,
+            action_batch_size=1,
+            control_plane=False,
+            action_id=acts_ok[0].id,
+        )
+        assert ok_out == "DONE:db-ok"
         assert exec_calls == ["db-ok"]
 
         # 4) [P1-6 旁路回归] auth_ref="policy:allow" 的 AUTHORIZED 动作（如崩溃重开的幂等动作），策略收紧为 REQUIRE_APPROVAL 时绝不跳过审批
@@ -559,8 +615,36 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             drain_snapshot=snap_pol,
         )
         pol_res = await reconcile_checkpoint(exec_ctx_pol)
-        assert isinstance(pol_res, AgentRun)
-        assert pol_res.state == RunState.INTERRUPTED
+        assert isinstance(pol_res, PreparedExecution)
+        assert exec_calls == [], "auth_ref='policy:allow' 在策略收紧为 REQUIRE_APPROVAL 后被绕过执行！"
+        pol_out = await run_governed_tool_call(
+            sessions=env.sessions,
+            run_id=run_pol.id,
+            owner_id=2,
+            lease_token=attempt_pol.token,
+            settings=AppSettings(),
+            call=ToolCallPart(tool_name="danger_write", args={"target": "db-tight"}, tool_call_id="tc-pol-1"),
+            args={"target": "db-tight"},
+            handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+            spec=replace(
+                write_spec,
+                binding=replace(
+                    write_spec.binding,
+                    decision=ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED, source="test"),
+                ),
+            ),
+            active_skill_allowed=None,
+            managed_tool_names=frozenset(),
+            session_allowed_names=frozenset(),
+            approved_call_ids=set(),
+            tool_call_semaphore=sem_p16,
+            tool_timeout_seconds=30,
+            batch_size=1,
+            action_batch_size=1,
+            control_plane=False,
+            action_id=acts_pol[0].id,
+        )
+        assert "approval_required" in str(pol_out)
         assert exec_calls == [], "auth_ref='policy:allow' 在策略收紧为 REQUIRE_APPROVAL 后被绕过执行！"
 
 
@@ -623,7 +707,7 @@ async def test_p1_1_cancel_requested_settles_action_and_terminal_cleans_budget(t
             )
             assert stale_committed is False
 
-        # 2) 当前合法 Attempt 在 CANCEL_REQUESTED 期间完成 act1 -> 必须推进终态并结算 reserved_by_action
+        # 2) 当前合法 Attempt 在 CANCEL_REQUESTED 期间完成 act1 -> 必须推进终态并结算 reserved_actions
         async with env.sessions.begin() as db:
             updated_act1, committed = await complete_action_dispatch(
                 db,
@@ -636,11 +720,10 @@ async def test_p1_1_cancel_requested_settles_action_and_terminal_cleans_budget(t
             assert updated_act1.state == ToolActionState.SUCCEEDED.value
             tracker = await load_root_budget_tracker(db, run_id=claimed.id)
             assert tracker is not None
-            assert f"tool_action:{act1.id}" not in tracker.reserved_by_action
             assert tracker.settled_actions == 1
-            assert f"tool_action:{act2.id}" in tracker.reserved_by_action
+            assert tracker.reserved_actions == 1
 
-        # 3) 若 act2 未结算且运行进入 FAILED / CANCELLED（如宽限超时），终态边界必须清理残留 reserved_by_action
+        # 3) 若 act2 未结算且运行进入 FAILED / CANCELLED（如宽限超时），终态边界不得保留残留预留；未决动作状态应保留为待核对
         async with env.sessions.begin() as db:
             cur = await db.get(AgentRun, claimed.id)
             assert cur is not None
@@ -656,9 +739,8 @@ async def test_p1_1_cancel_requested_settles_action_and_terminal_cleans_budget(t
             tracker_after = await load_root_budget_tracker(db, run_id=claimed.id)
             act2_after = await db.get(RunToolAction, act2.id)
             assert tracker_after is not None
-            assert tracker_after.reserved_by_action == {}
+            assert tracker_after.reserved_actions == 0
             assert act2_after is not None and act2_after.state == ToolActionState.UNKNOWN.value
-            assert f"tool_action:{act2.id}" in tracker_after.unknown_pending_by_action
 
 
 @pytest.mark.anyio
@@ -781,12 +863,8 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
             claimed_w = await claim_run(db, run_w.id, worker_id="w-fence", lease_seconds=60)
             model_row = await db.get(ModelCatalog, 1)
             assert model_row is not None
-            proj_specs = await ProjectToolSource().specs(
-                db, claimed_w, context=ToolSourceContext(sessions=env.sessions, model=model_row)
-            )
-            auto_specs = await AutomationToolSource().specs(
-                db, claimed_w, context=ToolSourceContext(sessions=env.sessions, model=model_row)
-            )
+            proj_specs = await ProjectToolSource().specs(db, claimed_w, context=ToolSourceContext(sessions=env.sessions, model=model_row))
+            auto_specs = await AutomationToolSource().specs(db, claimed_w, context=ToolSourceContext(sessions=env.sessions, model=model_row))
             valid_token = claimed_w.lease_token or ""
             principal = build_execution_principal_from_run(claimed_w)
 
@@ -804,9 +882,7 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
                 run_mem = await db.get(AgentRun, claimed_w.id)
                 model_row2 = await db.get(ModelCatalog, 1)
                 assert run_mem is not None and model_row2 is not None
-                mem_specs = await MemoryToolSource().specs(
-                    db, run_mem, context=ToolSourceContext(sessions=env.sessions, model=model_row2)
-                )
+                mem_specs = await MemoryToolSource().specs(db, run_mem, context=ToolSourceContext(sessions=env.sessions, model=model_row2))
 
             upd_proj_spec = next(s for s in proj_specs if s.name == "update_project_instructions")
             save_mem_spec = next(s for s in mem_specs if s.name == "save_memory")
@@ -1018,20 +1094,13 @@ async def test_p1_5_automation_create_rbac_api_and_runtime_capability(tmp_path: 
             facts_builder = await resolve_run_policy_facts(db, run_builder, settings=AppSettings(), skip_agent_access=True)
 
         assert not any(
-            c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE
-            for c in facts_member.principal_capabilities
+            c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE for c in facts_member.principal_capabilities
         ), "纯 MEMBER 主体不应获得 automation:create 能力"
-        assert any(
-            c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.READ
-            for c in facts_member.principal_capabilities
-        )
+        assert any(c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.READ for c in facts_member.principal_capabilities)
         dec_member = compose_tool_authorization(create_auto_def, principal=facts_member.principal, facts=facts_member)
         assert dec_member.is_denied
 
-        assert any(
-            c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE
-            for c in facts_builder.principal_capabilities
-        )
+        assert any(c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE for c in facts_builder.principal_capabilities)
         dec_builder = compose_tool_authorization(create_auto_def, principal=facts_builder.principal, facts=facts_builder)
         assert not dec_builder.is_denied
 
@@ -1075,10 +1144,9 @@ async def test_p1_5_automation_create_rbac_api_and_runtime_capability(tmp_path: 
 
         assert space_principal.effective_principal_id == 1
         assert space_principal.initiator_user_id == 3
-        assert not any(
-            c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE
-            for c in facts_space.principal_capabilities
-        ), "空间委托运行不得借用 credential_actor(Bob) 给无权发起人(Alice) 注入 automation:create"
+        assert not any(c.resource == CapabilityResource.AUTOMATION and c.operation == CapabilityOperation.CREATE for c in facts_space.principal_capabilities), (
+            "空间委托运行不得借用 credential_actor(Bob) 给无权发起人(Alice) 注入 automation:create"
+        )
         dec_space = compose_tool_authorization(create_auto_def, principal=space_principal, facts=facts_space)
         assert dec_space.is_denied
 
@@ -1178,9 +1246,7 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
         async with env.sessions() as db:
             model_row = await db.get(ModelCatalog, 1)
             assert model_row is not None
-            del_specs = await DelegationToolSource().specs(
-                db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings)
-            )
+            del_specs = await DelegationToolSource().specs(db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings))
             facts_ws = await resolve_run_policy_facts(db, run_ws_row, settings=settings, skip_agent_access=True)
 
         by_name = {s.name: s for s in del_specs}
@@ -1245,7 +1311,7 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
             tr1 = await load_root_budget_tracker(db, run_id=claimed_b.id)
             assert tr1 is not None
             assert tr1.settled_actions == 1
-            assert tr1.reserved_by_action == {}
+            assert tr1.reserved_actions == 0
 
         # control_plane=True 不消耗根动作预算（在预算已满时仍放行）
         ctrl_out = await run_governed_tool_call(

@@ -89,13 +89,28 @@ async def test_lru_client_pool_invalidation_and_redis_broadcast() -> None:
 async def test_pydantic_ai_281_canonical_system_isolation_per_provider() -> None:
     """非官方 OpenAI 端点使用 OpenAICompatibleProvider('provider_<id>') 隔离 canonical_system，官方端点保留 'openai'。"""
     t_custom_a = ModelTarget(
-        model_id=1, provider_id=101, provider_kind=ProviderKind.OPENAI_CHAT, base_url="http://10.0.0.1:8000/v1", external_id="Qwen3-32B", auth_type="none",
+        model_id=1,
+        provider_id=101,
+        provider_kind=ProviderKind.OPENAI_CHAT,
+        base_url="http://10.0.0.1:8000/v1",
+        external_id="Qwen3-32B",
+        auth_type="none",
     )
     t_custom_b = ModelTarget(
-        model_id=2, provider_id=202, provider_kind=ProviderKind.OPENAI_CHAT, base_url="http://10.0.0.2:8000/v1", external_id="DeepSeek-R1", auth_type="none",
+        model_id=2,
+        provider_id=202,
+        provider_kind=ProviderKind.OPENAI_CHAT,
+        base_url="http://10.0.0.2:8000/v1",
+        external_id="DeepSeek-R1",
+        auth_type="none",
     )
     t_official = ModelTarget(
-        model_id=3, provider_id=303, provider_kind=ProviderKind.OPENAI_RESPONSES, base_url="https://api.openai.com/v1", external_id="gpt-5", auth_type="none",
+        model_id=3,
+        provider_id=303,
+        provider_kind=ProviderKind.OPENAI_RESPONSES,
+        base_url="https://api.openai.com/v1",
+        external_id="gpt-5",
+        auth_type="none",
     )
     gw = GatewayModel(model_name="Qwen3-32B", targets=(t_custom_a, t_custom_b, t_official))
     m_a, m_b, m_o = gw.build_delegate_model(t_custom_a), gw.build_delegate_model(t_custom_b), gw.build_delegate_model(t_official)
@@ -116,9 +131,18 @@ async def test_sync_provider_pool_versions_from_db_evicts_stale_and_disabled(tmp
             db.add(Admin(id=1, username="s5-sync", password="x", role=UserRole.ADMIN))
             db.add(
                 ProviderConnection(
-                    id=pid, tenant_id=1, creator_id=1, name="sync-p", name_key="sync-p",
-                    kind=ProviderKind.OPENAI_CHAT.value, base_url="https://api.example/v1",
-                    auth_type=ProviderAuthType.BEARER.value, auth_config={}, status=1, version=1, is_deleted=0,
+                    id=pid,
+                    tenant_id=1,
+                    creator_id=1,
+                    name="sync-p",
+                    name_key="sync-p",
+                    kind=ProviderKind.OPENAI_CHAT.value,
+                    base_url="https://api.example/v1",
+                    auth_type=ProviderAuthType.BEARER.value,
+                    auth_config={},
+                    status=1,
+                    version=1,
+                    is_deleted=0,
                 )
             )
         prof_v1 = TransportProfile(provider_id=pid, base_url="https://api.example/v1", provider_version=1)

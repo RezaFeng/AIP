@@ -66,12 +66,8 @@ def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
     )
 
     base_app = AppSettings()
-    assert _backend_cache_key(base_app) != _backend_cache_key(
-        AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_bytes=1234))
-    )
-    assert _backend_cache_key(base_app) != _backend_cache_key(
-        AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_files=42))
-    )
+    assert _backend_cache_key(base_app) != _backend_cache_key(AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_bytes=1234)))
+    assert _backend_cache_key(base_app) != _backend_cache_key(AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_files=42)))
 
 
 @pytest.mark.anyio
@@ -349,10 +345,7 @@ async def test_session_manager_evicts_oldest_idle_lease_on_max_active_containers
         assert backend.instances["sb-new"].destroyed is True
 
         async with sessions() as db:
-            leases = {
-                row.scope_key: row
-                for row in (await db.scalars(select(SandboxLease))).all()
-            }
+            leases = {row.scope_key: row for row in (await db.scalars(select(SandboxLease))).all()}
             assert leases["u1:session:s-busy"].state == SandboxLeaseState.ACTIVE
             assert leases["u1:session:s-old-idle"].state == SandboxLeaseState.HIBERNATED
             assert leases["u1:session:s-new-idle"].state == SandboxLeaseState.HIBERNATED
@@ -391,9 +384,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
 
     monkeypatch.setattr(sessions_mod, "resolve_sandbox_input_artifacts", _counting_resolve)
 
-    current_mounts: list[SandboxSkillMount] = [
-        SandboxSkillMount("demo-skill", "1" * 64, tmp_path / "s1", f"packages/{'1' * 64}")
-    ]
+    current_mounts: list[SandboxSkillMount] = [SandboxSkillMount("demo-skill", "1" * 64, tmp_path / "s1", f"packages/{'1' * 64}")]
 
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
@@ -418,9 +409,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
         idle_sid = next(sid for sid, inst in backend.instances.items() if "s-idle-b" in inst.scope_key)
 
         # 3) run_a 变更 Skill 触发重建：排除自身 scope 后剩余 1 < max_active(2)，不得误驱逐 s-idle-b
-        current_mounts[:] = [
-            SandboxSkillMount("demo-skill", "2" * 64, tmp_path / "s2", f"packages/{'2' * 64}")
-        ]
+        current_mounts[:] = [SandboxSkillMount("demo-skill", "2" * 64, tmp_path / "s2", f"packages/{'2' * 64}")]
         resolve_calls = 0
         await manager.acquire_for_run(sessions, run_a, settings, hydrate=True)
         assert resolve_calls == 1

@@ -343,9 +343,7 @@ async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_u
             assert a0 is not None and a0.state == ToolActionState.SUCCEEDED.value
             assert a1 is not None and a1.state == ToolActionState.FAILED.value and a1.failure_disposition == ToolFailureDisposition.NOT_SENT.value
             assert (
-                a2 is not None
-                and a2.state == ToolActionState.FAILED.value
-                and a2.failure_disposition == ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE.value
+                a2 is not None and a2.state == ToolActionState.FAILED.value and a2.failure_disposition == ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE.value
             )
             assert a3 is not None and a3.state == ToolActionState.UNKNOWN.value and a3.failure_disposition == ToolFailureDisposition.UNCERTAIN.value
 

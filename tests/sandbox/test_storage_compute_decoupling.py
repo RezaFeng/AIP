@@ -257,7 +257,6 @@ async def test_local_storage_rejects_symlinks_enforces_quota_and_serializes_conc
     assert registry.active_lock_count == 0
 
 
-
 @pytest.mark.anyio
 async def test_zero_container_virtual_input_including_generated_artifact_and_local_skills(tmp_path: Path) -> None:
     """拼图 B + 零容器 /input & /skills：个人会话 /input 支持 GENERATED 产物且全程 0 容器读取对象存储与本地 CAS Skill 目录。"""

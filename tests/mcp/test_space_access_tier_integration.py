@@ -533,15 +533,9 @@ async def test_p2_space_agent_approval_policy_inherit_follows_space_default(tmp_
         # 验证 compute_space_run_access 运行期审批判定：普通成员触发 a1 任务时，因联动变为 space_admin，普通成员不可自批，群主可批
         async with env.sessions() as db:
             space_obj = await db.get(CollabSpace, space_id)
-            sa_a1 = await db.scalar(
-                select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == a1)
-            )
-            owner_m = await db.scalar(
-                select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 1)
-            )
-            member_m = await db.scalar(
-                select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 2)
-            )
+            sa_a1 = await db.scalar(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == a1))
+            owner_m = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 1))
+            member_m = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 2))
             assert space_obj is not None and sa_a1 is not None and owner_m is not None and member_m is not None
             fake_run = SimpleNamespace(owner_id=2, triggered_by_user_id=2, automation_id=None)
             assert compute_space_run_access(space_obj, member_m, fake_run, sa_a1).can_approve is False

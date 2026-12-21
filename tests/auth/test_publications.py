@@ -183,9 +183,7 @@ async def test_users_me_exposes_rbac_permissions_and_tenant_context(tmp_path: Pa
         # 给 member_u 额外绑定内置 security_auditor 角色以验证权限聚合
         with tenant_scope(1):
             async with env.sessions.begin() as db:
-                auditor_role = await db.scalar(
-                    select(Role).where(Role.code == BuiltinRoleCode.SECURITY_AUDITOR.value, Role.is_deleted == 0)
-                )
+                auditor_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.SECURITY_AUDITOR.value, Role.is_deleted == 0))
                 assert auditor_role is not None
                 db.add(
                     RoleBinding(
@@ -427,9 +425,7 @@ async def test_platform_cross_tenant_grant_owner_view_revoke_and_display_enrichm
                     params={"resource_type": "skill", "resource_id": 702},
                 )
             ).status_code == 403
-            assert (
-                await env.client.post(f"/api/v2/governance/grants/{user_grant_id}/revoke", headers=h_other)
-            ).status_code == 403
+            assert (await env.client.post(f"/api/v2/governance/grants/{user_grant_id}/revoke", headers=h_other)).status_code == 403
 
             # 资产所有者（无 *:grant 权限）放行查看，且展示名已批量补齐
             owner_list = await env.client.get(
@@ -642,9 +638,7 @@ async def test_publication_direct_vs_approval_multi_target_toctou_and_unpublish(
 
             with tenant_scope(1):
                 async with env.sessions.begin() as db:
-                    ta_role = await db.scalar(
-                        select(Role).where(Role.code == BuiltinRoleCode.TENANT_ADMIN.value, Role.is_deleted == 0)
-                    )
+                    ta_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.TENANT_ADMIN.value, Role.is_deleted == 0))
                     assert ta_role is not None
                     db.add(
                         RoleBinding(

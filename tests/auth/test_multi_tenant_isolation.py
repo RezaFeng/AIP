@@ -191,9 +191,7 @@ async def test_cross_tenant_read_update_delete_blocked_across_all_domains(tmp_pa
                 # dual 表在租户 2 可读 platform-shared (tenant_id IS NULL)，但严禁 UPDATE / DELETE
                 seen_global = await db.scalar(select(ProviderConnection).where(ProviderConnection.id == global_prov_id))
                 assert seen_global is not None
-                upd_dual = await db.execute(
-                    update(ProviderConnection).where(ProviderConnection.id == global_prov_id).values(name="tampered")
-                )
+                upd_dual = await db.execute(update(ProviderConnection).where(ProviderConnection.id == global_prov_id).values(name="tampered"))
                 assert upd_dual.rowcount == 0
                 del_dual = await db.execute(delete(ProviderConnection).where(ProviderConnection.id == global_prov_id))
                 assert del_dual.rowcount == 0
@@ -490,9 +488,7 @@ async def test_scoped_role_binding_org_subtree_isolation(tmp_path: Path) -> None
 
         with tenant_scope(1):
             async with env.sessions.begin() as db:
-                approver_role = await db.scalar(
-                    select(Role).where(Role.code == BuiltinRoleCode.ORG_APPROVER.value, Role.tenant_id.is_(None))
-                )
+                approver_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.ORG_APPROVER.value, Role.tenant_id.is_(None)))
                 assert approver_role is not None
                 db.add(
                     RoleBinding(
@@ -526,9 +522,7 @@ async def test_tenant_admin_blocked_from_global_password_reset_and_user_mutation
     async with v2_test_env(tmp_path, db_name="mt-tadmin-guard.db", users=users) as env:
         with tenant_scope(1):
             async with env.sessions.begin() as db:
-                ta_role = await db.scalar(
-                    select(Role).where(Role.code == BuiltinRoleCode.TENANT_ADMIN.value, Role.tenant_id.is_(None))
-                )
+                ta_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.TENANT_ADMIN.value, Role.tenant_id.is_(None)))
                 assert ta_role is not None
                 db.add(
                     RoleBinding(
@@ -648,12 +642,8 @@ async def test_member_suspension_cascades_sessions_runs_automations_and_spaces(t
                 assert auto_after.pause_reason == "owner_inactive"
 
                 # 4) 协作空间移除 bob 并将群主自动移交给 alice
-                bob_sm = await db.scalar(
-                    select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 2)
-                )
-                alice_sm = await db.scalar(
-                    select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 3)
-                )
+                bob_sm = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 2))
+                alice_sm = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 3))
                 space_after = await db.get(CollabSpace, space_id)
                 assert bob_sm is not None and bob_sm.removed_at is not None
                 assert alice_sm is not None and alice_sm.role == SpaceMemberRole.OWNER.value
@@ -823,4 +813,3 @@ def test_pg_rls_guc_resyncs_on_mid_transaction_scope_switch() -> None:
             assert executed[-1][1] == {"tid": "2", "bypass": "off"}
             _sync_pg_rls_on_connection(conn)
             assert len(executed) == 2
-

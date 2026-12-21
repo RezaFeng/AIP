@@ -72,11 +72,7 @@ from tests.support.v2 import create_test_sqlite_engine
 
 
 def _public_methods(cls: type) -> set[str]:
-    return {
-        name
-        for name, _fn in inspect.getmembers(cls, predicate=inspect.isfunction)
-        if not name.startswith("_")
-    }
+    return {name for name, _fn in inspect.getmembers(cls, predicate=inspect.isfunction) if not name.startswith("_")}
 
 
 def test_compute_instance_exposes_strictly_four_pure_methods_across_both_backends() -> None:
@@ -161,9 +157,7 @@ async def test_bwrap_and_opensandbox_five_action_compute_parity(
 
     # cancel 终止正在运行的子进程
     sleep_task = asyncio.create_task(
-        bwrap_inst.execute(
-            ComputeExecRequest(language="bash", source="sleep 30", timeout_seconds=30, execution_id="exec-bwrap-cancel")
-        )
+        bwrap_inst.execute(ComputeExecRequest(language="bash", source="sleep 30", timeout_seconds=30, execution_id="exec-bwrap-cancel"))
     )
     for _ in range(50):
         if "exec-bwrap-cancel" in bwrap_inst._active_procs:
@@ -259,9 +253,7 @@ async def test_bwrap_and_opensandbox_five_action_compute_parity(
     assert osb_res.exit_code == 0 and "osb:echo hi" in osb_res.stdout
 
     # cancel 按 execution_id 中断远端执行
-    osb_task = asyncio.create_task(
-        osb_inst.execute(ComputeExecRequest(language="bash", source="sleep 10", timeout_seconds=10, execution_id="my-exec"))
-    )
+    osb_task = asyncio.create_task(osb_inst.execute(ComputeExecRequest(language="bash", source="sleep 10", timeout_seconds=10, execution_id="my-exec")))
     for _ in range(50):
         if "my-exec" in osb_inst._active_exec_ids:
             break

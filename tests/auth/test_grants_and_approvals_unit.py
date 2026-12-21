@@ -202,36 +202,28 @@ async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
             tenant_id=tenant.id,
             user_id=alice.id,
             actor_id=admin.id,
-            body=MemberOrgAffiliationsSetIn(
-                affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a1.id, is_primary=True)]
-            ),
+            body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a1.id, is_primary=True)]),
         )
         await set_member_org_affiliations(
             db,
             tenant_id=tenant.id,
             user_id=bob.id,
             actor_id=admin.id,
-            body=MemberOrgAffiliationsSetIn(
-                affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a1.id, is_primary=True)]
-            ),
+            body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a1.id, is_primary=True)]),
         )
         await set_member_org_affiliations(
             db,
             tenant_id=tenant.id,
             user_id=carol.id,
             actor_id=admin.id,
-            body=MemberOrgAffiliationsSetIn(
-                affiliations=[MemberOrgAffiliationItemIn(org_unit_id=dept_a.id, is_primary=True)]
-            ),
+            body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=dept_a.id, is_primary=True)]),
         )
         await set_member_org_affiliations(
             db,
             tenant_id=tenant.id,
             user_id=dave.id,
             actor_id=admin.id,
-            body=MemberOrgAffiliationsSetIn(
-                affiliations=[MemberOrgAffiliationItemIn(org_unit_id=dept_b.id, is_primary=True)]
-            ),
+            body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=dept_b.id, is_primary=True)]),
         )
 
     return {
@@ -653,9 +645,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                 assert exc_forb.value.status_code == 403
 
                 # Bob 审批第一步 -> 流转到 dept_a(carol)
-                t1_step1 = await approve_ticket(
-                    db, actor=bob_actor, ticket_id=t1.id, expected_version=t1.version, comment="组内通过"
-                )
+                t1_step1 = await approve_ticket(db, actor=bob_actor, ticket_id=t1.id, expected_version=t1.version, comment="组内通过")
                 assert t1_step1.state == ApprovalTicketState.PENDING.value
                 assert t1_step1.current_step_index == 1
                 assert t1_step1.current_approver_org_id == dept_a.id
@@ -666,9 +656,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                 assert exc_etag.value.status_code == 412
 
                 # Carol 终审通过 -> 自动写入 ResourceGrant 且锚定 max_approved_version=3 + 触发 OA Webhook
-                t1_done = await approve_ticket(
-                    db, actor=carol_actor, ticket_id=t1.id, expected_version=t1_step1.version, comment="部门通过"
-                )
+                t1_done = await approve_ticket(db, actor=carol_actor, ticket_id=t1.id, expected_version=t1_step1.version, comment="部门通过")
                 assert t1_done.state == ApprovalTicketState.APPROVED.value
                 assert t1_done.decided_at is not None
 
@@ -685,9 +673,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     ticket_kind=ApprovalTicketKind.AGENT_PUBLISH,
                     resource_type=ResourceType.AGENT,
                     resource_id=301,
-                    requested_grant_payload={
-                        "grants": [{"grantee_type": GranteeType.ORG_SUBTREE.value, "grantee_id": str(dept_a.id)}]
-                    },
+                    requested_grant_payload={"grants": [{"grantee_type": GranteeType.ORG_SUBTREE.value, "grantee_id": str(dept_a.id)}]},
                 )
                 assert t2.approval_chain[0]["org_unit_id"] == team_a1.id
                 assert t2.approval_chain[0]["status"] == "skipped_self"
@@ -702,9 +688,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     tenant_id=tenant.id,
                     user_id=alice.id,
                     actor_id=admin.id,
-                    body=MemberOrgAffiliationsSetIn(
-                        affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a2.id, is_primary=True)]
-                    ),
+                    body=MemberOrgAffiliationsSetIn(affiliations=[MemberOrgAffiliationItemIn(org_unit_id=team_a2.id, is_primary=True)]),
                 )
                 alice_a2_actor = await build_actor_context(db, alice, tenant.id, "sid-a2")
                 t3 = await create_approval_ticket(
@@ -713,9 +697,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     ticket_kind=ApprovalTicketKind.MCP_PUBLISH,
                     resource_type=ResourceType.MCP_CONNECTION,
                     resource_id=401,
-                    requested_grant_payload={
-                        "grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]
-                    },
+                    requested_grant_payload={"grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]},
                 )
                 assert [s["org_unit_id"] for s in t3.approval_chain] == [dept_a.id, root_org.id]
                 assert t3.approval_chain[0]["escalated_from_org_id"] == team_a2.id
@@ -728,9 +710,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     resource_type=ResourceType.MCP_CONNECTION,
                     resource_id=402,
                     target_org_id=dept_b.id,
-                    requested_grant_payload={
-                        "grants": [{"grantee_type": GranteeType.USER.value, "grantee_id": str(alice.id)}]
-                    },
+                    requested_grant_payload={"grants": [{"grantee_type": GranteeType.USER.value, "grantee_id": str(alice.id)}]},
                 )
                 assert [s["org_unit_id"] for s in t4.approval_chain] == [dept_a.id, dept_b.id]
 
@@ -750,28 +730,18 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                         ticket_kind=ApprovalTicketKind.SKILL_PUBLISH,
                         resource_type=ResourceType.SKILL,
                         resource_id=209,
-                        requested_grant_payload={
-                            "grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]
-                        },
+                        requested_grant_payload={"grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]},
                     )
                 assert exc_no_approver.value.status_code == 409
                 assert exc_no_approver.value.error_code == "NO_APPROVER_AVAILABLE"
 
                 # 核对 pending_my_review 列表（Carol 应看到 t2）
-                pending_for_carol, total_carol = await list_approval_tickets(
-                    db, actor=carol_actor, scope="pending_my_review"
-                )
+                pending_for_carol, total_carol = await list_approval_tickets(db, actor=carol_actor, scope="pending_my_review")
                 assert total_carol == 1
                 assert pending_for_carol[0].id == t2.id
 
                 # 核对审计日志已落盘
-                audit_actions = set(
-                    (
-                        await db.scalars(
-                            select(AuditEvent.action).where(AuditEvent.resource_type == "approval_ticket")
-                        )
-                    ).all()
-                )
+                audit_actions = set((await db.scalars(select(AuditEvent.action).where(AuditEvent.resource_type == "approval_ticket"))).all())
                 expected_actions = {
                     "approval_ticket.created",
                     "approval_ticket.step_approved",

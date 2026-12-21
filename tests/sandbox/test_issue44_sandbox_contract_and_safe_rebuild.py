@@ -359,9 +359,7 @@ class _MockRebuildBackend:
             raise RuntimeError("backend_provision_unavailable")
         iid = f"sbx-new-{len(self.provisioned) + 1}"
         skills = tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in mount_plan.skill_mounts))
-        self.provisioned.append(
-            (iid, float(mount_plan.resource_spec.cpus), int(mount_plan.resource_spec.memory_mib), bool(mount_plan.network_deny), skills)
-        )
+        self.provisioned.append((iid, float(mount_plan.resource_spec.cpus), int(mount_plan.resource_spec.memory_mib), bool(mount_plan.network_deny), skills))
         self.events.append(f"provision:{iid}")
         store = _ConfigurableStorage(
             iid,
@@ -970,9 +968,7 @@ async def test_issue44_06_sigkill_after_reserve_provisioning_lease_retains_verif
             async def _inspect_right_after_reserve(_mount_plan: MountPlan) -> None:
                 # 此回调在 _reserve_provisioning_lease 已提交、provision 尚未执行且无任何 rollback 运行前触发（等价 SIGKILL 瞬间快照）
                 async with sessions() as db:
-                    lease_snap = await db.scalar(
-                        select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
-                    )
+                    lease_snap = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44"))
                     assert lease_snap is not None
                     observed_during_provisioning["state"] = lease_snap.state
                     observed_during_provisioning["sandbox_id"] = lease_snap.sandbox_id
@@ -1010,9 +1006,7 @@ async def test_issue44_06_sigkill_after_reserve_provisioning_lease_retains_verif
             # 2) 模拟真实 SIGKILL（无 rollback，租约滞留在超时 PROVISIONING）-> 经对账 GC 恢复为 HIBERNATED 后新 Worker 零丢失接管
             be.on_provision_hook = None
             async with sessions.begin() as db:
-                lease_row = await db.scalar(
-                    select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
-                )
+                lease_row = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44"))
                 assert lease_row is not None
                 lease_row.state = SandboxLeaseState.PROVISIONING
                 lease_row.sandbox_id = None
@@ -1024,9 +1018,7 @@ async def test_issue44_06_sigkill_after_reserve_provisioning_lease_retains_verif
             gc_counts = await reconcile_orphan_sandboxes(sessions, backend=be, settings=tight_settings)
             assert gc_counts["stale_provisioning_recovered"] == 1
             async with sessions() as db:
-                recovered_lease = await db.scalar(
-                    select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
-                )
+                recovered_lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44"))
                 assert recovered_lease is not None
                 assert recovered_lease.state == SandboxLeaseState.HIBERNATED
                 assert recovered_lease.snapshot_storage_key == snap_key

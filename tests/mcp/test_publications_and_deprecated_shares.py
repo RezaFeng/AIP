@@ -25,9 +25,7 @@ from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 async def _strip_builder_role(db, user_id: int) -> None:
-    builder_role = await db.scalar(
-        select(Role).where(Role.code == BuiltinRoleCode.BUILDER.value, Role.is_deleted == 0)
-    )
+    builder_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.BUILDER.value, Role.is_deleted == 0))
     assert builder_role is not None
     await db.execute(
         update(RoleBinding)

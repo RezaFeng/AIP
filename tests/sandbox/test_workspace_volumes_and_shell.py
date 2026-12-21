@@ -199,8 +199,16 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
     try:
         async with sessions.begin() as db:
             run = await create_run(
-                db, 1, input_text="export", agent_id=1, session_id="s-deliv", thread_id="t-deliv",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="export",
+                agent_id=1,
+                session_id="s-deliv",
+                thread_id="t-deliv",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             claimed = await claim_run(db, run.id)
         handle = await manager.acquire_for_run(sessions, claimed, settings)
@@ -535,9 +543,7 @@ async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
             with pytest.raises(ModelRetry, match="/input"):
                 await invoke_tool(mover, ctx, {"source_path": "/input/a.txt", "destination_path": "out/a.txt"})
 
-            move_res = json.loads(
-                await invoke_tool(mover, ctx, {"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"})
-            )
+            move_res = json.loads(await invoke_tool(mover, ctx, {"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"}))
             assert move_res["moved"] is True and move_res["destination_workspace_path"] == "/workspace/final/nested/doc.md"
 
             await handle.storage.write_bytes("drafts/v2.md", b"v2 content\n")

@@ -195,9 +195,7 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
             storage_dir=str(tmp_path / "cache"),
         ),
     )
-    current_mounts: list[SandboxSkillMount] = [
-        SandboxSkillMount("demo-skill", "1" * 64, tmp_path / "s1", f"packages/{'1' * 64}")
-    ]
+    current_mounts: list[SandboxSkillMount] = [SandboxSkillMount("demo-skill", "1" * 64, tmp_path / "s1", f"packages/{'1' * 64}")]
 
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
@@ -211,8 +209,16 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
     try:
         async with sessions.begin() as db:
             run1 = await create_run(
-                db, 1, input_text="step 1", agent_id=1, session_id="s-mount", thread_id="t-mount",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="step 1",
+                agent_id=1,
+                session_id="s-mount",
+                thread_id="t-mount",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             claimed1 = await claim_run(db, run1.id)
 
@@ -228,9 +234,7 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
         assert len(backend.created) == 1
 
         # Skill 升级至新版本：自动导出 /workspace -> 重建带新卷的沙箱 -> 恢复 /workspace
-        current_mounts[:] = [
-            SandboxSkillMount("demo-skill", "2" * 64, tmp_path / "s2", f"packages/{'2' * 64}")
-        ]
+        current_mounts[:] = [SandboxSkillMount("demo-skill", "2" * 64, tmp_path / "s2", f"packages/{'2' * 64}")]
         handle2 = await manager.acquire_for_run(sessions, claimed1, settings)
         assert len(backend.created) == 2
         assert backend.created[0][0].destroyed is True
