@@ -1479,7 +1479,6 @@ async def cancel_agent_session_runs(
     actor_id: int,
     *,
     worker_settings: WorkerSettings | None = None,
-    redis_enabled: bool = False,
 ) -> SessionCancelOut:
     """校验个人或协作空间会话取消权限，单事务原子止血整棵会话监督树并清空待唤醒收件箱。"""
     session = await db.scalar(
@@ -1541,9 +1540,8 @@ async def cancel_agent_session_runs(
     await bump_blackboard_revision(
         session_id=session.id,
         project_id=session.project_id,
-        redis_enabled=redis_enabled,
     )
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
     return result
 
 

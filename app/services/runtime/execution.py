@@ -95,9 +95,7 @@ from app.services.tools.invocation import mark_action_waiting_approval
 
 async def _resolve_default_summary_model(
     db: AsyncSession,
-    run: AgentRun,
-    *,
-    redis_enabled: bool,
+    run: AgentRun
 ) -> Model | None:
     """单一真相源的摘要模型解析：AgentConfig.summary_model_id -> 平台 SUMMARY 默认槽位 -> None（回退主模型）。"""
     resolved: tuple[ModelCatalog, ProviderConnection] | None = None
@@ -137,7 +135,6 @@ async def _resolve_default_summary_model(
             qos_lane=QoSLane.P2_BACKGROUND,
             call_role=ModelCallRole.COMPACTION_SUMMARY.value,
         ),
-        redis_enabled=redis_enabled,
     )
 
 
@@ -234,9 +231,9 @@ async def prepare_run_context(
     claim_committed = True
 
     if claim_committed:
-        await notify_run_event(run_id, terminal=(early_failed_run is not None), redis_enabled=active_settings.run.redis_enabled)
+        await notify_run_event(run_id, terminal=(early_failed_run is not None))
         if claim_signals:
-            await flush_post_commit_signals(sessions, claim_signals, redis_enabled=active_settings.run.redis_enabled)
+            await flush_post_commit_signals(sessions, claim_signals)
     if early_failed_run is not None:
         return early_failed_run
 
@@ -268,13 +265,13 @@ async def prepare_run_context(
         async with sessions() as db:
             toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
             if isinstance(toolset, str):
-                return await finish_interrupted(sessions, run_id, attempt, toolset, redis_enabled=active_settings.run.redis_enabled)
+                return await finish_interrupted(sessions, run_id, attempt, toolset)
             if not resuming_from_drain:
                 try:
                     for provider in iter_run_context_providers():
                         context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
                 except RunContextUnavailableError as exc:
-                    return await finish_interrupted(sessions, run_id, attempt, exc.failure_code, redis_enabled=active_settings.run.redis_enabled)
+                    return await finish_interrupted(sessions, run_id, attempt, exc.failure_code)
             if resolve_model is not None:
                 try:
                     model = await resolve_model(db, run)
@@ -284,20 +281,19 @@ async def prepare_run_context(
                         run_id,
                         attempt,
                         RunModelFailureReason.UPSTREAM,
-                        redis_enabled=active_settings.run.redis_enabled,
                     )
             if resolve_summary_model is not None:
                 with suppress(Exception):
                     summary_model = await resolve_summary_model(db, run)
             else:
                 with suppress(Exception):
-                    summary_model = await _resolve_default_summary_model(db, run, redis_enabled=active_settings.run.redis_enabled)
+                    summary_model = await _resolve_default_summary_model(db, run)
             session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
     except RunConflictError:
         raise
     except Exception as exc:
         logger.error("准备运行上下文异常 run_id={} error_type={}", run_id, type(exc).__name__)
-        return await finish_interrupted(sessions, run_id, attempt, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
+        return await finish_interrupted(sessions, run_id, attempt, "runtime_error")
 
     runtime_config = RuntimeRunConfig.from_run(
         run,
@@ -319,7 +315,6 @@ async def prepare_run_context(
             run_id,
             attempt,
             RunModelFailureReason.CONTEXT,
-            redis_enabled=active_settings.run.redis_enabled,
         )
 
     attachment_text: str | None = None
@@ -343,7 +338,6 @@ async def prepare_run_context(
                 run_id,
                 attempt,
                 "attachment_unavailable",
-                redis_enabled=active_settings.run.redis_enabled,
             )
         except Exception as exc:
             logger.error("加载运行附件上下文异常 run_id={} error_type={}", run_id, type(exc).__name__)
@@ -352,7 +346,6 @@ async def prepare_run_context(
                 run_id,
                 attempt,
                 "runtime_error",
-                redis_enabled=active_settings.run.redis_enabled,
             )
         if image_blocks and (catalog_model is None or ModelCapability.VISION not in effective_capabilities(catalog_model)):
             return await finish_interrupted(
@@ -360,7 +353,6 @@ async def prepare_run_context(
                 run_id,
                 attempt,
                 "attachment_unavailable",
-                redis_enabled=active_settings.run.redis_enabled,
             )
 
     if run.space_id is None:
@@ -574,9 +566,9 @@ async def run_loop(
             )
             signals = pop_post_commit_signals(db)
         if requeued is not None:
-            await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+            await notify_run_event(ctx.run_id)
             if signals:
-                await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+                await flush_post_commit_signals(ctx.sessions, signals)
             logger.info("Worker 排空协作让出：运行 {} 已回退至 QUEUED（checkpoint={}）", ctx.run_id, outcome.checkpoint_id)
             return requeued
         return await finish_interrupted(
@@ -585,7 +577,6 @@ async def run_loop(
             ctx.attempt,
             RunRuntimeFailureReason.WORKER_RESTARTED.value,
             catalog_model=ctx.catalog_model,
-            redis_enabled=ctx.settings.run.redis_enabled,
             state=outcome.state,
             parent_checkpoint_id=outcome.checkpoint_id or ctx.last_checkpoint_id,
             step_index=outcome.step_index,
@@ -642,9 +633,9 @@ async def run_loop(
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             signals = pop_post_commit_signals(db)
-        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        await notify_run_event(ctx.run_id)
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         assert paused_run is not None
         return paused_run
 
@@ -655,7 +646,6 @@ async def run_loop(
             ctx.attempt,
             "checkpoint_error",
             catalog_model=ctx.catalog_model,
-            redis_enabled=ctx.settings.run.redis_enabled,
             state=outcome.state,
             parent_checkpoint_id=ctx.last_checkpoint_id,
             step_index=outcome.step_index,

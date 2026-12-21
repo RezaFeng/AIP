@@ -147,7 +147,7 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
                 assert resolved == 1
                 signals = pop_post_commit_signals(db)
             assert parent.id in signals.notifications
-            await flush_post_commit_signals(sessions, signals, redis_enabled=False)
+            await flush_post_commit_signals(sessions, signals)
             async with sessions() as db:
                 fixed_int = await db.get(RunInterrupt, "int-stuck-1")
                 assert fixed_int is not None

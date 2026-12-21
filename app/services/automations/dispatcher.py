@@ -147,7 +147,7 @@ SpaceAutomationObserver = Callable[
     [AsyncSession, SpaceAutomationLifecycleEvent],
     Awaitable[int | None],
 ]
-PostCommitDrainer = Callable[[AsyncSession, bool], Awaitable[None]]
+PostCommitDrainer = Callable[[AsyncSession], Awaitable[None]]
 
 _SPACE_AUTOMATION_LAUNCHER: PluginSlot[SpaceAutomationRunLauncher] = PluginSlot(
     "automations.dispatcher.space_automation_launcher"
@@ -177,9 +177,9 @@ def register_post_commit_drainer(name: str, drainer: PostCommitDrainer) -> None:
     _POST_COMMIT_DRAINERS.register(name, drainer)
 
 
-async def _drain_post_commit(db: AsyncSession, *, redis_enabled: bool) -> None:
+async def _drain_post_commit(db: AsyncSession) -> None:
     for drainer in tuple(_POST_COMMIT_DRAINERS.values()):
-        await drainer(db, redis_enabled)
+        await drainer(db)
 
 
 async def _notify_space_automation_observers(
@@ -435,7 +435,6 @@ async def _launch_dispatch_run(
             artifact_settings=settings.artifact,
             mcp_settings=settings.mcp,
             run_settings=settings.run,
-            redis_enabled=settings.run.redis_enabled,
             automation_id=auto_id,
             automation_approval_policy=auto_policy,
             require_explicit_agent=(auto_agent_id is not None),
@@ -896,7 +895,7 @@ async def _dispatch_one_due_automation(
                             reason_code="internal_dispatch_error",
                             error_message=f"自动任务派发发生内部异常（{type(exc).__name__}），请联系管理员排查",
                         )
-                await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
+                await _drain_post_commit(db)
     except IntegrityError:
         return 0, None
     except Exception as exc:
@@ -968,7 +967,7 @@ async def dispatch_due_automations(
     dispatched_runs = sum(count for count, _ in results)
     wake_channels = {channel for _, channel in results if channel is not None}
     for channel in wake_channels:
-        await notify_worker_wakeup(channel, redis_enabled=active_settings.run.redis_enabled)
+        await notify_worker_wakeup(channel)
     return dispatched_runs
 
 
@@ -1023,8 +1022,8 @@ async def _execute_manual_automation_trigger(
         if isinstance(exc, RunConflictError):
             raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail=conflict_detail) from None
         raise
-    await _drain_post_commit(db, redis_enabled=settings.run.redis_enabled)
-    await notify_worker_wakeup(wake_channel, redis_enabled=settings.run.redis_enabled)
+    await _drain_post_commit(db)
+    await notify_worker_wakeup(wake_channel)
     return serialize_dispatch(dispatch, automation_name=auto_name)
 
 
@@ -1291,10 +1290,9 @@ async def trigger_automation_webhook(
             if isinstance(exc, RunConflictError):
                 raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
             raise
-        await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
+        await _drain_post_commit(db)
     await notify_worker_wakeup(
         "space_run_created" if is_space else "session_run_created",
-        redis_enabled=active_settings.run.redis_enabled,
     )
     return WebhookTriggerAcceptedOut(
         dispatch_id=dispatch.id,

@@ -255,7 +255,6 @@ class AGUIEventBridge:
         publish_reasoning: bool = True,
         flush_interval_ms: int = 150,
         flush_max_chars: int = 1024,
-        redis_enabled: bool = False,
         suppress_run_started: bool = False,
     ) -> None:
         self._sessions = sessions
@@ -265,7 +264,6 @@ class AGUIEventBridge:
         self._publish_reasoning = publish_reasoning
         self._flush_interval = max(0.0, flush_interval_ms / 1000.0)
         self._flush_max_chars = max(64, int(flush_max_chars))
-        self._redis_enabled = redis_enabled
         run_input = RunAgentInput(
             thread_id=thread_id,
             run_id=protocol_run_id,
@@ -305,7 +303,7 @@ class AGUIEventBridge:
             return
         async with self._sessions() as db:
             pg_seq = await max_ag_ui_seq(db, self._run_id)
-        buf_seq = await buffered_tail_seq(self._run_id, redis_enabled=self._redis_enabled)
+        buf_seq = await buffered_tail_seq(self._run_id)
         self._prev_seq = max(pg_seq, buf_seq)
         self._consumer_task = asyncio.create_task(self._consume())
 
@@ -430,7 +428,6 @@ class AGUIEventBridge:
             frame_seq,
             prev_seq,
             ev,
-            redis_enabled=self._redis_enabled,
         )
 
     async def _handle_event(self, payload: dict[str, Any]) -> None:
@@ -481,7 +478,6 @@ class AGUIEventBridge:
                 boundary_seq,
                 prev_seq,
                 payload,
-                redis_enabled=self._redis_enabled,
             )
 
     async def _consume(self) -> None:

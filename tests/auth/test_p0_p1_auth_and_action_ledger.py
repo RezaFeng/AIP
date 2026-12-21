@@ -795,7 +795,7 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
             build_memory_deps(
                 env.sessions,
                 dialect_name="sqlite",
-                settings=MemoryRuntimeSettings(enabled=True, redis_enabled=False),
+                settings=MemoryRuntimeSettings(enabled=True),
                 model_resolver=None,
             )
         )

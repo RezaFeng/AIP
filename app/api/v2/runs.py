@@ -126,7 +126,7 @@ async def trigger_external_event_route(
     except ValueError as exc:
         await db.rollback()
         raise CustomException(status_code=422, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return RunExternalEventOut(
         correlation_key=correlation_key.strip(),
         resolved_count=len(resolved),
@@ -167,15 +167,13 @@ async def cancel_run_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    redis_enabled = get_config().REDIS_ENABLED
     if run.session_id is not None or run.project_id is not None:
         await bump_blackboard_revision(
             session_id=run.session_id,
             project_id=run.project_id,
-            redis_enabled=redis_enabled,
         )
     queue_run_notification(db, run.id, terminal=(run.state in TERMINAL_STATES))
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
     out = await read_run_detail(db, run)
     set_etag(response, out.version)
     return out
@@ -211,7 +209,7 @@ async def update_queued_run_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, error_code="RUN_NOT_QUEUED", detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     out = await read_run_detail(db, run)
     set_etag(response, out.version)
     return out
@@ -262,7 +260,7 @@ async def steer_run_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return _build_steer_out(run, entry)
 
 
@@ -294,7 +292,7 @@ async def promote_steer_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return _build_steer_out(run, entry)
 
 
@@ -329,7 +327,7 @@ async def update_steer_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return _build_steer_out(run, entry)
 
 
@@ -359,7 +357,7 @@ async def withdraw_steer_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return RunSteerWithdrawOut(
         id=str(entry["id"]),
         run_id=run.id,
@@ -395,7 +393,7 @@ async def send_now_queued_run_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return RunSendNowOut(
         queued_run_id=cancelled_run.id,
         target_run_id=target_run.id,
@@ -487,7 +485,6 @@ async def stream_run_route(
         after=after,
         last_event_id=last_event_id,
         include_children=include_children,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 
@@ -594,5 +591,5 @@ async def resolve_run_interrupt_route(
         await db.rollback()
         raise CustomException(status_code=422, detail=str(exc)) from None
     queue_run_notification(db, run_id)
-    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
+    await drain_run_notifications(db)
     return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings))

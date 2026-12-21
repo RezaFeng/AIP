@@ -160,14 +160,12 @@ def build_runtime_memory_deps(
 ) -> MemoryDeps:
     """按显式 AppSettings 与数据库会话工厂构造共享 MemoryDeps。"""
     mem = settings.memory
-    redis_enabled = settings.run.redis_enabled
     return build_memory_deps(
         sessions,
         dialect_name=dialect_name,
-        settings=build_memory_runtime_settings(mem, redis_enabled=redis_enabled),
+        settings=build_memory_runtime_settings(mem),
         model_resolver=build_default_memory_model_resolver(
             sessions,
-            redis_enabled=redis_enabled,
             rerank_enabled=mem.rerank_enabled,
             interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
             background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
@@ -242,7 +240,6 @@ def assemble_plugins(
         register_automation_plugins(settings=settings.automation if settings is not None else None)
         registered.append("automations")
         register_space_plugins(
-            redis_enabled=effective.run.redis_enabled if settings is not None else False,
             max_input_bytes=effective.code_sandbox.max_input_bytes,
         )
         registered.append("spaces")

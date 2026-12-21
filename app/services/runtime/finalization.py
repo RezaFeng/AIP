@@ -381,7 +381,6 @@ async def finish_interrupted(
     failure_code: str,
     *,
     catalog_model: ModelCatalog | None = None,
-    redis_enabled: bool = False,
     state: HarnessState | None = None,
     parent_checkpoint_id: str | None = None,
     step_index: int = 0,
@@ -443,9 +442,9 @@ async def finish_interrupted(
             if settled is None:
                 raise RunConflictError("运行已不存在")
     if transitioned:
-        await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
+        await notify_run_event(run_id, terminal=True)
         if signals:
-            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(sessions, signals)
     return settled
 
 
@@ -474,7 +473,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                         ctx.attempt,
                         "runtime_error",
                         catalog_model=ctx.catalog_model,
-                        redis_enabled=ctx.settings.run.redis_enabled,
                         **snapshot_kwargs,
                     )
                 ),
@@ -498,7 +496,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                         ctx.attempt,
                         RunRuntimeFailureReason.WORKER_RESTARTED.value,
                         catalog_model=ctx.catalog_model,
-                        redis_enabled=ctx.settings.run.redis_enabled,
                         **snapshot_kwargs,
                     )
                 ),
@@ -524,7 +521,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 if run is not None:
                     return run
                 raise exc
-        await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
+        await notify_run_event(ctx.run_id, terminal=True)
         return cancelled_result
     for policy in EXECUTION_EXCEPTION_POLICIES:
         if isinstance(exc, policy.exc_type):
@@ -534,7 +531,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 ctx.attempt,
                 policy.failure_code,
                 catalog_model=ctx.catalog_model,
-                redis_enabled=ctx.settings.run.redis_enabled,
                 **snapshot_kwargs,
             )
     reason, _status = classify_model_failure(exc)
@@ -551,7 +547,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
         ctx.attempt,
         reason,
         catalog_model=ctx.catalog_model,
-        redis_enabled=ctx.settings.run.redis_enabled,
         **snapshot_kwargs,
     )
 
@@ -603,9 +598,9 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             )
             paused_run = await db.get(AgentRun, ctx.run_id)
             signals = pop_post_commit_signals(db)
-        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        await notify_run_event(ctx.run_id)
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         assert paused_run is not None
         return paused_run
 
@@ -617,7 +612,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             ctx.attempt,
             RunModelFailureReason.EMPTY,
             catalog_model=ctx.catalog_model,
-            redis_enabled=ctx.settings.run.redis_enabled,
             state=outcome.state,
             parent_checkpoint_id=outcome.checkpoint_id,
             step_index=outcome.step_index,
@@ -629,7 +623,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         phase_updated = await set_run_execution_phase(db, ctx.run_id, ctx.attempt, RunExecutionPhase.FINISHING)
         finishing_signals = pop_post_commit_signals(db)
     if phase_updated and finishing_signals:
-        await flush_post_commit_signals(ctx.sessions, finishing_signals, redis_enabled=ctx.settings.run.redis_enabled)
+        await flush_post_commit_signals(ctx.sessions, finishing_signals)
 
     # 2. 在数据库事务外以两阶段暂存（PENDING）方式准备 /workspace/output/ 交付物，待终态判决提交时原子晋升 READY
     skipped_deliverables: list[dict[str, Any]] = []
@@ -664,7 +658,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             ctx.attempt,
             "runtime_error",
             catalog_model=ctx.catalog_model,
-            redis_enabled=ctx.settings.run.redis_enabled,
             state=outcome.state,
             parent_checkpoint_id=outcome.checkpoint_id,
             step_index=outcome.step_index,
@@ -823,7 +816,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             ctx.attempt,
             RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED,
             catalog_model=ctx.catalog_model,
-            redis_enabled=ctx.settings.run.redis_enabled,
             state=outcome.state,
             parent_checkpoint_id=outcome.checkpoint_id,
             step_index=outcome.step_index,
@@ -857,8 +849,8 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     outcome.checkpoint_id,
                     type(exc).__name__,
                 )
-    await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
+    await notify_run_event(ctx.run_id, terminal=True)
     if signals:
-        await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+        await flush_post_commit_signals(ctx.sessions, signals)
     assert final_result is not None
     return final_result

@@ -160,7 +160,6 @@ async def _execute_explicit_space_routing_job(
     artifact_settings: ArtifactStorageSettings | None,
     mcp_settings: McpSettings | None,
     run_settings: RunRuntimeSettings | None,
-    redis_enabled: bool,
 ) -> list[AgentRun]:
     del artifact_settings
     payload = claim.routing_payload
@@ -228,7 +227,6 @@ async def _execute_explicit_space_routing_job(
                         explicit_session_id=None,
                         replied_msg=ro_replied,
                         before_seq=claim.seq,
-                        redis_enabled=redis_enabled,
                     )
                 )
 
@@ -411,7 +409,6 @@ async def _execute_explicit_space_routing_job(
                     "topic_title": topic_session.title,
                     "trigger_message_seq": claim.seq,
                 },
-                redis_enabled=redis_enabled,
             )
 
         if spawned_runs and total_target_count == 1 and first_session is not None:
@@ -432,8 +429,8 @@ async def _execute_explicit_space_routing_job(
             return []
         await bg_db.commit()
         if spawned_runs:
-            await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
-            await drain_space_events(bg_db, redis_enabled=redis_enabled)
+            await notify_worker_wakeup("space_run_created")
+            await drain_space_events(bg_db)
     return spawned_runs
 
 
@@ -445,7 +442,6 @@ async def _execute_ambient_space_routing_job(
     artifact_settings: ArtifactStorageSettings | None,
     mcp_settings: McpSettings | None,
     run_settings: RunRuntimeSettings | None,
-    redis_enabled: bool,
     max_attempts: int,
     retry_delay_seconds: float,
 ) -> list[AgentRun]:
@@ -479,7 +475,6 @@ async def _execute_ambient_space_routing_job(
                     ro_db,
                     claim.space_id,
                     claim.seq,
-                    redis_enabled=redis_enabled,
                 )
 
     if lease_lost:
@@ -703,7 +698,6 @@ async def _execute_ambient_space_routing_job(
                         "trigger_message_seq": int(fresh_msg.seq),
                         "auto_sensed": True,
                     },
-                    redis_enabled=redis_enabled,
                 )
         except (CustomException, RunConflictError, IntegrityError) as exc:
             logger.warning(
@@ -734,8 +728,8 @@ async def _execute_ambient_space_routing_job(
             return []
         await bg_db.commit()
         if spawned:
-            await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
-            await drain_space_events(bg_db, redis_enabled=redis_enabled)
+            await notify_worker_wakeup("space_run_created")
+            await drain_space_events(bg_db)
     return spawned
 
 
@@ -747,7 +741,6 @@ async def execute_space_routing_job(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
     max_attempts: int = SPACE_ROUTING_MAX_ATTEMPTS,
     retry_delay_seconds: float = SPACE_ROUTING_RETRY_DELAY_SECONDS,
 ) -> list[AgentRun]:
@@ -761,7 +754,6 @@ async def execute_space_routing_job(
                 artifact_settings=artifact_settings,
                 mcp_settings=mcp_settings,
                 run_settings=run_settings,
-                redis_enabled=redis_enabled,
             )
         if claim.routing_mode == SPACE_ROUTING_MODE_AMBIENT:
             return await _execute_ambient_space_routing_job(
@@ -771,7 +763,6 @@ async def execute_space_routing_job(
                 artifact_settings=artifact_settings,
                 mcp_settings=mcp_settings,
                 run_settings=run_settings,
-                redis_enabled=redis_enabled,
                 max_attempts=max_attempts,
                 retry_delay_seconds=retry_delay_seconds,
             )

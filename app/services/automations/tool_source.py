@@ -108,7 +108,6 @@ class SpaceAutomationToolBridge(Protocol):
         space_id: str,
         automation_id: str,
         actor_id: int,
-        redis_enabled: bool = False,
     ) -> None: ...
 
 
@@ -590,14 +589,12 @@ def _make_delete_tool(context: ToolContext) -> Tool[Any]:
                             space_id,
                             automation_id,
                             actor_id,
-                            ctx.settings.run.redis_enabled,
                         )
                     else:
                         await delete_automation(
                             db,
                             automation_id,
                             effective_owner_id,
-                            redis_enabled=ctx.settings.run.redis_enabled,
                         )
                 finally:
                     delattr(db, "commit")

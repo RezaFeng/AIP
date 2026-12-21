@@ -395,7 +395,7 @@ async def execute_memory_extract_job(deps: MemoryDeps, claim: MemoryJobClaim, wo
                         generation=deps.settings.index_generation,
                     )
                 await queue.settle_job(db, claim, MemoryJobState.DONE)
-        await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
+        await notify_worker_wakeup(MEMORY_INDEX_WAKEUP)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -574,7 +574,7 @@ async def rebuild_memory_index(deps: MemoryDeps, tenant_id: int, *, generation: 
                 break
             cursor = next_cursor
     if total_enqueued > 0:
-        await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
+        await notify_worker_wakeup(MEMORY_INDEX_WAKEUP)
     return total_enqueued
 
 

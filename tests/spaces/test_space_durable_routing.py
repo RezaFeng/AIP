@@ -177,7 +177,7 @@ async def test_ambient_debounce_supersedes_only_ambient_and_preserves_explicit(
             wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
             poll_seconds=0.05,
         )
-        async with WorkerWakeupSubscription(redis_enabled=False) as wakeup:
+        async with WorkerWakeupSubscription() as wakeup:
             pool = BackgroundJobPool(spec, worker_id="worker-a", channel=wakeup.channel(reasons=spec.wakeup_reasons))
             pool.start()
             try:

@@ -460,7 +460,7 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
             backend="bwrap",
             storage_dir=str(tmp_path / "sbx"),
         ),
-        run=RunRuntimeSettings(redis_enabled=False),
+        run=RunRuntimeSettings(),
     )
     async with v2_test_env(
         tmp_path,

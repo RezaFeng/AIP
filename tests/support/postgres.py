@@ -24,7 +24,6 @@ from tests.support.paths import REPO_ROOT
 _SAFE_DB_PREFIX_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _PG_ENV_KEYS = (
     "DATABASE_URL",
-    "DB_BACKEND",
     "POSTGRESQL_HOSTNAME",
     "POSTGRESQL_PORT",
     "POSTGRESQL_USERNAME",
@@ -150,10 +149,6 @@ def resolve_local_pg_urls(db_name: str) -> tuple[str, str] | None:
             return _build_pg_url_pair(make_url(raw_db_url), db_name)
         except Exception:
             return None
-
-    backend = (merged.get("DB_BACKEND") or "postgresql").strip().lower()
-    if backend and backend not in {"postgresql", "postgres"}:
-        return None
 
     has_explicit_pg = any(
         k in merged

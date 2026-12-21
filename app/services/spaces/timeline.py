@@ -896,7 +896,6 @@ async def stream_space_events(
     *,
     after_seq: int = 0,
     last_event_id: str | None = None,
-    redis_enabled: bool = False,
 ) -> StreamingResponse:
     """薄包装空间统一 SSE 事件流，消除路由层中间人胶水回调。"""
 
@@ -912,7 +911,6 @@ async def stream_space_events(
         last_event_id=last_event_id,
         serialize_messages_fn=serialize_space_messages,
         list_active_runs_fn=_list_active,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -1150,7 +1148,6 @@ async def dispatch_ambient_space_targets(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
 ) -> list[AgentRun]:
     """智能感知路由命中后的后台派发回调：执行 Post-LLM TOCTOU 二次校验、附件复水与单响应者派发。"""
     fresh_space = await db.scalar(
@@ -1327,7 +1324,6 @@ async def dispatch_ambient_space_targets(
                 "trigger_message_seq": int(fresh_msg.seq),
                 "auto_sensed": True,
             },
-            redis_enabled=redis_enabled,
         )
 
     if not spawned:
@@ -1342,8 +1338,8 @@ async def dispatch_ambient_space_targets(
         fresh_msg.session_id = first_session_id
 
     await db.commit()
-    await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await notify_worker_wakeup("space_run_created")
+    await drain_space_events(db)
     return spawned
 
 
@@ -1536,7 +1532,6 @@ async def _launch_space_message_runs(
     artifacts: Sequence[Any],
     mcp_settings: McpSettings | None,
     run_settings: RunRuntimeSettings | None,
-    redis_enabled: bool,
 ) -> list[AgentRun]:
     """阶段 C（同事务创建任务运行）：沿用同一创建事务物化话题会话并经由 launch_space_task_run 创建 Run。"""
     space_id = space.id
@@ -1589,7 +1584,6 @@ async def _launch_space_message_runs(
                 "topic_title": topic_title,
                 "trigger_message_seq": msg_seq,
             },
-            redis_enabled=redis_enabled,
         )
     return spawned_runs
 
@@ -1604,7 +1598,6 @@ async def post_space_message(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
 ) -> SpaceMessageCreateOut:
     """发送群消息：在同一创建事务内依次执行参与者选择、确定性消息路由规划、消息落盘与任务运行创建。"""
     space, member = await get_active_space_and_member(db, space_id, actor.id)
@@ -1750,7 +1743,6 @@ async def post_space_message(
         artifacts=artifacts,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
-        redis_enabled=redis_enabled,
     )
 
     routing_enqueued = False
@@ -1832,16 +1824,16 @@ async def post_space_message(
         agent_id=None,
     )
     post_commit_signals = pop_post_commit_signals(db)
-    queue_space_event(db, space_id, "message.created", seq=msg_seq, redis_enabled=redis_enabled)
+    queue_space_event(db, space_id, "message.created", seq=msg_seq)
     await db.commit()
     if spawned_runs:
-        await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
+        await notify_worker_wakeup("space_run_created")
     if routing_enqueued:
         remember_space_routing_bind(db)
-        await notify_worker_wakeup(SPACE_ROUTING_WAKEUP_REASON, redis_enabled=redis_enabled)
+        await notify_worker_wakeup(SPACE_ROUTING_WAKEUP_REASON)
     for reason in post_commit_signals.wakeups:
-        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+        await notify_worker_wakeup(reason)
+    await drain_space_events(db)
 
     return SpaceMessageCreateOut(
         message=(await serialize_space_messages(db, [user_msg]))[0],
@@ -1887,9 +1879,7 @@ async def withdraw_space_message(
     db: AsyncSession,
     space_id: str,
     message_id: str,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> SpaceMessageOut:
     """撤回群消息（仅发送人本人或空间 owner/admin 可操作）。"""
     _space, member = await get_active_space_and_member(db, space_id, actor_id)
@@ -1925,10 +1915,9 @@ async def withdraw_space_message(
             "message.withdrawn",
             seq=int(msg.seq),
             payload={"message_id": msg.id},
-            redis_enabled=redis_enabled,
         )
         await db.commit()
         for reason in post_commit_signals.wakeups:
-            await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
-        await drain_space_events(db, redis_enabled=redis_enabled)
+            await notify_worker_wakeup(reason)
+        await drain_space_events(db)
     return (await serialize_space_messages(db, [msg]))[0]

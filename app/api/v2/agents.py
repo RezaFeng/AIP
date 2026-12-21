@@ -6,7 +6,6 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.governance import PermissionCode
 from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, get_current_actor, require_permission
@@ -123,7 +122,7 @@ async def delete_agent_route(
         expected_version=expected_version,
         actor=actor,
     )
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return Response(status_code=204)
 
 

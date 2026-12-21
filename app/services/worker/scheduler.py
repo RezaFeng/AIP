@@ -305,7 +305,6 @@ class WorkerRuntime:
     ) -> None:
         with unset_tenant_scope():
             concurrency = self._settings.worker.run_concurrency
-            redis_enabled = self._settings.run.redis_enabled
             drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
             try:
                 while not self._drain_event.is_set():
@@ -317,7 +316,6 @@ class WorkerRuntime:
                                 include_approved=True,
                                 exclude_ids=self._running_runs.values(),
                                 worker_id=self.worker_id,
-                                redis_enabled=redis_enabled,
                             )
                             for claimed in claimed_batch:
                                 run_id = claimed.run.id
@@ -442,12 +440,10 @@ class WorkerRuntime:
         lease_manager = BatchLeaseManager(
             self._sessions,
             cancel_poll_seconds=self._settings.worker.cancel_poll_seconds,
-            redis_enabled=self._settings.run.redis_enabled,
         )
 
         try:
             async with WorkerWakeupSubscription(
-                redis_enabled=self._settings.run.redis_enabled,
                 on_cancel=lambda rid: (lease_manager.cancel_run(rid), None)[1],
                 on_provider_invalidate=self._on_provider_invalidate,
                 on_control_resync=self._on_control_resync,
@@ -515,7 +511,6 @@ async def run_worker_once(
         lease_manager = BatchLeaseManager(
             sessions,
             cancel_poll_seconds=settings.worker.cancel_poll_seconds,
-            redis_enabled=settings.run.redis_enabled,
         )
         try:
             for task in maintenance_tasks:

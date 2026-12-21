@@ -455,8 +455,7 @@ async def test_delete_automation_broadcasts_cancel_and_webhook_to_cron_clears_se
 
         cancelled_ids: list[str] = []
 
-        async def _capture_cancel(rid: str, *, redis_enabled: bool = False) -> None:
-            del redis_enabled
+        async def _capture_cancel(rid: str) -> None:
             cancelled_ids.append(rid)
 
         monkeypatch.setattr(runs_attempts, "notify_run_cancel", _capture_cancel)

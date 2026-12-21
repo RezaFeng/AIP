@@ -176,11 +176,11 @@ async def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
     import time
     from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
-    async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+    async with WorkerWakeupSubscription() as sub:
 
         async def pulse() -> None:
             await asyncio.sleep(0.02)
-            await notify_worker_wakeup(redis_enabled=False)
+            await notify_worker_wakeup()
 
         sender = asyncio.create_task(pulse())
         started = time.monotonic()
@@ -204,18 +204,18 @@ async def test_drain_run_notifications_only_wakes_worker_on_claimable_events(tmp
     engine = create_test_sqlite_engine(tmp_path / "wakeup-filter.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+        async with WorkerWakeupSubscription() as sub:
             # 1. 仅有普通 run 通知（如流事件/取消/状态变更）-> 不得发出 Worker 唤醒信号
             async with sessions() as db:
                 queue_run_notification(db, "run-stream-only")
-                await drain_run_notifications(db, redis_enabled=False)
+                await drain_run_notifications(db)
             assert await sub.wait(timeout=0.05) is False
 
             # 2. 显式标记中断可恢复 / 新排队 -> 立即唤醒一次
             async with sessions() as db:
                 queue_run_notification(db, "run-resumable")
                 queue_worker_wakeup(db, "delegation_resolved")
-                await drain_run_notifications(db, redis_enabled=False)
+                await drain_run_notifications(db)
             assert await sub.wait(timeout=0.5) is True
     finally:
         await engine.dispose()
@@ -255,7 +255,7 @@ async def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) 
 
     monkeypatch.setattr(bus, "get_redis_pool", fake_pool)
 
-    async with bus.WorkerWakeupSubscription(redis_enabled=True) as sub:
+    async with bus.WorkerWakeupSubscription() as sub:
         await asyncio.sleep(0.02)
         assert sub._reader_task is not None
         initial_task = sub._reader_task
@@ -332,12 +332,12 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
                 assert (await db.get(AgentRun, c2.id)).version == v2_before
 
             # 订阅控制流并触发 request_cancel 提交后排空信号 -> 亚秒级取消 t1
-            async with WorkerWakeupSubscription(redis_enabled=False, on_cancel=mgr.cancel_run):
+            async with WorkerWakeupSubscription(on_cancel=mgr.cancel_run):
                 started = time.monotonic()
                 async with sessions() as db:
                     await request_cancel(db, c1.id, 1)
                     await db.commit()
-                    await drain_run_notifications(db, redis_enabled=False)
+                    await drain_run_notifications(db)
                 await asyncio.wait_for(cancelled_1.wait(), timeout=0.5)
                 assert time.monotonic() - started < 0.5
         finally:
@@ -473,6 +473,18 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
             )
             snap_id = str(uuid4())
             claimed.checkpoint_id = snap_id
+            from app.models.run import ThreadMessageChunk
+
+            payload_json = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart(content="最终补偿正文")])]).decode("utf-8")
+            db.add(
+                ThreadMessageChunk(
+                    thread_id=run.thread_id,
+                    chunk_seq=1,
+                    run_id=run.id,
+                    message_json=payload_json,
+                    byte_size=len(payload_json.encode("utf-8")),
+                )
+            )
             db.add(
                 RunStepSnapshot(
                     id=snap_id,
@@ -481,7 +493,7 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
                     owner_id=1,
                     node_name="completed",
                     step_index=1,
-                    messages_json=ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart(content="最终补偿正文")])]).decode("utf-8"),
+                    message_refs_json=[1],
                     state_json={},
                     metadata_json={"run_id": run.id, "tool_count": 5},
                 )
@@ -572,16 +584,16 @@ async def test_wakeup_channels_are_isolated_across_workloads() -> None:
     """验证独立 WakeupChannel 互不抢占信号：eval_queued 仅唤醒评测通道，session_run_created 仅唤醒运行通道。"""
     from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
-    async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+    async with WorkerWakeupSubscription() as sub:
         run_ch = sub.channel(exclude_reasons={"eval_queued"})
         eval_ch = sub.channel(reasons={"eval_queued"})
 
         # 1. 发送 eval_queued：仅 eval_ch 立即唤醒，run_ch 不受干扰且不会吞掉信号
-        await notify_worker_wakeup("eval_queued", redis_enabled=False)
+        await notify_worker_wakeup("eval_queued")
         assert await run_ch.wait(timeout=0.04) is False
         assert await eval_ch.wait(timeout=0.5) is True
 
         # 2. 发送 session_run_created：仅 run_ch 立即唤醒，eval_ch 保持休眠
-        await notify_worker_wakeup("session_run_created", redis_enabled=False)
+        await notify_worker_wakeup("session_run_created")
         assert await eval_ch.wait(timeout=0.04) is False
         assert await run_ch.wait(timeout=0.5) is True

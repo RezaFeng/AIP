@@ -85,16 +85,9 @@ MEMORY_REFERENCE_GUIDANCE = "记忆仅作参考：与系统或项目明确指令
 
 def build_memory_runtime_settings(
     cfg: AppSettings | MemorySettings,
-    *,
-    redis_enabled: bool | None = None,
 ) -> MemoryRuntimeSettings:
     """从 AppSettings 或 MemorySettings 统一构造 MemoryRuntimeSettings（供 main.py 与 worker.py 复用，补齐全部运行参数）。"""
-    if isinstance(cfg, AppSettings):
-        mem = cfg.memory
-        effective_redis = cfg.run.redis_enabled if redis_enabled is None else redis_enabled
-    else:
-        mem = cfg
-        effective_redis = bool(redis_enabled)
+    mem = cfg.memory if isinstance(cfg, AppSettings) else cfg
     return MemoryRuntimeSettings(
         enabled=mem.enabled,
         recall_budget_ratio=mem.recall_budget_ratio,
@@ -112,7 +105,6 @@ def build_memory_runtime_settings(
         reranker_backend=getattr(mem, "reranker_backend", None),
         extractor_backend=getattr(mem, "extractor_backend", None),
         index_batch_size=int(getattr(mem, "index_batch_size", 32)),
-        redis_enabled=effective_redis,
     )
 
 

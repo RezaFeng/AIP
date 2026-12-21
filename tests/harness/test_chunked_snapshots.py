@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
-"""验证消息增量分片去重、旧快照双读兼容、终态冷热 GC 与 S3 归档及 O(Δ) 增量序列化缓存。"""
+"""验证消息增量分片去重、单轨分块快照、终态冷热 GC 及 O(Δ) 增量序列化缓存。"""
 
 from __future__ import annotations
 
 from datetime import timedelta
-import gzip
-import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
-from app.core.settings import AppSettings, ArtifactStorageSettings
+from app.core.settings import AppSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -35,7 +33,6 @@ from app.services.runtime.contracts import RunSourceRecord
 from app.services.runtime.interrupts import format_ask_user_resolution_text
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import create_run
-from app.services.worker import maintenance as worker_maintenance
 from app.services.worker.maintenance import prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
 from tests.support.models import (
     ScriptedChatModel,
@@ -224,18 +221,11 @@ async def test_chunk_snapshot_single_track_fork_and_crash_recovery(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked_and_archives_s3(
+async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """终态 GC 清理超期中间快照与孤儿分块、可选 gzip 归档至 S3，同时严格保活终态快照、committed_checkpoint_id 与被分叉快照。"""
+    """终态 GC 清理超期中间快照与孤儿分块，同时严格保活终态快照、committed_checkpoint_id 与被分叉快照。"""
     engine, sessions = await _make_sessions(tmp_path, "snapshot-gc.db")
-    uploaded_archives: list[tuple[str, bytes]] = []
-
-    def _fake_s3_put(_settings: ArtifactStorageSettings, *, object_key: str, body: bytes) -> None:
-        uploaded_archives.append((object_key, body))
-
-    monkeypatch.setattr(worker_maintenance, "_put_run_archive_object_sync", _fake_s3_put)
     try:
         old_time = shanghai_now(naive=True) - timedelta(days=10)
         fresh_time = shanghai_now(naive=True) - timedelta(days=1)
@@ -350,19 +340,10 @@ async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked_an
             sessions,
             retention_days=7,
             limit=100,
-            archive_to_s3=True,
-            artifact_settings=ArtifactStorageSettings(),
         )
         assert stats["runs_processed"] == 2
         assert stats["snapshots_deleted"] == 2
         assert stats["chunks_deleted"] == 2
-        assert stats["archived_runs"] == 2
-
-        archive_by_key = dict(uploaded_archives)
-        assert f"run-archives/1/{run_a.id}.json.gz" in archive_by_key
-        assert f"run-archives/1/{run_b.id}.json.gz" in archive_by_key
-        decoded_a = json.loads(gzip.decompress(archive_by_key[f"run-archives/1/{run_a.id}.json.gz"]).decode("utf-8"))
-        assert [item["id"] for item in decoded_a["snapshots"]] == [s_a1.id]
 
         async with sessions() as db:
             assert await db.get(RunStepSnapshot, s_a1.id) is None

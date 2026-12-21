@@ -106,13 +106,13 @@ async def test_redis_zset_lease_concurrency_acquire_and_release(monkeypatch: pyt
 
     monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
 
-    t1 = await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.5, redis_enabled=True, lease_ttl_seconds=5.0)
+    t1 = await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.5, lease_ttl_seconds=5.0)
     assert t1 is not None and len(zsets["ypoint:provider:conc:88"]) == 1
 
     with pytest.raises(ModelCircuitOpenError):
-        await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.08, redis_enabled=True, lease_ttl_seconds=5.0)
+        await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.08, lease_ttl_seconds=5.0)
 
-    await registry.release_concurrency_slot(88, t1, redis_enabled=True)
+    await registry.release_concurrency_slot(88, t1)
     assert zsets["ypoint:provider:conc:88"] == {}
 
 
@@ -484,16 +484,16 @@ async def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monke
 
     monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
 
-    await registry.sync_cooldowns_from_redis([901, 902, 901], redis_enabled=True)
+    await registry.sync_cooldowns_from_redis([901, 902, 901])
     assert len(mget_calls) == 1
     assert mget_calls[0] == ["ypoint:model:cooldown:901", "ypoint:model:cooldown:902"]
     assert registry.is_cooling(901) is True
     assert registry.is_cooling(902) is False
 
-    tok = await registry.acquire_concurrency_slot(700, max_concurrency=2, redis_enabled=True)
+    tok = await registry.acquire_concurrency_slot(700, max_concurrency=2)
     assert tok is not None
     assert registered_scripts == 1
-    await registry.release_concurrency_slot(700, tok, redis_enabled=True)
+    await registry.release_concurrency_slot(700, tok)
 
 
 @pytest.mark.anyio
@@ -512,7 +512,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
         current_context_window=32768,
         remaining_context_windows=(32768,),
         is_probe=False,
-        redis_enabled=False,
         emitted_to_caller=True,
     )
     assert should_failover is False
@@ -529,7 +528,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
                 current_context_window=32768,
                 remaining_context_windows=(32768,),
                 is_probe=False,
-                redis_enabled=False,
                 emitted_to_caller=True,
             )
             is False
@@ -544,7 +542,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
             current_context_window=32768,
             remaining_context_windows=(32768,),
             is_probe=False,
-            redis_enabled=False,
         )
         is True
     )
@@ -557,7 +554,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
             current_context_window=32768,
             remaining_context_windows=(32768,),
             is_probe=False,
-            redis_enabled=False,
         )
         is True
     )
@@ -570,7 +566,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
             current_context_window=32768,
             remaining_context_windows=(32768,),
             is_probe=False,
-            redis_enabled=False,
         )
         is False
     )
@@ -584,7 +579,6 @@ async def test_half_stream_failure_trips_breaker_and_http_408_402_classification
             current_context_window=32768,
             remaining_context_windows=(32768,),
             is_probe=False,
-            redis_enabled=False,
         )
         is True
     )

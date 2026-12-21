@@ -310,7 +310,7 @@ class SimulatedProcurementEmailGateway:
     def sent_count(self) -> int:
         conn = self._connect()
         try:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM sent_emails").fetchone()
+            row = conn.execute("SELECT COUNT() AS cnt FROM sent_emails").fetchone()
             return int(row["cnt"]) if row is not None else 0
         finally:
             conn.close()
@@ -1258,12 +1258,11 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                         "prev_seq": unpersisted_seq - 1,
                         "event": _ev_text_delta("msg-crashed-proc", f"partial-{unpersisted_seq}"),
                     },
-                    redis_enabled=False,
                 )
-            assert await buffered_tail_seq(sse_run_id, redis_enabled=False) == 5
-            # 模拟 Worker 崩溃 + 内存流缓冲彻底丢失，仅剩 DB seq=1
-            bus_module._LOCAL_STREAMS.pop(stream_key, None)
-            assert await buffered_tail_seq(sse_run_id, redis_enabled=False) == 0
+            assert await buffered_tail_seq(sse_run_id) == 5
+            # 模拟 Worker 崩溃 + Redis 流缓冲彻底丢失，仅剩 DB seq=1
+            await (await bus_module.get_redis_pool()).delete(stream_key, bus_module.run_tail_seq_key(sse_run_id))
+            assert await buffered_tail_seq(sse_run_id) == 0
 
             async def _finish_sse_run() -> None:
                 await asyncio.sleep(0.06)
@@ -1271,7 +1270,7 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                     async with db.begin():
                         with tenant_scope(1):
                             await complete_run(db, sse_run_id, sse_attempt, final_text="采购比价流式节点崩溃恢复一致完成")
-                    await drain_run_notifications(db, redis_enabled=False)
+                    await drain_run_notifications(db)
 
             sse_finisher = asyncio.create_task(_finish_sse_run())
             try:
@@ -3885,7 +3884,7 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
             audit_rows_total = int(
                 (
                     await conn.execute(
-                        text("SELECT COUNT(*) FROM yp_audit_event WHERE tenant_id = 1 AND resource_type = :rtype"),
+                        text("SELECT COUNT() FROM yp_audit_event WHERE tenant_id = 1 AND resource_type = :rtype"),
                         {"rtype": ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE},
                     )
                 ).scalar_one()

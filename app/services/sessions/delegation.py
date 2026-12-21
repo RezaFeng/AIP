@@ -2452,7 +2452,6 @@ async def create_user_subagent_run(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
 ) -> AgentRun:
     """用户在子代理线程内直接发起新一轮对话（复用原 thread_id 检查点、绑定与工作区）。"""
     # 提前缓存标量属性，防止并发冲突回滚后访问 ORM 实例触发 async 延迟加载失败
@@ -2566,9 +2565,9 @@ async def create_user_subagent_run(
         raise CustomException(
             409, custom_code=10005, detail=f"向子代理提交对话失败：{exc}", data={"reason": SessionSubmissionReason.SUBMISSION_CONFLICT}
         ) from None
-    await bump_blackboard_revision(session_id=session_id, project_id=session_project_id, redis_enabled=redis_enabled)
-    await notify_run_event(run.id, await get_event_seq(db, run.id), redis_enabled=redis_enabled)
-    await notify_worker_wakeup("subagent_user_run_created", redis_enabled=redis_enabled)
+    await bump_blackboard_revision(session_id=session_id, project_id=session_project_id)
+    await notify_run_event(run.id, await get_event_seq(db, run.id))
+    await notify_worker_wakeup("subagent_user_run_created")
     return run
 
 

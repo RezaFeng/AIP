@@ -1978,7 +1978,6 @@ async def execute_session_inbox_wakeup(
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> AgentRun | None:
     """在 tenant_scope 下将同批收件箱事件打包成信封并派生 reactive_wakeup 续接主运行；租约冲突静默回滚返回 None。"""
     try:
@@ -1989,7 +1988,6 @@ async def execute_session_inbox_wakeup(
             mcp_settings=mcp_settings,
             run_settings=run_settings,
             artifact_settings=artifact_settings,
-            redis_enabled=redis_enabled,
         )
     except RunConflictError:
         logger.info("收件箱唤醒批次租约已失权，已中止并回滚事务 worker_id={} session_id={} thread_id={}", worker_id, batch.session_id, batch.thread_id)
@@ -2004,7 +2002,6 @@ async def _execute_session_inbox_wakeup_tx(
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> AgentRun | None:
     active_run_settings = run_settings or RunRuntimeSettings()
     active_artifact_settings = artifact_settings or ArtifactStorageSettings()
@@ -2325,9 +2322,9 @@ async def _execute_session_inbox_wakeup_tx(
                 await _mark_claimed_batch(db, batch, event_ids=[ev.id for ev in deferred], state=INBOX_STATE_PENDING, retry_delay_seconds=0.0, now=now)
             signals = pop_post_commit_signals(db)
 
-        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id, redis_enabled=redis_enabled)
+        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
         if signals:
-            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(sessions, signals)
     return created_run
 
 

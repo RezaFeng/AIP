@@ -296,7 +296,6 @@ async def delete_space_automation(
     actor_id: int,
     *,
     expected_version: int,
-    redis_enabled: bool = False,
 ) -> None:
     _space, member = await get_active_space_and_member(db, space_id, actor_id)
     owner_id, _agent_id, _version = await get_space_automation_owner_and_agent(db, space_id, automation_id)
@@ -307,7 +306,6 @@ async def delete_space_automation(
         automation_id,
         actor_id,
         expected_version=expected_version,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -315,9 +313,7 @@ async def cancel_space_automation_run(
     db: AsyncSession,
     space_id: str,
     automation_id: str,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> AutomationOut:
     _space, member = await get_active_space_and_member(db, space_id, actor_id)
     owner_id, _agent_id, _version = await get_space_automation_owner_and_agent(db, space_id, automation_id)
@@ -327,7 +323,6 @@ async def cancel_space_automation_run(
         space_id,
         automation_id,
         actor_id,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -501,7 +496,6 @@ class SpaceAutomationToolBridgeImpl:
         space_id: str,
         automation_id: str,
         actor_id: int,
-        redis_enabled: bool = False,
     ) -> None:
         _owner_id, _agent_id, version = await get_space_automation_owner_and_agent(db, space_id, automation_id)
         await delete_space_automation(
@@ -510,7 +504,6 @@ class SpaceAutomationToolBridgeImpl:
             automation_id,
             actor_id,
             expected_version=version,
-            redis_enabled=redis_enabled,
         )
 
 
@@ -572,7 +565,7 @@ async def launch_space_automation_run(
     )
 
 
-def make_space_automation_observer(*, redis_enabled: bool = False):
+def make_space_automation_observer():
     async def _observe(db: AsyncSession, event: SpaceAutomationLifecycleEvent) -> int | None:
         state = event.dispatch_state
         archived_file_ids: list[str] = []
@@ -675,14 +668,12 @@ def make_space_automation_observer(*, redis_enabled: bool = False):
             "automation.dispatch",
             seq=seq,
             payload=card_payload,
-            redis_enabled=redis_enabled,
         )
         queue_space_event(
             db,
             event.space_id,
             "message.created",
             seq=seq,
-            redis_enabled=redis_enabled,
         )
         return seq
 

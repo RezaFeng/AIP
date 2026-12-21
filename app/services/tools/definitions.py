@@ -651,7 +651,6 @@ async def tool_execution_slot(
             buckets,
             wait_timeout_seconds=wait_budget,
             lease_ttl_seconds=float(timeout_seconds) + 30.0,
-            redis_enabled=active.redis_enabled,
         ) as lease:
             logger.info(
                 "tool_admission kind={} channel={} outcome=accepted elapsed_ms={}",

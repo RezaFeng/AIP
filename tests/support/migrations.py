@@ -41,20 +41,25 @@ _POST_008_TS = datetime(2026, 12, 17, 10, 0, 0)
 
 
 def sqlite_alembic_env(db_path: Path) -> dict[str, str]:
-    """构造隔离 SQLite 的 Alembic 子进程环境变量。"""
+    """构造隔离 SQLite 的 Alembic 子进程参数环境（经 `-x db_url=...` 传递，零 DB_BACKEND/SQLITE_DATABASE 依赖）。"""
     return {
         **os.environ,
-        "DB_BACKEND": "sqlite",
-        "SQLITE_DATABASE": str(db_path),
+        "_ALEMBIC_DB_URL": f"sqlite+aiosqlite:///{db_path}",
     }
 
 
 def run_alembic_raw(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     """执行统一 Alembic 子进程入口并返回完整执行结果（供正向与负向漂移检测共用）。"""
+    proc_env = dict(env)
+    db_url = proc_env.pop("_ALEMBIC_DB_URL", None)
+    cmd = [sys.executable, "-m", "alembic"]
+    if db_url:
+        cmd.extend(["-x", f"db_url={db_url}"])
+    cmd.extend(args)
     return subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
+        cmd,
         cwd=REPO_ROOT,
-        env=env,
+        env=proc_env,
         capture_output=True,
         text=True,
         check=False,
@@ -121,15 +126,34 @@ async def snapshot_013_business_state(conn: AsyncConnection, *, is_pg: bool) -> 
         for r in (await conn.execute(text("SELECT id, tenant_id, action, subject_hash FROM yp_audit_event ORDER BY id"))).fetchall()
     ]
     emb_col = "CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END" if is_pg else "embedding"
-    projections = [
-        (
-            int(r[0]),
-            int(r[1]),
-            None if r[2] is None else _parse_vector_text(r[2]),
-            None if r[3] is None else _parse_vector_text(r[3]),
+    if is_pg:
+        has_proj = bool((await conn.execute(text("SELECT to_regclass('yp_memory_projection') IS NOT NULL"))).scalar_one())
+    else:
+        has_proj = bool(
+            (await conn.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='yp_memory_projection'"))).scalar_one()
         )
-        for r in (await conn.execute(text(f"SELECT id, tenant_id, {emb_col}, embedding_json FROM yp_memory_projection ORDER BY id"))).fetchall()
-    ]
+    if has_proj:
+        projections = [
+            (
+                int(r[0]),
+                int(r[1]),
+                None if r[2] is None else _parse_vector_text(r[2]),
+            )
+            for r in (
+                await conn.execute(
+                    text(f"SELECT item_id, tenant_id, {emb_col} FROM yp_memory_projection ORDER BY item_id")
+                )
+            ).fetchall()
+        ]
+    else:
+        projections = [
+            (
+                int(r[0]),
+                int(r[1]),
+                None if r[2] is None else _parse_vector_text(r[2]),
+            )
+            for r in (await conn.execute(text(f"SELECT id, tenant_id, {emb_col} FROM yp_memory_item ORDER BY id"))).fetchall()
+        ]
     return {
         "alembic_version": str(rev),
         "spaces": spaces,
@@ -223,11 +247,12 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
         )
         await conn.execute(
             text(
-                "INSERT INTO yp_memory_item (id, tenant_id, scope_id, kind, subject, content, pinned, create_time, update_time, status, is_deleted) VALUES "
-                "(11, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(12, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(21, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(22, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0)"
+                "INSERT INTO yp_memory_item "
+                "(id, tenant_id, scope_id, kind, subject, content, state, pinned, create_time, update_time, status, is_deleted) VALUES "
+                "(11, 1, 1, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(12, 1, 1, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(21, 2, 2, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(22, 2, 2, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0)"
             ),
             {"now": now},
         )
@@ -400,11 +425,12 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
         )
         await conn.execute(
             text(
-                "INSERT INTO yp_memory_item (id, tenant_id, scope_id, kind, subject, content, pinned, create_time, update_time, status, is_deleted) VALUES "
-                "(11, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(12, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(21, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
-                "(22, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0)"
+                "INSERT INTO yp_memory_item "
+                "(id, tenant_id, scope_id, kind, subject, content, state, pinned, create_time, update_time, status, is_deleted) VALUES "
+                "(11, 1, 1, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(12, 1, 1, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(21, 2, 2, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0), "
+                "(22, 2, 2, 'fact', 's', 'c', 'active', FALSE, :now, :now, 1, 0)"
             ),
             {"now": now},
         )
@@ -485,27 +511,36 @@ async def assert_backfill_for_seed(conn: AsyncConnection, seeded_revision: str, 
         assert report[2]["space_agents"][0]["would_change_effective"] is True
     elif seeded_revision == "008":
         if is_pg:
+            has_proj_008 = bool((await conn.execute(text("SELECT to_regclass('yp_memory_projection') IS NOT NULL"))).scalar_one())
+        else:
+            has_proj_008 = bool(
+                (await conn.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='yp_memory_projection'"))).scalar_one()
+            )
+        tbl = "yp_memory_projection" if has_proj_008 else "yp_memory_item"
+        id_col = "item_id" if has_proj_008 else "id"
+        if is_pg:
             rows = (
                 await conn.execute(
                     text(
-                        "SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END, "
-                        "CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END "
-                        "FROM yp_memory_projection ORDER BY id"
+                        f"SELECT {id_col}, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END, "
+                        f"CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END "
+                        f"FROM {tbl} ORDER BY {id_col}"
                     )
                 )
             ).fetchall()
-            assert [(r[0], r[1], r[2]) for r in rows] == [(101, 1, 768), (102, 1, None), (201, 2, 768), (202, 2, None)]
+            assert [(r[0], r[1], r[2]) for r in rows] == [(11, 1, 768), (12, 1, None), (21, 2, 768), (22, 2, None)]
             assert _parse_vector_text(rows[0][3]) == list(_VEC_T1)
             assert rows[1][3] is None
             assert _parse_vector_text(rows[2][3]) == list(_VEC_T2)
             assert rows[3][3] is None
             assert rows[0][3] != rows[2][3]
-            verified = await conn.run_sync(verified_pg_extension_indexes)
-            expected = await conn.run_sync(expected_pg_extension_indexes)
-            assert expected <= verified, f"PG 扩展原生索引目录校验失败，缺失或不合法: {expected - verified}"
+            if not has_proj_008:
+                verified = await conn.run_sync(verified_pg_extension_indexes)
+                expected = await conn.run_sync(expected_pg_extension_indexes)
+                assert expected <= verified, f"PG 扩展原生索引目录校验失败，缺失或不合法: {expected - verified}"
         else:
-            rows = (await conn.execute(text("SELECT id, tenant_id, embedding FROM yp_memory_projection ORDER BY id"))).fetchall()
-            assert [(r[0], r[1], r[2] is not None) for r in rows] == [(101, 1, True), (102, 1, False), (201, 2, True), (202, 2, False)]
+            rows = (await conn.execute(text(f"SELECT {id_col}, tenant_id, embedding FROM {tbl} ORDER BY {id_col}"))).fetchall()
+            assert [(r[0], r[1], r[2] is not None) for r in rows] == [(11, 1, True), (12, 1, False), (21, 2, True), (22, 2, False)]
             assert _parse_vector_text(rows[0][2]) == list(_VEC_T1)
             assert rows[1][2] is None
             assert _parse_vector_text(rows[2][2]) == list(_VEC_T2)
@@ -595,20 +630,40 @@ async def assert_backfill_for_seed(conn: AsyncConnection, seeded_revision: str, 
         assert {a["binding_id"]: a["would_change_effective"] for a in report[1]["space_agents"]} == {11: True, 12: True}
         assert {a["binding_id"]: a["would_change_effective"] for a in report[2]["space_agents"]} == {21: True, 22: False}
 
-        # 3) 独立校验 009 漏回填向量已按租户精确补齐，且已有向量与空向量保持原样
+        # 3) 独立校验 009 漏回填向量已按租户精确补齐，且已有向量与空向量保持原样（兼容 013 降级态与 023 单表 head）
         if is_pg:
-            rows = (
-                await conn.execute(
-                    text("SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END FROM yp_memory_projection ORDER BY id")
-                )
-            ).fetchall()
+            has_proj_013 = bool((await conn.execute(text("SELECT to_regclass('yp_memory_projection') IS NOT NULL"))).scalar_one())
         else:
-            rows = (await conn.execute(text("SELECT id, tenant_id, embedding FROM yp_memory_projection ORDER BY id"))).fetchall()
+            has_proj_013 = bool(
+                (await conn.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='yp_memory_projection'"))).scalar_one()
+            )
+        if has_proj_013:
+            if is_pg:
+                rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT item_id, tenant_id, "
+                            "CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END "
+                            "FROM yp_memory_projection ORDER BY item_id"
+                        )
+                    )
+                ).fetchall()
+            else:
+                rows = (await conn.execute(text("SELECT item_id, tenant_id, embedding FROM yp_memory_projection ORDER BY item_id"))).fetchall()
+        else:
+            if is_pg:
+                rows = (
+                    await conn.execute(
+                        text("SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END FROM yp_memory_item ORDER BY id")
+                    )
+                ).fetchall()
+            else:
+                rows = (await conn.execute(text("SELECT id, tenant_id, embedding FROM yp_memory_item ORDER BY id"))).fetchall()
         by_id = {r[0]: (r[1], r[2]) for r in rows}
-        assert by_id[101][0] == 1 and _parse_vector_text(by_id[101][1]) == list(_VEC_T1)
-        assert by_id[102][0] == 1 and _parse_vector_text(by_id[102][1]) == list(_VEC_T1)
-        assert by_id[201][0] == 2 and _parse_vector_text(by_id[201][1]) == list(_VEC_T2)
-        assert by_id[202] == (2, None)
+        assert by_id[11][0] == 1 and _parse_vector_text(by_id[11][1]) == list(_VEC_T1)
+        assert by_id[12][0] == 1 and _parse_vector_text(by_id[12][1]) == list(_VEC_T1)
+        assert by_id[21][0] == 2 and _parse_vector_text(by_id[21][1]) == list(_VEC_T2)
+        assert by_id[22] == (2, None)
     else:
         raise ValueError(f"不支持的回填校验版本: {seeded_revision}")
 

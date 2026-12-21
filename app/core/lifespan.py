@@ -102,8 +102,7 @@ async def startup_event(app: FastAPI) -> None:
     try:
         app.state.project_config = project_config.model_dump()
         await _init_db()
-        if project_config.REDIS_ENABLED:
-            await _init_redis()
+        await _init_redis()
         for name, hook in list(_STARTUP_HOOKS.items()):
             await hook()
     except Exception:

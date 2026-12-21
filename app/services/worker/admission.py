@@ -123,7 +123,6 @@ class RunQueue(Protocol):
         exclude_ids: Collection[str] = (),
         worker_id: str | None = None,
         lease_seconds: int | None = None,
-        redis_enabled: bool = False,
     ) -> list[ClaimedRun]: ...
 
 
@@ -392,7 +391,6 @@ class DatabaseRunQueue:
         exclude_ids: Collection[str] = (),
         worker_id: str | None = None,
         lease_seconds: int | None = None,
-        redis_enabled: bool = False,
     ) -> list[ClaimedRun]:
         if limit <= 0:
             return []
@@ -503,7 +501,7 @@ class DatabaseRunQueue:
             if claimed_pairs:
                 self._commit_claim_outcome([pair[1] for pair in claimed_pairs], live_streak=live_streak)
             if signals:
-                await flush_post_commit_signals(self._sessions, signals, redis_enabled=redis_enabled)
+                await flush_post_commit_signals(self._sessions, signals)
         return [pair[0] for pair in claimed_pairs]
 
 
@@ -516,10 +514,9 @@ async def claim_next_run(
     policy: FairSchedulingPolicy | None = None,
     worker_id: str | None = None,
     lease_seconds: int | None = None,
-    redis_enabled: bool = False,
 ) -> ClaimedRun | None:
     batch = await DatabaseRunQueue(sessions, max_parallel_subagents=max_parallel_subagents, policy=policy).claim_batch(
-        1, include_approved=include_approved, exclude_ids=exclude_ids, worker_id=worker_id, lease_seconds=lease_seconds, redis_enabled=redis_enabled
+        1, include_approved=include_approved, exclude_ids=exclude_ids, worker_id=worker_id, lease_seconds=lease_seconds
     )
     return batch[0] if batch else None
 
@@ -551,14 +548,12 @@ class BatchLeaseManager:
         sessions: async_sessionmaker[AsyncSession],
         *,
         cancel_poll_seconds: float | None = None,
-        redis_enabled: bool = False,
     ) -> None:
         resolved_poll = WorkerSettings().cancel_poll_seconds if cancel_poll_seconds is None else float(cancel_poll_seconds)
         if resolved_poll <= 0:
             raise ValueError("无效的只读取消轮询周期")
         self._sessions = sessions
         self._cancel_poll_seconds = resolved_poll
-        self._redis_enabled = redis_enabled
         self._tracked: dict[str, TrackedRun] = {}
         self._stop_event = asyncio.Event()
         self._closed = False

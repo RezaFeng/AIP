@@ -518,7 +518,7 @@ def _resolve_qos_context(qos_lane: QoSLane | None, request_context: RequestConte
 
 
 def _target_slot(
-    target: ModelTarget, *, redis_enabled: bool, sync_redis: bool = True, lease_ttl_seconds: float | None = None,
+    target: ModelTarget, *, sync_redis: bool = True, lease_ttl_seconds: float | None = None,
     tenant_id: int | None = None, tenant_max_concurrency: int | None = None, qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
 ):
     ttl = lease_ttl_seconds if lease_ttl_seconds is not None else float(target.first_token_timeout_seconds + target.stream_idle_timeout_seconds + 60)
@@ -526,19 +526,19 @@ def _target_slot(
     return guarded_target_slot(
         target.model_id, target.provider_id, max_concurrency=target.max_concurrency,
         wait_timeout_seconds=min(float(target.first_token_timeout_seconds), wait_cap), lease_ttl_seconds=ttl,
-        redis_enabled=redis_enabled, sync_redis=sync_redis, tenant_id=tenant_id,
+        sync_redis=sync_redis, tenant_id=tenant_id,
         tenant_max_concurrency=tenant_max_concurrency if tenant_max_concurrency is not None else target.tenant_max_concurrency,
         qos_lane=qos_lane,
     )
 
 
 async def _failover_or_cooldown(
-    exc: Exception, target: ModelTarget, remaining: Sequence[ModelTarget], slot: TargetSlotGuard, *, redis_enabled: bool, emitted: bool = False,
+    exc: Exception, target: ModelTarget, remaining: Sequence[ModelTarget], slot: TargetSlotGuard, *, emitted: bool = False,
 ) -> bool:
     return await handle_target_failure(
         exc, model_id=target.model_id, current_context_window=target.context_window,
         remaining_context_windows=[c.context_window for c in remaining],
-        is_probe=slot.is_probe, redis_enabled=redis_enabled, emitted_to_caller=emitted,
+        is_probe=slot.is_probe, emitted_to_caller=emitted,
     )
 
 
@@ -688,7 +688,7 @@ class GatewayStreamedResponse(StreamedResponse):
             remaining, emitted = self._candidates[idx + 1 :], False
             try:
                 async with _target_slot(
-                    target, redis_enabled=self._gateway.redis_enabled, sync_redis=False,
+                    target, sync_redis=False,
                     tenant_id=self._gateway.tenant_id, tenant_max_concurrency=self._gateway.tenant_max_concurrency,
                     qos_lane=self._gateway.qos_lane,
                 ) as slot:
@@ -700,7 +700,7 @@ class GatewayStreamedResponse(StreamedResponse):
                         if self.cancelled:
                             raise
                         last_error = exc
-                        if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self._gateway.redis_enabled, emitted=emitted):
+                        if await _failover_or_cooldown(exc, target, remaining, slot, emitted=emitted):
                             self._reset_for_next_candidate()
                             continue
                         if idx > 0:
@@ -734,7 +734,7 @@ class GatewayModel(Model):
     def __init__(
         self, *, model_name: str, targets: Sequence[ModelTarget], temperature: float | None = None,
         max_tokens: int | None = None, thinking_mode: str = ModelThinkingMode.AUTO, session_id: str | None = None,
-        request_context: RequestContext | None = None, redis_enabled: bool = True, extra_body: Mapping[str, Any] | None = None,
+        request_context: RequestContext | None = None, extra_body: Mapping[str, Any] | None = None,
         tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
     ) -> None:
         self._model_name, self.targets = model_name, tuple(targets)
@@ -742,7 +742,7 @@ class GatewayModel(Model):
         self._thinking_mode = thinking_mode or ModelThinkingMode.AUTO
         self.qos_lane, effective_context = _resolve_qos_context(qos_lane, request_context)
         self._session_id, self._request_context = session_id, effective_context
-        self.redis_enabled, self._extra_body = redis_enabled, dict(extra_body or {})
+        self._extra_body = dict(extra_body or {})
         self.tenant_id = effective_context.tenant_id if effective_context is not None else None
         self.tenant_max_concurrency = tenant_max_concurrency
         self.last_served_model_id: int | None = None
@@ -875,7 +875,7 @@ class GatewayModel(Model):
         if not self.targets:
             return []
         registry = get_resilience_registry()
-        await registry.sync_cooldowns_from_redis([t.model_id for t in self.targets], redis_enabled=self.redis_enabled)
+        await registry.sync_cooldowns_from_redis([t.model_id for t in self.targets])
         if len(self.targets) <= 1:
             return list(self.targets)
         healthy = [t for t in self.targets if not registry.is_cooling(t.model_id)]
@@ -918,7 +918,7 @@ class GatewayModel(Model):
             remaining = candidates[idx + 1 :]
             try:
                 async with _target_slot(
-                    target, redis_enabled=self.redis_enabled, sync_redis=False,
+                    target, sync_redis=False,
                     tenant_id=self.tenant_id, tenant_max_concurrency=self.tenant_max_concurrency, qos_lane=self.qos_lane,
                 ) as slot:
                     try:
@@ -926,7 +926,7 @@ class GatewayModel(Model):
                     except FAILOVER_EXCEPTIONS as exc:
                         record_gateway_role_usage(self._role_label, calls=1, failed=True)
                         last_error = exc
-                        if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self.redis_enabled):
+                        if await _failover_or_cooldown(exc, target, remaining, slot):
                             continue
                         if idx > 0:
                             _mark_flag(exc, "_gateway_failed_over")
@@ -981,7 +981,7 @@ def build_chat_model(
     targets: Sequence[ModelTarget] | None = None, temperature: Decimal | float | None = None,
     max_output_tokens: int | None | EllipsisType = ..., thinking_mode: str | None = ModelThinkingMode.AUTO,
     session_id: str | None = None, request_context: RequestContext | None = None,
-    redis_enabled: bool = True, tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
+    tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
 ) -> Model:
     if targets:
         resolved = tuple(targets)
@@ -997,19 +997,19 @@ def build_chat_model(
         temperature=float(temperature) if temperature is not None else None,
         max_tokens=None if max_output_tokens is ... else max_output_tokens,
         thinking_mode=thinking_mode or ModelThinkingMode.AUTO, session_id=session_id,
-        request_context=request_context, redis_enabled=redis_enabled,
+        request_context=request_context, 
         tenant_max_concurrency=tenant_max_concurrency, qos_lane=qos_lane,
     )
 
 
 async def _run_non_chat_op(
-    target: ModelTarget, *, request_context: RequestContext | None, redis_enabled: bool, qos_lane: QoSLane | None,
+    target: ModelTarget, *, request_context: RequestContext | None, qos_lane: QoSLane | None,
     failover_excs: tuple[type[Exception], ...], op: Callable[[RequestContext | None, float], Awaitable[Any]],
 ) -> Any:
     lane, ctx = _resolve_qos_context(qos_lane, request_context)
     started = time.perf_counter()
     async with _target_slot(
-        target, redis_enabled=redis_enabled, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
+        target, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
         tenant_id=ctx.tenant_id if ctx is not None else None, qos_lane=lane,
     ) as slot:
         try:
@@ -1019,14 +1019,14 @@ async def _run_non_chat_op(
             await get_resilience_registry().record_success(target.model_id)
             return result
         except failover_excs as exc:
-            await _failover_or_cooldown(exc, target, (), slot, redis_enabled=redis_enabled)
+            await _failover_or_cooldown(exc, target, (), slot)
             raise
 
 
 async def embed_texts(
     target: ModelTarget, texts: Sequence[str], *, dimensions: int | None = None, batch_size: int = 32,
     input_type: Literal["query", "document"] = "document", request_context: RequestContext | None = None,
-    redis_enabled: bool = True, qos_lane: QoSLane | None = None,
+    qos_lane: QoSLane | None = None,
 ) -> EmbeddingResult:
     """基于原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入并发排队与模型熔断。"""
     if not texts:
@@ -1071,14 +1071,14 @@ async def embed_texts(
         )
 
     return await _run_non_chat_op(
-        target, request_context=request_context, redis_enabled=redis_enabled,
+        target, request_context=request_context, 
         qos_lane=qos_lane, failover_excs=FAILOVER_EXCEPTIONS, op=_op,
     )
 
 
 async def rerank_documents(
     target: ModelTarget, query: str, documents: Sequence[str], *, top_n: int | None = None,
-    request_context: RequestContext | None = None, redis_enabled: bool = True, qos_lane: QoSLane | None = None,
+    request_context: RequestContext | None = None, qos_lane: QoSLane | None = None,
 ) -> RerankResult:
     """通过共享长连接池与 ProviderHttpxAuth 调用 /rerank 接口。"""
     if not documents:
@@ -1135,7 +1135,7 @@ async def rerank_documents(
         )
 
     return await _run_non_chat_op(
-        target, request_context=request_context, redis_enabled=redis_enabled, qos_lane=qos_lane,
+        target, request_context=request_context, qos_lane=qos_lane,
         failover_excs=(ProviderStatusError, ProviderConnectionError, ProviderTimeoutError), op=_op,
     )
 

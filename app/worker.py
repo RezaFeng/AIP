@@ -57,8 +57,6 @@ from app.services.memory.service import (
     claim_memory_index_job,
     execute_memory_extract_job,
     execute_memory_index_job,
-    list_memory_reconcile_tenant_ids,
-    reconcile_memory_projections,
 )
 from app.services.providers.gateway import (
     invalidate_provider_client,
@@ -94,10 +92,8 @@ from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.worker.maintenance import (
     MaintenanceTask,
-    load_memory_reconcile_cursor,
     prune_terminal_step_snapshots,
     reconcile_and_recover_expired_runs,
-    save_memory_reconcile_cursor,
 )
 from app.services.worker.monitor import prune_worker_heartbeats
 from app.services.worker.scheduler import JobSpec, WorkerRuntime, run_worker_once
@@ -115,80 +111,16 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryD
     return assembled.memory_deps
 
 
-async def run_periodic_memory_reconcile_tick(
-    memory_deps: MemoryDeps,
-    *,
-    max_tenants_per_tick: int = 5,
-    chunk_size: int = 100,
-    max_chunks_per_tenant: int = 5,
-) -> dict[str, int]:
-    """集群级有界周期巡检：按持久化 (tenant_id, item_cursor, proj_cursor) 游标分批巡检所有租户记忆投影漂移并入队修复。"""
-    cur_tenant_id, item_cursor, proj_cursor = await load_memory_reconcile_cursor(memory_deps.sessions)
-    summary = {"tenants_scanned": 0, "enqueued_upserts": 0, "enqueued_deletes": 0, "coalesced": 0}
-    tenants_left = max(1, int(max_tenants_per_tick))
-
-    while tenants_left > 0:
-        if cur_tenant_id <= 0:
-            batch_tenants = await list_memory_reconcile_tenant_ids(memory_deps, after_tenant_id=0, limit=tenants_left)
-            if not batch_tenants:
-                await save_memory_reconcile_cursor(memory_deps.sessions, None)
-                break
-            cur_tenant_id = batch_tenants[0]
-            item_cursor = 0
-            proj_cursor = 0
-
-        report = await reconcile_memory_projections(
-            memory_deps,
-            cur_tenant_id,
-            chunk_size=chunk_size,
-            max_chunks=max_chunks_per_tenant,
-            after_item_id=item_cursor,
-            after_projection_id=proj_cursor,
-            dry_run=False,
-        )
-        summary["tenants_scanned"] += 1
-        summary["enqueued_upserts"] += report.enqueued_upserts
-        summary["enqueued_deletes"] += report.enqueued_deletes
-        summary["coalesced"] += report.coalesced_in_flight
-        tenants_left -= 1
-
-        if report.has_more_items or report.has_more_projections:
-            next_item = report.next_item_cursor
-            next_proj = report.next_projection_cursor
-            if next_item == item_cursor and next_proj == proj_cursor:
-                # 防御游标停滞：直接推进至下一租户
-                pass
-            else:
-                await save_memory_reconcile_cursor(memory_deps.sessions, (cur_tenant_id, next_item, next_proj))
-                return summary
-
-        next_tenants = await list_memory_reconcile_tenant_ids(memory_deps, after_tenant_id=cur_tenant_id, limit=1)
-        if not next_tenants:
-            # 本轮全集群巡检完成，回绕游标至起点等待下个周期
-            await save_memory_reconcile_cursor(memory_deps.sessions, None)
-            return summary
-        cur_tenant_id = next_tenants[0]
-        item_cursor = 0
-        proj_cursor = 0
-        await save_memory_reconcile_cursor(memory_deps.sessions, (cur_tenant_id, 0, 0))
-
-    return summary
-
-
 def _build_maintenance_tasks(
     *,
     settings: AppSettings,
     sandbox_manager: SandboxSessionManager,
-    memory_deps: MemoryDeps | None = None,
 ) -> list[MaintenanceTask]:
-    redis_enabled = settings.run.redis_enabled
-
     async def _maintain_runs() -> None:
         with system_cross_tenant_scope("worker_maintain_runs"):
             reconciled, recovered = await reconcile_and_recover_expired_runs(
                 AsyncSessionLocal,
                 artifact_settings=settings.artifact,
-                redis_enabled=redis_enabled,
                 stale_seconds=settings.worker.stale_seconds,
                 max_recovery_attempts=settings.worker.max_recovery_attempts,
             )
@@ -200,7 +132,7 @@ def _build_maintenance_tasks(
                 delegations_resolved = await reconcile_pending_delegations(db)
                 signals = pop_post_commit_signals(db)
             if signals:
-                await flush_post_commit_signals(AsyncSessionLocal, signals, redis_enabled=redis_enabled)
+                await flush_post_commit_signals(AsyncSessionLocal, signals)
         if reconciled:
             logger.info("已从步骤快照补偿 {} 个已完成运行", reconciled)
         if recovered:
@@ -240,7 +172,6 @@ def _build_maintenance_tasks(
             expired_files, orphan_files = await prune_artifacts(
                 AsyncSessionLocal,
                 settings=settings.artifact,
-                redis_enabled=redis_enabled,
             )
             if expired_files or orphan_files:
                 logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
@@ -338,25 +269,7 @@ def _build_maintenance_tasks(
             run_in_once=False,
         ),
     ]
-    if settings.memory.enabled and memory_deps is not None:
-        bound_memory_deps = memory_deps
 
-        async def _maintain_memory_projections() -> None:
-            summary = await run_periodic_memory_reconcile_tick(bound_memory_deps)
-            if summary["enqueued_upserts"] or summary["enqueued_deletes"]:
-                logger.info("记忆投影周期对账修复入队完成：{}", summary)
-
-        tasks.append(
-            MaintenanceTask(
-                name="memory_projections_reconcile",
-                scope="cluster",
-                interval_seconds=300.0,
-                timeout_seconds=120.0,
-                handler=_maintain_memory_projections,
-                run_on_start=False,
-                run_in_once=True,
-            )
-        )
     async def _maintain_provider_pool_versions() -> None:
         invalidated = await sync_provider_pool_versions_from_db(AsyncSessionLocal)
         if invalidated > 0:
@@ -409,7 +322,6 @@ async def _serve(
                 artifact_settings=app_settings.artifact,
                 mcp_settings=app_settings.mcp,
                 run_settings=app_settings.run,
-                redis_enabled=app_settings.run.redis_enabled,
             ),
             concurrency=4,
             wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
@@ -429,7 +341,6 @@ async def _serve(
                 mcp_settings=app_settings.mcp,
                 run_settings=app_settings.run,
                 artifact_settings=app_settings.artifact,
-                redis_enabled=app_settings.run.redis_enabled,
             ),
             concurrency=4,
             wakeup_reasons=frozenset({SESSION_INBOX_WAKEUP_REASON}),
@@ -471,7 +382,6 @@ async def _serve(
     maintenance_tasks = _build_maintenance_tasks(
         settings=app_settings,
         sandbox_manager=sandbox_manager,
-        memory_deps=memory_deps,
     )
 
     bg_provider_invalidation_tasks: set[asyncio.Task[object]] = set()
@@ -535,11 +445,10 @@ async def _serve(
         loop.add_signal_handler(sig, _on_signal, sig)
 
     try:
-        if config.REDIS_ENABLED:
-            try:
-                await create_redis_connection_pool()
-            except (ValueError, RuntimeError) as exc:
-                logger.warning("Redis 连接初始化失败：{}", type(exc).__name__)
+        try:
+            await create_redis_connection_pool()
+        except (ValueError, RuntimeError) as exc:
+            logger.warning("Redis 连接初始化失败：{}", type(exc).__name__)
         if once:
             await run_worker_once(
                 AsyncSessionLocal,

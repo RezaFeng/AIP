@@ -117,7 +117,7 @@ async def update_mcp_connection_route(
         actor_role=actor.user.role,
         actor=actor,
     )
-    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
+    await drain_run_notifications(db)
     out = McpConnectionOut.model_validate(raw)
     set_etag(response, out.version)
     return out
@@ -131,7 +131,7 @@ async def delete_mcp_connection_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_owned_connection(db, connection_id, actor.user_id, expected_version=expected_version, actor=actor)
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return Response(status_code=204)
 
 
@@ -152,7 +152,7 @@ async def sync_mcp_connection_route(
         run_settings=cfg.to_run_runtime_settings(),
         actor=actor,
     )
-    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
+    await drain_run_notifications(db)
     return McpSyncResultOut.model_validate(raw)
 
 
@@ -196,7 +196,7 @@ async def save_mcp_connection_user_secret_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> McpUserBindingStatusOut:
     raw = await save_connection_user_secret(db, connection_id, actor, body)
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    await drain_run_notifications(db)
     return McpUserBindingStatusOut.model_validate(raw)
 
 
@@ -213,5 +213,5 @@ async def unbind_mcp_connection_user_route(
         actor,
         settings=cfg.to_mcp_settings(),
     )
-    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
+    await drain_run_notifications(db)
     return McpUserBindingUnbindOut.model_validate(raw)

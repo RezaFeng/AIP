@@ -19,7 +19,6 @@ from app.core.enums.memory import (
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 _ACTIVE_JOB_WHERE = text("state IN ('pending', 'claimed')")
-_HNSW_VECTOR_DIMS: tuple[int, ...] = (768, 1024, 1536)
 
 
 class PgVectorType(UserDefinedType):
@@ -120,27 +119,6 @@ class MemoryItem(CustomBaseModel):
             sqlite_where=text("state = 'active' AND pref_key IS NOT NULL"),
             postgresql_where=text("state = 'active' AND pref_key IS NOT NULL"),
         ),
-        Index(
-            "ix_yp_memory_item_trgm",
-            "search_text",
-            postgresql_using="gin",
-            postgresql_ops={"search_text": "gin_trgm_ops"},
-        ).ddl_if(dialect="postgresql"),
-        *(
-            Index(
-                f"ix_yp_memory_item_hnsw_{dim}",
-                text(f"(embedding::vector({dim})) vector_cosine_ops"),
-                postgresql_using="hnsw",
-                postgresql_where=text(f"state = 'active' AND is_deleted = 0 AND vector_dims(embedding) = {dim}"),
-            ).ddl_if(dialect="postgresql")
-            for dim in _HNSW_VECTOR_DIMS
-        ),
-        Index(
-            "ix_yp_memory_item_hnsw_3072",
-            text("(embedding::halfvec(3072)) halfvec_cosine_ops"),
-            postgresql_using="hnsw",
-            postgresql_where=text("state = 'active' AND is_deleted = 0 AND vector_dims(embedding) = 3072"),
-        ).ddl_if(dialect="postgresql"),
         {"comment": "记忆条目表（生效条目原位递增版本，内置强一致词法检索文本与唯一向量列，待审建议为独立行）"},
     )
 

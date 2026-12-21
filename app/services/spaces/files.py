@@ -180,9 +180,7 @@ async def attach_space_files(
     db: AsyncSession,
     space_id: str,
     artifact_ids: Sequence[str],
-    actor: Admin,
-    *,
-    redis_enabled: bool = False,
+    actor: Admin
 ) -> list[SpaceFileOut]:
     space, _member = await get_active_space_and_member(db, space_id, actor.id)
     await lock_scope_row(db, CollabSpace, space_id)
@@ -219,14 +217,13 @@ async def attach_space_files(
             space_id,
             "file.updated",
             payload={"file_id": record.id, "artifact_id": record.artifact_id, "filename": record.filename, "version_no": record.version_no},
-            redis_enabled=redis_enabled,
         )
     pinned_ids = await pin_artifacts_retention_by_ids(db, unique_ids)
     if len(pinned_ids) != len(unique_ids):
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     version_counts = await load_version_counts_by_filename(db, _SPACE_FILE_SPEC, space_id, [item.filename for item in created])
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     return await _serialize_space_files(db, created, version_counts=version_counts, ready_ids={item.artifact_id for item in created})
 
 
@@ -236,7 +233,6 @@ async def delete_space_file(
     file_id: str,
     actor_id: int,
     *,
-    redis_enabled: bool = False,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
     space, member = await get_active_space_and_member(db, space_id, actor_id)
@@ -252,9 +248,9 @@ async def delete_space_file(
     if member.role not in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value) and target.producer_user_id != actor_id:
         raise CustomException(status_code=403, custom_code=10003, detail="仅上传者或空间管理员可移除该群文件")
     await remove_versioned_file(db, _SPACE_FILE_SPEC, scope_id=space_id, target=target, removed_by_user_id=actor_id, artifact_settings=artifact_settings)
-    queue_space_event(db, space_id, "file.updated", payload={"file_id": target.id, "removed": True}, redis_enabled=redis_enabled)
+    queue_space_event(db, space_id, "file.updated", payload={"file_id": target.id, "removed": True})
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
 
 
 async def check_space_artifacts_access(db: AsyncSession, actor_id: int, artifact_ids: Sequence[str]) -> set[str]:

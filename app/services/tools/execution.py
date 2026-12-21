@@ -203,12 +203,10 @@ class RunPlanStore:
         attempt: AttemptRef | None,
         *,
         initial_snapshot: dict[str, Any] | None = None,
-        redis_enabled: bool = False,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
         self._attempt: AttemptRef | None = attempt
-        self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
         raw_tid = initial_snapshot.get("task_id") if isinstance(initial_snapshot, dict) else None
         self._task_id: str = (
@@ -558,7 +556,7 @@ class RunPlanStore:
             }
             await get_run_task_list_store().persist_run_task_list(db, self._run_id, self._attempt, snapshot)
             self._revision = next_revision
-        await get_run_event_sink().notify_run_event(self._run_id, redis_enabled=self._redis_enabled)
+        await get_run_event_sink().notify_run_event(self._run_id)
 
     async def get_items(self) -> list[PlanItem]:
         return [item.model_copy(deep=True) for item in self._items]
@@ -821,7 +819,6 @@ def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
                 ctx.run_id,
                 attempt_from_run(current) if current.lease_token else None,
                 initial_snapshot=current.task_list if isinstance(current.task_list, dict) else None,
-                redis_enabled=ctx.settings.run.redis_enabled,
             )
 
         raw_evidence = args.get("evidence")
@@ -942,7 +939,6 @@ class _NativePlanningToolSource:
             run.id,
             attempt_from_run(run) if run.lease_token else None,
             initial_snapshot=run.task_list if isinstance(run.task_list, dict) else None,
-            redis_enabled=context.settings.run.redis_enabled,
         )
         return (Planning(store=store, guidance="", descriptions=PLANNING_TOOL_DESCRIPTIONS, enable_subtasks=True),)
 

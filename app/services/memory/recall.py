@@ -232,7 +232,7 @@ class RecallCoordinator:
                         max_items=hint_limit,
                     )
             if created > 0:
-                await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
+                await notify_worker_wakeup(MEMORY_INDEX_WAKEUP)
                 logger.info(
                     "检测到记忆向量缺失或模型变更，已登记异步回填 tenant_id={} scopes={} key={} jobs={}",
                     tenant_id,

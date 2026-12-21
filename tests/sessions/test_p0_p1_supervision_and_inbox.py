@@ -959,7 +959,7 @@ async def test_p1_10_rewind_agent_session_soft_deletes_unmerged_workspace_merge_
                     thread_id=child2.thread_id,
                     step_index=1,
                     node_name="completed",
-                    messages_json="[]",
+                    message_refs_json=[],
                     state_json={"messages": []},
                     is_deleted=0,
                     status=1,

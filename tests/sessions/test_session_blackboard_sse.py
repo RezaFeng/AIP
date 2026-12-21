@@ -524,7 +524,7 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
         async def _drive_updates() -> None:
             await asyncio.sleep(0.15)
             # 触发一次无黑板变化的通知（验证 fingerprint 去重不重发 y-point.blackboard）
-            await notify_run_event(run_id, 2, redis_enabled=False)
+            await notify_run_event(run_id, 2)
             await asyncio.sleep(0.15)
             # 写入一条新的收件箱信号并完成主运行（触发黑板 fingerprint 变化 + 终态退出流）
             async with env.sessions.begin() as db:
@@ -548,7 +548,7 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
                         ],
                     )
                     await complete_run(db, run_id, attempt, final_text="流式任务已完成。")
-            await notify_run_event(run_id, 5, redis_enabled=False, terminal=True)
+            await notify_run_event(run_id, 5, terminal=True)
 
         driver = asyncio.create_task(_drive_updates())
         try:
@@ -659,20 +659,20 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
             async def _drive() -> None:
                 await asyncio.sleep(0.15)
                 # 连续触发两次无实际变化的运行通知：不应重复触发 _counting_provider
-                await notify_run_event(run_id, 0, redis_enabled=False)
+                await notify_run_event(run_id, 0)
                 await asyncio.sleep(0.1)
-                await notify_run_event(run_id, 0, redis_enabled=False)
+                await notify_run_event(run_id, 0)
                 await asyncio.sleep(0.1)
                 assert call_counter["count"] == 1
                 # 递增修订号 + 通知：触发第 2 次查询并推送新指纹
                 await bump_blackboard_revision(session_id=sid)
-                await notify_run_event(run_id, 0, redis_enabled=False)
+                await notify_run_event(run_id, 0)
                 await asyncio.sleep(0.15)
                 assert call_counter["count"] == 2
                 async with env.sessions.begin() as db:
                     with tenant_scope(1):
                         await complete_run(db, run_id, run_attempt, final_text="完成")
-                await notify_run_event(run_id, 1, redis_enabled=False, terminal=True)
+                await notify_run_event(run_id, 1, terminal=True)
 
             driver = asyncio.create_task(_drive())
             try:

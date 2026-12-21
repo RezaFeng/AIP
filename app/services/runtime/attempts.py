@@ -347,24 +347,21 @@ def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
     )
 
 
-async def _dispatch_control_signals(signals: PostCommitSignals, *, redis_enabled: bool = False) -> None:
+async def _dispatch_control_signals(signals: PostCommitSignals) -> None:
     for session_id, project_id in signals.blackboard_scopes:
         await bump_blackboard_scopes(
             session_id=session_id,
             project_id=project_id,
-            redis_enabled=redis_enabled,
         )
     for rid in signals.cancels:
-        await notify_run_cancel(rid, redis_enabled=redis_enabled)
+        await notify_run_cancel(rid)
     for reason in signals.wakeups:
-        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
+        await notify_worker_wakeup(reason)
 
 
 async def flush_post_commit_signals(
     sessions: async_sessionmaker[AsyncSession],
-    signals: PostCommitSignals,
-    *,
-    redis_enabled: bool = False,
+    signals: PostCommitSignals
 ) -> None:
     """在事务提交后推送运行通知、黑板修订号、实时取消信号与按需 Worker 唤醒。"""
     if not signals:
@@ -378,19 +375,19 @@ async def flush_post_commit_signals(
             async with sessions() as db:
                 seqs = await get_event_seqs(db, list(signals.notifications))
         for rid, is_terminal in signals.notifications.items():
-            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
-    await _dispatch_control_signals(signals, redis_enabled=redis_enabled)
+            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal)
+    await _dispatch_control_signals(signals)
 
 
-async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
+async def drain_run_notifications(db: AsyncSession) -> None:
     signals = pop_post_commit_signals(db)
     if not signals:
         return
     if signals.notifications:
         seqs = await get_event_seqs(db, list(signals.notifications))
         for rid, is_terminal in signals.notifications.items():
-            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
-    await _dispatch_control_signals(signals, redis_enabled=redis_enabled)
+            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal)
+    await _dispatch_control_signals(signals)
 
 
 async def transition_run_state(

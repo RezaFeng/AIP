@@ -462,7 +462,6 @@ async def test_session_supervision_cancel_hook_and_flush_signals_tenant_safety(t
             await flush_post_commit_signals(
                 sessions,
                 PostCommitSignals(notifications={main_run.id: True}),
-                redis_enabled=False,
             )
     finally:
         unregister_session_supervision_cancel_hook("test_ws2_hook")
@@ -510,7 +509,6 @@ async def test_worker_wakeup_subscription_reconnects_after_startup_failure_and_b
 
     cancelled_runs: list[str] = []
     async with bus.WorkerWakeupSubscription(
-        redis_enabled=True,
         on_cancel=cancelled_runs.append,
         reconnect_base_seconds=0.02,
         reconnect_max_seconds=0.05,

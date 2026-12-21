@@ -141,65 +141,11 @@ async def reset_snapshot_prune_cursor(
     await save_snapshot_prune_cursor(sessions, None, cursor_key=cursor_key)
 
 
-MEMORY_RECONCILE_CURSOR_KEY = f"{_CURSOR_KEY_PREFIX}memory_reconcile"
-
-
-async def load_memory_reconcile_cursor(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    cursor_key: str = MEMORY_RECONCILE_CURSOR_KEY,
-) -> tuple[int, int, int]:
-    """读取记忆投影周期对账扫描游标 (tenant_id, after_item_id, after_projection_id)。"""
-    async with sessions() as db:
-        row = await db.get(DistributedLease, cursor_key)
-        if row is None or not row.holder_id:
-            return (0, 0, 0)
-        parts = str(row.holder_id).split(":")
-        if len(parts) != 3:
-            return (0, 0, 0)
-        try:
-            return (max(0, int(parts[0])), max(0, int(parts[1])), max(0, int(parts[2])))
-        except ValueError:
-            return (0, 0, 0)
-
-
-async def save_memory_reconcile_cursor(
-    sessions: async_sessionmaker[AsyncSession],
-    cursor: tuple[int, int, int] | None,
-    *,
-    cursor_key: str = MEMORY_RECONCILE_CURSOR_KEY,
-) -> None:
-    """持久化或重置记忆投影周期对账扫描游标（全量轮询结束后回绕归零）。"""
-    async with sessions.begin() as db:
-        if cursor is None or cursor == (0, 0, 0):
-            await db.execute(delete(DistributedLease).where(DistributedLease.lease_key == cursor_key))
-            return
-        encoded = f"{max(0, int(cursor[0]))}:{max(0, int(cursor[1]))}:{max(0, int(cursor[2]))}"[:64]
-        now = shanghai_now(naive=True)
-        expires_at = now + timedelta(days=365)
-        res = await db.execute(
-            update(DistributedLease)
-            .where(DistributedLease.lease_key == cursor_key)
-            .values(holder_id=encoded, acquired_at=now, expires_at=expires_at)
-            .execution_options(synchronize_session=False)
-        )
-        if int(res.rowcount or 0) == 0:
-            db.add(
-                DistributedLease(
-                    lease_key=cursor_key,
-                    holder_id=encoded,
-                    acquired_at=now,
-                    expires_at=expires_at,
-                )
-            )
-
-
 async def reconcile_and_recover_expired_runs(
     sessions: async_sessionmaker[AsyncSession],
     *,
     limit: int = 100,
     artifact_settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
     stale_seconds: int | None = None,
     max_recovery_attempts: int | None = None,
 ) -> tuple[int, int]:
@@ -239,7 +185,7 @@ async def reconcile_and_recover_expired_runs(
             if did_recover:
                 recovered += 1
             if signals:
-                await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+                await flush_post_commit_signals(sessions, signals)
     return 0, recovered
 
 

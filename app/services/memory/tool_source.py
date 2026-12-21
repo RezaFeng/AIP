@@ -155,7 +155,7 @@ def _make_save_tool(context: ToolContext) -> Tool[Any]:
             await ctx.verify_attempt_before_commit(db, expected_attempt)
             await db.commit()
         if result.outcome == "active":
-            await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
+            await notify_worker_wakeup(MEMORY_INDEX_WAKEUP)
         messages = {
             "active": "已保存并即时生效",
             "pending_review": "已提交待确认，确认前不会参与回忆",

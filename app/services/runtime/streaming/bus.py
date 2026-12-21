@@ -130,9 +130,8 @@ async def _xadd_control(stream_key: str, fields: dict[Any, Any], *, maxlen: int)
     )
 
 
-async def notify_worker_wakeup(reason: str = "run_ready", *, redis_enabled: bool = True) -> None:
+async def notify_worker_wakeup(reason: str = "run_ready") -> None:
     """通过 Redis Stream 唤醒空闲等待中的 Worker 执行器。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     await _xadd_control(
         WORKER_WAKEUP_STREAM_KEY,
         {"reason": reason, "ts": str(int(time.time() * 1000))},
@@ -140,9 +139,8 @@ async def notify_worker_wakeup(reason: str = "run_ready", *, redis_enabled: bool
     )
 
 
-async def notify_run_cancel(run_id: str, *, redis_enabled: bool = True) -> None:
+async def notify_run_cancel(run_id: str) -> None:
     """通过 Redis 控制流向持有该 run_id 的 Worker 广播实时取消信号。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     if not run_id:
         return
     await _xadd_control(
@@ -158,10 +156,8 @@ async def notify_provider_invalidation(
     abort_active: bool = False,
     reason: str = "config_changed",
     revoked_version: int | None = None,
-    redis_enabled: bool = True,
 ) -> None:
     """通过 Redis 控制流向全部 Worker 广播供应商凭据撤销/配置失效指令。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     fields: dict[Any, Any] = {
         "action": "provider_invalidate",
         "provider_id": str(int(provider_id)),
@@ -233,14 +229,12 @@ class WorkerWakeupSubscription:
     def __init__(
         self,
         *,
-        redis_enabled: bool = True,
         on_cancel: Callable[[str], None] | None = None,
         on_provider_invalidate: ProviderInvalidateCallback | None = None,
         on_control_resync: Callable[[], None] | None = None,
         reconnect_base_seconds: float = _WAKEUP_RECONNECT_BASE_SECONDS,
         reconnect_max_seconds: float = _WAKEUP_RECONNECT_MAX_SECONDS,
     ) -> None:
-        del redis_enabled  # 待 integrator-p3 统一全仓清理
         self._on_cancel = on_cancel
         self._on_provider_invalidate = on_provider_invalidate
         self._on_control_resync = on_control_resync
@@ -441,9 +435,8 @@ class WorkerWakeupSubscription:
         return await self._default_channel.wait(timeout=timeout)
 
 
-async def bump_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:
+async def bump_blackboard_revision(scope_key: str) -> int:
     """递增协作黑板修订号（Redis INCR + EXPIRE 3600）。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     cleaned = (scope_key or "").strip()
     if not cleaned:
         return 0
@@ -461,9 +454,8 @@ async def bump_blackboard_revision(scope_key: str, *, redis_enabled: bool | None
     return int(next_val or 0)
 
 
-async def get_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:
+async def get_blackboard_revision(scope_key: str) -> int:
     """读取协作黑板当前修订号（O(1) 零 SQL 空闲判变）。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     cleaned = (scope_key or "").strip()
     if not cleaned:
         return 0
@@ -480,7 +472,6 @@ async def bump_blackboard_scopes(
     *,
     session_id: str | None = None,
     project_id: str | None = None,
-    redis_enabled: bool | None = None,
 ) -> int:
     """递增会话与/或项目工作区黑板修订号。"""
     keys = blackboard_scope_keys(session_id, project_id)
@@ -494,7 +485,7 @@ async def bump_blackboard_scopes(
             pass
     latest = 0
     for key in keys:
-        latest = max(latest, await bump_blackboard_revision(key, redis_enabled=redis_enabled))
+        latest = max(latest, await bump_blackboard_revision(key))
     return latest
 
 
@@ -502,7 +493,6 @@ async def get_blackboard_scopes_revision(
     *,
     session_id: str | None = None,
     project_id: str | None = None,
-    redis_enabled: bool | None = None,
 ) -> int:
     """读取会话与/或项目工作区黑板当前聚合修订号。"""
     keys = blackboard_scope_keys(session_id, project_id)
@@ -518,7 +508,7 @@ async def get_blackboard_scopes_revision(
             pass
     total = 0
     for key in keys:
-        total += await get_blackboard_revision(key, redis_enabled=redis_enabled)
+        total += await get_blackboard_revision(key)
     return total
 
 
@@ -663,11 +653,9 @@ async def publish_stream_entry(
     stream_key: str,
     entry: dict,
     *,
-    redis_enabled: bool = True,
     terminal: bool = False,
     tail_seq_key: str | None = None,
 ) -> str:
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     redis = await get_redis_pool()
     payload = json.dumps(entry, ensure_ascii=False)
     ttl = _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
@@ -688,8 +676,7 @@ async def publish_stream_entry(
     return _decode_stream_id(results[0])
 
 
-async def current_stream_tail(stream_key: str, *, redis_enabled: bool = True) -> str:
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
+async def current_stream_tail(stream_key: str) -> str:
     redis = await get_redis_pool()
     tail = await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=1), timeout=0.3)
     return _decode_stream_id(tail[0][0]) if tail else "0-0"
@@ -749,9 +736,8 @@ async def _redis_tail_seq_fast(redis: Any, run_id: str, stream_key: str) -> int:
     return 0
 
 
-async def buffered_tail_seq(run_id: str, *, redis_enabled: bool = True) -> int:
+async def buffered_tail_seq(run_id: str) -> int:
     """O(1) 返回指定运行 Redis 流缓冲中最新 AG-UI 协议帧序号。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     redis = await get_redis_pool()
     return await _redis_tail_seq_fast(redis, run_id, run_stream_key(run_id))
 
@@ -789,10 +775,8 @@ async def read_buffered_frames_after(
     after: int = 0,
     *,
     limit: int = 500,
-    redis_enabled: bool = True,
 ) -> list[dict[str, Any]]:
     """从 Redis 流缓冲读取严格连续衔接 after+1 的 AG-UI 帧；按尾部增量窗口读取避免全流反序列化。"""
-    del redis_enabled  # 待 integrator-p3 统一全仓清理
     if after < 0 or limit < 1:
         raise ValueError("无效的流缓冲游标或数量")
     stream_key = run_stream_key(run_id)
@@ -825,7 +809,6 @@ async def publish_ag_ui_frame(
     event: dict,
     *,
     terminal: bool = False,
-    redis_enabled: bool = True,
 ) -> None:
     await publish_stream_entry(
         run_stream_key(run_id),
@@ -836,7 +819,6 @@ async def publish_ag_ui_frame(
             "event": event,
             "terminal": bool(terminal),
         },
-        redis_enabled=redis_enabled,
         terminal=terminal,
         tail_seq_key=run_tail_seq_key(run_id),
     )
@@ -847,12 +829,10 @@ async def notify_run_event(
     sequence: int | None = None,
     *,
     terminal: bool = False,
-    redis_enabled: bool = True,
 ) -> None:
     await publish_stream_entry(
         run_stream_key(run_id),
         {"kind": "pg", "sequence": int(sequence or 0), "terminal": bool(terminal)},
-        redis_enabled=redis_enabled,
         terminal=terminal,
     )
 
@@ -865,9 +845,7 @@ class LiveStreamSubscription:
         streams: dict[str, str] | None = None,
         *,
         subscribe_keys: Sequence[str] = (),
-        redis_enabled: bool = True,
     ) -> None:
-        del redis_enabled  # 待 integrator-p3 统一全仓清理
         self._streams: dict[str, str] = dict(streams or {})
         self._initial_subscribe_keys: tuple[str, ...] = tuple(dict.fromkeys(subscribe_keys))
         self._redis: Any = None

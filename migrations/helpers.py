@@ -32,44 +32,44 @@ class PgNativeIndexSpec:
 
 PG_EXTENSION_INDEX_SPECS: tuple[PgNativeIndexSpec, ...] = (
     PgNativeIndexSpec(
-        table_name="yp_memory_projection",
-        index_name="ix_yp_memory_projection_trgm",
+        table_name="yp_memory_item",
+        index_name="ix_yp_memory_item_trgm",
         access_method="gin",
         key_expr="search_text",
         opclass_name="gin_trgm_ops",
         predicate=None,
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_projection",
-        index_name="ix_yp_memory_projection_hnsw_768",
+        table_name="yp_memory_item",
+        index_name="ix_yp_memory_item_hnsw_768",
         access_method="hnsw",
         key_expr="(embedding::vector(768))",
         opclass_name="vector_cosine_ops",
-        predicate="(vector_dims(embedding) = 768)",
+        predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 768))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_projection",
-        index_name="ix_yp_memory_projection_hnsw_1024",
+        table_name="yp_memory_item",
+        index_name="ix_yp_memory_item_hnsw_1024",
         access_method="hnsw",
         key_expr="(embedding::vector(1024))",
         opclass_name="vector_cosine_ops",
-        predicate="(vector_dims(embedding) = 1024)",
+        predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 1024))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_projection",
-        index_name="ix_yp_memory_projection_hnsw_1536",
+        table_name="yp_memory_item",
+        index_name="ix_yp_memory_item_hnsw_1536",
         access_method="hnsw",
         key_expr="(embedding::vector(1536))",
         opclass_name="vector_cosine_ops",
-        predicate="(vector_dims(embedding) = 1536)",
+        predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 1536))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_projection",
-        index_name="ix_yp_memory_projection_hnsw_3072",
+        table_name="yp_memory_item",
+        index_name="ix_yp_memory_item_hnsw_3072",
         access_method="hnsw",
         key_expr="(embedding::halfvec(3072))",
         opclass_name="halfvec_cosine_ops",
-        predicate="(vector_dims(embedding) = 3072)",
+        predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 3072))",
         optional_pg_type="halfvec",
     ),
 )
@@ -115,7 +115,7 @@ def verified_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
                 "JOIN pg_am am ON am.oid = i.relam "
                 "LEFT JOIN pg_opclass opc ON opc.oid = idx.indclass[0] "
                 "WHERE n.nspname = current_schema() "
-                "  AND t.relname = 'yp_memory_projection' "
+                "  AND t.relname = 'yp_memory_item' "
                 "  AND i.relname = ANY(:names)"
             ),
             {"names": index_names},
@@ -147,7 +147,7 @@ def expected_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
     """返回当前 PostgreSQL 实例应存在的全部原生扩展索引集合（按表存在性与 halfvec 可用性判定）。"""
     if bind.dialect.name != "postgresql":
         return frozenset()
-    has_table = bind.execute(sa.text("SELECT to_regclass('yp_memory_projection') IS NOT NULL")).scalar_one()
+    has_table = bind.execute(sa.text("SELECT to_regclass('yp_memory_item') IS NOT NULL")).scalar_one()
     if not has_table:
         return frozenset()
     expected: set[tuple[str, str]] = set()

@@ -925,7 +925,7 @@ class McpToolSource:
                         tool_name=f"mcp_{connection_id}",
                         details={"progress": progress, "total": total, "message": clean_msg},
                     )
-                await event_sink.notify_run_event(run.id, redis_enabled=active_settings.run.redis_enabled)
+                await event_sink.notify_run_event(run.id)
             except Exception:
                 return
 

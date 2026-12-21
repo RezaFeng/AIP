@@ -49,10 +49,17 @@ if config.config_file_name:
 target_metadata = Base.metadata
 
 
+def _resolve_migration_url() -> str:
+    """优先使用 Alembic 显式传入的 db_url/sqlalchemy.url（隔离测试用），默认回退到项目 PostgreSQL URL。"""
+    x_args = context.get_x_argument(as_dictionary=True)
+    explicit = x_args.get("db_url") or config.get_main_option("sqlalchemy.url")
+    return explicit or get_config().database_url
+
+
 def run_migrations_offline() -> None:
     """按配置生成离线迁移 SQL，不建立数据库连接。"""
     context.configure(
-        url=get_config().database_url,
+        url=_resolve_migration_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={
@@ -107,7 +114,7 @@ def run_sync_migrations(connection: sa.Connection) -> None:
 
 async def run_migrations_online() -> None:
     """创建异步连接执行迁移，并在结束后释放连接池。"""
-    engine = create_async_engine(get_config().database_url, pool_pre_ping=True)
+    engine = create_async_engine(_resolve_migration_url(), pool_pre_ping=True)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(run_sync_migrations)

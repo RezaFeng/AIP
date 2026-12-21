@@ -335,7 +335,6 @@ def _build_router_model_and_output(
     output_cls: type[BaseModel],
     *,
     thinking_mode_raw: str | None,
-    redis_enabled: bool,
 ) -> tuple[Any, Any]:
     """统一构造路由器模型与结构化输出模式（兼顾思考模式温度约束与非原生 JSON Schema 模型回退）。"""
     t_mode = ModelThinkingMode(thinking_mode_raw or ModelThinkingMode.DISABLED.value)
@@ -349,7 +348,6 @@ def _build_router_model_and_output(
             tenant_id=getattr(router_model, "tenant_id", None),
             call_role=ModelCallRole.SPACE_ROUTER.value,
         ),
-        redis_enabled=redis_enabled,
     )
     output_type: Any = (
         output_cls
@@ -571,7 +569,6 @@ async def prepare_space_target_session_routing(
     explicit_session_id: str | None = None,
     replied_msg: CollabMessage | None = None,
     before_seq: int | None = None,
-    redis_enabled: bool = False,
 ) -> tuple[PlannedTopicRoute | None, TopicRoutingPromptContext | None]:
     """只读采集显式话题路由所需的全部数据库上下文，返回确定性结果或纯内存待推理上下文。"""
     deterministic, idle_sessions, resolved_pair = await _plan_deterministic_or_collect_candidates(
@@ -603,7 +600,6 @@ async def prepare_space_target_session_routing(
         router_provider,
         TopicSessionRouteOut,
         thinking_mode_raw=space.router_thinking_mode,
-        redis_enabled=redis_enabled,
     )
     latest_by_sid = await resolve_space_session_snippets(db, space.id, idle_sessions)
     ctx_conds = [
@@ -761,7 +757,6 @@ async def decide_space_target_session(
     explicit_session_id: str | None = None,
     replied_msg: CollabMessage | None = None,
     before_seq: int | None = None,
-    redis_enabled: bool = False,
     raise_on_model_error: bool = False,
 ) -> PlannedTopicRoute:
     """只读无锁规划目标话题会话（零数据库写操作，可安全在事务外或并发前调用）。"""
@@ -774,7 +769,6 @@ async def decide_space_target_session(
         explicit_session_id=explicit_session_id,
         replied_msg=replied_msg,
         before_seq=before_seq,
-        redis_enabled=redis_enabled,
     )
     if deterministic is not None:
         return deterministic
@@ -799,7 +793,6 @@ async def evaluate_ambient_space_routing(
     trigger_seq: int,
     *,
     dispatch_fn: AmbientDispatchFn,
-    redis_enabled: bool = False,
     min_confidence: float = AMBIENT_DEFAULT_MIN_CONFIDENCE,
     decision_override: AmbientRouteOut | None = None,
 ) -> list[AgentRun]:
@@ -818,7 +811,6 @@ async def evaluate_ambient_space_routing(
                 space_id,
                 trigger_seq,
                 dispatch_fn=dispatch_fn,
-                redis_enabled=redis_enabled,
                 min_confidence=min_confidence,
                 decision_override=decision_override,
             )
@@ -827,7 +819,6 @@ async def evaluate_ambient_space_routing(
         space_id,
         trigger_seq,
         dispatch_fn=dispatch_fn,
-        redis_enabled=redis_enabled,
         min_confidence=min_confidence,
         decision_override=decision_override,
     )
@@ -877,24 +868,20 @@ async def _load_eligible_ambient_trigger(
 async def prepare_ambient_space_routing_context(
     db: AsyncSession,
     space_id: str,
-    trigger_seq: int,
-    *,
-    redis_enabled: bool = False,
+    trigger_seq: int
 ) -> AmbientRoutingPromptContext | None:
     """只读采集智能感知路由模型输入快照（零外部 I/O、零数据库写入；不满足条件返回 None）。"""
     eligible = await _load_eligible_ambient_trigger(db, space_id, trigger_seq)
     if eligible is None:
         return None
     space, trigger_msg = eligible
-    return await _prepare_ambient_context_for_trigger(db, space, trigger_msg, redis_enabled=redis_enabled)
+    return await _prepare_ambient_context_for_trigger(db, space, trigger_msg)
 
 
 async def _prepare_ambient_context_for_trigger(
     db: AsyncSession,
     space: CollabSpace,
-    trigger_msg: CollabMessage,
-    *,
-    redis_enabled: bool = False,
+    trigger_msg: CollabMessage
 ) -> AmbientRoutingPromptContext | None:
     space_id = space.id
     trigger_seq = int(trigger_msg.seq)
@@ -1071,7 +1058,6 @@ async def _prepare_ambient_context_for_trigger(
         router_provider,
         AmbientRouteOut,
         thinking_mode_raw=space.router_thinking_mode,
-        redis_enabled=redis_enabled,
     )
     return AmbientRoutingPromptContext(
         space_id=space_id,
@@ -1206,7 +1192,6 @@ async def _evaluate_ambient_space_routing_in_scope(
     trigger_seq: int,
     *,
     dispatch_fn: AmbientDispatchFn,
-    redis_enabled: bool = False,
     min_confidence: float = AMBIENT_DEFAULT_MIN_CONFIDENCE,
     decision_override: AmbientRouteOut | None = None,
 ) -> list[AgentRun]:
@@ -1220,7 +1205,7 @@ async def _evaluate_ambient_space_routing_in_scope(
     if decision_override is not None:
         decision: AmbientRouteOut | None = decision_override
     else:
-        prompt_ctx = await _prepare_ambient_context_for_trigger(db, space, trigger_msg, redis_enabled=redis_enabled)
+        prompt_ctx = await _prepare_ambient_context_for_trigger(db, space, trigger_msg)
         if prompt_ctx is None:
             return []
         runnable_agent_ids = prompt_ctx.runnable_agent_ids
@@ -1372,7 +1357,6 @@ async def flush_pending_space_routing_tasks(
     include_not_due: bool = False,
     worker_id: str = "space-routing-flush",
     max_jobs: int = 100,
-    redis_enabled: bool = False,
 ) -> int:
     """同步循环排空数据库中到期/待处理的持久化空间路由作业（供集成测试确定性驱动）。"""
     executor = _SPACE_ROUTING_EXECUTOR.get()
@@ -1393,7 +1377,6 @@ async def flush_pending_space_routing_tasks(
             claim,
             worker_id,
             sessions=target_sessions,
-            redis_enabled=redis_enabled,
         )
         processed += 1
     return processed

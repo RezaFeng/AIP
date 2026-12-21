@@ -1148,7 +1148,6 @@ def test_numerical_governance_ssot_invariants() -> None:
     sched = FairSchedulingPolicy()
     assert sched.aging_step_seconds == 180.0
     assert sched.background_min_share_interval == 8
-    assert sched.max_service_credit == 16
 
 
 @pytest.mark.anyio

@@ -246,8 +246,7 @@ def _generation() -> str:
 
 
 async def _wake(reason: str) -> None:
-    runtime = memory_runtime_or_none()
-    await notify_worker_wakeup(reason, redis_enabled=runtime.settings.redis_enabled if runtime is not None else False)
+    await notify_worker_wakeup(reason)
 
 
 def _precondition_failed() -> CustomException:

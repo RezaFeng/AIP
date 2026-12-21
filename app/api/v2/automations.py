@@ -246,7 +246,6 @@ async def delete_automation_route(
         automation_id,
         actor.id,
         expected_version=expected_version,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     return Response(status_code=204)
 

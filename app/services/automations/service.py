@@ -854,7 +854,6 @@ async def _delete_scoped_automation(
     scope: _AutomationScope,
     *,
     expected_version: int | None = None,
-    redis_enabled: bool = False,
 ) -> None:
     item = await _get_scoped_automation(db, automation_id, scope)
     target_version = item.version if expected_version is None else expected_version
@@ -888,7 +887,7 @@ async def _delete_scoped_automation(
             continue
     audit(db, f"{scope.audit_prefix}.deleted", actor_id=scope.actor_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
 
 
 async def _rotate_scoped_webhook_secret(
@@ -1007,14 +1006,12 @@ async def delete_automation(
     owner_id: int,
     *,
     expected_version: int | None = None,
-    redis_enabled: bool = False,
 ) -> None:
     await _delete_scoped_automation(
         db,
         automation_id,
         _AutomationScope(actor_id=owner_id),
         expected_version=expected_version,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -1577,9 +1574,7 @@ async def cancel_space_automation_run_record(
     db: AsyncSession,
     space_id: str,
     automation_id: str,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> AutomationOut:
     item = await _get_scoped_automation(db, automation_id, _AutomationScope(actor_id=actor_id, space_id=space_id))
     active_run_ids = list(
@@ -1602,7 +1597,7 @@ async def cancel_space_automation_run_record(
             continue
     audit(db, "space_automation.run_cancelled", actor_id=actor_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
     await db.refresh(item)
     return await serialize_automation(db, item, actor_id=actor_id)
 
@@ -1614,14 +1609,12 @@ async def delete_space_automation_record(
     actor_id: int,
     *,
     expected_version: int | None = None,
-    redis_enabled: bool = False,
 ) -> None:
     await _delete_scoped_automation(
         db,
         automation_id,
         _AutomationScope(actor_id=actor_id, space_id=space_id),
         expected_version=expected_version,
-        redis_enabled=redis_enabled,
     )
 
 

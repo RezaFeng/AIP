@@ -1107,7 +1107,7 @@ async def _sync_execution_phase(deps: "HarnessDeps", phase: RunExecutionPhase) -
         if updated:
             deps.current_execution_phase = normalized
             if signals:
-                await flush_post_commit_signals(deps.sessions, signals, redis_enabled=deps.settings.run.redis_enabled)
+                await flush_post_commit_signals(deps.sessions, signals)
 
 
 _COLLAPSED_ATTACHMENT_MARKER = "[历史附件正文已折叠]"
@@ -2583,7 +2583,6 @@ async def run_harness_loop(
         publish_reasoning=publish_reasoning,
         flush_interval_ms=deps.settings.run.stream_flush_interval_ms,
         flush_max_chars=deps.settings.run.stream_flush_max_chars,
-        redis_enabled=deps.settings.run.redis_enabled,
         suppress_run_started=suppress_run_started,
     )
     deps.active_bridge = bridge

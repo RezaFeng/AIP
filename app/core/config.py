@@ -596,7 +596,6 @@ class BaseConfig(BaseSettings):
             recursion_limit=self.RUNTIME_RECURSION_LIMIT,
             stream_flush_interval_ms=self.RUN_STREAM_FLUSH_INTERVAL_MS,
             stream_flush_max_chars=self.RUN_STREAM_FLUSH_MAX_CHARS,
-            redis_enabled=True,  # 待 integrator-p3 统一全仓清理
             secret_key=self.SECRET_KEY,
             agent_default_model_timeout_seconds=self.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
             agent_max_model_timeout_seconds=self.AGENT_MAX_MODEL_TIMEOUT_SECONDS,

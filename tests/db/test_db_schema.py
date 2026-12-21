@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..019）线性无分叉、升级降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..023）线性无分叉、升级降级往返与零漂移。"""
 
 from pathlib import Path
 import sqlite3
@@ -42,14 +42,18 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "017_sandbox_provisioning_identity_and_reclaim.py",
         "018_stage4c_cancel_epoch_and_task_relations.py",
         "019_webhook_payload_digest_and_root_budget.py",
+        "020_enterprise_long_task_governance.py",
+        "021_replace_json_budget_with_columns.py",
+        "022_normalize_ag_ui_seq_and_snapshot_chunks.py",
+        "023_merge_memory_projection_into_item.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["019"], f"迁移链应为单一 head ['019']，实际: {heads}"
+    assert heads == ["023"], f"迁移链应为单一 head ['023']，实际: {heads}"
     revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
-    assert revisions == [f"{idx:03d}" for idx in range(1, 20)], f"迁移链存在缺口或分叉: {revisions}"
+    assert revisions == [f"{idx:03d}" for idx in range(1, 24)], f"迁移链存在缺口或分叉: {revisions}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
 
@@ -92,7 +96,6 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_memory_evidence",
             "yp_memory_item",
             "yp_memory_job",
-            "yp_memory_projection",
             "yp_memory_scope",
             "yp_model_catalog",
             "yp_model_default_slot",
@@ -116,6 +119,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_tenant",
             "yp_tenant_member",
             "yp_thread_message_chunk",
+            "yp_workspace_merge_intent",
         }
         business_tables = tables - {"alembic_version"}
         assert len(business_tables) == 55, f"业务表应精确收口为 55 张，实际 {len(business_tables)}: {sorted(business_tables)}"
@@ -140,6 +144,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_model_endpoint",
             "yp_aps_tasks",
             "yp_model_call_record",
+            "yp_memory_projection",
         }
         assert not (dropped_tables & tables), f"不应存在已删除表: {dropped_tables & tables}"
 
@@ -158,7 +163,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "parent_checkpoint_id",
             "node_name",
             "step_index",
-            "messages_json",
+            "message_refs_json",
             "state_json",
             "pending_interrupt_json",
             "metadata_json",

@@ -144,7 +144,6 @@ class GatewayMemoryEmbedder:
 
     target: ModelTarget
     request_context: RequestContext
-    redis_enabled: bool = False
 
     @property
     def embedding_key(self) -> str | None:
@@ -159,7 +158,6 @@ class GatewayMemoryEmbedder:
             list(texts),
             input_type=input_type,
             request_context=self.request_context,
-            redis_enabled=self.redis_enabled,
         )
         dim = result.dimensions or (len(result.embeddings[0]) if result.embeddings else 0)
         return EmbeddingBatch(
@@ -174,7 +172,6 @@ class GatewayMemoryReranker:
 
     target: ModelTarget
     request_context: RequestContext
-    redis_enabled: bool = False
     name: str = "gateway_rerank"
 
     async def rerank(self, query: str, documents: Sequence[RerankDocument]) -> list[int]:
@@ -183,7 +180,6 @@ class GatewayMemoryReranker:
             query,
             [d.text for d in documents],
             request_context=self.request_context,
-            redis_enabled=self.redis_enabled,
         )
         return [documents[item.index].item_id for item in result.results if 0 <= item.index < len(documents)]
 
@@ -198,7 +194,6 @@ class PlatformMemoryModelResolver:
     """按租户默认模型槽位解析记忆模型：EMBEDDING -> 向量化；SUMMARY 回退 CHAT -> 提炼；RERANK -> 可选重排。"""
 
     sessions: async_sessionmaker[AsyncSession]
-    redis_enabled: bool = False
     interactive_context: RequestContextFactory = default_request_context
     background_context: RequestContextFactory = default_request_context
     rerank_enabled: bool = False
@@ -226,11 +221,11 @@ class PlatformMemoryModelResolver:
                 rerank_pair = None
                 if self.rerank_enabled and not background and registered_reranker is None:
                     rerank_pair = await resolve_default_model(db, ModelDefaultSlot.RERANK, tenant_id=tenant_id)
-                embedder = GatewayMemoryEmbedder(build_model_target(*embedding_pair), context, self.redis_enabled) if embedding_pair is not None else None
+                embedder = GatewayMemoryEmbedder(build_model_target(*embedding_pair), context) if embedding_pair is not None else None
                 if registered_reranker is not None:
                     reranker = registered_reranker
                 elif rerank_pair is not None:
-                    reranker = GatewayMemoryReranker(build_model_target(*rerank_pair), context, self.redis_enabled)
+                    reranker = GatewayMemoryReranker(build_model_target(*rerank_pair), context)
                 else:
                     reranker = get_memory_reranker("noop")
                 extractor: MemoryExtractorBackend | None = (
@@ -254,7 +249,6 @@ class PlatformMemoryModelResolver:
                 max_output_tokens=self.extraction_max_output_tokens,
                 thinking_mode=ModelThinkingMode.DISABLED.value,
                 request_context=extraction_ctx,
-                redis_enabled=self.redis_enabled,
             )
 
         return PydanticAIMemoryExtractor(
@@ -268,7 +262,6 @@ class PlatformMemoryModelResolver:
 def build_default_memory_model_resolver(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    redis_enabled: bool,
     interactive_context: RequestContextFactory = default_request_context,
     background_context: RequestContextFactory = default_request_context,
     rerank_enabled: bool = False,
@@ -279,7 +272,6 @@ def build_default_memory_model_resolver(
     """生产模型解析器工厂（API 与 Worker 对称挂载；后台上下文工厂用于注入后台优先级车道）。"""
     return PlatformMemoryModelResolver(
         sessions=sessions,
-        redis_enabled=redis_enabled,
         interactive_context=interactive_context,
         background_context=background_context,
         rerank_enabled=rerank_enabled,

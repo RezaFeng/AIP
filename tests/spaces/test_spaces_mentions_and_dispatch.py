@@ -311,14 +311,13 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
                 claim,
                 wid,
                 sessions=env.sessions,
-                redis_enabled=False,
             ),
             concurrency=4,
             wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
             poll_seconds=0.05,
         )
 
-        async with WorkerWakeupSubscription(redis_enabled=False) as wakeup:
+        async with WorkerWakeupSubscription() as wakeup:
             pool = BackgroundJobPool(
                 spec,
                 worker_id="test-routing-worker",
@@ -327,8 +326,8 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
             pool.start()
             try:
                 stream_key = space_stream_key(space_id)
-                tail = await current_stream_tail(stream_key, redis_enabled=False)
-                async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+                tail = await current_stream_tail(stream_key)
+                async with LiveStreamSubscription({stream_key: tail}) as sub:
                     # 1) 发送同时 @群助手 与 @财务专家 的消息：在路由器 gate 仍阻塞时，HTTP 201 必须立即返回且仅推送 message.created
                     resp = await client.post(
                         f"/api/v2/spaces/{space_id}/messages",

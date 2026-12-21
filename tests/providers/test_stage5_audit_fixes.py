@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阶段 5 联合复审回归：5-P1-01（供应商凭据撤销永久阻断旧版重借与跨进程 API->Worker 广播）、5-P2-02/S-04（Worker 记忆投影周期巡检发现与可重复修复）。"""
+"""阶段 5 联合复审回归：5-P1-01（供应商凭据撤销永久阻断旧版重借与跨进程 API->Worker 广播）、记忆单表强一致与 rebuild_memory_index 修复。"""
 
 from __future__ import annotations
 
@@ -21,10 +21,10 @@ from app.core.settings import AppSettings, CodeSandboxSettings, MemorySettings
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.memory import MemoryEvidence, MemoryJob, MemoryProjection
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob
 from app.models.provider import ProviderConnection
 from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings
-from app.services.memory.jobs import drain_memory_jobs
+from app.services.memory.jobs import drain_memory_jobs, rebuild_memory_index
 from app.services.memory.protocols import (
     EmbeddingBatch,
     NullMemoryModelResolver,
@@ -45,7 +45,7 @@ from app.services.providers.gateway import (
 )
 from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_provider_invalidation
 from app.services.sandbox.lifecycle import SandboxSessionManager
-from app.worker import _build_maintenance_tasks, run_periodic_memory_reconcile_tick
+from app.worker import _build_maintenance_tasks
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -148,7 +148,7 @@ async def test_5_p1_01_revoked_version_cannot_be_reborrowed_and_propagates_to_wo
     def _worker_on_invalidate(pid: int, abort: bool, reason: str, rev_ver: int | None) -> None:
         worker_pool.invalidate(pid, abort_active=abort, reason=reason, revoked_version=rev_ver)
 
-    async with WorkerWakeupSubscription(redis_enabled=True, on_provider_invalidate=_worker_on_invalidate) as sub:
+    async with WorkerWakeupSubscription(on_provider_invalidate=_worker_on_invalidate) as sub:
         async with worker_pool.borrow(w_prof_v1) as w_lease:
             w_lease.register_abort_callback(worker_aborts.append)
             # 模拟 API 进程经 Redis 控制流广播
@@ -157,7 +157,6 @@ async def test_5_p1_01_revoked_version_cannot_be_reborrowed_and_propagates_to_wo
                 abort_active=True,
                 reason="credentials_revoked",
                 revoked_version=1,
-                redis_enabled=True,
             )
             for _ in range(50):
                 if w_lease.is_aborted:
@@ -201,17 +200,17 @@ async def test_5_p2_02_worker_periodic_memory_reconcile_discovers_and_repairs_wi
             model_resolver=NullMemoryModelResolver(),
         )
 
-        # 1) 验证 Worker 生产维护任务清单已挂载 memory_projections_reconcile
+        # 1) 验证 Worker 生产维护任务清单已移除旧的双轨 memory_projections_reconcile 巡检
         dummy_backend = type("_B", (), {"backend_name": "bwrap", "supports_persistent_workspace_volumes": False})()
         app_settings = AppSettings(
             memory=MemorySettings(enabled=True),
             code_sandbox=CodeSandboxSettings(enabled=False),
         )
         sbx_mgr = SandboxSessionManager(backend=dummy_backend, settings=app_settings)
-        maint_tasks = _build_maintenance_tasks(settings=app_settings, sandbox_manager=sbx_mgr, memory_deps=deps)
-        assert any(t.name == "memory_projections_reconcile" and t.scope == "cluster" for t in maint_tasks)
+        maint_tasks = _build_maintenance_tasks(settings=app_settings, sandbox_manager=sbx_mgr)
+        assert not any(t.name == "memory_projections_reconcile" for t in maint_tasks)
 
-        # 2) 写入一条有效记忆并首次排空索引，生成正常投影
+        # 2) 写入一条有效记忆：同事务强一致填充 search_text（零双表投影延迟）
         with tenant_scope(1):
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="s5-u1", password="x", role=UserRole.ADMIN))
@@ -240,31 +239,14 @@ async def test_5_p2_02_worker_periodic_memory_reconcile_discovers_and_repairs_wi
                 assert written.item is not None
                 item_id = written.item.id
 
-        await drain_memory_jobs(deps)
-
         with tenant_scope(1):
             async with sessions() as db:
-                proj = await db.scalar(select(MemoryProjection).where(MemoryProjection.item_id == item_id))
-                assert proj is not None
+                item = await db.get(MemoryItem, item_id)
+                assert item is not None
+                assert "输出语言" in item.search_text and "简洁中文回答" in item.search_text
+                assert not hasattr(item, "embedding_json")
 
-        # 3) 人为删除整行投影并清空全部 MemoryJob，在零在线召回下触发 Worker 周期巡检 -> 必须发现并重建投影
-        for _round in range(2):
-            with tenant_scope(1):
-                async with sessions.begin() as db:
-                    await db.execute(delete(MemoryProjection).where(MemoryProjection.item_id == item_id))
-                    await db.execute(delete(MemoryJob))
-
-            summary = await run_periodic_memory_reconcile_tick(deps, max_tenants_per_tick=5, chunk_size=10, max_chunks_per_tenant=2)
-            assert summary["tenants_scanned"] >= 1
-            assert summary["enqueued_upserts"] >= 1
-
-            await drain_memory_jobs(deps)
-            with tenant_scope(1):
-                async with sessions() as db:
-                    rebuilt = await db.scalar(select(MemoryProjection).where(MemoryProjection.item_id == item_id))
-                    assert rebuilt is not None
-
-        # 4) 撤回该条目的全部证据 -> 周期巡检必须识别为孤儿投影并入队删除
+        # 3) 撤回证据并清空索引任务后执行 rebuild_memory_index，确保不会为无有效证据条目写入向量
         with tenant_scope(1):
             async with sessions.begin() as db:
                 ev = await db.scalar(select(MemoryEvidence).where(MemoryEvidence.item_id == item_id))
@@ -272,15 +254,12 @@ async def test_5_p2_02_worker_periodic_memory_reconcile_discovers_and_repairs_wi
                 ev.source_state = MemorySourceState.WITHDRAWN.value
                 await db.execute(delete(MemoryJob))
 
-        summary_orphan = await run_periodic_memory_reconcile_tick(deps, max_tenants_per_tick=5, chunk_size=10, max_chunks_per_tenant=2)
-        assert summary_orphan["enqueued_deletes"] >= 1
+        await rebuild_memory_index(deps, tenant_id=1)
         await drain_memory_jobs(deps)
         with tenant_scope(1):
             async with sessions() as db:
-                deleted_proj = await db.scalar(
-                    select(MemoryProjection).where(MemoryProjection.item_id == item_id, MemoryProjection.is_deleted == 0)
-                )
-                assert deleted_proj is None
+                item_after = await db.get(MemoryItem, item_id)
+                assert item_after is not None and item_after.embedding is None
     finally:
         await engine.dispose()
 
@@ -349,7 +328,7 @@ async def test_r11_worker_db_authority_reconciles_stale_provider_after_missed_re
 
         # 3) 验证 WorkerWakeupSubscription 在断连重连时触发 on_control_resync 回调
         resync_hits: list[int] = []
-        sub = WorkerWakeupSubscription(redis_enabled=False, on_control_resync=lambda: resync_hits.append(1))
+        sub = WorkerWakeupSubscription(on_control_resync=lambda: resync_hits.append(1))
         sub._dispatch_control_resync()
         assert resync_hits == [1]
     finally:
@@ -724,8 +703,8 @@ class _StaticEmbedResolver:
 
 @pytest.mark.slow
 @pytest.mark.anyio
-async def test_pg16_r12_periodic_reconcile_repairs_null_native_pg_vector_column() -> None:
-    """R12（真实 PG16 + pgvector）：当 embedding_json 与 embedding_key 完好但原生 vector 列 embedding 为 NULL 时，周期巡检必须零在线召回发现并修复。"""
+async def test_pg16_r12_rebuild_repairs_null_native_pg_vector_column() -> None:
+    """R12（真实 PG16 + pgvector）：单表 yp_memory_item 仅保留唯一原生 vector 列 embedding；置空后 rebuild_memory_index 可重建。"""
     db_name = f"yp_r12_pgvec_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
@@ -780,38 +759,33 @@ async def test_pg16_r12_periodic_reconcile_repairs_null_native_pg_vector_column(
 
         await drain_memory_jobs(deps)
 
-        # 确认初始投影三列均完整，随后人为仅置空 PG 原生 vector 列 embedding（保留 embedding_json 与 embedding_key 完好）
+        # 确认初始单表 yp_memory_item 向量列完整，随后人为置空 embedding 并清空任务，通过 rebuild_memory_index 恢复
         with tenant_scope(1):
             async with sessions.begin() as db:
                 before_row = (
                     await db.execute(
-                        text(
-                            "SELECT embedding IS NOT NULL, embedding_json IS NOT NULL, embedding_key "
-                            "FROM yp_memory_projection WHERE item_id = :iid"
-                        ),
+                        text("SELECT embedding IS NOT NULL, embedding_key FROM yp_memory_item WHERE id = :iid"),
                         {"iid": item_id},
                     )
                 ).one()
                 assert before_row[0] is True
-                assert before_row[1] is True
-                assert before_row[2] == "test-emb-v1:4"
+                assert before_row[1] == "test-emb-v1:4"
 
                 await db.execute(
-                    text("UPDATE yp_memory_projection SET embedding = NULL WHERE item_id = :iid"),
+                    text("UPDATE yp_memory_item SET embedding = NULL WHERE id = :iid"),
                     {"iid": item_id},
                 )
                 await db.execute(delete(MemoryJob))
 
-        # 零在线召回，直接运行周期对账巡检 -> 必须发现原生 vector 列为 NULL 并入队修复
-        summary = await run_periodic_memory_reconcile_tick(deps, max_tenants_per_tick=5, chunk_size=10, max_chunks_per_tenant=2)
-        assert summary["enqueued_upserts"] >= 1
+        enqueued = await rebuild_memory_index(deps, tenant_id=1)
+        assert enqueued >= 1
 
         await drain_memory_jobs(deps)
         with tenant_scope(1):
             async with sessions() as db:
                 repaired = (
                     await db.execute(
-                        text("SELECT embedding IS NOT NULL, embedding_key FROM yp_memory_projection WHERE item_id = :iid"),
+                        text("SELECT embedding IS NOT NULL, embedding_key FROM yp_memory_item WHERE id = :iid"),
                         {"iid": item_id},
                     )
                 ).one()

@@ -956,12 +956,10 @@ class OpenSandboxBackend:
         self,
         settings: CodeSandboxSettings,
         *,
-        redis_enabled: bool = False,
         supports_network_deny: bool = True,
         deployment_id: str | None = None,
     ) -> None:
         self._settings = settings
-        self._redis_enabled = redis_enabled
         self._supports_network_deny = bool(supports_network_deny)
         self._deployment_id = (deployment_id or "").strip() or current_deployment_id(settings)
         protocol, domain = _parse_service_url(settings.service_url)
@@ -1014,12 +1012,11 @@ class OpenSandboxBackend:
         )
 
     async def _build_pool_state_store(self) -> tuple[Any, bool]:
-        if self._redis_enabled:
-            try:
-                redis = await get_redis_pool()
-                return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool"), False
-            except Exception as exc:
-                logger.warning("OpenSandbox Redis 预热池状态存储不可用，降级为进程内状态存储：{}", type(exc).__name__)
+        try:
+            redis = await get_redis_pool()
+            return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool"), False
+        except Exception as exc:
+            logger.warning("OpenSandbox Redis 预热池状态存储不可用，降级为进程内状态存储：{}", type(exc).__name__)
         return InMemoryAsyncPoolStateStore(), True
 
     async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:

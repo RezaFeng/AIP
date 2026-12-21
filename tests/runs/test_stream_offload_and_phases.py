@@ -118,7 +118,6 @@ def _make_fake_request(auth_session_id: str, expires_at: float) -> SimpleNamespa
 async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row(tmp_path: Path) -> None:
     """20+ 流式增量块期间 0 次 PG 写事务，遇结构边界仅落 1 条折叠行且终态文本比对零重复。"""
     register_ag_ui_delivery_hook()
-    bus_module._LOCAL_STREAMS.clear()
     async with v2_test_env(tmp_path, db_name="offload.db", login_users=False) as env:
         async with env.sessions.begin() as db:
             run = await create_run(db, 2, input_text="请写一段长回复")
@@ -136,7 +135,6 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
-            redis_enabled=False,
         )
         await bridge.start()
 
@@ -153,7 +151,7 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
 
         # 等待 25 帧全部刷入本地流缓冲，但尚未发送 PartEndEvent（结构边界）
         for _ in range(50):
-            tail = await bus_module.buffered_tail_seq(run_id, redis_enabled=False)
+            tail = await bus_module.buffered_tail_seq(run_id)
             if tail >= 30:
                 break
             await asyncio.sleep(0.01)
@@ -161,7 +159,7 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
         # 验证流式期间：流缓冲已领先 PG（TEXT_MESSAGE_CONTENT 尚未写入 PG，0 次 PG 写事务！）
         async with env.sessions() as db:
             pg_seq_mid = await max_ag_ui_seq(db, run_id)
-            buf_seq_mid = await bus_module.buffered_tail_seq(run_id, redis_enabled=False)
+            buf_seq_mid = await bus_module.buffered_tail_seq(run_id)
             assert buf_seq_mid > pg_seq_mid
             text_content_rows_mid = await db.scalar(
                 select(func.count())
@@ -249,7 +247,6 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
 async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: Path) -> None:
     """任意中点 Last-Event-ID（缓冲命中与缓冲清空回退 PG）及多种 page_size 均严格 prev+1 且文本一致。"""
     register_ag_ui_delivery_hook()
-    bus_module._LOCAL_STREAMS.clear()
     async with v2_test_env(tmp_path, db_name="replay.db") as env:
         async with env.sessions.begin() as db:
             run = await create_run(db, 2, input_text="分页与断点续传测试")
@@ -267,7 +264,6 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
             attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
-            redis_enabled=False,
         )
         await bridge.start()
 
@@ -322,8 +318,11 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
         hit_frames = _parse_sse_protocol_frames([resp_hit.text])
         assert [seq for seq, _ in hit_frames] == list(range(mid_cursor + 1, total_frames + 1))
 
-        # 清空本地流缓冲，强制走 PG 折叠行展开回退路径
-        bus_module._LOCAL_STREAMS.clear()
+        # 清空 Redis 流缓冲，强制走 PG 折叠行展开回退路径
+        await (await bus_module.get_redis_pool()).delete(
+            bus_module.run_stream_key(run_id),
+            bus_module.run_tail_seq_key(run_id),
+        )
         resp_fallback = await env.client.get(
             f"/api/v2/runs/{run_id}/stream",
             headers={**env.auth("user"), "Last-Event-ID": f"{run_id}:{mid_cursor}"},
@@ -346,7 +345,6 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
 async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(tmp_path: Path) -> None:
     """增量帧仍在流缓冲尚未落库 PG 时，build_run_stream 游标上界取 max(PG, buffer)，中点重连不报 400。"""
     register_ag_ui_delivery_hook()
-    bus_module._LOCAL_STREAMS.clear()
     async with v2_test_env(tmp_path, db_name="live_cursor.db") as env:
         async with env.sessions.begin() as db:
             run = await create_run(db, 2, input_text="在途缓冲重连测试")
@@ -364,7 +362,6 @@ async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(t
             attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
-            redis_enabled=False,
         )
         await bridge.start()
         await bridge.push(PartStartEvent(index=0, part=TextPart(content="A0")))
@@ -373,13 +370,13 @@ async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(t
 
         # 等待在途帧进入流缓冲（尚未落 PG）
         for _ in range(50):
-            if await bus_module.buffered_tail_seq(run_id, redis_enabled=False) >= 10:
+            if await bus_module.buffered_tail_seq(run_id) >= 10:
                 break
             await asyncio.sleep(0.01)
 
         async with env.sessions() as db:
             pg_seq = await max_ag_ui_seq(db, run_id)
-            buf_seq = await bus_module.buffered_tail_seq(run_id, redis_enabled=False)
+            buf_seq = await bus_module.buffered_tail_seq(run_id)
             assert buf_seq > pg_seq
 
         # 用大于 PG 序号但 <= 缓冲尾序号的 Last-Event-ID 重连，应成功并续传后续帧
@@ -539,7 +536,6 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
 async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """方案 1.2 全生命周期阶段投影：精准区分 waiting_human / waiting_subagents / sleeping 及 SSE 推送。"""
     register_ag_ui_delivery_hook()
-    bus_module._LOCAL_STREAMS.clear()
     async with v2_test_env(tmp_path, db_name="phases.db") as env:
         # 1. queued -> preparing -> thinking -> tool_executing -> compacting -> waiting_human -> preparing -> finishing -> terminal
         async with env.sessions.begin() as db:
@@ -682,7 +678,6 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
                 actor,
                 db,
                 include_children=True,
-                redis_enabled=False,
             )
             iterator = resp.body_iterator.__aiter__()
             init_chunks = [
@@ -702,7 +697,7 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             async with env.sessions.begin() as upd_db:
                 assert await set_run_execution_phase(upd_db, sse_run_id, sse_attempt, RunExecutionPhase.THINKING) is True
                 assert await set_run_execution_phase(upd_db, child_id, child_attempt, RunExecutionPhase.TOOL_EXECUTING) is True
-            await bus_module.notify_run_event(sse_run_id, sequence=2, redis_enabled=False)
+            await bus_module.notify_run_event(sse_run_id, sequence=2)
 
             upd_chunks = [
                 await asyncio.wait_for(iterator.__anext__(), timeout=2.0),
@@ -819,11 +814,10 @@ async def test_bus_o1_tail_seq_incremental_read_and_blackboard_revisions(monkeyp
             seq,
             seq - 1,
             {"type": "TEXT_MESSAGE_CONTENT", "delta": f"d{seq}"},
-            redis_enabled=True,
         )
 
     # 1) buffered_tail_seq 命中单键 GET（O(1)，零 XRANGE / XREVRANGE）
-    tail = await bus_module.buffered_tail_seq(run_id, redis_enabled=True)
+    tail = await bus_module.buffered_tail_seq(run_id)
     assert tail == 50
     assert fake_redis.get_calls == 1
     assert fake_redis.xrange_calls == 0
@@ -831,29 +825,24 @@ async def test_bus_o1_tail_seq_incremental_read_and_blackboard_revisions(monkeyp
 
     # 2) 单键丢失时仅逆向扫最近 8 条（O(1)），绝不扫全流
     fake_redis.kv.pop(bus_module.run_tail_seq_key(run_id), None)
-    tail_fallback = await bus_module.buffered_tail_seq(run_id, redis_enabled=True)
+    tail_fallback = await bus_module.buffered_tail_seq(run_id)
     assert tail_fallback == 50
     assert fake_redis.xrevrange_counts == [8]
 
     # 3) read_buffered_frames_after 尾部已追平时 O(1) 短路返回空列表，增量拉取仅用小窗口 XREVRANGE 不走全流 XRANGE
     fake_redis.kv[bus_module.run_tail_seq_key(run_id)] = "50"
     fake_redis.xrevrange_counts.clear()
-    assert await bus_module.read_buffered_frames_after(run_id, after=50, redis_enabled=True) == []
+    assert await bus_module.read_buffered_frames_after(run_id, after=50) == []
     assert fake_redis.xrange_calls == 0 and fake_redis.xrevrange_counts == []
 
-    delta_frames = await bus_module.read_buffered_frames_after(run_id, after=46, redis_enabled=True)
+    delta_frames = await bus_module.read_buffered_frames_after(run_id, after=46)
     assert [f["sequence"] for f in delta_frames] == [47, 48, 49, 50]
     assert fake_redis.xrange_calls == 0
     assert fake_redis.xrevrange_counts == [32]
 
-    # 4) 黑板修订号总线：Redis 模式走 INCR + EXPIRE 3600 / GET；无 Redis 时走有界本地字典
-    assert await bus_module.get_blackboard_revision("session:s1", redis_enabled=True) == 0
-    assert await bus_module.bump_blackboard_revision("session:s1", redis_enabled=True) == 1
-    assert await bus_module.bump_blackboard_revision("session:s1", redis_enabled=True) == 2
-    assert await bus_module.get_blackboard_revision("session:s1", redis_enabled=True) == 2
+    # 4) 黑板修订号总线：纯 Redis INCR + EXPIRE 3600 / GET
+    assert await bus_module.get_blackboard_revision("session:s1") == 0
+    assert await bus_module.bump_blackboard_revision("session:s1") == 1
+    assert await bus_module.bump_blackboard_revision("session:s1") == 2
+    assert await bus_module.get_blackboard_revision("session:s1") == 2
     assert fake_redis.ttls["ypoint:blackboard:rev:session:s1"] == 3600
-
-    bus_module._LOCAL_BLACKBOARD_REVISIONS.clear()
-    assert await bus_module.get_blackboard_revision("session:local-1", redis_enabled=False) == 0
-    assert await bus_module.bump_blackboard_revision("session:local-1", redis_enabled=False) == 1
-    assert await bus_module.get_blackboard_revision("session:local-1", redis_enabled=False) == 1

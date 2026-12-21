@@ -14,13 +14,14 @@ import sys
 from botocore.exceptions import ClientError
 from cryptography.fernet import Fernet
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.engine import make_url
 
 from app import ops as app_ops
 from app.core.config import BaseConfig, get_config, resolve_env_files
 from app.models.base import shanghai_now
 from app.models.run import RunWorkerHeartbeat
 from tests.support.paths import REPO_ROOT
+from tests.support.postgres import isolated_postgres_db
 from tests.support.s3 import InMemoryS3Client
 
 ROOT = REPO_ROOT
@@ -88,8 +89,8 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
         svc = services[svc_name]
         assert svc["read_only"] is True
         assert svc["cap_drop"] == ["ALL"]
-        assert svc["environment"]["DB_BACKEND"] == "postgresql"
-        assert svc["environment"]["REDIS_ENABLED"] == "true"
+        assert "DB_BACKEND" not in svc["environment"]
+        assert "REDIS_ENABLED" not in svc["environment"]
         assert svc["environment"]["ARTIFACT_S3_ENDPOINT_URL"] == "http://rustfs:9000"
         assert "ARTIFACT_STORAGE_DIR" not in svc["environment"]
         assert "rustfs" in svc["depends_on"]
@@ -254,41 +255,40 @@ def test_ops_cli_only_exposes_create_admin(capsys: pytest.CaptureFixture[str]) -
 
 
 def test_worker_probe_rejects_own_stale_heartbeat_even_with_another_live_worker(tmp_path: Path) -> None:
-    """健康探针必须匹配自身 UUID；其他活跃 worker 不能掩盖本进程心跳失联。"""
-    database = tmp_path / "heartbeats.sqlite"
+    """健康探针必须匹配自身 UUID；其他活跃 worker 不能掩盖本进程心跳失联（真实 PG16 单轨验证）。"""
     marker = tmp_path / "worker-id"
     marker.write_text("this-worker", encoding="utf-8")
 
-    async def prepare() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        async with engine.begin() as connection:
-            await connection.run_sync(RunWorkerHeartbeat.__table__.create)
-        async with sessions.begin() as db:
-            now = shanghai_now(naive=True)
-            db.add(RunWorkerHeartbeat(id="this-worker", started_at=now, last_seen_at=now - timedelta(seconds=90)))
-            db.add(RunWorkerHeartbeat(id="other-worker", started_at=now, last_seen_at=now))
-        await engine.dispose()
+    async def exercise() -> None:
+        async with isolated_postgres_db("worker_probe") as (engine, sessions, _db_name):
+            async with sessions.begin() as db:
+                now = shanghai_now(naive=True)
+                db.add(RunWorkerHeartbeat(id="this-worker", started_at=now, last_seen_at=now - timedelta(seconds=90)))
+                db.add(RunWorkerHeartbeat(id="other-worker", started_at=now, last_seen_at=now))
+            pg_url = make_url(engine.url.render_as_string(hide_password=False))
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "POSTGRESQL_HOSTNAME": pg_url.host or "127.0.0.1",
+                    "POSTGRESQL_PORT": str(pg_url.port or 5432),
+                    "POSTGRESQL_USERNAME": pg_url.username or "postgres",
+                    "POSTGRESQL_PASSWORD": pg_url.password or "",
+                    "POSTGRESQL_DATABASE": pg_url.database or "postgres",
+                    "WORKER_HEALTH_FILE": str(marker),
+                },
+            )
+            command = [sys.executable, str(ROOT / "docker/healthcheck.py"), "worker"]
+            stale = await asyncio.to_thread(subprocess.run, command, env=environment, capture_output=True, timeout=15)
+            assert stale.returncode == 1
+            marker.write_text("other-worker", encoding="utf-8")
+            live = await asyncio.to_thread(subprocess.run, command, env=environment, capture_output=True, timeout=15)
+            assert live.returncode == 0
 
-    asyncio.run(prepare())
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "DB_BACKEND": "sqlite",
-            "SQLITE_DATABASE": str(database),
-            "WORKER_HEALTH_FILE": str(marker),
-        },
-    )
-    command = [sys.executable, str(ROOT / "docker/healthcheck.py"), "worker"]
-    stale = subprocess.run(command, env=environment, capture_output=True, timeout=15)
-    assert stale.returncode == 1
-    marker.write_text("other-worker", encoding="utf-8")
-    live = subprocess.run(command, env=environment, capture_output=True, timeout=15)
-    assert live.returncode == 0
+    asyncio.run(exercise())
 
 
 def test_12_factor_env_loading_defaults_and_zero_mysql(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """验证 12-Factor 配置解析：无 .env.* 也可仅靠环境变量与默认值启动，默认 PostgreSQL 且无 MySQL 字段。"""
+    """验证 12-Factor 配置解析：无 .env.* 也可仅靠环境变量与默认值启动，纯 PostgreSQL/Redis 单轨且无 MySQL 字段。"""
     monkeypatch.delenv("ENV_FILE", raising=False)
     missing = tmp_path / "nonexistent.env"
     monkeypatch.setenv("ENV_FILE", str(missing))
@@ -296,13 +296,17 @@ def test_12_factor_env_loading_defaults_and_zero_mysql(monkeypatch: pytest.Monke
         resolve_env_files()
 
     custom_env = tmp_path / "custom.env"
-    custom_env.write_text("APP_NAME=custom-ypoint\nDB_BACKEND=postgresql\n", encoding="utf-8")
+    custom_env.write_text("APP_NAME=custom-ypoint\n", encoding="utf-8")
     monkeypatch.setenv("ENV_FILE", str(custom_env))
     assert resolve_env_files() == [custom_env.resolve()]
 
     cfg = BaseConfig(_env_file=())
     assert cfg.APP_NAME == "y-point"
-    assert cfg.DB_BACKEND == "postgresql"
+    assert cfg.database_url.startswith("postgresql+asyncpg://")
+    assert not hasattr(cfg, "DB_BACKEND")
+    assert not hasattr(cfg, "SQLITE_DATABASE")
+    assert not hasattr(cfg, "REDIS_ENABLED")
+    assert not hasattr(cfg, "WORKER_SNAPSHOT_ARCHIVE_TO_S3")
     assert cfg.ARTIFACT_S3_BUCKET == "y-point"
     assert cfg.ARTIFACT_S3_ENDPOINT_URL == "http://127.0.0.1:9000"
     assert cfg.AGENT_DEFAULT_MAX_OUTPUT_TOKENS is None

@@ -104,7 +104,6 @@ class RunRuntimeSettings:
     request_limit: int | None = None
     stream_flush_interval_ms: int = 150
     stream_flush_max_chars: int = 2048
-    redis_enabled: bool = True  # 待 integrator-p3 统一全仓清理
     secret_key: str = "change-me"
     agent_default_model_timeout_seconds: int | None = None
     agent_max_model_timeout_seconds: int = 3600

@@ -351,7 +351,7 @@ async def test_post_commit_signals_clear_on_rollback_and_savepoint_rollback(tmp_
     """事务回滚必须彻底清空待发通知、唤醒、取消与黑板修订号；Savepoint 回滚仅丢弃内层信号。"""
     async with v2_test_env(tmp_path, db_name="stage5a_rollback.db", seed_default_model=True, seed_default_agent=True) as env:
         scope_sid = "sess-rollback-5a"
-        rev_before = await sse_module.get_blackboard_revision(session_id=scope_sid, redis_enabled=False)
+        rev_before = await sse_module.get_blackboard_revision(session_id=scope_sid)
 
         # 1. 根事务回滚：全部信号清零，drain 不推送且黑板修订号不变
         async with env.sessions() as db:
@@ -362,9 +362,10 @@ async def test_post_commit_signals_clear_on_rollback_and_savepoint_rollback(tmp_
                 queue_blackboard_revision(db, session_id=scope_sid)
                 await db.rollback()
             assert not pop_post_commit_signals(db)
-            await drain_run_notifications(db, redis_enabled=False)
-        assert await sse_module.get_blackboard_revision(session_id=scope_sid, redis_enabled=False) == rev_before
-        assert bus_module.run_stream_key("run-ghost") not in bus_module._LOCAL_STREAMS
+            await drain_run_notifications(db)
+        assert await sse_module.get_blackboard_revision(session_id=scope_sid) == rev_before
+        redis = await bus_module.get_redis_pool()
+        assert await redis.xrange(bus_module.run_stream_key("run-ghost")) == []
 
         # 2. Savepoint 回滚：丢弃内层信号，保留外层已提交信号并在提交后刷出
         async with env.sessions() as db:
@@ -388,9 +389,9 @@ async def test_post_commit_signals_clear_on_rollback_and_savepoint_rollback(tmp_
         async with env.sessions() as db:
             async with db.begin():
                 queue_blackboard_revision(db, session_id=scope_sid)
-            assert await sse_module.get_blackboard_revision(session_id=scope_sid, redis_enabled=False) == rev_before
-            await drain_run_notifications(db, redis_enabled=False)
-        assert await sse_module.get_blackboard_revision(session_id=scope_sid, redis_enabled=False) == rev_before + 1
+            assert await sse_module.get_blackboard_revision(session_id=scope_sid) == rev_before
+            await drain_run_notifications(db)
+        assert await sse_module.get_blackboard_revision(session_id=scope_sid) == rev_before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +460,6 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
                     _make_fake_request(sid_row),  # type: ignore[arg-type]
                     actor,
                     db,
-                    redis_enabled=False,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp.body_iterator:
@@ -474,9 +474,9 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
         assert types[0] == "RUN_STARTED"
         assert types.count("RUN_FINISHED") == 1
         assert types[-1] == "RUN_FINISHED"
-        # 确认本地流订阅已清理
-        bucket = bus_module._LOCAL_STREAMS.get(bus_module.run_stream_key(run_id))
-        assert bucket is None or not bucket.waiters
+        # 确认流订阅已清理
+        hub = bus_module._get_stream_hub()
+        assert bus_module.run_stream_key(run_id) not in hub._subscribers
 
 
 @pytest.mark.anyio
@@ -518,9 +518,9 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
                 await append_system_ag_ui_events(db, claimed, events)
 
         # 同时向流缓冲重复广播部分帧，制造 PG 与实时缓冲重叠 + 重复广播
-        await bus_module.publish_ag_ui_frame(run_id, 1, 0, _ev_started(run_id, thread_id), redis_enabled=False)
-        await bus_module.publish_ag_ui_frame(run_id, 2, 1, _ev_text_start("m1"), redis_enabled=False)
-        await bus_module.publish_ag_ui_frame(run_id, 2, 1, _ev_text_start("m1"), redis_enabled=False)
+        await bus_module.publish_ag_ui_frame(run_id, 1, 0, _ev_started(run_id, thread_id))
+        await bus_module.publish_ag_ui_frame(run_id, 2, 1, _ev_text_start("m1"))
+        await bus_module.publish_ag_ui_frame(run_id, 2, 1, _ev_text_start("m1"))
 
         # 第一段连接：有界批次 max_catchup_batch=3，收到前 4 帧后客户端主动断开
         disconnected = {"disconnected": False}
@@ -533,7 +533,6 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
                 _make_fake_request(auth_sid, disconnected_flag=disconnected),  # type: ignore[arg-type]
                 actor,
                 db,
-                redis_enabled=False,
                 max_catchup_batch=3,
             )
             async for chunk in resp1.body_iterator:
@@ -546,8 +545,8 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
         assert [seq for _, seq, _ in part1_proto] == [1, 2, 3, 4]
         last_event_id = f"{run_id}:{part1_proto[-1][1]}"
         # 断开后必须清理 waiter
-        bucket = bus_module._LOCAL_STREAMS.get(bus_module.run_stream_key(run_id))
-        assert bucket is None or not bucket.waiters
+        hub = bus_module._get_stream_hub()
+        assert bus_module.run_stream_key(run_id) not in hub._subscribers
 
         # 完成运行并再写一条重复广播
         async with env.sessions.begin() as db:
@@ -565,7 +564,6 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
                 actor,
                 db,
                 last_event_id=last_event_id,
-                redis_enabled=False,
                 max_catchup_batch=3,
             )
             async for chunk in resp2.body_iterator:
@@ -640,7 +638,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
             async with env.sessions.begin() as db:
                 with tenant_scope(1):
                     await complete_run(db, child_id, child_attempt, final_text="child-done")
-            await bus_module.notify_run_event(child_id, 2, terminal=True, redis_enabled=False)
+            await bus_module.notify_run_event(child_id, 2, terminal=True)
 
         driver = asyncio.create_task(_finish_child_later())
         chunks: list[str] = []
@@ -654,7 +652,6 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                     actor,
                     db,
                     include_children=True,
-                    redis_enabled=False,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp.body_iterator:
@@ -671,8 +668,8 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
         assert "RUN_STARTED" in sub_types
         assert sub_types.count("RUN_FINISHED") == 1
         for key in (bus_module.run_stream_key(parent_id), bus_module.run_stream_key(child_id)):
-            bucket = bus_module._LOCAL_STREAMS.get(key)
-            assert bucket is None or not bucket.waiters
+            hub = bus_module._get_stream_hub()
+            assert key not in hub._subscribers
 
         # B. 租户/会话撤权 -> 立即断流并清理订阅
         monkeypatch.setattr(sse_module, "SSE_AUTH_RECHECK_SECONDS", 0.05)
@@ -699,7 +696,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                 await db.execute(
                     update(AuthSession).where(AuthSession.id == auth_sid).values(revoked_at=utc_now())
                 )
-            await bus_module.notify_run_event(run2_id, 0, redis_enabled=False)
+            await bus_module.notify_run_event(run2_id, 0)
 
         revoker = asyncio.create_task(_revoke_session())
         revoked_chunks: list[str] = []
@@ -712,7 +709,6 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                     _make_fake_request(auth_sid),  # type: ignore[arg-type]
                     actor,
                     db,
-                    redis_enabled=False,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp_rev.body_iterator:
@@ -721,5 +717,4 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
             await revoker
 
         assert any("event: y-point.run-state" in c for c in revoked_chunks)
-        bucket2 = bus_module._LOCAL_STREAMS.get(bus_module.run_stream_key(run2_id))
-        assert bucket2 is None or not bucket2.waiters
+        assert bus_module.run_stream_key(run2_id) not in bus_module._get_stream_hub()._subscribers

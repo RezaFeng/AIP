@@ -383,7 +383,6 @@ async def test_pg_migration_015_roundtrip_check_and_rls_isolation() -> None:
 
         alembic_env = {
             **os.environ,
-            "DB_BACKEND": "postgresql",
             "POSTGRESQL_HOSTNAME": pg_host,
             "POSTGRESQL_PORT": str(pg_port),
             "POSTGRESQL_USERNAME": pg_admin_user,

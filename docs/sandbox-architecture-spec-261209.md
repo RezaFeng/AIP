@@ -9,7 +9,7 @@
 - **业务容器零 `docker.sock` 与零 `docker-cli`**：`api` 与 `worker` 容器始终不挂载宿主 `/var/run/docker.sock`，`docker/Dockerfile` 不安装 `docker-cli`；唯一的代码执行沙箱镜像为 `docker/Dockerfile.code-sandbox`（预装中文字体、办公/PDF 与联网 Python 库、`curl`/`wget`/`ping`/`dig`/`jq`/`7z`/`git`/`ripgrep`/`pandoc`/`ffmpeg`/`libreoffice-nogui` 等 CLI 工具与 `sandbox/yp_fs.py`），通过 `docker/docker-compose.yml` 中的 `profiles: ["sandbox"]` 与 `docker/opensandbox.toml.example` 独立部署。
 - **独立沙箱控制面与网络策略**：由独立的 `sandbox` 服务容器运行上游 `opensandbox/server`；`api` 与 `worker` 仅凭 `SANDBOX_SERVICE_API_KEY` 与会话 Token 通过 HTTP/SSE 访问控制面与沙箱内 Go `execd` 数据面。默认遵循宿主机网络与 DNS 策略（`SANDBOX_NETWORK_DENY_DEFAULT=False`），沙箱容器接入独立的自定义 Docker 桥接网络 `y-point-sandbox`（`enable_icc=false`，经 Docker 内嵌 DNS `127.0.0.11` 继承宿主机 DNS，同时与 `backend` 内部服务及沙箱间横向通信隔离）；如需严格断网隔离，可设 `SANDBOX_NETWORK_DENY_DEFAULT=True` 并将 `opensandbox.toml` 的 `network_mode` 切回 `"bridge"`。
 - **双模驱动（`SANDBOX_BACKEND=auto|opensandbox|bwrap`）**：
-  - **主力模式（`OpenSandboxBackend`）**：[app/services/sandbox/backends/opensandbox.py](../app/services/sandbox/backends/opensandbox.py)，基于 `opensandbox` SDK 直连 Go `execd` 文件与命令接口；开启 `REDIS_ENABLED=True` 时支持多 Worker 共享预热池（`SANDBOX_WARM_POOL_MAX_IDLE`）。
+  - **主力模式（`OpenSandboxBackend`）**：[app/services/sandbox/backends/opensandbox.py](../app/services/sandbox/backends/opensandbox.py)，基于 `opensandbox` SDK 直连 Go `execd` 文件与命令接口；通过 Redis 支持多 Worker 共享预热池（`SANDBOX_WARM_POOL_MAX_IDLE`）。
   - **信创与无 Docker 保底模式（`LocalBwrapBackend`）**：[app/services/sandbox/backends/bwrap.py](../app/services/sandbox/backends/bwrap.py)，面向无 Docker 守护进程或国产化 Linux 环境，使用 `bubblewrap`（`bwrap`）命名空间与只读绑定提供一致的工作区隔离语义。
 
 ## 2. 原生 `pydantic_ai.workspaces` 权限分级与工作区工具

@@ -278,7 +278,7 @@ def _walk_skill_mount_files(mounts: Sequence[SandboxSkillMount]) -> list[tuple[s
 def resolve_default_sandbox_backend(settings: AppSettings) -> ComputeBackend:
     mode = (settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
-        return OpenSandboxBackend(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
+        return OpenSandboxBackend(settings.code_sandbox)
     return LocalBwrapBackend(settings.code_sandbox)
 
 
@@ -299,7 +299,6 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.memory_mib,
         cs.enable_network_deny_policy,
         cs.max_concurrent_creates,
-        settings.run.redis_enabled,
     )
 
 
@@ -882,7 +881,7 @@ class SandboxSessionManager:
         )
 
     @asynccontextmanager
-    async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncGenerator[None, None]:
+    async def _acquire_scope_lock(self, scope_key: str) -> AsyncGenerator[None, None]:
         lock, refs = self._scope_locks.get(scope_key, (None, 0))
         if lock is None:
             lock = asyncio.Lock()
@@ -893,12 +892,11 @@ class SandboxSessionManager:
                 redis_key = f"yp:lock:sandbox:{scope_key}"
                 redis_token = uuid4().hex
                 acquired_redis = False
-                if redis_enabled:
-                    try:
-                        redis_client = await get_redis_pool()
-                    except Exception as exc:
-                        logger.warning("沙箱分布式租约锁不可用，降级为进程内锁：{}", type(exc).__name__)
-                        redis_client = None
+                try:
+                    redis_client = await get_redis_pool()
+                except Exception as exc:
+                    logger.warning("沙箱分布式租约锁不可用，降级为进程内锁：{}", type(exc).__name__)
+                    redis_client = None
                 if redis_client is not None:
                     deadline = time.monotonic() + _REDIS_SCOPE_LOCK_WAIT_SECONDS
                     while True:
@@ -1099,7 +1097,7 @@ class SandboxSessionManager:
         staged_snapshot_persisted = False
 
         try:
-            async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
+            async with self._acquire_scope_lock(scope.scope_key):
                 # 1. 进程内缓存句柄快路径
                 cached_handle = self._run_handles.get(run.id)
                 if cached_handle is not None:

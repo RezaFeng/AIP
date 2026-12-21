@@ -295,7 +295,7 @@ async def test_detailed_token_usage_interrupt_columns_and_summary_qos_lane(tmp_p
             db.add_all([provider, summary_cat, summary_agent])
         finished.agent_id = 99
         async with sessions() as db:
-            summary_model = await _resolve_default_summary_model(db, finished, redis_enabled=False)
+            summary_model = await _resolve_default_summary_model(db, finished)
             assert summary_model is not None
             assert getattr(summary_model, "qos_lane", None) == QoSLane.P2_BACKGROUND
             req_ctx = getattr(summary_model, "_request_context", None)

@@ -586,7 +586,6 @@ async def test_opensandbox_ensure_pool_is_single_flight_under_concurrency(monkey
 
     backend = OpenSandboxBackend(
         CodeSandboxSettings(service_url="http://127.0.0.1:18090", warm_pool_max_idle=1),
-        redis_enabled=False,
     )
     try:
         pools = await asyncio.gather(

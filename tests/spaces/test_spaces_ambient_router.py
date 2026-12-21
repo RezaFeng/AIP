@@ -462,7 +462,6 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
         fake_provider,
         AmbientRouteOut,
         thinking_mode_raw=ModelThinkingMode.DISABLED.value,
-        redis_enabled=False,
     )
     assert isinstance(out1, PromptedOutput)
     assert captured_calls[-1]["temperature"] == 0.0
@@ -472,7 +471,6 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
         fake_provider,
         AmbientRouteOut,
         thinking_mode_raw=ModelThinkingMode.MEDIUM.value,
-        redis_enabled=False,
     )
     assert out2 is AmbientRouteOut
     assert captured_calls[-1]["temperature"] is None

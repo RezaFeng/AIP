@@ -758,7 +758,6 @@ async def submit_session_run(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """领域原生对话提交：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
     validated_key = validate_client_request_key(idempotency_key)
@@ -775,11 +774,10 @@ async def submit_session_run(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
-        redis_enabled=redis_enabled,
     )
     event_seq = await get_event_seq(db, run.id)
-    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await notify_run_event(run.id, event_seq)
+    await drain_run_notifications(db)
 
     accept = (request.headers.get("accept") or "").lower()
     if "text/event-stream" in accept:
@@ -790,7 +788,6 @@ async def submit_session_run(
             db,
             after=0,
             include_children=True,
-            redis_enabled=redis_enabled,
         )
         response.headers["X-Y-Point-Run-ID"] = run.id
         response.headers["X-Y-Point-After"] = "0"
@@ -810,7 +807,6 @@ async def submit_subagent_run(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """用户在子代理线程内直接发起新一轮对话：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
     validated_key = validate_client_request_key(idempotency_key)
@@ -824,7 +820,6 @@ async def submit_subagent_run(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
-        redis_enabled=redis_enabled,
     )
     event_seq = await get_event_seq(db, run.id)
     accept = (request.headers.get("accept") or "").lower()
@@ -836,7 +831,6 @@ async def submit_subagent_run(
             db,
             after=0,
             include_children=False,
-            redis_enabled=redis_enabled,
         )
         response.headers["X-Y-Point-Run-ID"] = run.id
         response.headers["X-Y-Point-After"] = "0"

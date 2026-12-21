@@ -350,10 +350,10 @@ class _FakeRedis:
 
 @pytest.mark.anyio
 async def test_distributed_concurrency_limiter_and_tool_execution_slot() -> None:
-    """验证 DistributedConcurrencyLimiter 本地 Semaphore、Redis Lua 原子准入与降级回退，以及 tool_execution_slot 容量拒绝。"""
+    """验证 DistributedConcurrencyLimiter 纯 Redis Lua 原子准入与异常 fail-closed，以及 tool_execution_slot 容量拒绝。"""
     limiter = DistributedConcurrencyLimiter()
     lease1 = await limiter.acquire("bucket:a", 1)
-    assert lease1 is not None and lease1.backend == "local"
+    assert lease1 is not None and lease1.backend == "redis"
     with pytest.raises(ConcurrencyLimitExceeded):
         await limiter.acquire("bucket:a", 1, wait_timeout_seconds=0.0)
     await limiter.release(lease1)
@@ -369,20 +369,20 @@ async def test_distributed_concurrency_limiter_and_tool_execution_slot() -> None
     async def _get_ok_redis() -> _FakeRedis:
         return fake_redis
 
-    async with limiter.slots([("r:g", 2), ("r:u", 1)], redis_enabled=True, redis_factory=_get_ok_redis) as rlease:
+    async with limiter.slots([("r:g", 2), ("r:u", 1)], redis_factory=_get_ok_redis) as rlease:
         assert rlease is not None and rlease.backend == "redis"
         with pytest.raises(ConcurrencyLimitExceeded):
-            await limiter.acquire_many([("r:g", 2), ("r:u", 1)], redis_enabled=True, redis_factory=_get_ok_redis)
+            await limiter.acquire_many([("r:g", 2), ("r:u", 1)], redis_factory=_get_ok_redis)
     assert len(fake_redis.zrem_calls) == 2
 
-    # Redis 不可用时优雅降级为本地 Semaphore
+    # Redis 不可用时 fail-closed 抛错（纯 Redis 单轨，无本地降级）
     failing_redis = _FakeRedis(fail=True)
 
     async def _get_bad_redis() -> _FakeRedis:
         return failing_redis
 
-    async with limiter.slot("fallback:k", 1, redis_enabled=True, redis_factory=_get_bad_redis) as fb:
-        assert fb is not None and fb.backend == "local"
+    with pytest.raises(RedisError):
+        await limiter.acquire("fallback:k", 1, redis_factory=_get_bad_redis)
 
     # tool_execution_slot 并发超限时抛 ToolCapacityError（显式设置 wait=0.0 立即拒绝）
     reset_tool_concurrency_limiter()
@@ -391,7 +391,6 @@ async def test_distributed_concurrency_limiter_and_tool_execution_slot() -> None
         tool_call_user_limit=1,
         tool_call_run_limit=1,
         tool_call_wait_timeout_seconds=0.0,
-        redis_enabled=False,
     )
     try:
         async with tool_execution_slot(1, "run-cap", ToolLeaseKind.CALL, 10, settings=tight):
@@ -411,7 +410,6 @@ async def test_tool_execution_slot_queues_background_run_and_fails_fast_for_api(
         tool_call_user_limit=1,
         tool_call_run_limit=1,
         tool_call_wait_timeout_seconds=2.0,
-        redis_enabled=False,
     )
     try:
         # 1) 后台 Run (run_id="run-queue") 排队等待并在首位约 50ms 后释放时成功获取
@@ -483,7 +481,6 @@ async def test_redis_release_uses_pipeline_and_non_aborting_fallback() -> None:
 
     async with limiter.slots(
         [("p:global", 2), ("p:user", 2), ("p:run", 2)],
-        redis_enabled=True,
         redis_factory=_get_pipe_redis,
     ) as lease:
         assert lease is not None and lease.backend == "redis"
@@ -512,7 +509,6 @@ async def test_redis_release_uses_pipeline_and_non_aborting_fallback() -> None:
 
     async with limiter.slots(
         [("t:global", 2), ("t:user", 2), ("t:run", 2)],
-        redis_enabled=True,
         redis_factory=_get_partial_redis,
     ) as lease2:
         assert lease2 is not None and lease2.backend == "redis"
@@ -532,7 +528,6 @@ async def test_run_governed_tool_call_converts_capacity_timeout_to_model_retry(t
         tool_call_user_limit=1,
         tool_call_run_limit=1,
         tool_call_wait_timeout_seconds=0.05,
-        redis_enabled=False,
     )
     app_settings = AppSettings(run=tight_run)
     try:

@@ -170,10 +170,10 @@ class ModelResilienceRegistry:
     async def acquire_concurrency_slot(
         self, provider_id: int, *, max_concurrency: int | None = None,
         wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
-        redis_enabled: bool = True, lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+        lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
         qos_lane: QoSLane = QoSLane.P0_INTERACTIVE, model_id: int | None = None,
     ) -> str | None:
-        del redis_enabled, qos_lane, model_id
+        del qos_lane, model_id
         if max_concurrency is None or max_concurrency <= 0:
             return None
         return await self._acquire_slot(
@@ -183,17 +183,16 @@ class ModelResilienceRegistry:
             lease_ttl_seconds=lease_ttl_seconds,
         )
 
-    async def release_concurrency_slot(self, provider_id: int, slot_token: str | None = None, *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def release_concurrency_slot(self, provider_id: int, slot_token: str | None = None) -> None:
         await self._release_slot(f"ypoint:provider:conc:{provider_id}", slot_token)
 
     async def acquire_tenant_concurrency_slot(
         self, tenant_id: int | None, *, max_concurrency: int | None = None,
         wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
-        redis_enabled: bool = True, lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+        lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
         qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
     ) -> str | None:
-        del redis_enabled, qos_lane
+        del qos_lane
         if tenant_id is None or max_concurrency is None or max_concurrency <= 0:
             return None
         return await self._acquire_slot(
@@ -203,8 +202,7 @@ class ModelResilienceRegistry:
             lease_ttl_seconds=lease_ttl_seconds,
         )
 
-    async def release_tenant_concurrency_slot(self, tenant_id: int | None, slot_token: str | None = None, *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def release_tenant_concurrency_slot(self, tenant_id: int | None, slot_token: str | None = None) -> None:
         if tenant_id is not None:
             await self._release_slot(f"ypoint:tenant:{int(tenant_id)}:conc", slot_token)
 
@@ -214,8 +212,7 @@ class ModelResilienceRegistry:
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return default
 
-    async def sync_cooldowns_from_redis(self, model_ids: Sequence[int], *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def sync_cooldowns_from_redis(self, model_ids: Sequence[int]) -> None:
         unique_ids = list(dict.fromkeys(int(mid) for mid in model_ids if int(mid) > 0))
         if not unique_ids:
             return
@@ -242,8 +239,7 @@ class ModelResilienceRegistry:
             return state.blocked_until - now
         return RECOVERY_PROBE_SECONDS if (state.blocked_until > 0 and state.probe_in_flight) else 0.0
 
-    async def check_circuit(self, model_id: int, *, redis_enabled: bool = True, sync_redis: bool = True) -> bool:
-        del redis_enabled
+    async def check_circuit(self, model_id: int, *, sync_redis: bool = True) -> bool:
         if sync_redis:
             await self.sync_cooldowns_from_redis([model_id])
         state, now = self._state(model_id), time.monotonic()
@@ -256,15 +252,13 @@ class ModelResilienceRegistry:
         state.pre_probe_blocked_until, state.probe_in_flight, state.blocked_until = state.blocked_until, True, now + RECOVERY_PROBE_SECONDS
         return True
 
-    async def release_probe(self, model_id: int, *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def release_probe(self, model_id: int) -> None:
         state = self._state(model_id)
         if state.probe_in_flight:
             state.probe_in_flight, state.blocked_until = False, state.pre_probe_blocked_until
         state.pre_probe_blocked_until = 0.0
 
-    async def record_success(self, model_id: int, *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def record_success(self, model_id: int) -> None:
         state = self._state(model_id)
         had_cooldown = state.blocked_until > 0 or state.consecutive_failures > 0
         state.blocked_until = state.pre_probe_blocked_until = 0.0
@@ -274,9 +268,8 @@ class ModelResilienceRegistry:
 
     async def record_failure(
         self, model_id: int, *, status_code: int | None = None, retry_after: float = 0.0,
-        is_connection_or_timeout: bool = False, is_probe: bool = False, redis_enabled: bool = True,
+        is_connection_or_timeout: bool = False, is_probe: bool = False, 
     ) -> None:
-        del redis_enabled
         state = self._state(model_id)
         state.probe_in_flight, state.pre_probe_blocked_until = False, 0.0
         state.consecutive_failures += 1
@@ -287,8 +280,7 @@ class ModelResilienceRegistry:
             exponent = max(0, state.consecutive_failures - CONNECTION_TIMEOUT_FAILURE_THRESHOLD)
             await self.open_cooldown(model_id, status_code or 503, min(COOLDOWN_LIMIT_SECONDS, CONNECTION_TIMEOUT_COOLDOWN_SECONDS * (2 ** min(exponent, 2))))
 
-    async def open_cooldown(self, model_id: int, status_code: int, delay_seconds: float, *, redis_enabled: bool = True) -> None:
-        del redis_enabled
+    async def open_cooldown(self, model_id: int, status_code: int, delay_seconds: float) -> None:
         state = self._state(model_id)
         bounded = max(1.0, min(COOLDOWN_LIMIT_SECONDS, float(delay_seconds)))
         target = time.monotonic() + bounded
@@ -321,11 +313,11 @@ class TargetSlotGuard:
 @asynccontextmanager
 async def guarded_target_slot(
     model_id: int, provider_id: int, *, max_concurrency: int | None, wait_timeout_seconds: float,
-    lease_ttl_seconds: float, redis_enabled: bool = True, sync_redis: bool = True,
+    lease_ttl_seconds: float, sync_redis: bool = True,
     tenant_id: int | None = None, tenant_max_concurrency: int | None = None, qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
 ) -> AsyncGenerator[TargetSlotGuard, None]:
     """统一执行模型冷却校验与租户/供应商分布式并发槽位准入。"""
-    del redis_enabled, qos_lane
+    del qos_lane
     registry = get_resilience_registry()
     is_probe = await registry.check_circuit(model_id, sync_redis=sync_redis)
     tenant_token: str | None = None
@@ -354,10 +346,9 @@ async def guarded_target_slot(
 
 async def handle_target_failure(
     exc: Exception, *, model_id: int, current_context_window: int | None, remaining_context_windows: Sequence[int | None],
-    is_probe: bool, redis_enabled: bool = True, emitted_to_caller: bool = False,
+    is_probe: bool, emitted_to_caller: bool = False,
 ) -> bool:
     """记录上游失败冷却并判定是否允许切换备选模型；半流故障仍记录冷却，仅禁止切换。"""
-    del redis_enabled
     registry = get_resilience_registry()
     can_failover = (not emitted_to_caller) and bool(remaining_context_windows)
     if is_model_context_overflow(exc):

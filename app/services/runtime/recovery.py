@@ -906,9 +906,9 @@ async def _pause_recovery_interrupt(
                     )
         paused_run = await db.get(AgentRun, ctx.run_id)
         signals = pop_post_commit_signals(db)
-    await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+    await notify_run_event(ctx.run_id)
     if signals:
-        await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+        await flush_post_commit_signals(ctx.sessions, signals)
     assert paused_run is not None
     return paused_run
 
@@ -1356,7 +1356,7 @@ async def _recover_planned_tool_step(
         async with ctx.sessions() as db:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error")
             live_facts = await resolve_run_policy_facts(db, current_run, settings=ctx.settings)
             live_session_allowed = frozenset(await allowed_session_tools(db, current_run, run_settings=ctx.settings.run))
             if needed_interrupt_ids:
@@ -1398,7 +1398,7 @@ async def _recover_planned_tool_step(
             resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
             if not live_facts.principal_active:
                 return await finish_interrupted(
-                    ctx.sessions, ctx.run_id, ctx.attempt, "agent_access_revoked", redis_enabled=ctx.settings.run.redis_enabled
+                    ctx.sessions, ctx.run_id, ctx.attempt, "agent_access_revoked"
                 )
             parsed_args, args_err_msg = _safe_tool_call_args_dict(tc)
             if parsed_args is None:
@@ -1737,26 +1737,26 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
     """从单库 RunStepSnapshot 直接装载恢复态或上一闭合步骤快照（零事件磁带拼接）。"""
     if ctx.resume:
         if ctx.interrupt is None or not ctx.run.checkpoint_id:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
         handler = get_interrupt_handler(ctx.interrupt.kind)
         interrupt_allowed_names = {name for name, gated in ctx.resolved_toolset.interrupt_on.items() if gated}
         state: HarnessState | None = None
         async with ctx.sessions() as db:
             snapshot = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
             if snapshot is None or snapshot.run_id != ctx.run_id or not isinstance(snapshot.pending_interrupt_json, dict):
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
             try:
                 resumed_cursor = decode_step_cursor(snapshot)
             except UnsupportedCursorVersionError:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
             pending_json = dict(snapshot.pending_interrupt_json)
             raw_kind, raw_payload = pending_json.get("kind"), pending_json.get("raw_payload")
             if not isinstance(raw_kind, str) or not isinstance(raw_payload, Mapping):
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
             try:
                 pending_kind = InterruptKind(raw_kind)
             except ValueError:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
             checkpoint_valid = bool(
                 snapshot.id == ctx.run.checkpoint_id
                 and await handler.verify_checkpoint(
@@ -1794,7 +1794,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             if checkpoint_valid:
                 state = await load_harness_state(db, snapshot)
         if not checkpoint_valid or state is None:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
         async with ctx.sessions.begin() as db:
             await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
             if ctx.interrupt.kind == InterruptKind.USER_QUESTION and isinstance(ctx.interrupt.resolution, Mapping):
@@ -1875,7 +1875,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     ctx.run_id,
                     ctx.attempt,
                     "checkpoint_mismatch",
-                    redis_enabled=ctx.settings.run.redis_enabled,
                 )
             try:
                 decoded_cursor = decode_step_cursor(drain_snap)
@@ -1885,7 +1884,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     ctx.run_id,
                     ctx.attempt,
                     "checkpoint_error",
-                    redis_enabled=ctx.settings.run.redis_enabled,
                 )
             drain_state = await load_harness_state(db, drain_snap)
         if drain_snap is not None and drain_state is not None:
@@ -1918,7 +1916,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     ctx.run_id,
                     ctx.attempt,
                     "checkpoint_mismatch",
-                    redis_enabled=ctx.settings.run.redis_enabled,
                 )
             if decoded_cursor.phase == CursorPhase.TOOL_PLANNED:
                 if not (drain_state.messages and isinstance(drain_state.messages[-1], ModelResponse) and drain_state.messages[-1].tool_calls):
@@ -1927,7 +1924,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                         ctx.run_id,
                         ctx.attempt,
                         "checkpoint_mismatch",
-                        redis_enabled=ctx.settings.run.redis_enabled,
                     )
                 return await _recover_planned_tool_step(
                     ctx,
@@ -1968,7 +1964,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         prior_run = await db.scalar(select(AgentRun).where(*prior_filters).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
 
     if expected_checkpoint_id is not None and snapshot is None:
-        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
 
     if base_state is None:
         base_state = HarnessState()
@@ -2014,7 +2010,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         if inherited_task_list is not None:
             async with ctx.sessions.begin() as db:
                 await persist_run_task_list(db, ctx.run_id, ctx.attempt, inherited_task_list)
-            await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+            await notify_run_event(ctx.run_id)
     if inherited_task_list is not None:
         for cap in ctx.resolved_toolset.capabilities:
             if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):

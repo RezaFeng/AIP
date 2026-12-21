@@ -13,16 +13,16 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import create_async_engine
 import yaml
 
 from app.core.config import get_config
 from app.core.settings import AppSettings, WorkerSettings
 from app.db.session import probe_pg_service_role
-from app.models.base import Base
 from app.models.run import DistributedLease, RunWorkerHeartbeat
 from app.services.worker.maintenance import try_acquire_or_renew_lease
 from app.services.worker.scheduler import WorkerRuntime, read_worker_health_marker
+from tests.support.postgres import isolated_postgres_db
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,12 +35,11 @@ def _load_preflight_module() -> Any:
     return mod
 
 
-async def _run_healthcheck(db_path: Path, *, runtime_dir: Path, instance_id: str, mode: str = "liveness") -> int:
+async def _run_healthcheck(pg_env: dict[str, str], *, runtime_dir: Path, instance_id: str, mode: str = "liveness") -> int:
     env = os.environ.copy()
     env.update(
         {
-            "DB_BACKEND": "sqlite",
-            "SQLITE_DATABASE": str(db_path),
+            **pg_env,
             "WORKER_RUNTIME_DIR": str(runtime_dir),
             "WORKER_INSTANCE_ID": instance_id,
             "WORKER_HEALTH_FILE": "",
@@ -85,14 +84,17 @@ def test_compose_isolates_per_container_tmpfs_and_preserves_shared_asset_volumes
 
 @pytest.mark.anyio
 async def test_two_concurrent_workers_isolation_drain_terminate_restart_and_scoped_cleanup(tmp_path: Path) -> None:
-    """双 Worker 并发运行在同一基础目录下：排空/终止/重启/清理 A 绝不影响 B 的健康、临时目录与租约。"""
-    db_path = tmp_path / "dual_workers.sqlite"
+    """双 Worker 并发运行在同一基础目录下：排空/终止/重启/清理 A 绝不影响 B 的健康、临时目录与租约（真实 PG16）。"""
     shared_runtime_root = tmp_path / "runtime-root"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+    async with isolated_postgres_db("dual_workers") as (engine, sessions, _db_name):
+        pg_url = make_url(engine.url.render_as_string(hide_password=False))
+        db_path = {
+            "POSTGRESQL_HOSTNAME": pg_url.host or "127.0.0.1",
+            "POSTGRESQL_PORT": str(pg_url.port or 5432),
+            "POSTGRESQL_USERNAME": pg_url.username or "postgres",
+            "POSTGRESQL_PASSWORD": pg_url.password or "",
+            "POSTGRESQL_DATABASE": pg_url.database or "postgres",
+        }
 
         async def _noop_resolver(_db: Any, _run: Any) -> Any:
             return ()
@@ -227,8 +229,6 @@ async def test_two_concurrent_workers_isolation_drain_terminate_restart_and_scop
                 rt_a.request_drain()
                 await asyncio.wait_for(task_a, timeout=5.0)
             await asyncio.wait_for(task_b, timeout=5.0)
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.anyio

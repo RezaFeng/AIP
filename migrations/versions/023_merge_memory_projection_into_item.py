@@ -289,6 +289,10 @@ def upgrade() -> None:
     _backfill_missing_search_text(bind)
 
     if is_pg:
+        op.execute(
+            f"COMMENT ON TABLE {_ITEM_TABLE} IS "
+            "'记忆条目表（生效条目原位递增版本，内置强一致词法检索文本与唯一向量列，待审建议为独立行）'"
+        )
         if has_trgm:
             op.execute(f"CREATE INDEX IF NOT EXISTS ix_{_ITEM_TABLE}_trgm ON {_ITEM_TABLE} USING gin (search_text gin_trgm_ops)")
         if has_vector and _has_column(bind, _ITEM_TABLE, "embedding"):
@@ -426,6 +430,11 @@ def downgrade() -> None:
 
     if is_pg:
         _drop_pg_item_indexes()
+        if _has_table(bind, _ITEM_TABLE):
+            op.execute(
+                f"COMMENT ON TABLE {_ITEM_TABLE} IS "
+                "'记忆条目表（生效条目原位递增版本，待审建议为带目标与预期版本的独立行）'"
+            )
 
     present_cols = [name for name in _ALL_MERGED_COLUMN_NAMES if _has_column(bind, _ITEM_TABLE, name)]
     if present_cols:

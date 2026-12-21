@@ -155,12 +155,11 @@ class DistributedConcurrencyLimiter:
         *,
         wait_timeout_seconds: float = 0.0,
         lease_ttl_seconds: float = 300.0,
-        redis_enabled: bool = True,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
         priority: int = 0,
     ) -> ConcurrencyLease | None:
         """原子获取一个或多个 Redis ZSET 并发桶租约；满额超时抛 ConcurrencyLimitExceeded。"""
-        del redis_enabled, priority  # 待 integrator-p3 统一全仓清理
+        del priority  # 待 integrator-p3 统一全仓清理
         deduped: dict[str, int] = {}
         for key, limit in buckets:
             if limit is None or limit <= 0:
@@ -207,7 +206,6 @@ class DistributedConcurrencyLimiter:
         *,
         wait_timeout_seconds: float = 0.0,
         lease_ttl_seconds: float = 300.0,
-        redis_enabled: bool = True,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
         priority: int = 0,
     ) -> ConcurrencyLease | None:
@@ -218,7 +216,6 @@ class DistributedConcurrencyLimiter:
             ((key, limit),),
             wait_timeout_seconds=wait_timeout_seconds,
             lease_ttl_seconds=lease_ttl_seconds,
-            redis_enabled=redis_enabled,
             redis_factory=redis_factory,
             priority=priority,
         )
@@ -262,7 +259,6 @@ class DistributedConcurrencyLimiter:
         *,
         wait_timeout_seconds: float = 0.0,
         lease_ttl_seconds: float = 300.0,
-        redis_enabled: bool = True,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
         priority: int = 0,
     ) -> AsyncGenerator[ConcurrencyLease | None, None]:
@@ -270,7 +266,6 @@ class DistributedConcurrencyLimiter:
             buckets,
             wait_timeout_seconds=wait_timeout_seconds,
             lease_ttl_seconds=lease_ttl_seconds,
-            redis_enabled=redis_enabled,
             redis_factory=redis_factory,
             priority=priority,
         )
@@ -293,7 +288,6 @@ class DistributedConcurrencyLimiter:
         *,
         wait_timeout_seconds: float = 0.0,
         lease_ttl_seconds: float = 300.0,
-        redis_enabled: bool = True,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
         priority: int = 0,
     ) -> AsyncGenerator[ConcurrencyLease | None, None]:
@@ -301,7 +295,6 @@ class DistributedConcurrencyLimiter:
             () if limit is None or limit <= 0 else ((key, limit),),
             wait_timeout_seconds=wait_timeout_seconds,
             lease_ttl_seconds=lease_ttl_seconds,
-            redis_enabled=redis_enabled,
             redis_factory=redis_factory,
             priority=priority,
         ) as lease:

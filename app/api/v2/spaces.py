@@ -108,7 +108,7 @@ async def create_space_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceOut:
-    out = await create_space(db, actor, body, redis_enabled=get_config().REDIS_ENABLED)
+    out = await create_space(db, actor, body)
     set_etag(response, out.version)
     return out
 
@@ -160,7 +160,6 @@ async def update_space_route(
         actor.id,
         body,
         expected_version=expected_version,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     set_etag(response, out.version)
     return out
@@ -173,7 +172,7 @@ async def delete_space_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_space(db, space_id, actor.id, expected_version=expected_version, redis_enabled=get_config().REDIS_ENABLED)
+    await delete_space(db, space_id, actor.id, expected_version=expected_version)
     return Response(status_code=204)
 
 
@@ -203,7 +202,7 @@ async def add_space_members_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[SpaceMemberOut]:
-    return await add_space_members(db, space_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+    return await add_space_members(db, space_id, actor.id, body)
 
 
 @router.post("/{space_id}/members/{user_id}/update", response_model=SpaceMemberOut, summary="调整空间成员角色或转让群主")
@@ -214,7 +213,7 @@ async def update_space_member_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceMemberOut:
-    return await update_space_member_role(db, space_id, user_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+    return await update_space_member_role(db, space_id, user_id, actor.id, body)
 
 
 @router.post("/{space_id}/members/{user_id}/remove", status_code=204, response_class=Response, summary="移出空间成员并级联校验凭据委托")
@@ -224,7 +223,7 @@ async def remove_space_member_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await remove_space_member(db, space_id, user_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    await remove_space_member(db, space_id, user_id, actor.id)
     return Response(status_code=204)
 
 
@@ -255,7 +254,6 @@ async def update_space_assistant_route(
         actor.id,
         body,
         expected_version=expected_version,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     set_etag(response, out.version)
     return out
@@ -277,7 +275,7 @@ async def add_space_agent_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceAgentOut:
-    return await add_space_agent(db, space_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+    return await add_space_agent(db, space_id, actor.id, body)
 
 
 @router.post("/{space_id}/agents/{agent_id}/update", response_model=SpaceAgentOut, summary="调整单个群内智能体的读写与审批策略")
@@ -288,7 +286,7 @@ async def update_space_agent_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceAgentOut:
-    return await update_space_agent(db, space_id, agent_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+    return await update_space_agent(db, space_id, agent_id, actor.id, body)
 
 
 @router.post("/{space_id}/agents/{agent_id}/remove", status_code=204, response_class=Response, summary="移出群内智能体并终止在途任务")
@@ -298,7 +296,7 @@ async def remove_space_agent_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await remove_space_agent(db, space_id, agent_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    await remove_space_agent(db, space_id, agent_id, actor.id)
     return Response(status_code=204)
 
 
@@ -311,7 +309,7 @@ async def reset_space_agent_thread_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceAgentThreadResetOut:
-    return await reset_space_agent_thread(db, space_id, agent_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    return await reset_space_agent_thread(db, space_id, agent_id, actor.id)
 
 
 @router.get("/{space_id}/sessions", response_model=list[SpaceSessionOut], summary="查看协作空间话题会话列表")
@@ -372,7 +370,6 @@ async def post_space_message_route(
         artifact_settings=cfg.to_artifact_settings(),
         mcp_settings=cfg.to_mcp_settings(),
         run_settings=cfg.to_run_runtime_settings(),
-        redis_enabled=cfg.REDIS_ENABLED,
     )
 
 
@@ -383,7 +380,7 @@ async def withdraw_space_message_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceMessageOut:
-    return await withdraw_space_message(db, space_id, message_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    return await withdraw_space_message(db, space_id, message_id, actor.id)
 
 
 @router.get("/{space_id}/events", response_class=StreamingResponse, summary="订阅协作空间统一实时 SSE 事件流")
@@ -402,7 +399,6 @@ async def stream_space_events_route(
         db,
         after_seq=after_seq,
         last_event_id=last_event_id,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 
@@ -458,7 +454,6 @@ async def attach_space_files_route(
         space_id,
         body.artifact_ids,
         actor,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 
@@ -469,7 +464,7 @@ async def delete_space_file_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_space_file(db, space_id, file_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    await delete_space_file(db, space_id, file_id, actor.id)
     return Response(status_code=204)
 
 
@@ -590,7 +585,6 @@ async def delete_space_automation_route(
         automation_id,
         actor.id,
         expected_version=expected_version,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     return Response(status_code=204)
 
@@ -608,7 +602,6 @@ async def cancel_space_automation_run_route(
         space_id,
         automation_id,
         actor.id,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     set_etag(response, out.version)
     return out

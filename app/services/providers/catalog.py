@@ -637,17 +637,17 @@ def register_provider_invalidation_broadcaster(broadcaster: ProviderInvalidation
 
 
 async def _invalidate_and_broadcast_provider(
-    provider_id: int, *, abort_active: bool, reason: str, revoked_version: int | None = None, redis_enabled: bool = False,
+    provider_id: int, *, abort_active: bool, reason: str, revoked_version: int | None = None, 
 ) -> None:
     await get_provider_client_pool().invalidate_async(provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version)
     if (broadcaster := _PROVIDER_INVALIDATION_BROADCASTER.get()) is not None:
         with suppress(Exception):
-            await broadcaster(provider_id=provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version, redis_enabled=redis_enabled)
+            await broadcaster(provider_id=provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version)
 
 
 async def update_provider(
     db: AsyncSession, provider_id: int, actor_id: int, body: ProviderUpdateIn, *,
-    expected_version: int, actor: RequestActorContext | None = None, redis_enabled: bool = False,
+    expected_version: int, actor: RequestActorContext | None = None, 
 ) -> ProviderOut:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -711,14 +711,14 @@ async def update_provider(
     abort_active = bool(creds_changed or provider.status == 0)
     await _invalidate_and_broadcast_provider(
         provider.id, abort_active=abort_active, reason="credentials_revoked" if abort_active else "config_changed",
-        revoked_version=int(provider.version) if provider.status == 0 else max(0, int(provider.version) - 1), redis_enabled=redis_enabled,
+        revoked_version=int(provider.version) if provider.status == 0 else max(0, int(provider.version) - 1), 
     )
     return _serialize_provider(provider, actor=actor)
 
 
 async def deactivate_provider(
     db: AsyncSession, provider_id: int, actor_id: int, body: ProviderDeactivateIn | None = None, *,
-    expected_version: int, actor: RequestActorContext | None = None, redis_enabled: bool = False,
+    expected_version: int, actor: RequestActorContext | None = None, 
 ) -> ProviderDeactivateOut:
     """单事务原子迁移全部通道下模型引用并停用供应商连接。"""
     provider = await get_provider_or_404(db, provider_id)
@@ -751,7 +751,7 @@ async def deactivate_provider(
         await commit_catalog(db)
     await _invalidate_and_broadcast_provider(
         provider.id, abort_active=True, reason="provider_deactivated",
-        revoked_version=int(provider.version), redis_enabled=redis_enabled,
+        revoked_version=int(provider.version), 
     )
     return ProviderDeactivateOut(
         provider_id=provider.id, status=0, migrated_agents=counts[0], cleared_slots=counts[1],
@@ -761,7 +761,7 @@ async def deactivate_provider(
 
 async def delete_provider(
     db: AsyncSession, provider_id: int, actor_id: int, *, expected_version: int,
-    actor: RequestActorContext | None = None, redis_enabled: bool = False,
+    actor: RequestActorContext | None = None, 
 ) -> None:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -775,7 +775,7 @@ async def delete_provider(
         await db.commit()
     await _invalidate_and_broadcast_provider(
         provider.id, abort_active=True, reason="provider_deleted",
-        revoked_version=int(provider.version), redis_enabled=redis_enabled,
+        revoked_version=int(provider.version), 
     )
 
 

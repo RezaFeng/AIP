@@ -42,7 +42,7 @@ pytestmark = pytest.mark.slow
 _RLS_VERIFIED_TABLES: tuple[str, ...] = (
     "yp_collab_space",
     "yp_collab_space_agent",
-    "yp_memory_projection",
+    "yp_memory_item",
     "yp_agent_run",
     "yp_run_step_snapshot",
     "yp_run_tool_action",
@@ -187,7 +187,7 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
     finally:
         await primary_after_eng.dispose()
 
-    assert post_snapshot["alembic_version"] == "019"
+    assert post_snapshot["alembic_version"] == "023"
     assert post_snapshot["spaces"] == pre_snapshot["spaces"]
     assert post_snapshot["space_agents"] == pre_snapshot["space_agents"]
     assert post_snapshot["audits"] == pre_snapshot["audits"]
@@ -288,7 +288,6 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
 
         pg_alembic_env = {
             **os.environ,
-            "DB_BACKEND": "postgresql",
             "POSTGRESQL_HOSTNAME": pg_host,
             "POSTGRESQL_PORT": str(pg_port),
             "POSTGRESQL_USERNAME": migration_role,
@@ -338,7 +337,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
                     await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
                     await _owner_tx(lambda conn: assert_backfill_for_seed(conn, "013", is_pg=True))
                     post_pg_snapshot = await _owner_tx(lambda conn: snapshot_013_business_state(conn, is_pg=True))
-                    assert post_pg_snapshot["alembic_version"] == "019"
+                    assert post_pg_snapshot["alembic_version"] == "023"
                     assert post_pg_snapshot["spaces"] == pre_pg_snapshot["spaces"]
                     assert post_pg_snapshot["space_agents"] == pre_pg_snapshot["space_agents"]
                     assert post_pg_snapshot["audits"] == pre_pg_snapshot["audits"]
@@ -396,29 +395,29 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
             # 4) 负向漂移检测 B/C（0-P2-01）：完全删除扩展索引 & 替换为同名 B-tree(id) 均必须被 alembic check 拦截，恢复正确 HNSW 后重新通过
             try:
                 async with owner_engine.begin() as conn:
-                    await conn.execute(text("DROP INDEX ix_yp_memory_projection_hnsw_768"))
+                    await conn.execute(text("DROP INDEX ix_yp_memory_item_hnsw_768"))
                     verified_after_drop = await conn.run_sync(verified_pg_extension_indexes)
-                    assert ("yp_memory_projection", "ix_yp_memory_projection_hnsw_768") not in verified_after_drop
+                    assert ("yp_memory_item", "ix_yp_memory_item_hnsw_768") not in verified_after_drop
                 drop_res = await asyncio.to_thread(run_alembic_raw, pg_alembic_env, "check")
-                assert drop_res.returncode != 0, "完全缺失扩展索引 ix_yp_memory_projection_hnsw_768 未被 alembic check 拦截"
-                assert "ix_yp_memory_projection_hnsw_768" in (drop_res.stdout + "\n" + drop_res.stderr)
+                assert drop_res.returncode != 0, "完全缺失扩展索引 ix_yp_memory_item_hnsw_768 未被 alembic check 拦截"
+                assert "ix_yp_memory_item_hnsw_768" in (drop_res.stdout + "\n" + drop_res.stderr)
 
                 async with owner_engine.begin() as conn:
-                    await conn.execute(text("CREATE INDEX ix_yp_memory_projection_hnsw_768 ON yp_memory_projection (id)"))
+                    await conn.execute(text("CREATE INDEX ix_yp_memory_item_hnsw_768 ON yp_memory_item (id)"))
                     verified_after_tamper = await conn.run_sync(verified_pg_extension_indexes)
-                    assert ("yp_memory_projection", "ix_yp_memory_projection_hnsw_768") not in verified_after_tamper
+                    assert ("yp_memory_item", "ix_yp_memory_item_hnsw_768") not in verified_after_tamper
                 tamper_res = await asyncio.to_thread(run_alembic_raw, pg_alembic_env, "check")
                 assert tamper_res.returncode != 0, "同名普通 B-tree 替换 HNSW 索引未被 alembic check 拦截"
-                assert "ix_yp_memory_projection_hnsw_768" in (tamper_res.stdout + "\n" + tamper_res.stderr)
+                assert "ix_yp_memory_item_hnsw_768" in (tamper_res.stdout + "\n" + tamper_res.stderr)
             finally:
                 async with owner_engine.begin() as conn:
-                    await conn.execute(text("DROP INDEX IF EXISTS ix_yp_memory_projection_hnsw_768"))
+                    await conn.execute(text("DROP INDEX IF EXISTS ix_yp_memory_item_hnsw_768"))
                     await conn.execute(
                         text(
-                            "CREATE INDEX ix_yp_memory_projection_hnsw_768 "
-                            "ON yp_memory_projection "
+                            "CREATE INDEX ix_yp_memory_item_hnsw_768 "
+                            "ON yp_memory_item "
                             "USING hnsw ((embedding::vector(768)) vector_cosine_ops) "
-                            "WHERE vector_dims(embedding) = 768"
+                            "WHERE state = 'active' AND is_deleted = 0 AND vector_dims(embedding) = 768"
                         )
                     )
             await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")

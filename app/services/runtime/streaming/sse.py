@@ -72,13 +72,11 @@ async def bump_blackboard_revision(
     *,
     session_id: str | None = None,
     project_id: str | None = None,
-    redis_enabled: bool | None = None,
 ) -> int:
     """递增会话与/或项目工作区黑板修订号（委派至 bus.py 跨进程总线）。"""
     return await bump_blackboard_scopes(
         session_id=session_id,
         project_id=project_id,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -86,13 +84,11 @@ async def get_blackboard_revision(
     *,
     session_id: str | None = None,
     project_id: str | None = None,
-    redis_enabled: bool | None = None,
 ) -> int:
     """读取会话与/或项目工作区黑板当前聚合修订号（委派至 bus.py 跨进程总线）。"""
     return await get_blackboard_scopes_revision(
         session_id=session_id,
         project_id=project_id,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -510,7 +506,6 @@ async def sync_tracker_events(
     *,
     latest_seq: int | None = None,
     latest_ag_ui_count: int | None = None,
-    redis_enabled: bool = False,
     max_frames: int = SSE_MAX_CATCHUP_BATCH,
 ) -> tuple[list[dict], list[str], bool]:
     """有界消费流缓冲与 PG 折叠展开回放（单轮至多 max_frames 帧），并同步已发布产物通知。"""
@@ -525,7 +520,6 @@ async def sync_tracker_events(
             tracker.run_id,
             tracker.cursor,
             limit=budget - len(frames),
-            redis_enabled=redis_enabled,
         )
         if buffered:
             had_activity = True
@@ -555,7 +549,6 @@ async def sync_tracker_events(
             tracker.run_id,
             tracker.cursor,
             limit=budget - len(frames),
-            redis_enabled=redis_enabled,
         )
         if tail_buffered:
             had_activity = True
@@ -563,7 +556,7 @@ async def sync_tracker_events(
                 tracker.cursor = int(item["sequence"])
                 frames.append({"sequence": tracker.cursor, "event": item["event"]})
 
-    buf_tail = await buffered_tail_seq(tracker.run_id, redis_enabled=redis_enabled)
+    buf_tail = await buffered_tail_seq(tracker.run_id)
     high_water = max(resolved_ag_ui, buf_tail)
     tracker.has_more_catchup = high_water > tracker.cursor
 
@@ -634,7 +627,6 @@ async def build_run_stream(
     last_event_id: str | None = None,
     stop_at_interrupt: bool = False,
     include_children: bool = False,
-    redis_enabled: bool = False,
     max_catchup_batch: int = SSE_MAX_CATCHUP_BATCH,
     max_live_buffer: int = SSE_MAX_LIVE_BUFFER_FRAMES,
     pg_poll_interval_seconds: float = SSE_PG_FALLBACK_POLL_SECONDS,
@@ -648,7 +640,7 @@ async def build_run_stream(
         parsed_last_event_seq = int(value)
     current_ag_ui_seq = max(
         await max_ag_ui_seq(db, run_id),
-        await buffered_tail_seq(run_id, redis_enabled=redis_enabled),
+        await buffered_tail_seq(run_id),
     )
     if parsed_last_event_seq is not None:
         if parsed_last_event_seq > current_ag_ui_seq:
@@ -725,7 +717,6 @@ async def build_run_stream(
             # 先订阅总线并截取高水位尾游标，再执行首次追赶读取，确保交错写入零漏帧且由状态机去重
             async with LiveStreamSubscription(
                 subscribe_keys=(main_key,),
-                redis_enabled=redis_enabled,
             ) as subscription:
                 while not await request.is_disconnected():
                     if time.time() >= token_expires_at:
@@ -799,7 +790,6 @@ async def build_run_stream(
                             current_run,
                             latest_seq=seqs.get(run_id, 0),
                             latest_ag_ui_count=ag_ui_counts.get(run_id, 0),
-                            redis_enabled=redis_enabled,
                             max_frames=max_catchup_batch,
                         )
                         latest_p_ag_ui = (
@@ -887,7 +877,6 @@ async def build_run_stream(
                                 child,
                                 latest_seq=seqs.get(cid, 0),
                                 latest_ag_ui_count=ag_ui_counts.get(cid, 0),
-                                redis_enabled=redis_enabled,
                                 max_frames=max_catchup_batch,
                             )
                             any_pg_activity = any_pg_activity or c_activity or (c_state_payload is not None)
@@ -926,7 +915,6 @@ async def build_run_stream(
                                 current_bb_rev = await get_blackboard_revision(
                                     session_id=current_run.session_id,
                                     project_id=current_run.project_id,
-                                    redis_enabled=redis_enabled,
                                 )
                                 bb_due = (
                                     replay_state.last_blackboard_revision is None

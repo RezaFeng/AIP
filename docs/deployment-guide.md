@@ -202,7 +202,7 @@ docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-com
   1. 在 `.env` 中设置 `DOCKER_ARTIFACT_S3_ENDPOINT_URL`（以及宿主机访问用的 `ARTIFACT_S3_ENDPOINT_URL`、按需设置 `ARTIFACT_S3_PUBLIC_ENDPOINT_URL`）、`ARTIFACT_S3_BUCKET`、`ARTIFACT_S3_REGION`、`ARTIFACT_S3_ACCESS_KEY_ID`、`ARTIFACT_S3_SECRET_ACCESS_KEY`；
   2. `docker/preflight.py` 会在容器启动前自动校验 S3 连通性、幂等确保目标桶存在并尝试下发 Bucket CORS 规则；
   3. 如不再需要内置 RustFS，可在部署时只启动外部依赖对应的业务服务或对接企业现有对象存储集群。
-- **高并发 SSE 水平扩容说明**：`api` 容器启用 `REDIS_ENABLED=true` 后，每进程仅复用 **1 条** 共享 Redis Pub/Sub 连接（`yp:stream:notify`）多路唤醒所有并发 SSE 客户端，并将数据库鉴权复核周期收敛至 30 秒（配合零 DB 内存 JWT 过期即断），可直接横向扩展多台 `api` 承载万级长连接。
+- **高并发 SSE 水平扩容说明**：`api` 容器无条件经共享 Redis Pub/Sub 连接（每进程 **1 条** `yp:stream:notify`）多路唤醒所有并发 SSE 客户端，并将数据库鉴权复核周期收敛至 30 秒（配合零 DB 内存 JWT 过期即断），可直接横向扩展多台 `api` 承载高并发长连接。
 - **日常命令**：
   ```bash
   # 查看状态与近期日志（容器默认按 20m x 5 压缩轮转）

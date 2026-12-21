@@ -176,8 +176,8 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
 
         # 4) 模拟子代理挂起在 TOOL_APPROVAL 中断，验证空间红点、任务树冒泡置顶与 SSE parent_run_id
         stream_key = space_stream_key(space_id)
-        tail = await current_stream_tail(stream_key, redis_enabled=False)
-        async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+        tail = await current_stream_tail(stream_key)
+        async with LiveStreamSubscription({stream_key: tail}) as sub:
             async with env.sessions.begin() as db:
                 child_run = await db.get(AgentRun, child_run_id)
                 assert child_run is not None
@@ -198,7 +198,7 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
                 await _space_interrupt_persisted_listener(db, interrupt)
                 await _space_run_state_listener(db, child_run, RunState.INTERRUPTED, child_run.update_time)
             async with env.sessions() as db:
-                await drain_space_events(db, redis_enabled=False)
+                await drain_space_events(db)
 
             sse_entries = await sub.read(timeout=1.0)
             payloads = [entry.get("payload") or {} for _k, entry in sse_entries]
@@ -512,8 +512,8 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
         assert old_route.status_code == 404
 
         stream_key = space_stream_key(space_id)
-        tail = await current_stream_tail(stream_key, redis_enabled=False)
-        async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+        tail = await current_stream_tail(stream_key)
+        async with LiveStreamSubscription({stream_key: tail}) as sub:
             upd = await client.post(
                 f"/api/v2/runs/{r2['run_id']}/update-queued",
                 headers={**alice_h, "If-Match": f'"{r2["version"]}"'},
@@ -775,8 +775,8 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
         # P1-4: 后台子代理在父运行完成后终结 -> 归档其 READY DELIVERABLE 到 CollabFile 并发 file.updated，且不发 CollabMessage
         late_art_id = str(uuid4())
         stream_key = space_stream_key(space_id)
-        tail = await current_stream_tail(stream_key, redis_enabled=False)
-        async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+        tail = await current_stream_tail(stream_key)
+        async with LiveStreamSubscription({stream_key: tail}) as sub:
             async with env.sessions() as db:
                 await db.execute(
                     update(RunInterrupt)
@@ -810,7 +810,7 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
                 assert claimed_child is not None
                 await complete_run(db, child_run_id, attempt_from_run(claimed_child))
                 await db.commit()
-                await drain_space_events(db, redis_enabled=False)
+                await drain_space_events(db)
             sse_entries = await sub.read(timeout=1.0)
 
         async with env.sessions() as db:

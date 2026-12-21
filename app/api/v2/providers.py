@@ -4,7 +4,6 @@
 from fastapi import APIRouter, Body, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.governance import PermissionCode
 from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, require_permission
@@ -115,7 +114,6 @@ async def update_provider_route(
         body,
         expected_version=expected_version,
         actor=actor,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     set_etag(response, out.version)
     return out
@@ -136,7 +134,6 @@ async def deactivate_provider_route(
         body,
         expected_version=expected_version,
         actor=actor,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 
@@ -153,7 +150,6 @@ async def delete_provider_route(
         actor.user_id,
         expected_version=expected_version,
         actor=actor,
-        redis_enabled=get_config().REDIS_ENABLED,
     )
     return Response(status_code=204)
 

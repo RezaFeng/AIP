@@ -128,7 +128,6 @@ async def resolve_stored_model(
     run: AgentRun,
     *,
     output_cap: int | None = None,
-    redis_enabled: bool = False,
 ) -> Model:
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
@@ -179,7 +178,6 @@ async def resolve_stored_model(
         thinking_mode=run.agent_thinking_mode,
         session_id=run.session_id,
         request_context=request_context,
-        redis_enabled=redis_enabled,
         tenant_max_concurrency=tenant_max_concurrency,
     )
 
@@ -196,14 +194,7 @@ async def execute_claimed_run(
     drain_event: asyncio.Event | None = None,
 ) -> AgentRun | None:
     active_settings = settings if settings is not None else AppSettings()
-    redis_enabled = active_settings.run.redis_enabled
     effective_model_resolver: ModelResolver = resolve_model
-    if resolve_model is resolve_stored_model and redis_enabled:
-
-        async def _resolve_with_redis(db: AsyncSession, run: AgentRun) -> Model:
-            return await resolve_stored_model(db, run, redis_enabled=True)
-
-        effective_model_resolver = _resolve_with_redis
 
     run = claimed.run
     current_task = asyncio.current_task()
@@ -257,14 +248,12 @@ async def dispatch_next_run(
 ) -> AgentRun | None:
     active_settings = settings if settings is not None else AppSettings()
     max_parallel = active_settings.run.max_parallel_subagents
-    redis_enabled = active_settings.run.redis_enabled
     claimed = await claim_next_run(
         sessions,
         include_approved=resolve_tools is not None,
         max_parallel_subagents=max_parallel,
         worker_id=worker_id,
         lease_seconds=None if worker_id is not None else active_settings.worker.fallback_lease_seconds,
-        redis_enabled=redis_enabled,
     )
     if claimed is None:
         return None

@@ -1348,7 +1348,6 @@ async def _persist_generated_artifact(
     max_total_bytes: int | None,
     max_file_count: int | None,
     settings: ArtifactStorageSettings,
-    redis_enabled: bool = False,
 ) -> Artifact:
     """共享入口：严格先传 S3 再开锁事务；IntegrityError/异常自动清理未提交 S3 孤儿；提交后清理被替换键与广播事件。"""
     key = uuid4().hex
@@ -1411,7 +1410,7 @@ async def _persist_generated_artifact(
         if purged_key != outcome.artifact.storage_key:
             await _cleanup_uncommitted_blob(purged_key, settings=settings)
     if outcome.published_sequence is not None:
-        await get_run_event_sink().notify_run_event(run_id, outcome.published_sequence, redis_enabled=redis_enabled)
+        await get_run_event_sink().notify_run_event(run_id, outcome.published_sequence)
     return outcome.artifact
 
 
@@ -1437,7 +1436,6 @@ async def _stage_generated_artifact_core(
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active) if max_single_bytes is None else min(generated_max_bytes(active), max(0, int(max_single_bytes)))
@@ -1527,7 +1525,6 @@ async def _stage_generated_artifact_core(
         max_total_bytes=max_total_bytes,
         max_file_count=max_file_count,
         settings=active,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -1550,7 +1547,6 @@ async def stage_generated_artifact(
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active) if max_single_bytes is None else min(generated_max_bytes(active), max(0, int(max_single_bytes)))
@@ -1587,7 +1583,6 @@ async def stage_generated_artifact(
             max_total_bytes=max_total_bytes,
             max_file_count=max_file_count,
             settings=active,
-            redis_enabled=redis_enabled,
         )
     except BaseException:
         await asyncio.to_thread(temporary.unlink, True)
@@ -1614,7 +1609,6 @@ async def stage_generated_artifact_from_path(
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> Artifact:
     """零内存拷贝流式发布本地磁盘文件为交付物（不删除源文件）。"""
     active = settings if settings is not None else ArtifactStorageSettings()
@@ -1655,7 +1649,6 @@ async def stage_generated_artifact_from_path(
         max_total_bytes=max_total_bytes,
         max_file_count=max_file_count,
         settings=active,
-        redis_enabled=redis_enabled,
     )
 
 
@@ -2592,8 +2585,8 @@ async def release_artifacts_retention(
 # ── 后台 GC（保护活跃 PENDING、分布式锁与命名空间插件化回收） ──
 
 
-async def _acquire_prune_lock(redis_enabled: bool) -> str | None:
-    if not redis_enabled or redis_module.redis_pool is None:
+async def _acquire_prune_lock() -> str | None:
+    if redis_module.redis_pool is None:
         return ""
     token = uuid4().hex
     try:
@@ -2640,11 +2633,10 @@ async def prune_artifacts(
     *,
     limit: int = 1000,
     settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
 ) -> tuple[int, int]:
     if not 1 <= limit <= 1000:
         raise ValueError("无效的文件清理批量")
-    lock_token = await _acquire_prune_lock(redis_enabled)
+    lock_token = await _acquire_prune_lock()
     if lock_token is None:
         return 0, 0
     try:

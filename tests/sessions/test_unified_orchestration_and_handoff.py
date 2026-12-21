@@ -554,7 +554,6 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                 target_agent_id: int | None,
                 target_name: str,
                 prompt: str,
-                redis_enabled: bool = False,
             ) -> dict:
                 return {"existing_session_id": None, "topic_title": "空间转交", "allow_thread_queue": False}
 

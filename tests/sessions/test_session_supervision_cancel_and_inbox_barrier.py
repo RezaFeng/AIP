@@ -122,8 +122,7 @@ async def test_session_cancel_endpoint_cancels_full_supervision_tree_and_expires
     """验证 POST /api/v2/sessions/{id}/cancel 免 If-Match 单事务取消主运行+全部子代理+中断+收件箱，且可幂等重按。"""
     cancel_signals: list[str] = []
 
-    async def _capture_cancel(run_id: str, *, redis_enabled: bool = False) -> None:
-        del redis_enabled
+    async def _capture_cancel(run_id: str) -> None:
         cancel_signals.append(run_id)
 
     monkeypatch.setattr("app.services.runtime.attempts.notify_run_cancel", _capture_cancel)
@@ -458,8 +457,8 @@ async def test_inbox_execute_wakeup_within_tenant_scope_and_120s_worker_lease(
     assert INBOX_CLAIM_LEASE_SECONDS == 120
     observed_scopes: list[tuple[TenantScopeMode, int | None]] = []
 
-    async def _spy_notify_run_event(run_id: str, seq: int, *, terminal: bool = False, redis_enabled: bool = False) -> None:
-        del run_id, seq, terminal, redis_enabled
+    async def _spy_notify_run_event(run_id: str, seq: int, *, terminal: bool = False) -> None:
+        del run_id, seq, terminal
         scope = get_tenant_scope()
         observed_scopes.append((scope.mode, scope.tenant_id))
 

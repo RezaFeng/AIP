@@ -183,7 +183,6 @@ class RunEventSinkPort(Protocol):
         sequence: int | None = None,
         *,
         terminal: bool = False,
-        redis_enabled: bool = False,
     ) -> None: ...
 
 

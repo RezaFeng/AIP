@@ -641,7 +641,6 @@ async def test_shared_platform_model_fallback_grant_gate_and_tenant_concurrency(
                 max_concurrency=10,
                 wait_timeout_seconds=2.0,
                 lease_ttl_seconds=10.0,
-                redis_enabled=False,
                 tenant_id=1,
                 tenant_max_concurrency=1,
             ):
@@ -657,7 +656,6 @@ async def test_shared_platform_model_fallback_grant_gate_and_tenant_concurrency(
                 max_concurrency=10,
                 wait_timeout_seconds=2.0,
                 lease_ttl_seconds=10.0,
-                redis_enabled=False,
                 tenant_id=1,
                 tenant_max_concurrency=1,
             ):

@@ -137,7 +137,6 @@ async def cancel_session_route(
         session_id,
         actor.id,
         worker_settings=cfg.to_worker_settings(),
-        redis_enabled=cfg.REDIS_ENABLED,
     )
 
 
@@ -229,7 +228,6 @@ async def submit_session_run_route(
         artifact_settings=cfg.to_artifact_settings(),
         mcp_settings=cfg.to_mcp_settings(),
         run_settings=cfg.to_run_runtime_settings(),
-        redis_enabled=cfg.REDIS_ENABLED,
     )
     if isinstance(result, StreamingResponse):
         return result
@@ -308,7 +306,6 @@ async def submit_session_subagent_run_route(
         artifact_settings=cfg.to_artifact_settings(),
         mcp_settings=cfg.to_mcp_settings(),
         run_settings=cfg.to_run_runtime_settings(),
-        redis_enabled=cfg.REDIS_ENABLED,
     )
     if isinstance(result, StreamingResponse):
         return result

@@ -856,9 +856,7 @@ async def _serialize_spaces_batch(
 async def create_space(
     db: AsyncSession,
     actor: Admin,
-    body: SpaceCreateIn,
-    *,
-    redis_enabled: bool = False,
+    body: SpaceCreateIn
 ) -> SpaceOut:
     """一步创建协作空间、初始成员与入驻智能体（含共享凭据预检）。"""
     if body.default_model_id is not None:
@@ -948,10 +946,10 @@ async def create_space(
             )
         )
     audit(db, "space.created", actor_id=actor.id, target_id=None, subject=space.id)
-    queue_space_event(db, space.id, "member.updated", payload={"action": "space_created"}, redis_enabled=redis_enabled)
+    queue_space_event(db, space.id, "member.updated", payload={"action": "space_created"})
     await db.commit()
     await db.refresh(space)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     return (await _serialize_spaces_batch(db, [(space, owner_member)]))[0]
 
 
@@ -1090,7 +1088,6 @@ async def update_space(
     body: SpaceUpdateIn,
     *,
     expected_version: int,
-    redis_enabled: bool = False,
 ) -> SpaceOut:
     space, member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(member)
@@ -1171,12 +1168,12 @@ async def update_space(
             space_id=space.id,
             event="archived",
         )
-    queue_space_event(db, space_id, "member.updated", payload={"action": "space_updated"}, redis_enabled=redis_enabled)
+    queue_space_event(db, space_id, "member.updated", payload={"action": "space_updated"})
     await db.commit()
     await db.refresh(space)
     if cancelled_any:
-        await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+        await drain_run_notifications(db)
+    await drain_space_events(db)
     return (await _serialize_spaces_batch(db, [(space, member)]))[0]
 
 
@@ -1186,7 +1183,6 @@ async def delete_space(
     actor_id: int,
     *,
     expected_version: int,
-    redis_enabled: bool = False,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
     """群主软删除/解散协作空间：按 AgentRun -> CollabSpace -> CollabFile -> Artifact 锁序取消在途运行并释放群文件保留期。"""
@@ -1287,10 +1283,10 @@ async def delete_space(
         space_id=space.id,
         event="deleted",
     )
-    queue_space_event(db, space_id, "space.deleted", payload={"space_id": space_id}, redis_enabled=redis_enabled)
+    queue_space_event(db, space_id, "space.deleted", payload={"space_id": space_id})
     await db.commit()
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
+    await drain_space_events(db)
 
 
 async def mark_space_read(db: AsyncSession, space_id: str, actor_id: int, last_read_seq: int) -> SpaceReadOut:
@@ -1345,9 +1341,7 @@ async def add_space_members(
     db: AsyncSession,
     space_id: str,
     actor_id: int,
-    body: SpaceMemberAddIn,
-    *,
-    redis_enabled: bool = False,
+    body: SpaceMemberAddIn
 ) -> list[SpaceMemberOut]:
     space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(actor_member)
@@ -1395,10 +1389,9 @@ async def add_space_members(
         space_id,
         "member.updated",
         payload={"action": "members_added", "user_ids": body.user_ids},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     return await list_space_members(db, space_id, actor_id)
 
 
@@ -1407,9 +1400,7 @@ async def update_space_member_role(
     space_id: str,
     target_user_id: int,
     actor_id: int,
-    body: SpaceMemberUpdateIn,
-    *,
-    redis_enabled: bool = False,
+    body: SpaceMemberUpdateIn
 ) -> SpaceMemberOut:
     """调整成员角色或转让群主；转让群主时锁定 CollabSpace 行，并先降级旧群主再提升新群主以维护单活群主唯一约束。"""
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0).with_for_update())
@@ -1453,10 +1444,9 @@ async def update_space_member_role(
         space_id,
         "member.updated",
         payload={"action": "role_updated", "user_id": target_user_id, "role": body.role.value},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     user = await db.get(Admin, target_user_id)
     assert user is not None
     return SpaceMemberOut(
@@ -1473,9 +1463,7 @@ async def remove_space_member(
     db: AsyncSession,
     space_id: str,
     target_user_id: int,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> None:
     """移出成员：即时撤销访问权，并级联停用其作为 delegated_by_user_id 授权的共用智能体、暂停自动任务及取消在途 Run。"""
     _space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
@@ -1556,18 +1544,17 @@ async def remove_space_member(
             )
         )
         await update_space_last_message_metadata(db, space_id, seq=notice_seq, preview=notice_content, message_at=now)
-        queue_space_event(db, space_id, "message.created", seq=notice_seq, redis_enabled=redis_enabled)
+        queue_space_event(db, space_id, "message.created", seq=notice_seq)
 
     queue_space_event(
         db,
         space_id,
         "member.updated",
         payload={"action": "member_removed", "user_id": target_user_id, "affected_agent_ids": affected_agent_ids},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
+    await drain_space_events(db)
 
 
 async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> list[SpaceAgentOut]:
@@ -1822,7 +1809,6 @@ async def update_space_assistant_config(
     body: SpaceAssistantUpdateIn,
     *,
     expected_version: int | None = None,
-    redis_enabled: bool = False,
 ) -> SpaceAssistantConfigOut:
     """更新协作空间内置「群助手」配置（仅群主或管理员可操作；固定群助手身份与沙箱/任务编排底座不可误关）。"""
     space, member = await get_active_space_and_member(db, space_id, actor_id)
@@ -1937,14 +1923,13 @@ async def update_space_assistant_config(
         space_id,
         "member.updated",
         payload={"action": "assistant_updated"},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
     await db.refresh(space)
     await db.refresh(assistant_agent)
     if cancelled_asst:
-        await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+        await drain_run_notifications(db)
+    await drain_space_events(db)
     return await _serialize_space_assistant_config(db, space, member, assistant_agent)
 
 
@@ -1952,9 +1937,7 @@ async def add_space_agent(
     db: AsyncSession,
     space_id: str,
     actor_id: int,
-    body: SpaceAgentAttachIn,
-    *,
-    redis_enabled: bool = False,
+    body: SpaceAgentAttachIn
 ) -> SpaceAgentOut:
     space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(actor_member)
@@ -1995,10 +1978,9 @@ async def add_space_agent(
         space_id,
         "member.updated",
         payload={"action": "agent_added", "agent_id": body.agent_id},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     items = await list_space_agents(db, space_id, actor_id)
     return next(item for item in items if item.agent_id == body.agent_id)
 
@@ -2022,9 +2004,7 @@ async def update_space_agent(
     space_id: str,
     agent_id: int,
     actor_id: int,
-    body: SpaceAgentUpdateIn,
-    *,
-    redis_enabled: bool = False,
+    body: SpaceAgentUpdateIn
 ) -> SpaceAgentOut:
     """调整群内智能体权限配置；停用时同步取消其在途任务并暂停关联空间自动任务。"""
     space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
@@ -2061,12 +2041,11 @@ async def update_space_agent(
         space_id,
         "member.updated",
         payload={"action": "agent_updated", "agent_id": agent_id},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
     if cancelled_runs:
-        await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+        await drain_run_notifications(db)
+    await drain_space_events(db)
     items = await list_space_agents(db, space_id, actor_id)
     return next(item for item in items if item.agent_id == agent_id)
 
@@ -2075,9 +2054,7 @@ async def remove_space_agent(
     db: AsyncSession,
     space_id: str,
     agent_id: int,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> None:
     """移出群内 Agent 并终止其在本空间的未结束运行与自动任务。"""
     _space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
@@ -2092,11 +2069,10 @@ async def remove_space_agent(
         space_id,
         "member.updated",
         payload={"action": "agent_removed", "agent_id": agent_id},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_run_notifications(db)
+    await drain_space_events(db)
 
 
 async def list_space_sessions(
@@ -2171,9 +2147,7 @@ async def reset_space_agent_thread(
     db: AsyncSession,
     space_id: str,
     agent_id: int,
-    actor_id: int,
-    *,
-    redis_enabled: bool = False,
+    actor_id: int
 ) -> SpaceAgentThreadResetOut:
     """归档指定目标（agent_id=0 为内置群助手，>0 为入驻专职智能体）的空闲话题会话并开启全新话题会话。"""
     space, _member = await get_active_space_and_member(db, space_id, actor_id)
@@ -2272,16 +2246,15 @@ async def reset_space_agent_thread(
         )
     )
     await update_space_last_message_metadata(db, space_id, seq=seq, preview=content, message_at=now)
-    queue_space_event(db, space_id, "message.created", seq=seq, redis_enabled=redis_enabled)
+    queue_space_event(db, space_id, "message.created", seq=seq)
     queue_space_event(
         db,
         space_id,
         "session.updated",
         payload={"action": "agent_thread_reset", "agent_id": effective_aid, "new_session_id": new_session.id},
-        redis_enabled=redis_enabled,
     )
     await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
+    await drain_space_events(db)
     return SpaceAgentThreadResetOut(
         agent_id=effective_aid,
         new_session_id=new_session.id,

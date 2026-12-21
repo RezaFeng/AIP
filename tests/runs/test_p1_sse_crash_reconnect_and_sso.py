@@ -192,15 +192,14 @@ async def test_sse_last_event_id_overflow_clamps_to_pg_tail_and_replays_after_cr
                     "prev_seq": seq - 1,
                     "event": _ev_text_delta("msg-crashed", f"tok-{seq}"),
                 },
-                redis_enabled=False,
             )
-        assert await buffered_tail_seq(run_id, redis_enabled=False) == 5
+        assert await buffered_tail_seq(run_id) == 5
         async with env.sessions() as db:
             assert await max_ag_ui_seq(db, run_id) == 1
 
-        # 模拟 Worker 崩溃 + Redis/内存缓冲清空：仅剩 PG 权威事件 seq=1
-        bus_module._LOCAL_STREAMS.pop(stream_key, None)
-        assert await buffered_tail_seq(run_id, redis_enabled=False) == 0
+        # 模拟 Worker 崩溃 + Redis 流缓冲清空：仅剩 PG 权威事件 seq=1
+        await (await bus_module.get_redis_pool()).delete(stream_key, bus_module.run_tail_seq_key(run_id))
+        assert await buffered_tail_seq(run_id) == 0
 
         async def _finish_run_on_pg() -> None:
             await asyncio.sleep(0.08)
@@ -208,7 +207,7 @@ async def test_sse_last_event_id_overflow_clamps_to_pg_tail_and_replays_after_cr
                 async with db.begin():
                     with tenant_scope(1):
                         await complete_run(db, run_id, attempt, final_text="崩溃恢复后的最终答复")
-                await drain_run_notifications(db, redis_enabled=False)
+                await drain_run_notifications(db)
 
         finisher = asyncio.create_task(_finish_run_on_pg())
         try:
@@ -267,7 +266,7 @@ async def test_sse_overflow_contracts_zero_pg_clamp_and_explicit_after_400(tmp_p
                     with tenant_scope(1):
                         await append_system_ag_ui_events(db, claimed, [_ev_started(run_id, claimed.thread_id)])
                         await complete_run(db, run_id, attempt, final_text="零基线追赶完成")
-                await drain_run_notifications(db, redis_enabled=False)
+                await drain_run_notifications(db)
 
         finisher = asyncio.create_task(_complete_from_zero())
         try:
@@ -332,7 +331,6 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
         return fake_redis
 
     monkeypatch.setattr(sso_module, "get_redis_pool", _get_fake_redis, raising=False)
-    sso_module._CONSUMED_STATES.clear()
 
     async with v2_test_env(tmp_path, db_name="p1-sso-redis.db", users=(), login_users=False) as env:
         async with env.sessions() as db:
@@ -385,8 +383,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                 assert key and val == "1" and nx_flag is True
                 assert ttl_ex is not None and 1 <= ttl_ex <= 601
 
-                # 2. 清空进程内字典模拟全新副本 B：重放同一 state 必须被 Redis 原子拦截返回 400 SSO_STATE_REPLAYED
-                sso_module._CONSUMED_STATES.clear()
+                # 2. 模拟全新副本 B：重放同一 state 必须被 Redis 原子拦截返回 400 SSO_STATE_REPLAYED
                 with pytest.raises(CustomException) as exc_replay:
                     await complete_sso_callback(
                         db,
@@ -423,63 +420,39 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
             assert exc_outage.value.status_code == 503
             assert exc_outage.value.error_code == "SSO_UNAVAILABLE"
 
-            # 4. 无 Redis 环境（连接池未初始化）：退回有界进程内字典防重放
+            # 4. Redis 连接池未初始化：单轨 fail-closed 返回 503 SSO_UNAVAILABLE（绝不降级放行）
             async def _no_redis() -> Any:
                 raise RuntimeError("Redis 连接池未初始化")
 
             monkeypatch.setattr(sso_module, "get_redis_pool", _no_redis, raising=False)
-            sso_module._CONSUMED_STATES.clear()
             authz_local = await start_sso_authorize(
                 db,
                 SsoAuthorizeIn(redirect_uri="https://ypoint.corp.internal/sso/callback"),
             )
-            q_local = parse_qs(urlsplit(authz_local.authorization_url).query)
-            mock_local = _mock_oidc_client(
-                private_pem=private_pem,
-                kid="p1-sso-k1",
-                jwks=jwks,
-                issuer="https://4a-ha.corp.internal",
-                client_id="ypoint-ha",
-                expected_code_challenge=q_local["code_challenge"][0],
-                expected_nonce=q_local["nonce"][0],
-            )
-            async with mock_local:
-                cb_local = await complete_sso_callback(
+            with pytest.raises(CustomException) as exc_uninit:
+                await complete_sso_callback(
                     db,
                     SsoCallbackIn(
                         code="code-local-1",
                         state=authz_local.state,
                         redirect_uri="https://ypoint.corp.internal/sso/callback",
                     ),
-                    http_client=mock_local,
                 )
-                assert cb_local.user.username == "replica_sso"
-                with pytest.raises(CustomException) as exc_local_replay:
-                    await complete_sso_callback(
-                        db,
-                        SsoCallbackIn(
-                            code="code-local-1",
-                            state=authz_local.state,
-                            redirect_uri="https://ypoint.corp.internal/sso/callback",
-                        ),
-                        http_client=mock_local,
-                    )
-                assert exc_local_replay.value.status_code == 400
-                assert exc_local_replay.value.error_code == "SSO_STATE_REPLAYED"
+            assert exc_uninit.value.status_code == 503
+            assert exc_uninit.value.error_code == "SSO_UNAVAILABLE"
 
 
 @pytest.mark.anyio
-async def test_sso_state_concurrent_redis_race_and_local_bound(
+async def test_sso_state_concurrent_redis_race(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """并发跨副本消费同一 state 仅允许 1 次成功；无 Redis 本地字典严格受 _CONSUMED_STATE_MAX 有界约束。"""
+    """并发跨副本消费同一 state 仅允许 1 次成功（纯 Redis 原子 SET NX EX）。"""
     fake_redis = _FakeAtomicRedis()
 
     async def _get_fake_redis() -> _FakeAtomicRedis:
         return fake_redis
 
     monkeypatch.setattr(sso_module, "get_redis_pool", _get_fake_redis, raising=False)
-    sso_module._CONSUMED_STATES.clear()
 
     now_ts = time.time()
     sealed = sso_module._seal_sso_state({"jti": "race-jti-001", "exp": now_ts + 300})
@@ -494,11 +467,3 @@ async def test_sso_state_concurrent_redis_race_and_local_bound(
     outcomes = await asyncio.gather(_attempt(), _attempt(), _attempt())
     assert outcomes.count("ok") == 1
     assert outcomes.count("SSO_STATE_REPLAYED") == 2
-
-    # 本地字典有界淘汰校验
-    monkeypatch.setattr(sso_module, "_CONSUMED_STATE_MAX", 4)
-    sso_module._CONSUMED_STATES.clear()
-    for idx in range(6):
-        await sso_module._consume_state_jti(f"local-jti-{idx}", now_ts + 300, redis_enabled=False)
-    assert len(sso_module._CONSUMED_STATES) <= 4
-    assert "local-jti-5" in sso_module._CONSUMED_STATES

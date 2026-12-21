@@ -368,10 +368,10 @@ async def test_four_fault_points_produce_identical_final_outcome(
             elif mode == "crash_before_notify":
                 orig_notify = harness_engine.notify_run_event
 
-                async def _boom_on_terminal(rid: str, *, terminal: bool = False, redis_enabled: bool = False):
+                async def _boom_on_terminal(rid: str, *, terminal: bool = False):
                     if terminal:
                         raise RuntimeError("simulated crash before notify")
-                    await orig_notify(rid, terminal=terminal, redis_enabled=redis_enabled)
+                    await orig_notify(rid, terminal=terminal)
 
                 monkeypatch.setattr(harness_engine, "notify_run_event", _boom_on_terminal)
                 try:

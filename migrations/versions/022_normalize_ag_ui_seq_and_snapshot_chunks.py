@@ -243,10 +243,32 @@ def upgrade() -> None:
         with op.batch_alter_table(_SNAPSHOT_TABLE) as batch_op:
             batch_op.drop_column("messages_json")
 
+    if bind.dialect.name == "postgresql":
+        if _has_column(bind, _SNAPSHOT_TABLE, "message_refs_json"):
+            op.execute(f"COMMENT ON COLUMN {_SNAPSHOT_TABLE}.message_refs_json IS '分块消息历史引用序号列表'")
+        if _has_column(bind, "yp_model_catalog", "context_window"):
+            op.execute("COMMENT ON COLUMN yp_model_catalog.context_window IS '管理员显式配置的上下文窗口 Token 数'")
+        if _has_column(bind, "yp_session_inbox_event", "state"):
+            op.execute(
+                "COMMENT ON COLUMN yp_session_inbox_event.state IS "
+                "'收件箱事件状态：pending / claimed / dispatched / consumed / dead_letter / expired'"
+            )
+        if _has_column(bind, "yp_session_inbox_event", "consumed_by_run_id"):
+            op.execute(
+                "COMMENT ON COLUMN yp_session_inbox_event.consumed_by_run_id IS "
+                "'已投递绑定或最终消费该事件的主运行 ID'"
+            )
+
 
 def downgrade() -> None:
     bind = op.get_bind()
     enable_pg_bypass_rls(bind)
+
+    if bind.dialect.name == "postgresql" and _has_column(bind, _SNAPSHOT_TABLE, "message_refs_json"):
+        op.execute(
+            f"COMMENT ON COLUMN {_SNAPSHOT_TABLE}.message_refs_json IS "
+            "'分块消息历史引用序号列表（空值表示旧全量 messages_json 快照）'"
+        )
 
     if _has_table(bind, _SNAPSHOT_TABLE) and not _has_column(bind, _SNAPSHOT_TABLE, "messages_json"):
         with op.batch_alter_table(_SNAPSHOT_TABLE) as batch_op:

@@ -296,7 +296,6 @@ async def create_session_run(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
     require_explicit_agent: bool = False,
@@ -531,7 +530,7 @@ async def create_session_run(
             await touch_project_activity(db, project.id, owner_id)
         if commit:
             await db.commit()
-            await notify_worker_wakeup("session_run_created", redis_enabled=redis_enabled)
+            await notify_worker_wakeup("session_run_created")
         else:
             await db.flush()
     except (IntegrityError, RunConflictError, ValueError):

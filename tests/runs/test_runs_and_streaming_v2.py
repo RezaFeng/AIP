@@ -572,7 +572,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                 _make_request(time.time() + 300.0),  # type: ignore[arg-type]
                 actor,
                 db,
-                redis_enabled=False,
             )
             iterator = resp.body_iterator.__aiter__()
             first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
@@ -591,13 +590,12 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                     "timestamp": int(time.time() * 1000),
                     "protocolVersion": "1.0",
                 },
-                redis_enabled=False,
             )
             frame_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
             assert f"id: {run_id}:1" in frame_chunk
             assert len(auth_calls) == 1
 
-            await bus_module.notify_run_event(run_id, sequence=1, redis_enabled=False)
+            await bus_module.notify_run_event(run_id, sequence=1)
             await asyncio.sleep(0.05)
             assert len(auth_calls) == 1
 
@@ -613,7 +611,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                     "stepName": "recheck",
                     "timestamp": int(time.time() * 1000),
                 },
-                redis_enabled=False,
             )
             second_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
             assert f"id: {run_id}:2" in second_chunk
@@ -632,7 +629,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                 _make_request(time.time() + 0.08),  # type: ignore[arg-type]
                 actor,
                 db,
-                redis_enabled=False,
             )
             t0 = time.monotonic()
             chunks = [chunk async for chunk in resp_exp.body_iterator]
@@ -651,7 +647,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                 _make_request(time.time() - 1.0),  # type: ignore[arg-type]
                 actor,
                 db,
-                redis_enabled=False,
             )
             chunks_exp = [chunk async for chunk in resp_already_exp.body_iterator]
             assert chunks_exp == []

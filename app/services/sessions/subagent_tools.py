@@ -728,10 +728,9 @@ def build_delegation_tool(
             await bump_blackboard_revision(
                 session_id=bump_session_id,
                 project_id=bump_project_id,
-                redis_enabled=ctx.settings.run.redis_enabled,
             )
             if signals:
-                await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+                await flush_post_commit_signals(ctx.sessions, signals)
         if background:
             items = [
                 {
@@ -960,10 +959,9 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
             await bump_blackboard_revision(
                 session_id=bump_session_id,
                 project_id=bump_project_id,
-                redis_enabled=ctx.settings.run.redis_enabled,
             )
             if signals:
-                await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+                await flush_post_commit_signals(ctx.sessions, signals)
         if background:
             return json.dumps(
                 {
@@ -1050,10 +1048,9 @@ def build_cancel_subagent_tool(context: ToolContext, *, deps: SubagentToolDeps) 
             await bump_blackboard_revision(
                 session_id=bump_session_id,
                 project_id=bump_project_id,
-                redis_enabled=ctx.settings.run.redis_enabled,
             )
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         return json.dumps(payload, ensure_ascii=False)
 
     desc = "取消同会话中指定 run_id 的活动子代理任务（含跨轮次后台子代理）。"
@@ -1252,7 +1249,6 @@ class SpaceWorkspaceAdapter(Protocol):
         target_agent_id: int | None,
         target_name: str,
         prompt: str,
-        redis_enabled: bool = False,
     ) -> dict[str, Any]: ...
 
     async def dispatch_task(
@@ -1276,7 +1272,6 @@ class SpaceWorkspaceAdapter(Protocol):
         context_artifact_ids: set[str] | None = None,
         mcp_settings: McpSettings | None = None,
         run_settings: RunRuntimeSettings | None = None,
-        redis_enabled: bool = False,
         request_key: str | None = None,
         delivery_target_session_id: str | None = None,
     ) -> dict[str, Any]: ...
@@ -1632,7 +1627,6 @@ def build_dispatch_workspace_task_tool(context: ToolContext, *, deps: WorkspaceT
         explicit_session_id: str | None = (args["session_id"] or "").strip() or None
         topic_title: str | None = (args["topic_title"] or "").strip() or None
         notify_on_complete: bool = bool(args.get("notify_on_complete", False))
-        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
         signals = PostCommitSignals()
         task_request_key = _derive_workspace_task_request_key(
             ctx.run_id,
@@ -1710,7 +1704,6 @@ def build_dispatch_workspace_task_tool(context: ToolContext, *, deps: WorkspaceT
                             ),
                             mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
                             run_settings=ctx.settings.run if ctx.settings is not None else None,
-                            redis_enabled=redis_enabled,
                             request_key=task_request_key,
                             delivery_target_session_id=origin_session_id,
                         )
@@ -1770,7 +1763,7 @@ def build_dispatch_workspace_task_tool(context: ToolContext, *, deps: WorkspaceT
                 raise ModelRetry("当前运行不在项目工作区或协作空间内，无法派发工作区任务")
 
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         return _dump_json(payload)
 
     return make_native_tool(
@@ -1786,7 +1779,6 @@ def build_update_queued_workspace_task_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         run_id: str = str(args["run_id"]).strip()
         input_text: str = str(args["input_text"]).strip()
-        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
         signals = PostCommitSignals()
 
         async with ctx.sessions.begin() as db:
@@ -1808,7 +1800,7 @@ def build_update_queued_workspace_task_tool(context: ToolContext) -> Tool[Any]:
             payload = {"run_id": updated.id, "state": updated.state, "version": updated.version, "updated": True}
 
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         return _dump_json(payload)
 
     return make_native_tool(
@@ -1825,7 +1817,6 @@ def build_cancel_workspace_task_tool(context: ToolContext) -> Tool[Any]:
         run_id: str = str(args["run_id"]).strip()
         if run_id == ctx.run_id:
             raise ModelRetry("不能取消当前正在执行的自身任务")
-        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
         signals = PostCommitSignals()
 
         async with ctx.sessions.begin() as db:
@@ -1848,7 +1839,7 @@ def build_cancel_workspace_task_tool(context: ToolContext) -> Tool[Any]:
             payload = {"run_id": cancelled.id, "state": cancelled.state, "cancelled": True}
 
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         return _dump_json(payload)
 
     return make_native_tool(
@@ -1866,7 +1857,6 @@ def build_handoff_to_agent_tool(context: ToolContext, *, deps: WorkspaceTaskTool
         reason = str(args["reason"]).strip()[:512]
         context_summary = str(args.get("context_summary") or "").strip()
         normalized_target, parsed_agent_id = _parse_handoff_target(raw_target)
-        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
         signals = PostCommitSignals()
 
         matched: dict[str, Any] | None = None
@@ -1939,7 +1929,6 @@ def build_handoff_to_agent_tool(context: ToolContext, *, deps: WorkspaceTaskTool
                         target_agent_id=matched.get("agent_id"),
                         target_name=str(matched.get("name") or ""),
                         prompt=handoff_prompt,
-                        redis_enabled=redis_enabled,
                     )
                 except CustomException as exc:
                     raise ModelRetry(str(exc.detail)) from None
@@ -1996,7 +1985,6 @@ def build_handoff_to_agent_tool(context: ToolContext, *, deps: WorkspaceTaskTool
                         context_artifact_ids=ctx_ids,
                         mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
                         run_settings=ctx.settings.run if ctx.settings is not None else None,
-                        redis_enabled=redis_enabled,
                     )
                 except CustomException as exc:
                     raise ModelRetry(str(exc.detail)) from None
@@ -2037,7 +2025,7 @@ def build_handoff_to_agent_tool(context: ToolContext, *, deps: WorkspaceTaskTool
                 signals = pop_post_commit_signals(db)
 
         if signals:
-            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+            await flush_post_commit_signals(ctx.sessions, signals)
         return _dump_json(payload)
 
     return make_native_tool(

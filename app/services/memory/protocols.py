@@ -40,7 +40,6 @@ class MemoryRuntimeSettings:
     reranker_backend: str | None = None
     extractor_backend: str | None = None
     index_batch_size: int = 32
-    redis_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not 0 < self.recall_budget_ratio <= 1:

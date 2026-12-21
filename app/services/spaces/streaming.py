@@ -39,7 +39,6 @@ async def publish_space_event(
     *,
     seq: int | None = None,
     payload: dict[str, Any] | None = None,
-    redis_enabled: bool = False,
 ) -> str:
     """向空间共享事件流发布轻量唤醒与状态元信息。"""
     entry: dict[str, Any] = {"event_type": event_type}
@@ -50,7 +49,6 @@ async def publish_space_event(
     return await publish_stream_entry(
         space_stream_key(space_id),
         entry,
-        redis_enabled=redis_enabled,
         terminal=False,
     )
 
@@ -63,7 +61,6 @@ async def _flush_space_event_batch(events: list[dict[str, Any]]) -> None:
                 item["event_type"],
                 seq=item.get("seq"),
                 payload=item.get("payload"),
-                redis_enabled=bool(item.get("redis_enabled", False)),
             )
         except Exception as exc:
             logger.warning("协作空间后置 SSE 事件广播失败 space_id={} type={}: {}", item.get("space_id"), item.get("event_type"), exc)
@@ -120,7 +117,6 @@ def queue_space_event(
     *,
     seq: int | None = None,
     payload: dict[str, Any] | None = None,
-    redis_enabled: bool = False,
 ) -> None:
     """将空间 SSE 事件缓冲至当前事务/Savepoint 帧，仅在根事务真正提交后推送；Savepoint 回滚时仅丢弃该层事件。"""
     _ensure_session_event_hooks(db)
@@ -134,12 +130,11 @@ def queue_space_event(
             "event_type": event_type,
             "seq": seq,
             "payload": dict(payload) if isinstance(payload, dict) else None,
-            "redis_enabled": bool(redis_enabled),
         }
     )
 
 
-async def drain_space_events(db: AsyncSession, *, redis_enabled: bool | None = None) -> None:
+async def drain_space_events(db: AsyncSession) -> None:
     """等待当前根事务提交触发的后置空间事件广播完成（并冲刷任何非事务上下文的残余缓冲事件）。"""
     tasks: list[asyncio.Task[None]] = db.info.pop("_space_events_flush_tasks", [])
     if tasks:
@@ -147,9 +142,6 @@ async def drain_space_events(db: AsyncSession, *, redis_enabled: bool | None = N
     frames: dict[int, list[dict[str, Any]]] = db.info.get("_space_event_frames") or {}
     pending = frames.pop(0, [])
     if pending:
-        if redis_enabled is not None:
-            for item in pending:
-                item["redis_enabled"] = bool(redis_enabled)
         await _flush_space_event_batch(pending)
 
 
@@ -179,7 +171,6 @@ async def build_space_event_stream(
     last_event_id: str | None = None,
     serialize_messages_fn: Any,
     list_active_runs_fn: Any,
-    redis_enabled: bool = False,
 ) -> StreamingResponse:
     """构建空间级统一 SSE：按 100 条分批完整补发增量消息与活动任务快照，再通过 O(1) 多路复用流实时推送。"""
     if not await is_active_space_member(db, space_id, actor.id):
@@ -232,12 +223,12 @@ async def build_space_event_stream(
     async def event_stream():
         cursor_seq = after_seq
         stream_key = space_stream_key(space_id)
-        tail = await current_stream_tail(stream_key, redis_enabled=redis_enabled)
+        tail = await current_stream_tail(stream_key)
         last_activity = last_heartbeat = time.monotonic()
         last_auth_at = time.monotonic()
 
         try:
-            async with LiveStreamSubscription({stream_key: tail}, redis_enabled=redis_enabled) as subscription:
+            async with LiveStreamSubscription({stream_key: tail}) as subscription:
                 # 首次连接循环分页补发全部增量消息（避免积压超过 100 条丢消息）
                 while True:
                     batch = await _load_message_batch(cursor_seq)

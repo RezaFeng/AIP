@@ -123,9 +123,9 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 56 张（含多租户/治理、5 张 yp_memory_*、yp_thread_message_chunk、
+    # ORM 模型表集合精确收口为 55 张（含多租户/治理、4 张 yp_memory_*、yp_thread_message_chunk、
     # yp_session_inbox_event、yp_run_tool_action、yp_workspace_merge_intent），已删除表不得回潮
-    assert len(Base.metadata.tables) == 56, f"ORM 表数量应为 56，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    assert len(Base.metadata.tables) == 55, f"ORM 表数量应为 55，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
         "yp_project",
         "yp_project_file",
@@ -143,14 +143,19 @@ def test_purified_backend_architecture_invariants() -> None:
         "yp_memory_item",
         "yp_memory_evidence",
         "yp_memory_job",
-        "yp_memory_projection",
         "yp_thread_message_chunk",
         "yp_session_inbox_event",
         "yp_run_tool_action",
         "yp_workspace_merge_intent",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
-    for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read", "yp_mcp_connection_share"):
+    for removed_table in (
+        "yp_artifact_owner_lock",
+        "yp_artifact_source",
+        "yp_run_artifact_read",
+        "yp_mcp_connection_share",
+        "yp_memory_projection",
+    ):
         assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
 
     forbidden_tokens = re.compile(
@@ -159,7 +164,9 @@ def test_purified_backend_architecture_invariants() -> None:
         r"|ArtifactOwnerLock|ArtifactSource|RunArtifactRead|ScriptLanguage"
         r"|run_ephemeral_command|record_run_artifact_read|load_read_source_artifact_ids"
         r"|using_s3|artifact_root|ARTIFACT_STORAGE_DIR|ARTIFACT_STORAGE_BACKEND"
-        r"|migrate_local_artifacts_to_s3|prune_local_derived_cache)\b"
+        r"|migrate_local_artifacts_to_s3|prune_local_derived_cache"
+        r"|MemoryProjection|DistributedRateGovernor|REDIS_ENABLED|SQLITE_DATABASE"
+        r"|WORKER_SNAPSHOT_ARCHIVE_TO_S3)\b"
     )
     hits: list[str] = []
     verified_cap_allowed = {
@@ -1478,7 +1485,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             lambda: register_space_automation_tool_bridge(None),
             lambda: register_project_plugins(max_input_bytes=1),
             lambda: set_project_max_input_bytes(1),
-            lambda: register_space_plugins(redis_enabled=True, max_input_bytes=1),
+            lambda: register_space_plugins(max_input_bytes=1),
             lambda: set_space_max_input_bytes(1),
             lambda: set_max_parallel_subagents(99),
             lambda: configure_memory_runtime(object()),  # type: ignore[arg-type]

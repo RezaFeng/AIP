@@ -673,7 +673,6 @@ async def _publish_single_workspace_file(
             max_total_bytes=publish_limits.max_total_bytes if publish_limits is not None else None,
             max_file_count=publish_limits.max_file_count if publish_limits is not None else None,
             settings=active.artifact,
-            redis_enabled=active.run.redis_enabled,
         )
     return (
         {

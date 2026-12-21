@@ -166,9 +166,9 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
 
     try:
         async with (
-            bus_module.LiveStreamSubscription({key_a: "0-0"}, redis_enabled=True) as sub_a1,
-            bus_module.LiveStreamSubscription({key_a: "0-0"}, redis_enabled=True) as sub_a2,
-            bus_module.LiveStreamSubscription({key_b: "0-0"}, redis_enabled=True) as sub_b,
+            bus_module.LiveStreamSubscription({key_a: "0-0"}) as sub_a1,
+            bus_module.LiveStreamSubscription({key_a: "0-0"}) as sub_a2,
+            bus_module.LiveStreamSubscription({key_b: "0-0"}) as sub_b,
         ):
             await asyncio.wait_for(fake_redis.subscribed_event.wait(), timeout=1.0)
             assert fake_redis.pubsub_created_count == 1
@@ -182,7 +182,7 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
 
             payload_a = {"kind": "ag_ui", "sequence": 1, "prev_seq": 0, "event": {"type": "RUN_STARTED"}}
             t0 = time.monotonic()
-            eid_a = await bus_module.publish_stream_entry(key_a, payload_a, redis_enabled=True)
+            eid_a = await bus_module.publish_stream_entry(key_a, payload_a)
             res_a1, res_a2 = await asyncio.wait_for(asyncio.gather(t_a1, t_a2), timeout=1.0)
             assert eid_a == "1-0"
             assert time.monotonic() - t0 < 0.5
@@ -192,7 +192,7 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
             assert fake_redis.pipeline_execute_calls == 1
 
             payload_b = {"kind": "pg", "sequence": 2, "terminal": True}
-            await bus_module.publish_stream_entry(key_b, payload_b, redis_enabled=True, terminal=True)
+            await bus_module.publish_stream_entry(key_b, payload_b, terminal=True)
             res_b = await asyncio.wait_for(t_b, timeout=1.0)
             assert res_b == [(key_b, payload_b)]
             assert fake_redis.ttls[key_b] == bus_module._REDIS_STREAM_TERMINAL_TTL
@@ -203,7 +203,7 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
             t_c = asyncio.create_task(sub_b.read(timeout=5.0))
             await asyncio.sleep(0.02)
             payload_c = {"kind": "ag_ui", "sequence": 1, "prev_seq": 0, "event": {"type": "RUN_FINISHED"}}
-            await bus_module.publish_stream_entry(key_c, payload_c, redis_enabled=True)
+            await bus_module.publish_stream_entry(key_c, payload_c)
             assert await asyncio.wait_for(t_c, timeout=1.0) == [(key_c, payload_c)]
             sub_b.remove_stream(key_c)
 
@@ -219,7 +219,7 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
             t_reconn = asyncio.create_task(sub_a1.read(timeout=5.0))
             await asyncio.sleep(0.02)
             payload_a2 = {"kind": "ag_ui", "sequence": 2, "prev_seq": 1, "event": {"type": "RUN_FINISHED"}}
-            await bus_module.publish_stream_entry(key_a, payload_a2, redis_enabled=True)
+            await bus_module.publish_stream_entry(key_a, payload_a2)
             assert await asyncio.wait_for(t_reconn, timeout=1.0) == [(key_a, payload_a2)]
 
         # 退出所有订阅后，复用中心不残留任何 key 或 Event
@@ -232,17 +232,11 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
 
 
 @pytest.mark.anyio
-async def test_local_stream_bus_delivers_ordered_frames_without_redis(monkeypatch: pytest.MonkeyPatch):
-    """验证单机模式（redis_enabled=False）零 Redis 依赖、即时唤醒并严格按序交付帧。"""
-
-    async def _fail_if_called():
-        raise AssertionError("redis_enabled=False 不得访问 Redis 连接池")
-
-    monkeypatch.setattr(bus_module, "get_redis_pool", _fail_if_called)
-
-    key = bus_module.run_stream_key(f"local-{uuid4().hex[:8]}")
+async def test_stream_bus_delivers_ordered_frames_via_redis() -> None:
+    """验证纯 Redis 流总线即时唤醒并严格按序交付帧，退出订阅后不泄漏连接/句柄。"""
+    key = bus_module.run_stream_key(f"ordered-{uuid4().hex[:8]}")
     try:
-        async with bus_module.LiveStreamSubscription({key: "0-0"}, redis_enabled=False) as sub:
+        async with bus_module.LiveStreamSubscription({key: "0-0"}) as sub:
             reader = asyncio.create_task(sub.read(timeout=5.0))
             await asyncio.sleep(0.02)
 
@@ -251,7 +245,6 @@ async def test_local_stream_bus_delivers_ordered_frames_without_redis(monkeypatc
                 await bus_module.publish_stream_entry(
                     key,
                     {"kind": "ag_ui", "sequence": seq, "prev_seq": seq - 1, "event": {"seq": seq}},
-                    redis_enabled=False,
                     terminal=(seq == 3),
                 )
 
@@ -265,7 +258,7 @@ async def test_local_stream_bus_delivers_ordered_frames_without_redis(monkeypatc
             assert [entry["sequence"] for _, entry in received] == [1, 2, 3]
             assert all(stream_k == key for stream_k, _ in received)
 
-        bucket = bus_module._LOCAL_STREAMS.get(key)
-        assert bucket is not None and not bucket.waiters
+        hub = bus_module._get_stream_hub()
+        assert key not in hub._subscribers
     finally:
-        bus_module._LOCAL_STREAMS.pop(key, None)
+        await bus_module.close_stream_hub()

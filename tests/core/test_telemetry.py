@@ -84,11 +84,11 @@ def test_run_trace_context_attaches_shared_w3c_trace_id_for_parent_and_child() -
 
 
 @pytest.mark.anyio
-async def test_distributed_concurrency_limiter_local_atomic_multi_bucket_and_fail_fast() -> None:
+async def test_distributed_concurrency_limiter_atomic_multi_bucket_and_fail_fast() -> None:
     limiter = DistributedConcurrencyLimiter()
     try:
         lease1 = await limiter.acquire_many([("b:global", 2), ("b:owner", 1)], wait_timeout_seconds=0.0)
-        assert lease1 is not None and lease1.backend == "local"
+        assert lease1 is not None and lease1.backend == "redis"
 
         # 第二个桶已满时应立即失败且不泄露第一个桶的槽位
         with pytest.raises(ConcurrencyLimitExceeded):
@@ -150,20 +150,19 @@ async def test_distributed_concurrency_limiter_redis_lua_and_error_fallback() ->
     fake = _FakeRedis()
     limiter = DistributedConcurrencyLimiter(redis_factory=lambda: asyncio.sleep(0, result=fake))
     try:
-        async with limiter.slots([("r:g", 1), ("r:o", 1)], redis_enabled=True, wait_timeout_seconds=0.0) as lease:
+        async with limiter.slots([("r:g", 1), ("r:o", 1)], wait_timeout_seconds=0.0) as lease:
             assert lease is not None and lease.backend == "redis"
             with pytest.raises(ConcurrencyLimitExceeded):
-                await limiter.acquire("r:g", 1, redis_enabled=True, wait_timeout_seconds=0.0)
+                await limiter.acquire("r:g", 1, wait_timeout_seconds=0.0)
         assert len(fake.zrem_calls) == 2
 
-        # Redis 异常时优雅降级到本地 Semaphore，不中断业务
+        # Redis 异常时 fail-closed 直接抛错（纯 Redis 单轨，无本地 Semaphore 降级）
         broken = _FakeRedis(fail=True)
-        async with limiter.slot(
-            "r:fallback",
-            1,
-            redis_enabled=True,
-            redis_factory=lambda: asyncio.sleep(0, result=broken),
-        ) as local_lease:
-            assert local_lease is not None and local_lease.backend == "local"
+        with pytest.raises(RedisError):
+            await limiter.acquire(
+                "r:fallback",
+                1,
+                redis_factory=lambda: asyncio.sleep(0, result=broken),
+            )
     finally:
         limiter.reset()

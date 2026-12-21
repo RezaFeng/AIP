@@ -947,7 +947,7 @@ async def _commit_deliverable_blobs_via_snapshot(
         )
 
     parent_scope_key = parent_scope.scope_key
-    async with active_manager._acquire_scope_lock(parent_scope_key, redis_enabled=settings.run.redis_enabled):
+    async with active_manager._acquire_scope_lock(parent_scope_key):
         with tenant_scope(parent_scope.tenant_id):
             async with sessions() as db:
                 parent_lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope_key))
