@@ -573,13 +573,11 @@ _CLOSED_SNAPSHOT_SCAN_LIMIT = 32
 
 
 async def load_snapshot_messages(db: AsyncSession, snapshot: RunStepSnapshot) -> list[ModelMessage]:
-    """异步双读还原步骤快照消息：分块快照批量回表 yp_thread_message_chunk，旧全量快照直接解析 messages_json。"""
+    """按 message_refs_json 单轨批量回表 yp_thread_message_chunk 还原步骤快照消息。"""
     refs = snapshot.message_refs_json
-    if refs is None:
-        return deserialize_messages(snapshot.messages_json)
-    unique_seqs = list(dict.fromkeys(int(seq) for seq in refs))
-    if not unique_seqs:
+    if not refs:
         return []
+    unique_seqs = list(dict.fromkeys(int(seq) for seq in refs))
     chunks_by_seq: dict[int, str] = {}
     for offset in range(0, len(unique_seqs), _CHUNK_QUERY_BATCH_SIZE):
         batch = unique_seqs[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
@@ -599,14 +597,11 @@ async def load_snapshot_messages(db: AsyncSession, snapshot: RunStepSnapshot) ->
 
 
 async def load_harness_state(db: AsyncSession, snapshot: RunStepSnapshot) -> HarnessState:
-    """异步从步骤快照完整还原 HarnessState（兼容增量分块与历史 messages_json，并预热增量序列化缓存）。"""
+    """按 message_refs_json 单轨完整还原 HarnessState，并预热增量序列化缓存。"""
     refs = snapshot.message_refs_json
-    if refs is None:
-        messages = deserialize_messages(snapshot.messages_json)
-        return HarnessState.from_snapshot(snapshot, messages=messages)
-    unique_seqs = list(dict.fromkeys(int(seq) for seq in refs))
-    if not unique_seqs:
+    if not refs:
         return HarnessState.from_snapshot(snapshot, messages=[])
+    unique_seqs = list(dict.fromkeys(int(seq) for seq in refs))
     chunks_by_seq: dict[int, tuple[str, str]] = {}
     for offset in range(0, len(unique_seqs), _CHUNK_QUERY_BATCH_SIZE):
         batch = unique_seqs[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
@@ -834,7 +829,6 @@ async def save_step_snapshot(
         parent_checkpoint_id=parent_checkpoint_id,
         node_name=node_name,
         step_index=step_index,
-        messages_json="",
         message_refs_json=message_refs,
         state_json=state.to_state_json(),
         pending_interrupt_json=pending_interrupt,

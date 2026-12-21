@@ -125,8 +125,8 @@ async def test_issue40_over_64_streams_and_512_non_seq_eviction_db_audit_fallbac
             assert mid.settled_model_calls == expected_calls
             assert mid.settled_total_tokens == expected_tokens
 
-            # 校验 yp_audit_event 精确落盘与脱敏约束
-            res_id_1, sha_1 = _op_audit_resource_id(root_id, first_non_seq_op)
+            # 单轨化后普通 settled / released 调用不再向合规审计表 yp_audit_event 写入运行态事件溯源行
+            res_id_1, _sha_1 = _op_audit_resource_id(root_id, first_non_seq_op)
             ev1 = await db.scalar(
                 select(AuditEvent).where(
                     AuditEvent.action == ROOT_BUDGET_OP_AUDIT_ACTION,
@@ -134,14 +134,7 @@ async def test_issue40_over_64_streams_and_512_non_seq_eviction_db_audit_fallbac
                     AuditEvent.resource_id == res_id_1,
                 )
             )
-            assert ev1 is not None
-            assert ev1.subject_hash == sha_1
-            assert isinstance(ev1.details, dict)
-            assert ev1.details["outcome"] == "settled"
-            assert ev1.details["model_calls"] == 1
-            assert ev1.details["total_tokens"] == 42
-            for forbidden_key in ("prompt", "messages", "content", "output", "api_key", "token"):
-                assert forbidden_key not in ev1.details
+            assert ev1 is None
 
             res_id_rel, _ = _op_audit_resource_id(root_id, released_non_seq_op)
             ev_rel = await db.scalar(
@@ -151,8 +144,7 @@ async def test_issue40_over_64_streams_and_512_non_seq_eviction_db_audit_fallbac
                     AuditEvent.resource_id == res_id_rel,
                 )
             )
-            assert ev_rel is not None and isinstance(ev_rel.details, dict)
-            assert ev_rel.details["outcome"] == "released"
+            assert ev_rel is None
 
         # 3) 重放已被热缓存彻底淘汰的 first_non_seq_op、first_stream_op 与 released_non_seq_op：必须 100% 精确去重！
         async with sessions.begin() as db:

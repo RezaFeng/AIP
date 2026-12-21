@@ -104,7 +104,7 @@ async def test_ten_step_run_incremental_chunks_no_linear_write_amplification_and
             )
             assert len(snaps) >= 20
             for snap in snaps:
-                assert snap.messages_json == ""
+                assert not hasattr(snap, "messages_json")
                 assert isinstance(snap.message_refs_json, list) and len(snap.message_refs_json) > 0
 
             final_snap = snaps[-1]
@@ -140,7 +140,6 @@ async def test_ten_step_run_incremental_chunks_no_linear_write_amplification_and
         async with sessions() as db:
             fork_snap = await db.get(RunStepSnapshot, fork_cp_id)
             assert fork_snap is not None
-            assert fork_snap.messages_json == ""
             assert isinstance(fork_snap.message_refs_json, list) and len(fork_snap.message_refs_json) == len(restored)
             fork_restored = await load_snapshot_messages(db, fork_snap)
             assert extract_all_text(fork_restored) == restored_text
@@ -173,40 +172,38 @@ async def test_ten_step_run_incremental_chunks_no_linear_write_amplification_and
 
 
 @pytest.mark.anyio
-async def test_legacy_messages_json_snapshot_dual_read_fork_and_crash_recovery(tmp_path: Path) -> None:
-    """旧全量快照（message_refs_json is None）在异步/同步读取、分叉与崩溃补偿中无缝兼容。"""
-    engine, sessions = await _make_sessions(tmp_path, "legacy-compat.db")
+async def test_chunk_snapshot_single_track_fork_and_crash_recovery(tmp_path: Path) -> None:
+    """分块快照单轨化后（移除 messages_json），缺失分块映射应显式报错，正常分块在读取、分叉与崩溃补偿中无损还原。"""
+    engine, sessions = await _make_sessions(tmp_path, "chunk-single-track.db")
     try:
-        legacy_msgs = [
-            ModelRequest(parts=[UserPromptPart(content="旧快照提问")]),
-            ModelResponse(parts=[TextPart(content="旧快照完整回复")]),
+        msgs = [
+            ModelRequest(parts=[UserPromptPart(content="分块快照提问")]),
+            ModelResponse(parts=[TextPart(content="分块快照完整回复")]),
         ]
-        legacy_cp = str(uuid4())
+        cp_id = str(uuid4())
         async with sessions.begin() as db:
-            run = await create_run(db, 1, input_text="旧快照提问")
+            run = await create_run(db, 1, input_text="分块快照提问")
             claimed = await claim_run(db, run.id, lease_seconds=1)
             claimed.lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=10)
-            claimed.checkpoint_id = legacy_cp
-            db.add(
-                RunStepSnapshot(
-                    id=legacy_cp,
-                    tenant_id=1,
-                    thread_id=run.thread_id,
-                    run_id=run.id,
-                    owner_id=1,
-                    node_name="model",
-                    step_index=1,
-                    messages_json=serialize_messages(legacy_msgs),
-                    message_refs_json=None,
-                    state_json={"active_skill_state": {}, "completion_guard_retries": 0},
-                )
+            snap = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="model",
+                step_index=1,
+                state=HarnessState(messages=msgs),
+                snapshot_id=cp_id,
+                tenant_id=1,
             )
+            claimed.checkpoint_id = snap.id
 
         async with sessions() as db:
-            snap = await db.get(RunStepSnapshot, legacy_cp)
-            assert snap is not None and snap.message_refs_json is None
-            assert extract_all_text(await load_snapshot_messages(db, snap)) == extract_all_text(legacy_msgs)
-            assert extract_all_text(resolve_snapshot_messages(snap)) == extract_all_text(legacy_msgs)
+            loaded = await db.get(RunStepSnapshot, cp_id)
+            assert loaded is not None and loaded.message_refs_json
+            assert extract_all_text(await load_snapshot_messages(db, loaded)) == extract_all_text(msgs)
+            with pytest.raises(ValueError, match="缺少消息分块"):
+                resolve_snapshot_messages(loaded)
 
         completed, recovered = await reconcile_and_recover_expired_runs(sessions)
         assert completed == 0 and recovered == 1
@@ -217,11 +214,11 @@ async def test_legacy_messages_json_snapshot_dual_read_fork_and_crash_recovery(t
         assert len(no_call_model.seen_messages) == 0
 
         async with sessions.begin() as db:
-            new_cp_id, forked = await fork_checkpoint_state(db, run.thread_id, legacy_cp, "fork-from-legacy", owner_id=1)
-        assert "旧快照完整回复" in extract_all_text(forked)
+            new_cp_id, forked = await fork_checkpoint_state(db, run.thread_id, cp_id, "fork-from-chunk", owner_id=1)
+        assert "分块快照完整回复" in extract_all_text(forked)
         async with sessions() as db:
             new_snap = await db.get(RunStepSnapshot, new_cp_id)
-            assert new_snap is not None and new_snap.messages_json == "" and new_snap.message_refs_json
+            assert new_snap is not None and new_snap.message_refs_json
     finally:
         await engine.dispose()
 

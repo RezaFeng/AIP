@@ -409,37 +409,51 @@ async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(t
 
 
 @pytest.mark.anyio
-async def test_legacy_null_ag_ui_seq_compatibility_and_batch_parity(tmp_path: Path) -> None:
-    """历史 ag_ui_seq=NULL 事件行按行序 1..N 完整兼容，支持单跑、分页、批量及与新运行混查。"""
-    async with v2_test_env(tmp_path, db_name="legacy.db", login_users=False) as env:
+async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -> None:
+    """ag_ui_seq 单轨索引查询验证：普通行与折叠块均严格按 ag_ui_seq 连续展开，未回填 NULL 行不再被双读兜底。"""
+    async with v2_test_env(tmp_path, db_name="ag_ui_single.db", login_users=False) as env:
         async with env.sessions.begin() as db:
-            legacy_run = await create_run(db, 2, input_text="历史运行")
-            modern_run = await create_run(db, 2, input_text="新折叠运行")
+            plain_run = await create_run(db, 2, input_text="普通行运行")
+            modern_run = await create_run(db, 2, input_text="折叠运行")
             ts = int(time.time() * 1000)
 
-            legacy_events = [
-                {"type": "RUN_STARTED", "threadId": legacy_run.thread_id, "runId": legacy_run.id, "timestamp": ts, "protocolVersion": "1.0"},
-                {"type": "TEXT_MESSAGE_START", "messageId": "m-legacy", "role": "assistant", "timestamp": ts},
-                {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-legacy", "delta": "旧版", "timestamp": ts},
-                {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-legacy", "delta": "流式", "timestamp": ts},
-                {"type": "TEXT_MESSAGE_END", "messageId": "m-legacy", "timestamp": ts},
-                {"type": "RUN_FINISHED", "threadId": legacy_run.thread_id, "runId": legacy_run.id, "timestamp": ts, "outcome": {"type": "success"}},
+            plain_events = [
+                {"type": "RUN_STARTED", "threadId": plain_run.thread_id, "runId": plain_run.id, "timestamp": ts, "protocolVersion": "1.0"},
+                {"type": "TEXT_MESSAGE_START", "messageId": "m-plain", "role": "assistant", "timestamp": ts},
+                {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-plain", "delta": "单轨", "timestamp": ts},
+                {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-plain", "delta": "流式", "timestamp": ts},
+                {"type": "TEXT_MESSAGE_END", "messageId": "m-plain", "timestamp": ts},
+                {"type": "RUN_FINISHED", "threadId": plain_run.thread_id, "runId": plain_run.id, "timestamp": ts, "outcome": {"type": "success"}},
             ]
-            start_seq = await allocate_event_sequences(db, legacy_run.id, len(legacy_events))
-            for idx, ev in enumerate(legacy_events):
+            start_seq = await allocate_event_sequences(db, plain_run.id, len(plain_events) + 1)
+            for idx, ev in enumerate(plain_events):
                 db.add(
                     AgentRunEvent(
-                        run_id=legacy_run.id,
+                        run_id=plain_run.id,
                         sequence=start_seq + idx,
                         protocol_version=1,
                         event_type=ev["type"],
                         state=RunState.RUNNING,
                         content=ev.get("delta"),
                         details=ev,
-                        ag_ui_seq=None,
+                        ag_ui_seq=idx + 1,
                         ag_ui_chunks=None,
                     )
                 )
+            # 额外插入一条 ag_ui_seq=None 的历史遗留噪声行，验证单轨查询不再做 NULL 探测兜底
+            db.add(
+                AgentRunEvent(
+                    run_id=plain_run.id,
+                    sequence=start_seq + len(plain_events),
+                    protocol_version=1,
+                    event_type="TEXT_MESSAGE_CONTENT",
+                    state=RunState.RUNNING,
+                    content="未回填噪声",
+                    details={"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-plain", "delta": "未回填噪声", "timestamp": ts},
+                    ag_ui_seq=None,
+                    ag_ui_chunks=None,
+                )
+            )
 
             modern_start_seq = await allocate_event_sequences(db, modern_run.id, 4)
             db.add_all(
@@ -487,28 +501,28 @@ async def test_legacy_null_ag_ui_seq_compatibility_and_batch_parity(tmp_path: Pa
                     ),
                 ]
             )
-            legacy_id, modern_id = legacy_run.id, modern_run.id
+            plain_id, modern_id = plain_run.id, modern_run.id
 
         async with env.sessions() as db:
-            assert await max_ag_ui_seq(db, legacy_id) == 6
+            assert await max_ag_ui_seq(db, plain_id) == 6
             assert await max_ag_ui_seq(db, modern_id) == 6
-            assert await max_ag_ui_seqs_batch(db, [legacy_id, modern_id]) == {legacy_id: 6, modern_id: 6}
+            assert await max_ag_ui_seqs_batch(db, [plain_id, modern_id]) == {plain_id: 6, modern_id: 6}
 
-            legacy_frames = await replay_ag_ui_frames(db, legacy_id, after=0, limit=200)
-            assert [f["sequence"] for f in legacy_frames] == [1, 2, 3, 4, 5, 6]
-            assert [f["event"]["delta"] for f in legacy_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["旧版", "流式"]
+            plain_frames = await replay_ag_ui_frames(db, plain_id, after=0, limit=200)
+            assert [f["sequence"] for f in plain_frames] == [1, 2, 3, 4, 5, 6]
+            assert [f["event"]["delta"] for f in plain_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["单轨", "流式"]
 
-            legacy_mid = await replay_ag_ui_frames(db, legacy_id, after=3, limit=2)
-            assert [f["sequence"] for f in legacy_mid] == [4, 5]
+            plain_mid = await replay_ag_ui_frames(db, plain_id, after=3, limit=2)
+            assert [f["sequence"] for f in plain_mid] == [4, 5]
 
             modern_frames = await load_ag_ui_frames(db, modern_id)
             assert [f["sequence"] for f in modern_frames] == [1, 2, 3, 4, 5, 6]
             assert [f["event"]["delta"] for f in modern_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["新版", "折叠", "文本"]
 
-            by_runs = await load_ag_ui_frames_by_runs(db, [legacy_id, modern_id])
-            assert by_runs[legacy_id] == legacy_frames
+            by_runs = await load_ag_ui_frames_by_runs(db, [plain_id, modern_id])
+            assert by_runs[plain_id] == plain_frames
             assert by_runs[modern_id] == modern_frames
-            assert set(by_runs.keys()) == {legacy_id, modern_id}
+            assert set(by_runs.keys()) == {plain_id, modern_id}
             # 确认返回的是纯值且不污染数据库行
             refreshed_row = await db.scalar(
                 select(AgentRunEvent).where(

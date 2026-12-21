@@ -566,15 +566,11 @@ class RunStepSnapshot(CustomBaseModel):
     parent_checkpoint_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="前驱步骤快照 ID")
     node_name: Mapped[str] = mapped_column(String(32), nullable=False, comment="产出该快照的运行节点名")
     step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="运行内单调步骤序号")
-    messages_json: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        comment="Pydantic AI ModelMessagesTypeAdapter 序列化的完整消息历史 JSON",
-    )
     message_refs_json: Mapped[list[int] | None] = mapped_column(
         JSON(none_as_null=True),
         nullable=True,
-        comment="分块消息历史引用序号列表（空值表示旧全量 messages_json 快照）",
+        default=list,
+        comment="分块消息历史引用序号列表",
     )
     state_json: Mapped[dict] = mapped_column(
         JSON,

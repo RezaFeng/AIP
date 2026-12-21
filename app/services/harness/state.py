@@ -71,14 +71,12 @@ def resolve_snapshot_messages(
     snapshot: Any,
     chunks_by_seq: Mapping[int, str] | None = None,
 ) -> list[ModelMessage]:
-    """同步双读还原快照消息：message_refs_json 非空时按 chunk_seq 还原，旧快照（None）无缝回退解析 messages_json。"""
+    """按 message_refs_json 引用序号单轨还原快照消息分块。"""
     refs = snapshot.message_refs_json
-    if refs is None:
-        return deserialize_messages(snapshot.messages_json)
     if not refs:
         return []
     if chunks_by_seq is None:
-        return deserialize_messages(snapshot.messages_json)
+        raise ValueError(f"步骤快照 {snapshot.id} 缺少消息分块数据")
     restored: list[ModelMessage] = []
     for raw_seq in refs:
         seq = int(raw_seq)
