@@ -19,13 +19,15 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunWorkerHeartbeat
-from app.services.runtime.steps import (
+from app.services.runtime.contracts import (
     STEP_CURSOR_VERSION,
     CursorPhase,
-    HarnessState,
     StepCursor,
     UnsupportedCursorVersionError,
-    decode_step_cursor,
+)
+from app.services.runtime.attempts import decode_step_cursor
+from app.services.runtime.steps import (
+    HarnessState,
     save_step_snapshot,
 )
 from app.services.runtime.execution import execute_text_run
@@ -567,12 +569,11 @@ async def test_inbox_atomic_ack_on_step_commit_and_preserved_on_model_crash(tmp_
             assert decode_step_cursor(model_snap).acked_inbox_seq == 1
     finally:
         from app.services.runtime.contracts import (
-            unregister_run_inbox_ack_provider,
-            unregister_run_inbox_delivery_provider,
+            _RUN_INBOX_ACK_PROVIDERS,
+            _RUN_INBOX_DELIVERY_PROVIDERS,
         )
-
-        unregister_run_inbox_delivery_provider("test_inbox_atomic")
-        unregister_run_inbox_ack_provider("test_inbox_atomic")
+        _RUN_INBOX_DELIVERY_PROVIDERS.unregister("test_inbox_atomic")
+        _RUN_INBOX_ACK_PROVIDERS.unregister("test_inbox_atomic")
         await engine.dispose()
 
 

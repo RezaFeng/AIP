@@ -15,9 +15,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.core.security import build_execution_principal_from_run
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.services.auth.approvals import build_action_binding_payload
-from app.services.runtime.attempts import append_ag_ui_events, replay_ag_ui_events
+from app.services.runtime.attempts import replay_ag_ui_frames
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 import app.services.runtime.lifecycle as run_manager_module
 from app.services.runtime.attempts import claim_run
@@ -38,7 +38,7 @@ from app.services.runtime.lifecycle import (
 )
 from app.services.runtime.recovery import recover_expired_runs
 from app.services.runtime.steps import commit_run_step, record_run_usage
-from app.services.runtime.streaming.ag_ui import load_ag_ui_frames, register_ag_ui_delivery_hook
+from app.services.runtime.streaming.ag_ui import register_ag_ui_delivery_hook
 from tests.support.ag_ui import validate_frames
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -142,13 +142,13 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
         async with sessions.begin() as db:
             state_evs = await _state_events(db, run_id)
             assert [ev.state for ev in state_evs] == ["queued", "running", "interrupted", "running", "completed"]
-            frames = await load_ag_ui_frames(db, run_id)
+            frames = await replay_ag_ui_frames(db, run_id)
             validated = validate_frames(frames)
             assert any(ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt" for ev in validated)
             assert validated[-1]["type"] == "RUN_FINISHED"
             assert validated[-1]["outcome"] == {"type": "success"}
             last_seq = frames[-1]["sequence"]
-            assert await load_ag_ui_frames(db, run_id, after=last_seq) == []
+            assert await replay_ag_ui_frames(db, run_id, after=last_seq) == []
             assert (await request_cancel(db, run_id, 1)).state == "completed"
             next_run = await create_run(db, 1, thread_id=first.thread_id, model_id=7)
             assert next_run.id != first.id and next_run.thread_id == first.thread_id
@@ -211,7 +211,7 @@ async def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
             state_evs = await _state_events(db, lost.id)
             assert [ev.state for ev in state_evs] == ["queued", "running", "failed"]
             assert state_evs[-1].failure_code == "lease_expired"
-            frames = await load_ag_ui_frames(db, lost.id)
+            frames = await replay_ag_ui_frames(db, lost.id)
             validated = validate_frames(frames)
             assert validated[-1]["type"] == "RUN_ERROR"
             assert validated[-1]["code"] == "lease_expired"

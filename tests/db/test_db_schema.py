@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..023）线性无分叉、升级降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..024）线性无分叉、升级降级往返与零漂移。"""
 
 from pathlib import Path
 import sqlite3
@@ -46,14 +46,15 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "021_replace_json_budget_with_columns.py",
         "022_normalize_ag_ui_seq_and_snapshot_chunks.py",
         "023_merge_memory_projection_into_item.py",
+        "024_ponytail_mainstream_simplification.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["023"], f"迁移链应为单一 head ['023']，实际: {heads}"
+    assert heads == ["024"], f"迁移链应为单一 head ['024']，实际: {heads}"
     revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
-    assert revisions == [f"{idx:03d}" for idx in range(1, 24)], f"迁移链存在缺口或分叉: {revisions}"
+    assert revisions == [f"{idx:03d}" for idx in range(1, 25)], f"迁移链存在缺口或分叉: {revisions}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
 
@@ -71,7 +72,6 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_agent_message_attachment",
             "yp_agent_run",
             "yp_agent_run_event",
-            "yp_agent_run_event_seq",
             "yp_agent_run_message",
             "yp_agent_session",
             "yp_agent_skill",
@@ -119,10 +119,9 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_tenant",
             "yp_tenant_member",
             "yp_thread_message_chunk",
-            "yp_workspace_merge_intent",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 55, f"业务表应精确收口为 55 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 53, f"业务表应精确收口为 53 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在
@@ -145,8 +144,19 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_aps_tasks",
             "yp_model_call_record",
             "yp_memory_projection",
+            "yp_agent_run_event_seq",
+            "yp_workspace_merge_intent",
         }
         assert not (dropped_tables & tables), f"不应存在已删除表: {dropped_tables & tables}"
+        event_cols = {col["name"] for col in inspector.get_columns("yp_agent_run_event")}
+        assert "ag_ui_chunks" not in event_cols
+        run_cols = {col["name"] for col in inspector.get_columns("yp_agent_run")}
+        for retired in (
+            "root_max_pending_unknown_model_ops", "root_reserved_model_calls", "root_reserved_tokens",
+            "root_unknown_actions", "root_unknown_model_calls", "root_unknown_tokens",
+            "root_unknown_model_ops_count", "root_written_off_model_calls", "root_written_off_tokens",
+        ):
+            assert retired not in run_cols, f"yp_agent_run 不应残留已退役列 {retired}"
 
         # 所有表均不得残留冗余整型时间戳列
         for table_name in sorted(business_tables):

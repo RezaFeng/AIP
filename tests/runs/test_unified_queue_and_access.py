@@ -15,8 +15,8 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.space import CollabSpace, CollabSpaceMember
 from app.services.runtime.contracts import (
+    _QUEUED_RUN_UPDATED_LISTENERS,
     register_queued_run_updated_listener,
-    unregister_queued_run_updated_listener,
 )
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
@@ -220,7 +220,7 @@ async def test_update_queued_run_api_if_match_listener_and_permissions(tmp_path:
             )
             assert bad_body.status_code == 422
     finally:
-        unregister_queued_run_updated_listener(listener_name)
+        _QUEUED_RUN_UPDATED_LISTENERS.unregister(listener_name)
 
 
 @pytest.mark.anyio

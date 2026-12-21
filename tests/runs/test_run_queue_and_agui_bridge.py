@@ -29,7 +29,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime import contracts as run_hooks
 from app.services.runtime.contracts import (
@@ -38,7 +38,7 @@ from app.services.runtime.contracts import (
     register_run_state_listener,
 )
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.attempts import claim_run
+from app.services.runtime.attempts import claim_run, replay_ag_ui_frames
 from app.services.runtime.finalization import complete_run, fail_run
 from app.services.runtime.lifecycle import (
     attempt_from_run,
@@ -49,7 +49,6 @@ from app.services.runtime.lifecycle import (
 )
 from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
-    load_ag_ui_frames,
     register_ag_ui_delivery_hook,
 )
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
@@ -400,7 +399,7 @@ async def test_ag_ui_event_bridge_streams_native_events_and_links_terminal_messa
             await complete_run(db, run_id, attempt, final_text="最终回答")
 
         async with sessions() as db:
-            frames = await load_ag_ui_frames(db, run_id)
+            frames = await replay_ag_ui_frames(db, run_id)
             events = validate_frames(frames)
             event_types = [ev["type"] for ev in events]
             assert event_types[0] == "RUN_STARTED"
@@ -440,12 +439,12 @@ async def test_emit_terminal_ag_ui_events_for_failed_and_cancelled_runs(tmp_path
             await request_cancel(db, r_cancel.id, 1)
 
         async with sessions() as db:
-            fail_events = validate_frames(await load_ag_ui_frames(db, r_fail.id))
+            fail_events = validate_frames(await replay_ag_ui_frames(db, r_fail.id))
             assert fail_events[0]["type"] == "RUN_STARTED"
             assert fail_events[-1]["type"] == "RUN_ERROR"
             assert fail_events[-1]["code"] == "model_error"
 
-            cancel_events = validate_frames(await load_ag_ui_frames(db, r_cancel.id))
+            cancel_events = validate_frames(await replay_ag_ui_frames(db, r_cancel.id))
             assert cancel_events[0]["type"] == "RUN_STARTED"
             assert cancel_events[-1]["type"] == "RUN_FINISHED"
             assert cancel_events[-1]["outcome"] == {"type": "cancelled"}

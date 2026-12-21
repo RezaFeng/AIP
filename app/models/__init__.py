@@ -13,7 +13,6 @@ from app.models.run import (
     AgentMessageAttachment,
     AgentRun,
     AgentRunEvent,
-    AgentRunEventSequence,
     AgentRunMessage,
     DistributedLease,
     RunInterrupt,
@@ -22,7 +21,7 @@ from app.models.run import (
     RunWorkerHeartbeat,
     ThreadMessageChunk,
 )
-from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
+from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
@@ -35,7 +34,6 @@ __all__ = [
     "AgentMessageAttachment",
     "AgentRun",
     "AgentRunEvent",
-    "AgentRunEventSequence",
     "AgentRunMessage",
     "AgentSession",
     "AgentSkill",
@@ -83,5 +81,4 @@ __all__ = [
     "Tenant",
     "TenantMember",
     "ThreadMessageChunk",
-    "WorkspaceMergeIntent",
 ]

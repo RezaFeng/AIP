@@ -26,25 +26,17 @@ from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHe
 from app.models.session import AgentSession
 from app.services.runtime.steps import HarnessState, save_step_snapshot
 from app.services.runtime.execution import execute_text_run
-from app.services.harness.decisions import (
-    is_error_tool_return,
-    normalize_error_signature,
-    stable_digest,
-)
 from app.services.runtime.attempts import (
     RunningEventDraft,
     append_running_events,
+    claim_run,
     persist_run_task_list,
 )
 from app.services.runtime.contracts import (
-    register_session_supervision_cancel_hook,
-    unregister_session_supervision_cancel_hook,
-)
-from app.services.runtime.attempts import (
     STEP_CURSOR_VERSION,
     CursorPhase,
     StepCursor,
-    claim_run,
+    register_session_supervision_cancel_hook,
 )
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
@@ -61,7 +53,7 @@ from app.services.runtime.streaming import bus
 from app.services.tools.bindings import ToolContext
 from app.services.worker.admission import BatchLeaseManager
 from app.services.worker.maintenance import reconcile_and_recover_expired_runs
-from app.services.worker.monitor import WorkerHeartbeatThread, register_worker, stop_worker
+from app.services.worker.monitor import WorkerHeartbeatLoop, register_worker, stop_worker
 from tests.support.v2 import create_test_sqlite_engine
 from tests.support.models import ScriptedChatModel, ai_text, extract_tool_returns, make_test_tool, resolved_toolset
 

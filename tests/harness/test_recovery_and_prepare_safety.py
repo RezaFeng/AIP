@@ -25,16 +25,12 @@ from app.models.auth import Admin
 from app.models.run import AgentRun, RunToolAction
 from app.services.runtime import execution as engine_mod
 from app.services.harness.context import assemble_model_request_context
-from app.services.runtime.steps import HARNESS_CLOSED_SNAPSHOT_LISTENER_NAME
 from app.services.runtime.steps import (
-    CursorPhase,
     HarnessState,
-    StepCursor,
     register_harness_run_state_listeners,
     save_step_snapshot,
-    unregister_harness_run_state_listeners,
 )
-from app.services.harness.decisions import DecisionPolicy
+from app.services.runtime.contracts import CursorPhase, StepCursor
 from app.services.runtime.execution import execute_text_run, prepare_run_context
 from app.services.runtime.contracts import iter_run_state_listeners
 from app.services.runtime.attempts import claim_run

@@ -43,7 +43,6 @@ from app.services.artifacts.context import save_run_attachments
 from app.services.runtime.steps import RuntimeRunConfig
 from app.services.runtime.execution import execute_text_run
 from app.services.harness.decisions import workspace_file_key as _workspace_file_key
-from app.services.runtime.steps import _AdaptiveTieredCompaction, _CollapseStaleAttachments
 from app.services.providers.dialects import ProviderContextOverflowError
 from app.services.providers.gateway import build_chat_model
 from app.services.runtime.lifecycle import create_run
@@ -661,33 +660,7 @@ async def test_collapse_stale_attachments_folds_older_turn_and_preserves_questio
     assert "[历史附件正文已折叠]" not in str(res3.messages[4].parts[0].content)
 
 
-@pytest.mark.anyio
-async def test_adaptive_tiered_compaction_guards_against_repeated_noop_threshold_spins() -> None:
-    """无收益阈值压缩后不连续空转，但 context_overflow / manual 或新增多条消息后仍正常执行。"""
-    calls = 0
 
-    class _NoopTier(AbstractCapability[Any]):
-        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-            nonlocal calls
-            del ctx, request
-            calls += 1
-            return None
-
-    compactor = _AdaptiveTieredCompaction(tiers=[_NoopTier()], target_tokens=1_000)
-    msgs_a: list[Any] = [ModelRequest(parts=[UserPromptPart(content="x" * 40_000)])]
-    ctx = _make_run_ctx(msgs_a)
-
-    assert await compactor.compact_history(ctx, _make_compaction_request(msgs_a, reason="threshold")) is None
-    assert calls == 1
-
-    assert await compactor.compact_history(ctx, _make_compaction_request(msgs_a, reason="threshold")) is None
-    assert calls == 1
-    msgs_b = [*msgs_a, ModelResponse(parts=[TextPart(content="ack")])]
-    assert await compactor.compact_history(ctx, _make_compaction_request(msgs_b, reason="threshold")) is None
-    assert calls == 1
-
-    assert await compactor.compact_history(ctx, _make_compaction_request(msgs_b, reason="context_overflow")) is None
-    assert calls == 2
     assert await compactor.compact_history(ctx, _make_compaction_request(msgs_b, reason="manual")) is None
     assert calls == 3
 

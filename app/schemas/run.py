@@ -180,13 +180,6 @@ class RunOut(BaseModel):
         return cls.model_validate(payload)
 
 
-class RunPageOut(BaseModel):
-    items: list[RunOut] = Field(description="当前页运行列表", examples=[[]])
-    total: int = Field(ge=0, description="符合条件的运行总数", examples=[10])
-    page: int = Field(ge=1, description="当前页码", examples=[1])
-    page_size: int = Field(ge=1, description="每页数量", examples=[20])
-
-
 class RunQueuedUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -214,23 +207,6 @@ class RunSteerIn(BaseModel):
     )
 
 
-class RunSteerUpdateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    content: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=MAX_RUN_INPUT_CHARS,
-        description="更新后的引导指令正文；省略时保持原正文",
-        examples=["请重点核对 2026 年 Q4 华南区数据"],
-    )
-    priority: Literal["asap", "when_idle"] | None = Field(
-        default=None,
-        description="更新后的投递优先级（asap 或 when_idle）；省略时保持原优先级",
-        examples=["asap", "when_idle"],
-    )
-
-
 class RunSteerOut(BaseModel):
     id: str = Field(description="引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
@@ -245,31 +221,6 @@ class RunSteerOut(BaseModel):
     created_at: str = Field(description="引导消息入队时间戳", examples=["2026-12-10T22:00:00+08:00"])
     pending_count: int = Field(default=0, ge=0, description="当前待注入引导队列长度", examples=[1])
     state: RunState = Field(description="运行当前状态", examples=["running"])
-
-
-class RunSteerWithdrawOut(BaseModel):
-    id: str = Field(description="已撤回引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    withdrawn: bool = Field(default=True, description="是否已成功从待注入队列撤回", examples=[True])
-    pending_count: int = Field(default=0, ge=0, description="撤回后待注入引导队列长度", examples=[0])
-    state: RunState = Field(description="运行当前状态", examples=["running"])
-
-
-class RunSendNowOut(BaseModel):
-    queued_run_id: str = Field(description="已撤回的排队主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
-    target_run_id: str = Field(description="接收立即引导注入的当前活跃主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    cancelled_queued_run: bool = Field(default=True, description="是否已同事务撤回原排队主运行", examples=[True])
-    steering: RunSteerOut = Field(description="以 asap 优先级写入活跃主运行的引导消息详情", examples=[{
-        "id": "550e8400-e29b-41d4-a716-446655440002",
-        "run_id": "550e8400-e29b-41d4-a716-446655440000",
-        "content": "请优先补充风险提示",
-        "priority": "asap",
-        "sender_user_id": 1,
-        "sender_name": "张工",
-        "created_at": "2026-12-10T22:00:00+08:00",
-        "pending_count": 1,
-        "state": "running",
-    }])
 
 
 class RunInterruptActionIn(BaseModel):
@@ -296,75 +247,8 @@ class UserQuestionResolveIn(BaseModel):
     answer: dict[str, Any] | None = Field(default=None, description="结构化答复内容", examples=[{"selected": ["选项A"]}])
 
 
-class StagnationAlertResolveIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["stagnation_alert"] = Field(default="stagnation_alert", description="语义停滞告警中断类型标识", examples=["stagnation_alert"])
-    decision: Literal["approve", "resolve", "answer", "stop", "reject"] = Field(description="停滞告警处置决定（继续或停止）", examples=["approve"])
-    answer: dict[str, Any] | None = Field(
-        default=None,
-        description="可选的继续执行纠偏指导或补充说明",
-        examples=[{"guidance": "跳过当前报错接口，改用本地历史数据继续分析"}],
-    )
-
-
-class ToolReconciliationItemIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action_id: str = Field(min_length=1, max_length=64, description="待核对工具操作记录稳定 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    outcome: Literal["confirm_succeeded", "confirm_not_executed", "close_unresolved"] = Field(
-        description="人工核对结论：确认成功、确认未执行或结束为未解决",
-        examples=["confirm_succeeded"],
-    )
-    evidence: dict[str, Any] = Field(
-        default_factory=dict,
-        description="核对凭据或人工调查说明（确认成功时不能为空）",
-        examples=[{"remote_receipt_id": "TX-20261219-001"}],
-    )
-    result_summary: str | None = Field(
-        default=None,
-        max_length=4000,
-        description="可选的核对结果摘要，恢复后反馈给模型",
-        examples=["已通过远端账单确认扣款成功，单号 TX-20261219-001"],
-    )
-    retry_requested: bool = Field(
-        default=False,
-        description="仅在 confirm_not_executed 下允许请求以新动作身份重试",
-        examples=[False],
-    )
-    acknowledge_risk: bool = Field(
-        default=False,
-        description="请求人工重做时必须显式确认重复副作用风险",
-        examples=[False],
-    )
-
-
-class ToolReconciliationResolveIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["tool_reconciliation"] = Field(
-        default="tool_reconciliation",
-        description="不确定工具副作用人工核对中断类型标识",
-        examples=["tool_reconciliation"],
-    )
-    decision: Literal["resolve", "stop"] = Field(
-        description="核对处置决定（提交结构化核对结论或停止任务；禁止用普通批准隐式确认已执行）",
-        examples=["resolve"],
-    )
-    reconciliations: list[ToolReconciliationItemIn] | None = Field(
-        default=None,
-        description="逐项工具操作核对结论列表",
-        examples=[None],
-    )
-    answer: dict[str, Any] | None = Field(
-        default=None,
-        description="兼容结构化核对载体（可包含 reconciliations 列表）",
-        examples=[None],
-    )
-
-
 RunInterruptResolveIn = Annotated[
-    ToolApprovalResolveIn | ToolReconciliationResolveIn | UserQuestionResolveIn | StagnationAlertResolveIn,
+    ToolApprovalResolveIn | UserQuestionResolveIn,
     Field(discriminator="kind"),
 ]
 
@@ -423,33 +307,3 @@ class InterruptOut(BaseModel):
     expires_at: UtcDatetime | None = Field(default=None, description="中断到期时间（UTC），空值表示无超时倒计时", examples=[None])
     resolved_at: UtcDatetime | None = Field(default=None, description="中断处置时间（UTC）", examples=["2026-10-22T14:30:00Z"])
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="中断创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
-
-
-class RunStepOut(BaseModel):
-    """单次运行的步骤快照摘要。"""
-
-    id: str = Field(description="步骤快照 ID（即检查点 ID）", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    step_index: int = Field(ge=0, description="运行内单调步骤序号", examples=[1])
-    node_name: str = Field(description="产出该快照的运行节点名", examples=["model"])
-    parent_checkpoint_id: str | None = Field(default=None, description="前驱步骤快照 ID", examples=[None])
-    has_pending_interrupt: bool = Field(default=False, description="该步骤是否存在待处置中断", examples=[False])
-    forkable: bool = Field(default=False, description="该步骤是否允许直接分叉出新会话", examples=[True])
-    created_at: UtcDatetime = Field(description="步骤快照创建时间（UTC）", examples=["2026-12-12T10:00:00Z"])
-
-
-class RunStepListOut(BaseModel):
-    """单次运行的步骤快照清单。"""
-
-    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    steps: list[RunStepOut] = Field(default_factory=list, description="按执行顺序排列的步骤快照列表", examples=[[]])
-
-
-class RunEvalSampleOut(BaseModel):
-    """从单次运行提取的提示词评测样本。"""
-
-    agent_id: int | None = Field(default=None, description="关联的智能体 ID", examples=[1])
-    source_run_id: str = Field(description="来源运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    question: str = Field(description="提取的用户输入问题正文", examples=["请总结本季度核心财务风险"])
-    reference_answer: str | None = Field(default=None, description="提取的助手回答参考文本", examples=["本季度核心财务风险集中在应收账款回款周期拉长。"])
-    expected_contains: str | None = Field(default=None, description="建议的期望包含关键词片段", examples=["本季度核心财务风险"])

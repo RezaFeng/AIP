@@ -16,16 +16,16 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.attempts import (
+    MAX_DRAIN_REQUEUE_COUNT,
     claim_run,
     count_drain_requeues,
+    replay_ag_ui_frames,
     requeue_run_for_drain,
 )
 from app.services.runtime.lifecycle import (
     attempt_from_run,
-    MAX_DRAIN_REQUEUE_COUNT,
     create_run,
 )
-from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
 from app.services.tools.bindings import finalize_resolved_toolset
 from app.services.worker.monitor import count_active_workers, register_worker, stop_worker, touch_worker
 from app.services.worker.admission import claim_next_run
@@ -142,7 +142,7 @@ async def test_worker_drain_phase1_cooperative_yield_and_seamless_resume(tmp_pat
 
         # AG-UI 事件流无缝衔接：全生命周期仅 1 个 RUN_STARTED 与 1 个 RUN_FINISHED
         async with env.sessions() as db:
-            frames = await load_ag_ui_frames(db, run1_id)
+            frames = await replay_ag_ui_frames(db, run1_id)
         frame_types = [f["event"]["type"] for f in frames]
         assert frame_types.count(EventType.RUN_STARTED.value) == 1
         assert frame_types.count(EventType.RUN_FINISHED.value) == 1

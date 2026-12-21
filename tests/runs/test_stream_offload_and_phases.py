@@ -47,9 +47,9 @@ from app.services.runtime.lifecycle import (
 from app.services.runtime.steps import set_run_execution_phase
 from app.services.runtime.streaming import bus as bus_module
 from app.services.runtime.streaming import sse as sse_module
+from app.services.runtime.attempts import replay_ag_ui_frames
 from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
-    load_ag_ui_frames,
     register_ag_ui_delivery_hook,
 )
 from tests.support.ag_ui import validate_frames
@@ -217,7 +217,7 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             assert len(reason_rows) == 1
 
             # 完整展开后严格 1..N 连续、通过官方 AG-UI Schema 校验、文本拼接完全一致且终态零重复
-            frames = await load_ag_ui_frames(db, run_id)
+            frames = await replay_ag_ui_frames(db, run_id)
             seqs = [f["sequence"] for f in frames]
             assert seqs == list(range(1, len(frames) + 1))
             assert await max_ag_ui_seq(db, run_id) == len(frames)
@@ -279,7 +279,7 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
             await complete_run(db, run_id, attempt, final_text=expected_text)
 
         async with env.sessions() as db:
-            full_frames = await load_ag_ui_frames(db, run_id)
+            full_frames = await replay_ag_ui_frames(db, run_id)
             total_frames = len(full_frames)
             assert total_frames >= 25
 
@@ -512,7 +512,7 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
             plain_mid = await replay_ag_ui_frames(db, plain_id, after=3, limit=2)
             assert [f["sequence"] for f in plain_mid] == [4, 5]
 
-            modern_frames = await load_ag_ui_frames(db, modern_id)
+            modern_frames = await replay_ag_ui_frames(db, modern_id)
             assert [f["sequence"] for f in modern_frames] == [1, 2, 3, 4, 5, 6]
             assert [f["event"]["delta"] for f in modern_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["新版", "折叠", "文本"]
 

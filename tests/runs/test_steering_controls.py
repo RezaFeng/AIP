@@ -19,7 +19,7 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.execution import execute_text_run
-from app.services.runtime.lifecycle import create_run, enqueue_run_steering, promote_run_steering
+from app.services.runtime.lifecycle import create_run, enqueue_run_steering
 from app.services.runtime.steps import load_snapshot_messages, load_step_snapshot
 from tests.support.models import (
     ScriptedChatModel,
@@ -151,14 +151,13 @@ async def test_native_when_idle_and_promote_delivery(tmp_path: Path) -> None:
             refreshed = await db.get(AgentRun, run_row.id)
             assert refreshed is not None and refreshed.pending_steering_messages == []
 
-        # 验证 promote_run_steering 服务层契约（asap 立即在首轮进入且仅落盘一次）
+        # 验证 asap 优先级引导消息在首轮进入且仅落盘一次
         async with env.sessions.begin() as db:
             run_2 = await create_run(
                 db, 1, input_text="task 2", agent_id=1, model_id=1,
                 agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
             )
-            _, s_entry = await enqueue_run_steering(db, run_2.id, 1, "升优立即生效", priority="when_idle")
-            await promote_run_steering(db, run_2.id, 1, str(s_entry["id"]))
+            await enqueue_run_steering(db, run_2.id, 1, "升优立即生效", priority="asap")
 
         model2 = ScriptedChatModel(responses=[ai_text("done", usage=RequestUsage(input_tokens=10, output_tokens=5))])
         done2 = await execute_text_run(env.sessions, run_2.id, model2)
