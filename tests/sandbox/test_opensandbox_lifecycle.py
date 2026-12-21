@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """验证独立 OpenSandbox 会话沙箱生命周期、休眠恢复、热池单飞与资源清理。"""
 
-import asyncio
 from datetime import timedelta
 from decimal import Decimal
 import hashlib
@@ -34,7 +33,7 @@ from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run, attempt_from_run
-from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult, SandboxExecutionError
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
@@ -47,7 +46,6 @@ from app.services.sandbox.mounts import (
 from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
 import app.services.sandbox.lifecycle as sandbox_sessions_module
 from app.services.sandbox.lifecycle import (
-    SandboxExecutionError,
     SandboxSessionManager,
     destroy_scope_sandbox,
     hibernate_expired_sandboxes,
@@ -557,46 +555,6 @@ async def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Pat
     finally:
         await manager.aclose()
         await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_opensandbox_ensure_pool_is_single_flight_under_concurrency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """并发首次触发 _ensure_pool 时只创建并启动一份 SandboxPoolAsync，防止预热循环泄漏。"""
-    created_pools: list[object] = []
-
-    class _FakePool:
-        def __init__(self, **kwargs) -> None:
-            self.kwargs = kwargs
-            self.started = 0
-            self.shutdown_calls = 0
-            created_pools.append(self)
-
-        async def start(self) -> None:
-            await asyncio.sleep(0.05)
-            self.started += 1
-
-        async def release_all_idle_parallel(self) -> None:
-            return None
-
-        async def shutdown(self, *, graceful: bool = False) -> None:
-            del graceful
-            self.shutdown_calls += 1
-
-    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.SandboxPoolAsync", _FakePool)
-
-    backend = OpenSandboxBackend(
-        CodeSandboxSettings(service_url="http://127.0.0.1:18090", warm_pool_max_idle=1),
-    )
-    try:
-        pools = await asyncio.gather(
-            *(backend._ensure_pool(image="y-point-code-sandbox:1", cpus=1.0, memory_mib=512) for _ in range(5))
-        )
-        assert len(created_pools) == 1
-        assert all(p is created_pools[0] for p in pools)
-        assert created_pools[0].started == 1  # type: ignore[attr-defined]
-    finally:
-        await backend.aclose()
-    assert created_pools[0].shutdown_calls == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.anyio

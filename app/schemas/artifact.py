@@ -9,27 +9,21 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.http import UtcDatetime
 
 ArtifactId = Annotated[str, StringConstraints(min_length=36, max_length=36)]
+_EX_ID = "550e8400-e29b-41d4-a716-446655440000"
 
 
 class ArtifactUploadInitIn(BaseModel):
-    """发起 S3 预签名直传会话的请求体。"""
-
     model_config = ConfigDict(extra="forbid")
 
     filename: str = Field(min_length=1, max_length=255, description="待上传文件的原始文件名", examples=["季度报告.pdf"])
     byte_size: int = Field(gt=0, description="待上传文件的声明字节数", examples=[1048576])
     content_type: str | None = Field(
-        default=None,
-        max_length=128,
-        description="客户端声明的媒体类型（可选，服务端以扩展名与实际文件内容核验为准）",
-        examples=["application/pdf", None],
+        default=None, max_length=128, description="客户端声明的媒体类型（可选，服务端以扩展名与实际文件内容核验为准）", examples=["application/pdf", None]
     )
 
 
 class ArtifactUploadInitOut(BaseModel):
-    """S3 预签名直传初始化响应体，包含直传地址与必传请求头。"""
-
-    artifact_id: str = Field(description="预分配的文件 ID，直传完成后用于调用确认接口", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    artifact_id: str = Field(description="预分配的文件 ID，直传完成后用于调用确认接口", examples=[_EX_ID])
     upload_url: str = Field(
         description="S3 SigV4 预签名直传 PUT 地址",
         examples=["https://s3.example.com/y-point/y-point/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo"],
@@ -41,30 +35,22 @@ class ArtifactUploadInitOut(BaseModel):
 
 
 class ArtifactOut(BaseModel):
-    """不暴露私有存储键的文件元数据。"""
-
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
-    id: str = Field(description="文件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    id: str = Field(description="文件 ID", examples=[_EX_ID])
     filename: str = Field(description="原始文件名", examples=["报告.docx"])
     media_type: str = Field(description="服务端核验后的媒体类型", examples=["application/pdf"])
     byte_size: int = Field(description="文件字节数", examples=[2048])
     sha256: str = Field(description="文件 SHA-256 摘要", examples=["a" * 64])
     source: ArtifactOrigin = Field(description="文件来源", examples=["upload"])
     visibility: ArtifactVisibility = Field(
-        default=ArtifactVisibility.DELIVERABLE,
-        description="产物可见范围（deliverable 正式交付或 internal 内部交接）",
-        examples=["deliverable"],
+        default=ArtifactVisibility.DELIVERABLE, description="产物可见范围（deliverable 正式交付或 internal 内部交接）", examples=["deliverable"]
     )
     state: ArtifactState = Field(description="文件状态", examples=["ready"])
-    run_id: str | None = Field(default=None, description="关联的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    run_id: str | None = Field(default=None, description="关联的运行 ID", examples=[_EX_ID])
     producer_name: str | None = Field(default=None, description="实际产出该文件的子代理名称（主运行直接产出为空）", examples=["产品经理", None])
     producer_thread_id: str | None = Field(default=None, description="产出该文件的子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099", None])
-    context_artifact_ids: list[str] = Field(
-        default_factory=list,
-        description="本轮提供给模型的参考文件 ID",
-        examples=[["550e8400-e29b-41d4-a716-446655440000"]],
-    )
+    context_artifact_ids: list[str] = Field(default_factory=list, description="本轮提供给模型的参考文件 ID", examples=[[_EX_ID]])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-23T07:00:00Z"])
 
 
@@ -76,7 +62,7 @@ class ArtifactPageOut(BaseModel):
 
 
 class ArtifactReferenceOut(BaseModel):
-    artifact_id: str = Field(description="私有文件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    artifact_id: str = Field(description="私有文件 ID", examples=[_EX_ID])
     filename: str = Field(description="提交时文件名", examples=["notes.txt"])
     media_type: str = Field(description="提交时文件类型", examples=["text/plain"])
     byte_size: int = Field(description="提交时文件大小", examples=[1024])
@@ -86,14 +72,12 @@ class ArtifactReferenceOut(BaseModel):
 
 class GeneratedArtifactReferenceOut(BaseModel):
     sha256: str | None = Field(default=None, description="结果快照摘要，用于固定分页内容", examples=[None])
-    artifact_id: str = Field(description="生成产物 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    artifact_id: str = Field(description="生成产物 ID", examples=[_EX_ID])
     filename: str = Field(description="产物文件名", examples=["报告.docx"])
     media_type: str = Field(description="服务端核验后的文件类型", examples=["application/vnd.openxmlformats-officedocument.wordprocessingml.document"])
     byte_size: int = Field(description="文件字节数", examples=[2048])
     visibility: ArtifactVisibility = Field(
-        default=ArtifactVisibility.DELIVERABLE,
-        description="产物可见范围（deliverable 正式交付或 internal 内部交接）",
-        examples=["deliverable"],
+        default=ArtifactVisibility.DELIVERABLE, description="产物可见范围（deliverable 正式交付或 internal 内部交接）", examples=["deliverable"]
     )
     producer_run_id: str | None = Field(default=None, description="实际产出该文件的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
     producer_name: str | None = Field(default=None, description="实际产出该文件的子代理名称（主控本人产出为空）", examples=["产品经理", None])

@@ -36,6 +36,7 @@ from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResul
 from app.services.sandbox.mounts import (
     ProvisioningIdentity,
     SandboxExecutionError,
+    current_deployment_id,
     resolve_mount_plan,
 )
 from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
@@ -435,7 +436,6 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         warm_pool_max_idle=0,
     )
     backend_vol = OpenSandboxBackend(cs_vol)
-    assert await backend_vol._ensure_pool(image=cs_vol.image, cpus=2.0, memory_mib=2048) is None
 
     await asyncio.gather(
         *(
@@ -466,56 +466,6 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         assert meta["y_point_managed"] == "1"
         assert meta["y_point_lease_id"].isdigit()
 
-    # 2) 无卷统一模式：预热池始终启用，认领后 patch_metadata 清空 y_point_pool 并绑定 y_point_lease_id
-    cs_novol = CodeSandboxSettings(
-        backend="opensandbox",
-        service_url="http://sandbox:8090",
-        warm_pool_max_idle=1,
-    )
-    backend_novol = OpenSandboxBackend(cs_novol)
-    patched: list[dict[str, str | None]] = []
-
-    async def _fake_patch(patch: dict[str, str | None]) -> None:
-        patched.append(dict(patch))
-
-    pool_sbx = SimpleNamespace(
-        id="sbx-warm-1",
-        files=SimpleNamespace(create_directories=AsyncMock()),
-        patch_metadata=_fake_patch,
-    )
-    fake_pool = SimpleNamespace(acquire=AsyncMock(return_value=pool_sbx))
-    monkeypatch.setattr(backend_novol, "_ensure_pool", AsyncMock(return_value=fake_pool))
-
-    spec_with_meta = backend_novol._creation_spec(
-        image=cs_novol.image,
-        cpus=2.0,
-        memory_mib=2048,
-        metadata={"y_point_managed": "1", "y_point_pool": "y-point-pool-1"},
-    )
-    assert spec_with_meta.metadata == {"y_point_managed": "1", "y_point_pool": "y-point-pool-1"}
-
-    warm_plan = resolve_mount_plan(
-        tenant_id=1,
-        scope_key="t1:u1:session:warm-1",
-        workspace_mode="shared",
-        settings=cs_novol,
-        backend_capabilities=backend_novol.capabilities,
-    )
-    warm_ident = ProvisioningIdentity(
-        deployment_id=backend_novol.deployment_id,
-        tenant_id=1,
-        lease_id=777,
-        generation=1,
-        creation_marker="w" * 32,
-        scope_key="t1:u1:session:warm-1",
-    )
-    inst = await backend_novol.provision(warm_plan, warm_ident, ttl_seconds=300)
-    assert inst.instance_id == "sbx-warm-1"
-    assert len(patched) == 1
-    assert patched[0]["y_point_managed"] == "1"
-    assert patched[0]["y_point_lease_id"] == "777"
-    assert patched[0]["y_point_pool"] == ""
-
 
 @pytest.mark.anyio
 async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_only_ghosts(tmp_path: Path) -> None:
@@ -533,6 +483,7 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
     now = shanghai_now(naive=True)
     now_utc = datetime.now(timezone.utc)
 
+    dep = current_deployment_id(settings.code_sandbox)
     async with sessions.begin() as db:
         active_lease = SandboxLease(
             scope_key="t1:u1:session:active-1",
@@ -541,6 +492,8 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             provider="opensandbox",
             sandbox_id="sbx-active-ok",
             state=SandboxLeaseState.ACTIVE,
+            provisioning_generation=1,
+            resource_marker="m-active",
             last_active_at=now,
             idle_expires_at=now + timedelta(minutes=10),
         )
@@ -552,6 +505,8 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             sandbox_id=None,
             state=SandboxLeaseState.PROVISIONING,
             provisioning_token="tok-fresh",
+            provisioning_generation=1,
+            resource_marker="m-fresh",
             provisioning_started_at=now - timedelta(seconds=10),
             last_active_at=now,
         )
@@ -563,6 +518,8 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             sandbox_id=None,
             state=SandboxLeaseState.PROVISIONING,
             provisioning_token="tok-stale",
+            provisioning_generation=1,
+            resource_marker="m-stale",
             provisioning_started_at=now - timedelta(seconds=300),
             last_active_at=now - timedelta(seconds=300),
         )
@@ -578,42 +535,72 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "id": "sbx-active-ok",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=5),
-            "metadata": {"y_point_managed": "1", "y_point_lease_id": str(active_id)},
+            "metadata": {
+                "y_point_managed": "1",
+                "y_point_deployment": dep,
+                "y_point_lease_id": str(active_id),
+                "y_point_generation": "1",
+                "y_point_marker": "m-active",
+            },
         },
         # 2) 活跃预热池空闲容器 -> 豁免
         {
             "id": "sbx-pool-idle",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=3),
-            "metadata": {"y_point_managed": "1", "y_point_pool": "y-point-default"},
+            "metadata": {"y_point_managed": "1", "y_point_deployment": dep, "y_point_pool": "y-point-default"},
         },
         # 3) 未超时 PROVISIONING 在建容器 -> 豁免
         {
             "id": "sbx-prov-fresh",
             "state": "PENDING",
             "created_at": now_utc - timedelta(seconds=10),
-            "metadata": {"y_point_managed": "1", "y_point_lease_id": str(fresh_id)},
+            "metadata": {
+                "y_point_managed": "1",
+                "y_point_deployment": dep,
+                "y_point_lease_id": str(fresh_id),
+                "y_point_generation": "1",
+                "y_point_marker": "m-fresh",
+            },
         },
         # 4) 对应超时 PROVISIONING 租约的幽灵容器 -> 强杀
         {
             "id": "sbx-prov-stale-ghost",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(seconds=300),
-            "metadata": {"y_point_managed": "1", "y_point_lease_id": str(stale_id)},
+            "metadata": {
+                "y_point_managed": "1",
+                "y_point_deployment": dep,
+                "y_point_lease_id": str(stale_id),
+                "y_point_generation": "1",
+                "y_point_marker": "m-stale",
+            },
         },
         # 5) 账本外纯幽灵容器 -> 强杀
         {
             "id": "sbx-untracked-ghost",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=2),
-            "metadata": {"y_point_managed": "1", "y_point_lease_id": "999999"},
+            "metadata": {
+                "y_point_managed": "1",
+                "y_point_deployment": dep,
+                "y_point_lease_id": "999999",
+                "y_point_generation": "1",
+                "y_point_marker": "m-ghost",
+            },
         },
         # 6) 与 ACTIVE 租约 sandbox_id 失配的旧重复容器 -> 强杀
         {
             "id": "sbx-active-dup-stale",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=6),
-            "metadata": {"y_point_managed": "1", "y_point_lease_id": str(active_id)},
+            "metadata": {
+                "y_point_managed": "1",
+                "y_point_deployment": dep,
+                "y_point_lease_id": str(active_id),
+                "y_point_generation": "1",
+                "y_point_marker": "m-dup",
+            },
         },
     ]
 
@@ -752,7 +739,7 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             )
             assert commit_res is not None and commit_res.committed is True
 
-        assert await handle.storage.read_bytes("output/t2-note.md") == b"from tenant 2 child"
+        assert await handle.storage.read_bytes(f"output/subagents/{child_run.id[:8]}/t2-note.md") == b"from tenant 2 child"
 
         # 4) 在 tenant_scope(2) 下销毁会话沙箱可精确命中并清理该租约
         await manager.close_run(parent_run.id)

@@ -30,9 +30,9 @@ from app.services.artifacts.blob import (
 from app.services.artifacts.codecs import ArtifactQuotaExceededError
 from app.services.artifacts.derived import get_or_extract_document
 from app.services.artifacts.store import (
-    _complete_artifact_upload_core,
-    _init_artifact_upload_core,
-    open_artifact_download,
+    complete_artifact_upload,
+    init_artifact_upload,
+    open_owned_artifact_download,
     prune_artifacts,
     stage_generated_artifact,
 )
@@ -71,7 +71,7 @@ async def test_staging_mutation_never_affects_immutable_ready_object_download_ra
 
     payload_v1 = b"Hello immutable formal artifact payload v1!"
     async with sessions() as db:
-        init = await _init_artifact_upload_core(
+        init = await init_artifact_upload(
             db,
             1,
             filename="report.txt",
@@ -86,7 +86,7 @@ async def test_staging_mutation_never_affects_immutable_ready_object_download_ra
     # 1. 客户端 PUT 到 staging 键并 complete
     put_presigned_upload(init["upload_url"], payload_v1, s3_client=fake_s3, content_type="text/plain")
     async with sessions() as db:
-        ready = await _complete_artifact_upload_core(db, artifact_id, 1, settings=settings)
+        ready = await complete_artifact_upload(db, artifact_id, 1, settings=settings)
 
     assert ready["sha256"] == hashlib.sha256(payload_v1).hexdigest()
     assert ready["byte_size"] == len(payload_v1)
@@ -103,7 +103,7 @@ async def test_staging_mutation_never_affects_immutable_ready_object_download_ra
     # 2. 客户端复用旧预签名 PUT URL 覆写 staging 键为恶意字节 -> READY 正式对象、Range、ETag 与派生切片纹丝不动
     put_presigned_upload(init["upload_url"], b"TAMPERED-STAGING-CONTENT-XXXX", s3_client=fake_s3)
     async with sessions() as db:
-        dl = await open_artifact_download(db, artifact_id, 1, byte_range=(6, 14), settings=settings)
+        dl = await open_owned_artifact_download(db, artifact_id, 1, byte_range=(6, 14), settings=settings)
         assert dl.etag == f'"{hashlib.sha256(payload_v1).hexdigest()}"'
         assert dl.stream is not None
         chunks = [c async for c in dl.stream.chunks]
@@ -159,7 +159,7 @@ async def test_concurrent_complete_charges_quota_once_and_loser_never_deletes_wi
     fake_s3.create_bucket(Bucket=settings.s3_bucket)
 
     async with sessions() as db:
-        init = await _init_artifact_upload_core(db, 1, filename="race.txt", byte_size=len(payload), settings=settings)
+        init = await init_artifact_upload(db, 1, filename="race.txt", byte_size=len(payload), settings=settings)
     artifact_id = init["artifact_id"]
     put_presigned_upload(init["upload_url"], payload, s3_client=fake_s3)
 
@@ -181,7 +181,7 @@ async def test_concurrent_complete_charges_quota_once_and_loser_never_deletes_wi
 
     async def _run_complete() -> dict[str, Any]:
         async with sessions() as db:
-            return await _complete_artifact_upload_core(db, artifact_id, 1, settings=settings)
+            return await complete_artifact_upload(db, artifact_id, 1, settings=settings)
 
     res1, res2 = await asyncio.gather(_run_complete(), _run_complete())
     assert res1["id"] == artifact_id
@@ -217,14 +217,14 @@ async def test_quota_exceeded_abort_and_reentrant_gc_cleans_staging_and_uncommit
 
     # 1. 声明 10 B，实际 PUT 30 B -> complete 复核配额差额失败，清理暂存与未提交正式对象
     async with sessions() as db:
-        init_over = await _init_artifact_upload_core(db, 1, filename="over.txt", byte_size=10, settings=settings)
+        init_over = await init_artifact_upload(db, 1, filename="over.txt", byte_size=10, settings=settings)
     over_id = init_over["artifact_id"]
     _, over_staging_obj = parse_presigned_s3_url(init_over["upload_url"])
     put_presigned_upload(init_over["upload_url"], b"x" * 30, s3_client=fake_s3)
 
     async with sessions() as db:
         with pytest.raises(ArtifactQuotaExceededError):
-            await _complete_artifact_upload_core(db, over_id, 1, settings=settings)
+            await complete_artifact_upload(db, over_id, 1, settings=settings)
 
     assert not fake_s3.exists(settings.s3_bucket, over_staging_obj)
     # artifacts/ 下不应残留未提交正式对象
@@ -238,7 +238,7 @@ async def test_quota_exceeded_abort_and_reentrant_gc_cleans_staging_and_uncommit
     old_dt = shanghai_now() - timedelta(hours=3)
     # 2a. 过期 PENDING 暂存上传
     async with sessions() as db:
-        init_exp = await _init_artifact_upload_core(db, 1, filename="exp.txt", byte_size=5, settings=settings)
+        init_exp = await init_artifact_upload(db, 1, filename="exp.txt", byte_size=5, settings=settings)
     _, exp_staging_obj = parse_presigned_s3_url(init_exp["upload_url"])
     put_presigned_upload(init_exp["upload_url"], b"hello", s3_client=fake_s3)
     async with sessions.begin() as db:
@@ -248,7 +248,7 @@ async def test_quota_exceeded_abort_and_reentrant_gc_cleans_staging_and_uncommit
 
     # 2b. 在途未过期 PENDING 暂存上传（必须保留！）
     async with sessions() as db:
-        init_live = await _init_artifact_upload_core(db, 1, filename="live.txt", byte_size=5, settings=settings)
+        init_live = await init_artifact_upload(db, 1, filename="live.txt", byte_size=5, settings=settings)
     _, live_staging_obj = parse_presigned_s3_url(init_live["upload_url"])
     put_presigned_upload(init_live["upload_url"], b"alive", s3_client=fake_s3)
     fake_s3.set_last_modified(settings.s3_bucket, live_staging_obj, old_dt)
@@ -454,10 +454,10 @@ async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
     settings = ArtifactStorageSettings(s3_bucket="test-3c-post", s3_prefix="y-point/artifacts/")
     fake_s3.create_bucket(Bucket=settings.s3_bucket)
 
-    # 1. _complete_artifact_upload_core 提交后 scalar 重载抛错 -> 已提交 formal 对象必须完好保留
+    # 1. complete_artifact_upload 提交后 scalar 重载抛错 -> 已提交 formal 对象必须完好保留
     payload = b"committed upload payload"
     async with sessions() as db:
-        init = await _init_artifact_upload_core(db, 1, filename="safe.txt", byte_size=len(payload), settings=settings)
+        init = await init_artifact_upload(db, 1, filename="safe.txt", byte_size=len(payload), settings=settings)
     artifact_id = init["artifact_id"]
     put_presigned_upload(init["upload_url"], payload, s3_client=fake_s3, content_type="text/plain")
 
@@ -478,7 +478,7 @@ async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
         monkeypatch.setattr(db, "commit", _commit_wrapper)
         monkeypatch.setattr(db, "scalar", _failing_post_commit_scalar)
         with pytest.raises(RuntimeError, match="simulated post-commit reload failure"):
-            await _complete_artifact_upload_core(db, artifact_id, 1, settings=settings)
+            await complete_artifact_upload(db, artifact_id, 1, settings=settings)
 
     async with sessions() as db:
         row = await db.get(Artifact, artifact_id)

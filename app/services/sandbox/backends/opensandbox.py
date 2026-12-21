@@ -1,8 +1,10 @@
-from __future__ import annotations
+# -*- coding: utf-8 -*-
+"""OpenSandbox 远端隔离沙箱后端（复用 yp_fs.py，流式 Tar 快照）。"""
 
+from __future__ import annotations
 import asyncio
-from collections.abc import Mapping, Sequence
-from contextlib import aclosing, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager, suppress
 from datetime import timedelta
 import hashlib
 import json
@@ -13,1418 +15,620 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
-
-from loguru import logger
-from opensandbox import InMemoryAsyncPoolStateStore, Sandbox
-from opensandbox.async_redis_pool_store import AsyncRedisPoolStateStore
+from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
 from opensandbox.manager import SandboxManager
-from opensandbox.models.execd import (
-    Execution,
-    ExecutionHandlers,
-    OutputMessage,
-    RunCommandOpts,
-)
+from opensandbox.models.execd import Execution, ExecutionHandlers, RunCommandOpts
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 from opensandbox.models.sandboxes import PVC, NetworkPolicy, SandboxFilter, Volume
-from opensandbox.pool_async import SandboxPoolAsync
-from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
-
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
-from app.db.redis_client import get_redis_pool
-from app.services.sandbox.compute import (
-    ComputeExecRequest,
-    ComputeInstance,
-    ComputeInstanceStatus,
-    SandboxExecResult,
-)
-from app.services.sandbox.mounts import (
-    MAX_CODE_BYTES,
-    MAX_COMMAND_BYTES,
-    MAX_STDERR_BYTES,
-    MAX_STDOUT_BYTES,
-    MAX_WORKSPACE_BYTES,
-    MAX_WORKSPACE_FILES,
-    BackendCapabilities,
-    MountPlan,
-    ProvisionedSandboxContract,
-    ProvisioningIdentity,
-    SandboxCommandTimeoutError,
-    SandboxConfigurationError,
-    SandboxExecutionError,
-    SandboxFileEntry,
-    SandboxSkillMount,
-    current_deployment_id,
-    truncate_text,
-    validate_input_filename,
-    validate_mount_plan_against_capabilities,
-    validate_sandbox_relpath,
-    validate_skill_relpath,
-)
+from app.services.sandbox.compute import ComputeExecRequest, ComputeInstance, ComputeInstanceStatus, SandboxExecResult
+import app.services.sandbox.mounts as _sm
 from app.services.sandbox.storage import StorageRoot, WorkspacePathLockRegistry, WorkspaceStorage
 
+_RF, _OPT, _WE = RunCallFailure, RunCommandOpts, WriteEntry
+SANDBOX_KEEPALIVE_ENTRYPOINT, SANDBOX_FS_HELPER, _PARTIAL_CAP = ["sleep", "infinity"], "/opt/code-sandbox/yp_fs.py", 16 * 1024
+_MISS_TOKS, _DEAD = ("not_found", "notfound", "expired", "terminated", "killed"), {"TERMINATED", "KILLED", "STOPPED"}
+_MKEYS = ("y_point_deployment", "y_point_tenant", "y_point_lease_id", "y_point_generation", "y_point_marker")
 
-SANDBOX_KEEPALIVE_ENTRYPOINT = ["sleep", "infinity"]
-SANDBOX_FS_HELPER = "/opt/code-sandbox/yp_fs.py"
 
-
-def _parse_service_url(service_url: str) -> tuple[str, str]:
-    raw = (service_url or "").strip()
-    if not raw:
-        raise SandboxConfigurationError("未配置 SANDBOX_SERVICE_URL")
+def _parse_service_url(url: str) -> tuple[str, str]:
+    if not (raw := (url or "").strip()):
+        raise _sm.SandboxConfigurationError("未配置 SANDBOX_SERVICE_URL")
     if "://" not in raw:
         return "http", raw.rstrip("/")
-    parsed = urlsplit(raw)
-    protocol = parsed.scheme.lower() if parsed.scheme else "http"
-    domain = parsed.netloc + parsed.path.rstrip("/")
-    return protocol, domain
-
-
-_METADATA_LABEL_MAX_LEN = 63
+    p = urlsplit(raw)
+    return (p.scheme.lower() or "http"), p.netloc + p.path.rstrip("/")
 
 
 def _sanitize_metadata_label(value: str) -> str:
-    """将任意 scope 键规范化为符合 K8s label 规则的值（<=63 字符、仅含 [A-Za-z0-9._-]、首尾为字母数字）。"""
-    suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
-    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value)
-    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", sanitized)
-    if cleaned == value and 1 <= len(cleaned) <= _METADATA_LABEL_MAX_LEN:
+    suf = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", re.sub(r"[^A-Za-z0-9._-]+", "-", value))
+    if cleaned == value and 1 <= len(cleaned) <= 63:
         return cleaned
-    prefix = cleaned[: _METADATA_LABEL_MAX_LEN - 1 - len(suffix)].rstrip("._-")
-    return f"{prefix}-{suffix}" if prefix else f"scope-{suffix}"
+    return f"{pre}-{suf}" if (pre := cleaned[: 62 - len(suf)].rstrip("._-")) else f"scope-{suf}"
 
 
-def _join_output_messages(messages: Sequence[OutputMessage]) -> str:
-    parts: list[str] = []
-    last_char = ""
-    for message in messages:
-        text = message.text
-        if text and last_char and last_char not in "\r\n" and text[0] not in "\r\n":
-            parts.append("\n")
-        parts.append(text)
-        if text:
-            last_char = text[-1]
-    return "".join(parts).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+def _format_streams(ex: Execution) -> tuple[int, str, str]:
+    def _join(msgs: Sequence[Any]) -> str:
+        out, last = [], ""
+        for m in msgs:
+            out.append(("\n" if (m.text and last and last not in "\r\n" and m.text[0] not in "\r\n") else "") + m.text)
+            last = m.text[-1] if m.text else last
+        return "".join(out).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+    out = [t for t in (_join(ex.logs.stdout),) if t] + [str(r.text).rstrip("\n") for r in ex.result if getattr(r, "text", None)]
+    err = [t for t in (_join(ex.logs.stderr),) if t]
+    if ex.error is not None:
+        err.append("\n".join(ex.error.traceback or ()) or f"{ex.error.name}: {ex.error.value}")
+        return (int(ex.error.exit_code) if (ex.error.exit_code is not None and ex.error.exit_code != 0) else 1), "\n".join(out), "\n".join(err)
+    return (int(ex.exit_code) if ex.exit_code is not None else 0), "\n".join(out), "\n".join(err)
 
 
-def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
-    stdout_parts: list[str] = []
-    stdout_text = _join_output_messages(execution.logs.stdout)
-    if stdout_text:
-        stdout_parts.append(stdout_text)
-    for res in execution.result:
-        if getattr(res, "text", None):
-            stdout_parts.append(str(res.text).rstrip("\n"))
-
-    stderr_parts: list[str] = []
-    stderr_text = _join_output_messages(execution.logs.stderr)
-    if stderr_text:
-        stderr_parts.append(stderr_text)
-
-    exit_code = 0
-    if execution.error is not None:
-        tb = "\n".join(execution.error.traceback or ())
-        err_line = f"{execution.error.name}: {execution.error.value}"
-        stderr_parts.append(tb if tb else err_line)
-        exit_code = execution.error.exit_code if execution.error.exit_code is not None and execution.error.exit_code != 0 else 1
-    elif execution.exit_code is not None:
-        exit_code = execution.exit_code
-    return exit_code, "\n".join(stdout_parts), "\n".join(stderr_parts)
-
-
-def _is_sandbox_missing_error(exc: Exception) -> bool:
+def _is_missing_err(exc: Exception) -> bool:
     if isinstance(exc, SandboxApiException):
-        if exc.status_code in (404, 410):
+        if exc.status_code in (404, 410) or any(t in str(getattr(exc.error, "code", "") or "").lower() for t in _MISS_TOKS):
             return True
-        code = str(getattr(exc.error, "code", "") or "").lower()
-        if any(token in code for token in ("not_found", "notfound", "expired", "terminated", "killed")):
-            return True
-    detail = str(exc).lower()
-    return any(token in detail for token in ("404", "not found", "does not exist", "expired", "terminated"))
+    return any(t in str(exc).lower() for t in ("404", "not found", "does not exist", "expired", "terminated"))
 
 
-def _entry_mtime_ns(entry: object) -> int:
-    modified_at = getattr(entry, "modified_at", None)
-    if modified_at is None:
-        return 0
-    return int(modified_at.timestamp() * 1_000_000_000)
+async def _run_cmd(sb: Sandbox, cmd: str, *, opts: RunCommandOpts, wait_s: int, reg: dict[str, str] | None = None, key: str | None = None) -> Execution:
+    eid: list[str | None] = [None]
+    bufs: list[list[str]] = [[], []]
+    lens = [0, 0]
 
+    async def _on_init(ev: Any) -> None:
+        if i := getattr(ev, "id", None):
+            eid[0] = str(i)
+            if reg is not None and key is not None:
+                reg[key] = str(i)
 
-def _pool_slug(
-    image: str,
-    cpus: float,
-    memory_mib: int,
-    *,
-    network_deny: bool,
-    service_url: str,
-) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", image).strip("-").lower()[-24:] or "sandbox"
-    digest = hashlib.sha256(f"{image}|{cpus}|{memory_mib}|{network_deny}|{service_url}".encode("utf-8")).hexdigest()[:8]
-    return f"y-point-{cleaned}-{digest}"
-
-
-_TIMEOUT_PARTIAL_CAPTURE_BYTES = 16 * 1024
-
-
-async def _run_command_with_interrupt(
-    sandbox: Sandbox,
-    command: str,
-    *,
-    opts: RunCommandOpts,
-    wait_timeout: int,
-    exec_registry: dict[str, str] | None = None,
-    exec_key: str | None = None,
-) -> Execution:
-    exec_id_holder: list[str | None] = [None]
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
-    stdout_len = 0
-    stderr_len = 0
-
-    async def _on_init(init_event: Any) -> None:
-        exec_id = getattr(init_event, "id", None)
-        if exec_id:
-            sid = str(exec_id)
-            exec_id_holder[0] = sid
-            if exec_registry is not None and exec_key is not None:
-                exec_registry[exec_key] = sid
-
-    def _record_chunk(chunks: list[str], cur_len: int, msg: Any) -> int:
-        text = getattr(msg, "text", None)
-        if not text or cur_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
-            return cur_len
-        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - cur_len]
-        chunks.append(chunk)
-        return cur_len + len(chunk)
-
-    async def _on_stdout(msg: Any) -> None:
-        nonlocal stdout_len
-        stdout_len = _record_chunk(stdout_chunks, stdout_len, msg)
-
-    async def _on_stderr(msg: Any) -> None:
-        nonlocal stderr_len
-        stderr_len = _record_chunk(stderr_chunks, stderr_len, msg)
-
-    async def _interrupt() -> None:
-        if exec_id_holder[0]:
-            with suppress(Exception):
-                await asyncio.wait_for(sandbox.commands.interrupt(exec_id_holder[0]), timeout=2)
+    async def _cap(idx: int, m: Any) -> None:
+        if (txt := getattr(m, "text", None)) and lens[idx] < _PARTIAL_CAP:
+            bufs[idx].append(chunk := str(txt)[: _PARTIAL_CAP - lens[idx]])
+            lens[idx] += len(chunk)
 
     try:
-        return await asyncio.wait_for(
-            sandbox.commands.run(
-                command,
-                opts=opts,
-                handlers=ExecutionHandlers(on_init=_on_init, on_stdout=_on_stdout, on_stderr=_on_stderr),
-            ),
-            timeout=wait_timeout,
-        )
-    except TimeoutError:
-        await _interrupt()
-        raise SandboxCommandTimeoutError(
-            "沙箱命令执行超时",
-            stdout="\n".join(stdout_chunks),
-            stderr="\n".join(stderr_chunks),
-        ) from None
-    except asyncio.CancelledError:
-        await _interrupt()
+        hdl = ExecutionHandlers(on_init=_on_init, on_stdout=lambda m: _cap(0, m), on_stderr=lambda m: _cap(1, m))
+        return await asyncio.wait_for(sb.commands.run(cmd, opts=opts, handlers=hdl), timeout=wait_s)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if eid[0]:
+            with suppress(Exception):
+                await asyncio.wait_for(sb.commands.interrupt(eid[0]), timeout=2)
+        if isinstance(exc, TimeoutError):
+            raise _sm.SandboxCommandTimeoutError("沙箱命令执行超时", stdout="\n".join(bufs[0]), stderr="\n".join(bufs[1])) from None
         raise
     finally:
-        if exec_registry is not None and exec_key is not None:
-            exec_registry.pop(exec_key, None)
+        if reg is not None and key is not None:
+            reg.pop(key, None)
 
 
 class OpenSandboxComputeInstance:
-    """OpenSandbox 纯计算实例（严格仅暴露 execute / cancel / inspect / destroy 四个核心方法，零文件/快照存储混合接口）。"""
-
     def __init__(
         self,
         sandbox: Sandbox,
         *,
-        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
-        max_workspace_files: int = MAX_WORKSPACE_FILES,
+        max_workspace_bytes: int = _sm.MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = _sm.MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
         network_deny: bool = False,
-        mount_plan: MountPlan | None = None,
-        provisioning_identity: ProvisioningIdentity | None = None,
+        mount_plan: _sm.MountPlan | None = None,
+        provisioning_identity: _sm.ProvisioningIdentity | None = None,
     ) -> None:
-        self._sandbox = sandbox
-        self.instance_id: str = str(sandbox.id)
-        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
-        self._max_workspace_files = max(1, int(max_workspace_files))
-        self._workspace_readonly = workspace_readonly
-        self._network_deny = network_deny
-        self._mount_plan = mount_plan
-        self._provisioning_identity = provisioning_identity
-        self._sealed_workspace_manifest: str | None = None
+        self._sandbox, self.instance_id = sandbox, str(sandbox.id)
+        self._max_bytes, self._max_files = max(1, int(max_workspace_bytes)), max(1, int(max_workspace_files))
+        self._workspace_readonly, self._network_deny = workspace_readonly, network_deny
+        self._mount_plan, self._provisioning_identity = mount_plan, provisioning_identity
         self._active_exec_ids: dict[str, str] = {}
         self._destroyed = False
 
-    async def _compute_readonly_workspace_manifest(self) -> str:
-        script = (
-            "# YP_VERIFY_RO_WS\n"
-            "import hashlib, json, os, stat\n"
-            "h = hashlib.sha256()\n"
-            "base = '/workspace'\n"
-            "st_root = os.lstat(base)\n"
-            "if st_root.st_mode & 0o222:\n"
-            "    h.update(b'WRITABLE_ROOT\\n')\n"
-            "for dp, dns, fns in os.walk(base, followlinks=False):\n"
-            "    dns[:] = sorted(d for d in dns if not d.startswith('.yp-'))\n"
-            "    rel_dp = os.path.relpath(dp, base)\n"
-            "    for d in dns:\n"
-            "        full = os.path.join(dp, d)\n"
-            "        st = os.lstat(full)\n"
-            "        h.update(f'D:{os.path.join(rel_dp, d)}:{st.st_mode & 0o777}\\n'.encode())\n"
-            "    for f in sorted(fns):\n"
-            "        if f.startswith('.yp-'):\n"
-            "            continue\n"
-            "        full = os.path.join(dp, f)\n"
-            "        st = os.lstat(full)\n"
-            "        if stat.S_ISLNK(st.st_mode):\n"
-            "            h.update(f'L:{os.path.join(rel_dp, f)}:{os.readlink(full)}\\n'.encode())\n"
-            "        elif stat.S_ISREG(st.st_mode):\n"
-            "            fh = hashlib.sha256()\n"
-            "            with open(full, 'rb') as fp:\n"
-            "                while chunk := fp.read(65536):\n"
-            "                    fh.update(chunk)\n"
-            "            h.update(f'F:{os.path.join(rel_dp, f)}:{st.st_size}:{st.st_mode & 0o777}:{fh.hexdigest()}\\n'.encode())\n"
-            "print(json.dumps({'manifest': h.hexdigest()}))\n"
-        )
-        execution = await _run_command_with_interrupt(
-            self._sandbox,
-            shlex.join(["python", "-c", script]),
-            opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
-            wait_timeout=12,
-        )
-        exit_code, stdout, stderr = _format_execution_streams(execution)
-        if exit_code != 0:
-            raise SandboxConfigurationError(
-                f"无法校验无卷只读 /workspace 完整性（exit={exit_code}）：{stderr.strip()}"
-            )
-        try:
-            payload = json.loads(stdout.strip().splitlines()[-1])
-            manifest = str(payload.get("manifest") or "").strip()
-        except Exception as exc:
-            raise SandboxConfigurationError(f"无法解析无卷只读 /workspace 清单摘要：{type(exc).__name__}") from None
-        if not manifest:
-            raise SandboxConfigurationError("无卷只读 /workspace 清单摘要为空")
-        return manifest
-
-    async def _run_exec(
-        self,
-        command: str,
-        *,
-        cwd: str,
-        timeout_seconds: int,
-        env: Mapping[str, str] | None,
-        exec_key: str,
-        error_label: str,
-    ) -> Execution:
-        try:
-            return await _run_command_with_interrupt(
-                self._sandbox,
-                command,
-                opts=RunCommandOpts(
-                    working_directory=cwd,
-                    timeout=timedelta(seconds=timeout_seconds),
-                    envs=dict(env) if env else None,
-                ),
-                wait_timeout=timeout_seconds + 2,
-                exec_registry=self._active_exec_ids,
-                exec_key=exec_key,
-            )
-        except TimeoutError:
-            raise
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{error_label}：{exc}") from None
-
     async def execute(self, request: ComputeExecRequest) -> SandboxExecResult:
-        if request.timeout_seconds <= 0:
-            raise ValueError("执行超时配置无效")
-        if not isinstance(request.source, str) or not request.source.strip():
-            raise ValueError(f"待执行的 {'Python 代码' if request.language == 'python' else 'Bash 命令'}不能为空")
-        exec_key = request.execution_id or uuid4().hex
-        started = time.perf_counter()
-        safe_cwd = self._normalize_cwd(request.cwd)
-        cell_path: str | None = None
-
-        if request.language == "python":
-            if len(request.source.encode("utf-8")) > MAX_CODE_BYTES:
-                raise ValueError("Python 代码不能超过 64 KiB")
-            cell_path = f"/tmp/.yp-cell-{uuid4().hex}.py"
-            try:
-                try:
-                    await self._sandbox.files.write_file(cell_path, request.source.encode("utf-8"), mode=600)
-                except SandboxException as exc:
-                    raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱代码执行失败：{exc}") from None
-                execution = await self._run_exec(
-                    shlex.join(["python", "-B", cell_path]),
-                    cwd=safe_cwd,
-                    timeout_seconds=request.timeout_seconds,
-                    env=request.env,
-                    exec_key=exec_key,
-                    error_label="沙箱代码执行失败",
-                )
-            finally:
+        if request.timeout_seconds <= 0 or not isinstance(request.source, str) or not request.source.strip():
+            raise ValueError("执行参数或待执行代码/命令无效")
+        key, started, raw_cwd = request.execution_id or uuid4().hex, time.perf_counter(), (request.cwd or "/workspace").strip()
+        cwd = (
+            "/workspace"
+            if (not raw_cwd or raw_cwd in {".", "/workspace", "/workspace/"})
+            else f"/workspace/{_sm.validate_sandbox_relpath(raw_cwd.removeprefix('/workspace/'))}"
+        )
+        opts = _OPT(working_directory=cwd, timeout=timedelta(seconds=request.timeout_seconds), envs=dict(request.env) if request.env else None)
+        cell: str | None = None
+        try:
+            if request.language == "python":
+                if len(request.source.encode("utf-8")) > _sm.MAX_CODE_BYTES:
+                    raise ValueError("Python 代码不能超过 64 KiB")
+                await self._sandbox.files.write_file((cell := f"/tmp/.yp-cell-{uuid4().hex}.py"), request.source.encode("utf-8"), mode=600)
+                cmdline = shlex.join(["python", "-B", cell])
+            elif request.language == "bash":
+                if len(request.source.encode("utf-8")) > _sm.MAX_COMMAND_BYTES:
+                    raise ValueError("Bash 命令不能超过 16 KiB")
+                cmdline = request.source
+            else:
+                raise ValueError(f"不支持的计算执行语言：{request.language}")
+            ex = await _run_cmd(self._sandbox, cmdline, opts=opts, wait_s=request.timeout_seconds + 2, reg=self._active_exec_ids, key=key)
+        except SandboxException as exc:
+            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, f"沙箱执行失败：{exc}") from None
+        finally:
+            if cell is not None:
                 with suppress(Exception):
-                    await self._sandbox.files.delete_files([cell_path])
-        elif request.language == "bash":
-            if len(request.source.encode("utf-8")) > MAX_COMMAND_BYTES:
-                raise ValueError("Bash 命令不能超过 16 KiB")
-            execution = await self._run_exec(
-                request.source,
-                cwd=safe_cwd,
-                timeout_seconds=request.timeout_seconds,
-                env=request.env,
-                exec_key=exec_key,
-                error_label="沙箱命令执行失败",
-            )
-        else:
-            raise ValueError(f"不支持的计算执行语言：{request.language}")
-
-        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-        if self._workspace_readonly and self._sealed_workspace_manifest is not None:
-            if await self._compute_readonly_workspace_manifest() != self._sealed_workspace_manifest:
-                await self.destroy()
-                raise SandboxConfigurationError("检测到无卷只读 /workspace 权限或内容被篡改，已销毁沙箱并拒绝继续执行")
-        exit_code, raw_out, raw_err = _format_execution_streams(execution)
-        stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
-        stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        return SandboxExecResult(
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            duration_ms=duration_ms,
-        )
-
-    def _normalize_cwd(self, raw_cwd: str) -> str:
-        cleaned = (raw_cwd or "/workspace").strip()
-        if not cleaned or cleaned in {".", "/workspace", "/workspace/"}:
-            return "/workspace"
-        rel = validate_sandbox_relpath(
-            cleaned.removeprefix("/workspace/") if cleaned.startswith("/workspace/") else cleaned
-        )
-        return f"/workspace/{rel}"
+                    await self._sandbox.files.delete_files([cell])
+        code, raw_out, raw_err = _format_streams(ex)
+        out, out_tr = _sm.truncate_text(raw_out, _sm.MAX_STDOUT_BYTES)
+        err, err_tr = _sm.truncate_text(raw_err, _sm.MAX_STDERR_BYTES)
+        return SandboxExecResult(code, out, err, out_tr, err_tr, max(1, int((time.perf_counter() - started) * 1000)))
 
     async def cancel(self, execution_id: str | None = None) -> bool:
-        targets: list[str] = []
-        if execution_id is not None:
-            mapped = self._active_exec_ids.get(execution_id)
-            targets.append(mapped or execution_id)
-        else:
-            targets.extend(self._active_exec_ids.values())
-        if not targets:
-            return False
-        cancelled_any = False
-        for remote_exec_id in targets:
-            try:
-                await asyncio.wait_for(self._sandbox.commands.interrupt(remote_exec_id), timeout=2)
-                cancelled_any = True
-            except Exception:
-                continue
-        return cancelled_any
+        ok = False
+        for rid in [self._active_exec_ids.get(execution_id) or execution_id] if execution_id is not None else list(self._active_exec_ids.values()):
+            with suppress(Exception):
+                await asyncio.wait_for(self._sandbox.commands.interrupt(rid), timeout=2)
+                ok = True
+        return ok
 
     async def inspect(self) -> ComputeInstanceStatus:
-        state: Any = "stopped" if self._destroyed else "running"
-        proven_cpus: float | None = float(self._mount_plan.resource_spec.cpus) if self._mount_plan is not None else None
-        proven_mem: int | None = int(self._mount_plan.resource_spec.memory_mib) if self._mount_plan is not None else None
-        proven_skills: tuple[tuple[str, str], ...] | None = (
-            tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in self._mount_plan.skill_mounts))
-            if self._mount_plan is not None
-            else None
-        )
-        if not self._destroyed:
-            get_info = getattr(self._sandbox, "get_info", None)
-            if callable(get_info):
-                try:
-                    info = await get_info()
-                    raw_state = str(getattr(getattr(info, "status", None), "state", "") or "").upper()
-                    if raw_state in {"TERMINATED", "KILLED", "STOPPED", "EXPIRED"}:
-                        state = "stopped"
-                    elif raw_state:
-                        state = "running"
-                except Exception as exc:
-                    state = "stopped" if _is_sandbox_missing_error(exc) else "unknown"
-        ident = self._provisioning_identity
+        state, plan, ident = ("stopped" if self._destroyed else "running"), self._mount_plan, self._provisioning_identity
+        if not self._destroyed and callable((gi := getattr(self._sandbox, "get_info", None))):
+            try:
+                raw = str(getattr(getattr(await gi(), "status", None), "state", "") or "").upper()
+                state = "stopped" if raw in (*_DEAD, "EXPIRED") else ("running" if raw else state)
+            except Exception as exc:
+                state = "stopped" if _is_missing_err(exc) else "unknown"
         return ComputeInstanceStatus(
-            instance_id=self.instance_id,
-            backend_name="opensandbox",
-            state=state,
-            workspace_readonly=self._workspace_readonly,
-            network_deny=self._network_deny,
-            provisioning_generation=ident.generation if ident is not None else None,
-            creation_marker=ident.creation_marker if ident is not None else None,
-            has_persistent_workspace=False,
-            cpus=proven_cpus,
-            memory_mib=proven_mem,
-            skill_mount_hashes=proven_skills,
+            self.instance_id,
+            "opensandbox",
+            state,
+            self._workspace_readonly,
+            self._network_deny,
+            ident.generation if ident else None,
+            ident.creation_marker if ident else None,
+            False,
+            float(plan.resource_spec.cpus) if plan else None,
+            int(plan.resource_spec.memory_mib) if plan else None,
+            tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in plan.skill_mounts)) if plan else None,
         )
 
     async def destroy(self) -> None:
         self._destroyed = True
-        with suppress(Exception):
-            await self.cancel(None)
-        with suppress(Exception):
-            await self._sandbox.kill()
-        with suppress(Exception):
-            await self._sandbox.close()
+        for op in (lambda: self.cancel(None), self._sandbox.kill, self._sandbox.close):
+            with suppress(Exception):
+                await op()
 
 
 class _OpenSandboxRemoteWorkspaceStorage:
-    """无卷模式下的私有远端文件传输适配器（仅实现 WorkspaceStorage，不对计算实例或工具层暴露容器文件方法）。"""
-
     workspace_dir: Path | None = None
 
     def __init__(
         self,
         sandbox: Sandbox,
         *,
-        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
-        max_workspace_files: int = MAX_WORKSPACE_FILES,
+        max_workspace_bytes: int = _sm.MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = _sm.MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
     ) -> None:
-        self._sandbox = sandbox
-        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
-        self._max_workspace_files = max(1, int(max_workspace_files))
-        self._workspace_readonly = workspace_readonly
+        self._sb, self._ro = sandbox, workspace_readonly
+        self._max_bytes, self._max_files = max(1, int(max_workspace_bytes)), max(1, int(max_workspace_files))
 
-    async def _run_fs_helper(
-        self,
-        subcmd: str,
-        *args: str,
-        envs: dict[str, str] | None = None,
-        action_label: str,
-        timeout_seconds: int = 30,
-    ) -> dict[str, Any]:
-        cmdline = shlex.join(["python", "-B", SANDBOX_FS_HELPER, subcmd, *args])
-        out_path = f"/tmp/.yp-out-{uuid4().hex}.json"
-        merged_envs = {**(envs or {}), "YP_OUT_FILE": out_path}
+    @asynccontextmanager
+    async def _tmp(self, prefix: str, label: str, suffix: str = "") -> AsyncGenerator[str, None]:
+        path = f"/tmp/.yp-{prefix}-{uuid4().hex}{suffix}"
         try:
-            execution = await _run_command_with_interrupt(
-                self._sandbox,
-                cmdline,
-                opts=RunCommandOpts(
-                    working_directory="/workspace",
-                    timeout=timedelta(seconds=timeout_seconds),
-                    envs=merged_envs,
-                ),
-                wait_timeout=timeout_seconds + 2,
-            )
-            exit_code, _, raw_err = _format_execution_streams(execution)
-            if exit_code != 0:
-                raise SandboxExecutionError(
-                    RunCallFailure.REMOTE_ERROR,
-                    f"{action_label}失败：{raw_err.strip() or f'exit={exit_code}'}",
-                )
-            raw_bytes = await self._sandbox.files.read_bytes(out_path)
+            yield path
         except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
+            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, f"{label}失败：{exc}") from None
         finally:
             with suppress(Exception):
-                await self._sandbox.files.delete_files([out_path])
+                await self._sb.files.delete_files([path])
 
-        if not raw_bytes:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：空返回")
+    async def _run_fs_helper(self, subcmd: str, *args: str, action_label: str, timeout_seconds: int = 30) -> dict[str, Any]:
+        async with self._tmp("out", action_label, ".json") as out_p:
+            opts = _OPT(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds), envs={"YP_OUT_FILE": out_p})
+            code, _, err = _format_streams(
+                await _run_cmd(self._sb, shlex.join(["python", "-B", SANDBOX_FS_HELPER, subcmd, *args]), opts=opts, wait_s=timeout_seconds + 2)
+            )
+            if code != 0:
+                raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, f"{action_label}失败：{err.strip() or f'exit={code}'}")
+            raw = await self._sb.files.read_bytes(out_p)
         try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8")) if raw else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}输出无法解析：{exc}") from None
-        if not payload.get("ok"):
-            message = str(payload.get("message") or f"{action_label}失败")
-            error_type = payload.get("error_type")
-            if error_type == "FileNotFoundError":
-                raise FileNotFoundError(message)
-            if error_type == "ValueError":
-                raise ValueError(message)
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, message)
+            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, f"{action_label}输出无法解析：{exc}") from None
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            msg, et = str((payload or {}).get("message") or f"{action_label}失败"), (payload or {}).get("error_type")
+            raise (
+                (FileNotFoundError if et == "FileNotFoundError" else ValueError)(msg)
+                if et in ("FileNotFoundError", "ValueError")
+                else _sm.SandboxExecutionError(_RF.REMOTE_ERROR, msg)
+            )
         return payload
 
-    async def _atomic_read(self, root_name: str, clean_rel: str, *, action_label: str) -> bytes:
-        stage_path = f"/tmp/.yp-read-{uuid4().hex}"
+    async def _stream_to_local(self, remote_path: str, dest: Path, *, max_bytes: int | None, chunk_size: int = 65536) -> int:
+        total, stream = 0, await self._sb.files.read_bytes_stream(remote_path, chunk_size=chunk_size)
+        async with aclosing(stream):
+            with dest.open("wb") as out:
+                async for chunk in stream:
+                    if chunk:
+                        if max_bytes is not None and (total := total + len(chunk)) > max_bytes:
+                            raise ValueError(f"文件超过大小上限（{max_bytes} B）")
+                        await asyncio.to_thread(out.write, chunk)
+        return total
+
+    async def list_entries(self, root: StorageRoot = "workspace") -> list[_sm.SandboxFileEntry]:
+        mt = lambda e: int(m.timestamp() * 1_000_000_000) if (m := getattr(e, "modified_at", None)) is not None else 0  # noqa: E731
         try:
-            await self._run_fs_helper("copy_read", root_name, clean_rel, stage_path, action_label=action_label)
-            return await self._sandbox.files.read_bytes(stage_path)
+            if root == "input":
+                raw = await self._sb.files.list_directory(DirectoryListEntry(path="/input", depth=1))
+                return sorted(
+                    (_sm.SandboxFileEntry(n, int(e.size), mt(e)) for e in raw if e.entry_type == "file" and (n := Path(e.path).name) and not n.startswith(".")),
+                    key=lambda x: x.path,
+                )
+            sroot = "/skills" if root == "skills" else "/workspace"
+            out = [
+                _sm.SandboxFileEntry(rel, int(e.size), mt(e))
+                for e in await self._sb.files.search(SearchEntry(path=sroot, pattern="*"))
+                if e.entry_type == "file"
+                and e.path.startswith(f"{sroot}/")
+                and (rel := e.path[len(sroot) + 1 :])
+                and not any(p.startswith(".") if root == "skills" else (p.startswith(".yp-") or p == ".pydantic-ai-harness") for p in rel.split("/"))
+            ]
+            return sorted(out, key=lambda x: x.path)
         except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([stage_path])
-
-    async def _chmod_ro_root(self, root_name: str, *, writable: bool) -> None:
-        target = "/input" if root_name in ("input", "/input") else "/skills"
-        if writable:
-            cmd = f"chmod u+w {target}" if target == "/input" else f"chmod -R u+w {target}"
-        else:
-            cmd = f"chmod 0444 {target}/* 2>/dev/null; chmod 0555 {target}" if target == "/input" else f"chmod -R a-w {target}"
-        with suppress(Exception):
-            await _run_command_with_interrupt(
-                self._sandbox,
-                cmd,
-                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=5)),
-                wait_timeout=7,
-            )
-
-    async def _atomic_write_ro(self, root_name: str, clean_rel: str, data: bytes, *, action_label: str) -> int:
-        stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
-        try:
-            await self._sandbox.files.write_file(stage_path, data, mode=600)
-            await self._chmod_ro_root(root_name, writable=True)
-            try:
-                payload = await self._run_fs_helper("write_ro", root_name, clean_rel, stage_path, action_label=action_label)
-                return int(payload["byte_size"])
-            finally:
-                await self._chmod_ro_root(root_name, writable=False)
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([stage_path])
-
-    async def list_entries(self, root: StorageRoot = "workspace") -> list[SandboxFileEntry]:
-        if root == "input":
-            try:
-                entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/input", depth=1))
-            except SandboxException as exc:
-                if _is_sandbox_missing_error(exc):
-                    return []
-                raise
-            items: list[SandboxFileEntry] = []
-            for entry in entries:
-                name = Path(entry.path).name
-                if not name or name.startswith(".") or entry.entry_type != "file":
-                    continue
-                items.append(SandboxFileEntry(path=name, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
-            items.sort(key=lambda item: item.path)
-            return items
-
-        search_root = "/skills" if root == "skills" else "/workspace"
-        prefix = f"{search_root}/"
-        try:
-            entries = await self._sandbox.files.search(SearchEntry(path=search_root, pattern="*"))
-        except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
+            if _is_missing_err(exc):
                 return []
             raise
-        items = []
-        for entry in entries:
-            if entry.entry_type != "file" or not entry.path.startswith(prefix):
-                continue
-            rel = entry.path[len(prefix) :]
-            parts = rel.split("/")
-            if root == "skills":
-                if not rel or any(part.startswith(".") for part in parts):
-                    continue
-            else:
-                if not rel or any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
-                    continue
-            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
-        items.sort(key=lambda item: item.path)
-        return items
 
     async def stat_entry(self, root: StorageRoot, rel_path: str) -> tuple[bool, int | None] | None:
         if root not in ("workspace", "input", "skills") or not rel_path:
             return None
-        abs_path = f"/{root}/{rel_path}"
         try:
-            info_map = await self._sandbox.files.get_file_info([abs_path])
+            info = (await self._sb.files.get_file_info([abs_p := f"/{root}/{rel_path}"])).get(abs_p)
         except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
+            if _is_missing_err(exc):
                 return None
             raise
-        info = info_map.get(abs_path)
         if info is None:
             return None
-        entry_type = getattr(info, "entry_type", None) or getattr(info, "type", None)
-        if entry_type == "directory" or getattr(info, "is_dir", False):
+        if (getattr(info, "entry_type", None) or getattr(info, "type", None)) == "directory" or getattr(info, "is_dir", False):
             return (True, None)
-        size = getattr(info, "size", None)
-        return (False, int(size) if size is not None else None)
+        return (False, int(sz) if (sz := getattr(info, "size", None)) is not None else None)
 
-    async def read_bytes(
-        self,
-        rel_path: str,
-        *,
-        root: StorageRoot = "workspace",
-        max_bytes: int | None = None,
-    ) -> bytes:
-        if root == "input":
-            data = await self._atomic_read("input", validate_input_filename(rel_path), action_label="沙箱读取输入文件")
-        elif root == "skills":
-            data = await self._atomic_read("skills", validate_skill_relpath(rel_path), action_label="沙箱读取技能文件")
-        else:
-            data = await self._atomic_read("workspace", validate_sandbox_relpath(rel_path), action_label="沙箱读取文件")
-        if max_bytes is not None and len(data) > max_bytes:
-            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel_path}")
-        return data
+    def _clean(self, root: StorageRoot, rel_path: str) -> str:
+        return (
+            _sm.validate_input_filename(rel_path)
+            if root == "input"
+            else (_sm.validate_skill_relpath(rel_path) if root == "skills" else _sm.validate_sandbox_relpath(rel_path))
+        )
 
-    async def copy_file_to_local(
-        self,
-        rel_path: str,
-        dest: Path,
-        *,
-        root: StorageRoot = "workspace",
-        max_bytes: int | None = None,
-        chunk_size: int = 65536,
-    ) -> int:
-        if root != "workspace":
-            data = await self.read_bytes(rel_path, root=root, max_bytes=max_bytes)
-            await asyncio.to_thread(dest.write_bytes, data)
-            return len(data)
-        clean = validate_sandbox_relpath(rel_path)
-        stage_path = f"/tmp/.yp-read-{uuid4().hex}"
-        try:
-            payload = await self._run_fs_helper(
-                "copy_read",
-                "workspace",
-                clean,
-                stage_path,
-                action_label="沙箱流式读取文件",
-            )
+    async def _stage_read(self, root: StorageRoot, rel_path: str, *, max_bytes: int | None, dest: Path | None = None, chunk_size: int = 65536) -> Any:
+        clean = self._clean(root, rel_path)
+        lbl = "沙箱流式读取文件" if (dest is not None and root == "workspace") else "沙箱读取文件"
+        async with self._tmp("read", lbl) as stage:
+            payload = await self._run_fs_helper("copy_read", root, clean, stage, action_label=lbl)
             if max_bytes is not None and int(payload.get("byte_size") or 0) > max_bytes:
                 raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{clean}")
-            total = 0
-            stream = await self._sandbox.files.read_bytes_stream(stage_path, chunk_size=chunk_size)
-            async with aclosing(stream):
-                with dest.open("wb") as out:
-                    async for chunk in stream:
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if max_bytes is not None and total > max_bytes:
-                            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{clean}")
-                        await asyncio.to_thread(out.write, chunk)
-            return total
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱流式读取文件失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([stage_path])
+            if dest is not None and root == "workspace":
+                return await self._stream_to_local(stage, dest, max_bytes=max_bytes, chunk_size=chunk_size)
+            data = await self._sb.files.read_bytes(stage)
+            if max_bytes is not None and len(data) > max_bytes:
+                raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{clean}")
+            if dest is not None:
+                await asyncio.to_thread(dest.write_bytes, data)
+                return len(data)
+            return data
 
-    async def write_bytes(
-        self,
-        rel_path: str,
-        data: bytes,
-        *,
-        append: bool = False,
-        expected_base_version: int | None = None,
+    async def read_bytes(self, rel_path: str, *, root: StorageRoot = "workspace", max_bytes: int | None = None) -> bytes:
+        return await self._stage_read(root, rel_path, max_bytes=max_bytes)
+
+    async def copy_file_to_local(
+        self, rel_path: str, dest: Path, *, root: StorageRoot = "workspace", max_bytes: int | None = None, chunk_size: int = 65536
     ) -> int:
-        del expected_base_version
-        if self._workspace_readonly:
+        return await self._stage_read(root, rel_path, max_bytes=max_bytes, dest=dest, chunk_size=chunk_size)
+
+    def _assert_writable(self) -> None:
+        if self._ro:
             raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
-        clean = validate_sandbox_relpath(rel_path)
-        if len(data) > self._max_workspace_bytes:
-            raise ValueError(f"工作区文件超过 {self._max_workspace_bytes} 字节限制")
-        stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
-        try:
-            await self._sandbox.files.write_file(stage_path, data, mode=600)
-            payload = await self._run_fs_helper(
-                "write",
-                clean,
-                stage_path,
-                "1" if append else "0",
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="沙箱写入文件",
+
+    async def write_bytes(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
+        self._assert_writable()
+        clean = _sm.validate_sandbox_relpath(rel_path)
+        if len(data) > self._max_bytes:
+            raise ValueError(f"工作区文件超过 {self._max_bytes} 字节限制")
+        async with self._tmp("stage", "沙箱写入文件") as stage:
+            await self._sb.files.write_file(stage, data, mode=600)
+            return int(
+                (
+                    await self._run_fs_helper(
+                        "write", clean, stage, "1" if append else "0", str(self._max_files), str(self._max_bytes), action_label="沙箱写入文件"
+                    )
+                )["byte_size"]
             )
-            return int(payload["byte_size"])
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱写入文件失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([stage_path])
 
     async def make_dir(self, rel_path: str) -> None:
-        if self._workspace_readonly:
-            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
-        clean = validate_sandbox_relpath(rel_path)
+        self._assert_writable()
         try:
-            await self._sandbox.files.create_directories([WriteEntry(path=f"/workspace/{clean}", mode=755)])
+            await self._sb.files.create_directories([_WE(path=f"/workspace/{_sm.validate_sandbox_relpath(rel_path)}", mode=755)])
         except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱创建目录失败：{exc}") from None
+            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, f"沙箱创建目录失败：{exc}") from None
 
-    async def delete_file(self, rel_path: str, *, expected_base_version: int | None = None) -> None:
-        del expected_base_version
-        if self._workspace_readonly:
-            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
-        clean = validate_sandbox_relpath(rel_path)
-        await self._run_fs_helper("delete", clean, action_label="沙箱删除文件")
+    async def delete_file(self, rel_path: str) -> None:
+        self._assert_writable()
+        await self._run_fs_helper("delete", _sm.validate_sandbox_relpath(rel_path), action_label="沙箱删除文件")
 
-    async def move_file(
-        self,
-        src_rel_path: str,
-        dst_rel_path: str,
-        *,
-        overwrite: bool = False,
-        expected_base_version: int | None = None,
-    ) -> int:
-        del expected_base_version
-        if self._workspace_readonly:
-            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
-        src_clean = validate_sandbox_relpath(src_rel_path)
-        dst_clean = validate_sandbox_relpath(dst_rel_path)
-        if src_clean == dst_clean:
+    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+        self._assert_writable()
+        src, dst = _sm.validate_sandbox_relpath(src_rel_path), _sm.validate_sandbox_relpath(dst_rel_path)
+        if src == dst:
             raise ValueError("源路径与目标路径不能相同")
-        payload = await self._run_fs_helper(
-            "move",
-            src_clean,
-            dst_clean,
-            "1" if overwrite else "0",
-            action_label="沙箱移动文件",
-        )
-        return int(payload["byte_size"])
+        return int((await self._run_fs_helper("move", src, dst, "1" if overwrite else "0", action_label="沙箱移动文件"))["byte_size"])
+
+    async def _ro_op(self, root: str, fn: Callable[[], Awaitable[Any]]) -> Any:
+        tgt, opts = ("/input" if root == "input" else "/skills"), _OPT(working_directory="/workspace", timeout=timedelta(seconds=5))
+        with suppress(Exception):
+            await _run_cmd(self._sb, f"chmod u+w {tgt}" if tgt == "/input" else f"chmod -R u+w {tgt}", opts=opts, wait_s=7)
+        try:
+            return await fn()
+        finally:
+            cmd = f"chmod 0444 {tgt}/* 2>/dev/null; chmod 0555 {tgt}" if tgt == "/input" else f"chmod -R a-w {tgt}"
+            with suppress(Exception):
+                await _run_cmd(self._sb, cmd, opts=opts, wait_s=7)
+
+    async def _ro_write(self, root: StorageRoot, raw: str, data: bytes) -> int:
+        clean = self._clean(root, raw)
+        async with self._tmp("stage", f"沙箱写入{root}") as stage:
+            await self._sb.files.write_file(stage, data, mode=600)
+            return int((await self._ro_op(root, lambda: self._run_fs_helper("write_ro", root, clean, stage, action_label=f"沙箱写入{root}")))["byte_size"])
+
+    async def _ro_del(self, root: StorageRoot, raw: str) -> None:
+        clean = self._clean(root, raw)
+
+        async def _go() -> None:
+            with suppress(Exception):
+                await self._sb.files.delete_files([f"/{root}/{clean}"])
+
+        await self._ro_op(root, _go)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
-        clean = validate_input_filename(filename)
-        return await self._atomic_write_ro("input", clean, data, action_label="沙箱写入输入文件")
+        return await self._ro_write("input", filename, data)
 
     async def delete_input_file(self, filename: str) -> None:
-        clean = validate_input_filename(filename)
-        await self._chmod_ro_root("input", writable=True)
-        try:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([f"/input/{clean}"])
-        finally:
-            await self._chmod_ro_root("input", writable=False)
-
-    async def verify_input_manifest(
-        self,
-        expected_inputs: Mapping[str, Mapping[str, Any]],
-    ) -> tuple[set[str], list[str], bool]:
-        """校验容器内 /input 文件清单摘要与只读权限，阻断 10001 用户 chmod u+w 跨轮污染。"""
-        script = (
-            "import hashlib, json, os, stat\n"
-            "base = '/input'\n"
-            "res = {'dir_writable': False, 'files': {}, 'rogue': []}\n"
-            "try:\n"
-            "    st_dir = os.lstat(base)\n"
-            "    res['dir_writable'] = bool(st_dir.st_mode & 0o222)\n"
-            "    for name in sorted(os.listdir(base)):\n"
-            "        if name.startswith('.'):\n"
-            "            continue\n"
-            "        full = os.path.join(base, name)\n"
-            "        st = os.lstat(full)\n"
-            "        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):\n"
-            "            res['rogue'].append(name)\n"
-            "            continue\n"
-            "        h = hashlib.sha256()\n"
-            "        with open(full, 'rb') as fp:\n"
-            "            while chunk := fp.read(65536):\n"
-            "                h.update(chunk)\n"
-            "        res['files'][name] = {'size': int(st.st_size), 'sha256': h.hexdigest(), 'writable': bool(st.st_mode & 0o222)}\n"
-            "except FileNotFoundError:\n"
-            "    pass\n"
-            "print(json.dumps(res))\n"
-        )
-        try:
-            execution = await _run_command_with_interrupt(
-                self._sandbox,
-                shlex.join(["python", "-c", script]),
-                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
-                wait_timeout=12,
-            )
-            exit_code, stdout, _ = _format_execution_streams(execution)
-            if exit_code != 0 or not stdout.strip():
-                return set(expected_inputs.keys()), [], True
-            payload = json.loads(stdout.strip().splitlines()[-1])
-        except Exception:
-            return set(expected_inputs.keys()), [], True
-
-        files_map = payload.get("files") if isinstance(payload, dict) else {}
-        if not isinstance(files_map, dict):
-            files_map = {}
-        rogue_raw = payload.get("rogue") if isinstance(payload, dict) else []
-        rogue: list[str] = [str(x) for x in rogue_raw if isinstance(x, str)] if isinstance(rogue_raw, list) else []
-        perms_tampered = bool(payload.get("dir_writable", False)) if isinstance(payload, dict) else True
-
-        corrupted: set[str] = set()
-        for name, meta in expected_inputs.items():
-            actual = files_map.get(name)
-            if not isinstance(actual, dict):
-                corrupted.add(name)
-                continue
-            if actual.get("writable"):
-                perms_tampered = True
-            if int(actual.get("size", -1)) != int(meta.get("byte_size", -2)) or str(actual.get("sha256", "")) != str(
-                meta.get("sha256", "")
-            ):
-                corrupted.add(name)
-        for name in files_map:
-            if name not in expected_inputs and name not in rogue:
-                rogue.append(str(name))
-        return corrupted, rogue, perms_tampered
-
-    async def reseal_input_permissions(self) -> None:
-        await self._chmod_ro_root("input", writable=False)
+        await self._ro_del("input", filename)
 
     async def write_skill_file(self, rel_path: str, data: bytes) -> int:
-        clean = validate_skill_relpath(rel_path)
-        return await self._atomic_write_ro("skills", clean, data, action_label="沙箱写入技能文件")
+        return await self._ro_write("skills", rel_path, data)
 
     async def delete_skill_file(self, rel_path: str) -> None:
-        clean = validate_skill_relpath(rel_path)
-        await self._chmod_ro_root("skills", writable=True)
-        try:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([f"/skills/{clean}"])
-        finally:
-            await self._chmod_ro_root("skills", writable=False)
-
-    async def _export_tar_impl(self, dest: Path | None) -> int | bytes:
-        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
-        try:
-            await self._run_fs_helper(
-                "export_tar",
-                tmp_archive,
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="导出工作区快照",
-            )
-            if dest is None:
-                return await self._sandbox.files.read_bytes(tmp_archive)
-            total = 0
-            stream = await self._sandbox.files.read_bytes_stream(tmp_archive, chunk_size=65536)
-            async with aclosing(stream):
-                with dest.open("wb") as out:
-                    async for chunk in stream:
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > self._max_workspace_bytes:
-                            raise ValueError(f"工作区快照超过大小上限（{self._max_workspace_bytes} B）")
-                        await asyncio.to_thread(out.write, chunk)
-            return total
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"导出工作区快照失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([tmp_archive])
-
-    async def _import_tar_impl(self, payload: Path | bytes) -> None:
-        if isinstance(payload, bytes):
-            if not payload:
-                return
-        else:
-            if not await asyncio.to_thread(lambda p: p.is_file() and p.stat().st_size > 0, payload):
-                return
-        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
-        try:
-            if isinstance(payload, bytes):
-                await self._sandbox.files.write_file(tmp_archive, payload, mode=600)
-            else:
-                with payload.open("rb") as stream:
-                    await self._sandbox.files.write_file(tmp_archive, stream, mode=600)
-            await self._run_fs_helper(
-                "import_tar",
-                tmp_archive,
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="恢复工作区快照",
-            )
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"恢复工作区快照失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([tmp_archive])
+        await self._ro_del("skills", rel_path)
 
     async def export_snapshot_tar_to_file(self, dest: Path) -> int:
-        res = await self._export_tar_impl(dest)
-        assert isinstance(res, int)
-        return res
+        async with self._tmp("ws", "导出工作区快照", ".tar.gz") as tmp:
+            await self._run_fs_helper("export_tar", tmp, str(self._max_files), str(self._max_bytes), action_label="导出工作区快照")
+            return await self._stream_to_local(tmp, dest, max_bytes=self._max_bytes)
 
     async def import_snapshot_tar_from_file(self, src: Path) -> None:
-        await self._import_tar_impl(src)
+        if not await asyncio.to_thread(lambda: src.is_file() and src.stat().st_size > 0):
+            return
+        async with self._tmp("ws", "恢复工作区快照", ".tar.gz") as tmp:
+            with src.open("rb") as fp:
+                await self._sb.files.write_file(tmp, fp, mode=600)
+            await self._run_fs_helper("import_tar", tmp, str(self._max_files), str(self._max_bytes), action_label="恢复工作区快照")
 
-    async def export_snapshot_tar(self) -> bytes:
-        res = await self._export_tar_impl(None)
-        assert isinstance(res, bytes)
-        return res
 
-    async def import_snapshot_tar(self, archive: bytes) -> None:
-        await self._import_tar_impl(archive)
+def _as_osb(instance: ComputeInstance) -> OpenSandboxComputeInstance:
+    if not isinstance(instance, OpenSandboxComputeInstance):
+        raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
+    return instance
 
 
 class OpenSandboxBackend:
-    backend_name = "opensandbox"
-    supports_background_commands = True
+    backend_name, supports_background_commands = "opensandbox", True
 
-    def __init__(
-        self,
-        settings: CodeSandboxSettings,
-        *,
-        supports_network_deny: bool = True,
-        deployment_id: str | None = None,
-    ) -> None:
-        self._settings = settings
-        self._supports_network_deny = bool(supports_network_deny)
-        self._deployment_id = (deployment_id or "").strip() or current_deployment_id(settings)
-        protocol, domain = _parse_service_url(settings.service_url)
+    def __init__(self, settings: CodeSandboxSettings, *, supports_network_deny: bool = True, deployment_id: str | None = None) -> None:
+        self._settings, self._supports_network_deny = settings, bool(supports_network_deny)
+        self.deployment_id = (deployment_id or "").strip() or _sm.current_deployment_id(settings)
+        proto, domain = _parse_service_url(settings.service_url)
         self._connection_config = ConnectionConfig(
-            domain=domain,
-            api_key=settings.service_api_key or None,
-            protocol=protocol,
-            request_timeout=timedelta(seconds=60),
+            domain=domain, api_key=settings.service_api_key or None, protocol=proto, request_timeout=timedelta(seconds=60)
         )
-        # 仅对主代码沙箱镜像启用常驻预热池
-        self._primary_pool_image = settings.image.strip()
-        self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
-        self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
-        self._pool_init_lock = asyncio.Lock()
-        max_concurrent_creates = max(1, int(settings.max_concurrent_creates))
-        self._cold_start_sem = asyncio.Semaphore(max_concurrent_creates)
-
-    @property
-    def deployment_id(self) -> str:
-        return self._deployment_id
-
-    def _network_policy(self, *, network_deny: bool | None = None) -> NetworkPolicy | None:
-        deny = self._settings.enable_network_deny_policy if network_deny is None else bool(network_deny)
-        if not deny:
-            return None
-        return NetworkPolicy(default_action="deny", egress=[])
-
-    def _creation_spec(
-        self,
-        *,
-        image: str,
-        cpus: float,
-        memory_mib: int,
-        metadata: dict[str, str] | None = None,
-        network_deny: bool | None = None,
-    ) -> PoolCreationSpec:
-        return PoolCreationSpec(
-            image=image,
-            entrypoint=SANDBOX_KEEPALIVE_ENTRYPOINT,
-            resource={
-                "cpu": str(cpus),
-                "memory": f"{memory_mib}Mi",
-            },
-            env={
-                "TMPDIR": "/tmp",
-                "MPLCONFIGDIR": "/tmp/matplotlib",
-            },
-            metadata=metadata,
-            network_policy=self._network_policy(network_deny=network_deny),
-        )
-
-    async def _build_pool_state_store(self) -> tuple[Any, bool]:
-        try:
-            redis = await get_redis_pool()
-            return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool"), False
-        except Exception as exc:
-            logger.warning("OpenSandbox Redis 预热池状态存储不可用，降级为进程内状态存储：{}", type(exc).__name__)
-        return InMemoryAsyncPoolStateStore(), True
-
-    async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:
-        if self._settings.warm_pool_max_idle <= 0 or not self._primary_pool_image or image != self._primary_pool_image:
-            return None
-        key = (image, str(cpus), f"{memory_mib}Mi")
-        pool = self._pools.get(key)
-        if pool is not None:
-            return pool
-        async with self._pool_init_lock:
-            pool = self._pools.get(key)
-            if pool is not None:
-                return pool
-            state_store, is_in_memory = await self._build_pool_state_store()
-            pool_slug = _pool_slug(
-                image,
-                cpus,
-                memory_mib,
-                network_deny=self._settings.enable_network_deny_policy,
-                service_url=self._settings.service_url,
-            )
-            pool = SandboxPoolAsync(
-                pool_name=pool_slug,
-                max_idle=self._settings.warm_pool_max_idle,
-                state_store=state_store,
-                connection_config=self._connection_config,
-                creation_spec=self._creation_spec(
-                    image=image,
-                    cpus=cpus,
-                    memory_mib=memory_mib,
-                    metadata={
-                        "y_point_managed": "1",
-                        "y_point_deployment": self._deployment_id,
-                        "y_point_pool": pool_slug,
-                    },
-                ),
-                idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
-            )
-            await pool.start()
-            self._pools[key] = pool
-            self._pool_is_in_memory[key] = is_in_memory
-            return pool
+        self._cold_start_sem = asyncio.Semaphore(max(1, int(settings.max_concurrent_creates)))
 
     @property
     def supports_native_skill_mounts(self) -> bool:
         return bool(self._settings.skill_cache_volume.strip())
 
     @property
-    def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities(
-            backend_name=self.backend_name,
-            supports_readonly_workspace=True,
-            supports_readonly_input=True,
-            supports_network_deny=self._supports_network_deny,
-            supports_native_skill_mounts=self.supports_native_skill_mounts,
-            supports_persistent_workspace_volumes=False,
+    def capabilities(self) -> _sm.BackendCapabilities:
+        return _sm.BackendCapabilities(
+            self.backend_name,
+            True,
+            True,
+            self._supports_network_deny,
+            self.supports_native_skill_mounts,
             supports_background_commands=True,
             supports_pid_isolation=True,
             supports_resource_limits=True,
-            supports_mount_plan=True,
         )
 
-    def _build_skill_volumes(self, skill_mounts: Sequence[SandboxSkillMount]) -> list[Volume]:
-        claim_name = self._settings.skill_cache_volume.strip()
-        if not claim_name or not skill_mounts:
+    def _network_policy(self, *, network_deny: bool | None = None) -> NetworkPolicy | None:
+        deny = self._settings.enable_network_deny_policy if network_deny is None else bool(network_deny)
+        return NetworkPolicy(default_action="deny", egress=[]) if deny else None
+
+    def _build_skill_volumes(self, skill_mounts: Sequence[_sm.SandboxSkillMount]) -> list[Volume]:
+        if not (claim := self._settings.skill_cache_volume.strip()) or not skill_mounts:
             return []
-        volumes: list[Volume] = []
-        for idx, mount in enumerate(sorted(skill_mounts, key=lambda item: item.name)):
-            clean_name = validate_skill_relpath(mount.name)
-            if "/" in clean_name:
-                raise ValueError(f"非法的 Skill 挂载目录名：{mount.name}")
-            volumes.append(
+        vols: list[Volume] = []
+        for idx, m in enumerate(sorted(skill_mounts, key=lambda x: x.name)):
+            if "/" in (clean := _sm.validate_skill_relpath(m.name)):
+                raise ValueError(f"非法的 Skill 挂载目录名：{m.name}")
+            vols.append(
                 Volume(
                     name=f"skill-{idx}",
-                    pvc=PVC(claim_name=claim_name, create_if_not_exists=False),
-                    sub_path=mount.volume_sub_path,
-                    mount_path=f"/skills/{clean_name}",
+                    pvc=PVC(claim_name=claim, create_if_not_exists=False),
+                    sub_path=m.volume_sub_path,
+                    mount_path=f"/skills/{clean}",
                     read_only=True,
                 )
             )
-        return volumes
+        return vols
 
     async def provision(
-        self,
-        mount_plan: MountPlan,
-        identity: ProvisioningIdentity | None = None,
-        *,
-        ttl_seconds: int = 1800,
+        self, mount_plan: _sm.MountPlan, identity: _sm.ProvisioningIdentity | None = None, *, ttl_seconds: int = 1800
     ) -> OpenSandboxComputeInstance:
-        validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
-        eff_readonly = mount_plan.workspace_mount.read_only
-        eff_network_deny = mount_plan.network_deny
-        eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts
-        eff_spec = mount_plan.resource_spec
-        eff_max_bytes = mount_plan.limits.max_workspace_bytes
-        eff_max_files = mount_plan.limits.max_workspace_files
-
-        timeout = timedelta(seconds=max(120, ttl_seconds))
-        eff_cpus = eff_spec.cpus
-        eff_memory_mib = eff_spec.memory_mib
-        use_warm_pool = (
-            eff_spec.profile == "standard"
-            and eff_network_deny == self._settings.enable_network_deny_policy
+        _sm.validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
+        spec, vols = mount_plan.resource_spec, self._build_skill_volumes(mount_plan.skill_mounts)
+        s_scope = _sanitize_metadata_label(mount_plan.scope_key)
+        meta = (
+            identity.remote_metadata(sanitized_scope=s_scope)
+            if identity
+            else {"y_point_managed": "1", "y_point_deployment": self.deployment_id, "y_point_scope": s_scope, "y_point_lease_id": ""}
         )
-        volumes = self._build_skill_volumes(eff_skill_mounts)
-        pool = (
-            await self._ensure_pool(
-                image=self._settings.image,
-                cpus=eff_cpus,
-                memory_mib=eff_memory_mib,
-            )
-            if (not volumes and use_warm_pool)
-            else None
-        )
-        sanitized_scope = _sanitize_metadata_label(mount_plan.scope_key)
-        if identity is not None:
-            remote_meta = identity.remote_metadata(sanitized_scope=sanitized_scope)
-        else:
-            remote_meta = {
-                "y_point_managed": "1",
-                "y_point_deployment": self._deployment_id,
-                "y_point_scope": sanitized_scope,
-                "y_point_lease_id": "",
-            }
-        sandbox: Sandbox | None = None
+        net_pol = self._network_policy(network_deny=mount_plan.network_deny)
+        sb: Sandbox | None = None
         try:
-            if pool is not None:
-                sandbox = await pool.acquire(
-                    sandbox_timeout=timeout,
-                    policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+            async with self._cold_start_sem:
+                sb = await Sandbox.create(
+                    self._settings.image,
+                    entrypoint=SANDBOX_KEEPALIVE_ENTRYPOINT,
+                    resource={"cpu": str(spec.cpus), "memory": f"{spec.memory_mib}Mi"},
+                    env={"TMPDIR": "/tmp", "MPLCONFIGDIR": "/tmp/matplotlib"},
+                    network_policy=net_pol,
+                    volumes=vols or None,
+                    timeout=timedelta(seconds=max(120, ttl_seconds)),
+                    ready_timeout=timedelta(seconds=45),
+                    metadata=meta,
+                    connection_config=self._connection_config,
                 )
-                patch_meta = getattr(sandbox, "patch_metadata", None)
-                if not callable(patch_meta):
-                    if identity is not None:
-                        raise SandboxConfigurationError("预热池实例不支持 patch_metadata 归属绑定，拒绝领取")
-                else:
-                    await patch_meta({**remote_meta, "y_point_pool": ""})
-            else:
-                spec = self._creation_spec(
-                    image=self._settings.image,
-                    cpus=eff_cpus,
-                    memory_mib=eff_memory_mib,
-                    network_deny=eff_network_deny,
-                )
-                async with self._cold_start_sem:
-                    sandbox = await Sandbox.create(
-                        spec.image,
-                        entrypoint=spec.entrypoint,
-                        resource=spec.resource,
-                        env=spec.env,
-                        network_policy=spec.network_policy,
-                        volumes=volumes or None,
-                        timeout=timeout,
-                        ready_timeout=timedelta(seconds=45),
-                        metadata=remote_meta,
-                        connection_config=self._connection_config,
-                    )
-            await sandbox.files.create_directories(
-                [
-                    WriteEntry(path="/workspace", mode=755),
-                    WriteEntry(path="/input", mode=555),
-                    WriteEntry(path="/skills", mode=555),
-                ]
-            )
+            await sb.files.create_directories([_WE(path="/workspace", mode=755), _WE(path="/input", mode=555), _WE(path="/skills", mode=555)])
             return OpenSandboxComputeInstance(
-                sandbox,
-                max_workspace_bytes=eff_max_bytes,
-                max_workspace_files=eff_max_files,
-                workspace_readonly=eff_readonly,
-                network_deny=eff_network_deny,
+                sb,
+                max_workspace_bytes=mount_plan.limits.max_workspace_bytes,
+                max_workspace_files=mount_plan.limits.max_workspace_files,
+                workspace_readonly=mount_plan.workspace_mount.read_only,
+                network_deny=mount_plan.network_deny,
                 mount_plan=mount_plan,
                 provisioning_identity=identity,
             )
         except BaseException as exc:
-            if sandbox is not None:
-                with suppress(Exception):
-                    await sandbox.kill()
-                with suppress(Exception):
-                    await sandbox.close()
+            if sb is not None:
+                for op in (sb.kill, sb.close):
+                    with suppress(Exception):
+                        await op()
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
+            raise _sm.SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
 
     async def connect(
-        self,
-        instance_id: str,
-        *,
-        provisioned_contract: ProvisionedSandboxContract | None = None,
-        mount_plan: MountPlan | None = None,
+        self, instance_id: str, *, provisioned_contract: _sm.ProvisionedSandboxContract | None = None, mount_plan: _sm.MountPlan | None = None
     ) -> OpenSandboxComputeInstance | None:
         try:
-            sandbox = await Sandbox.connect(
-                instance_id,
-                connection_config=self._connection_config,
-                connect_timeout=timedelta(seconds=10),
-            )
-            eff_readonly = bool(provisioned_contract.workspace_readonly) if provisioned_contract is not None else False
-            eff_network_deny = bool(provisioned_contract.network_deny) if provisioned_contract is not None else False
-            eff_max_bytes = (
-                mount_plan.limits.max_workspace_bytes if mount_plan is not None else self._settings.workspace_max_bytes
-            )
-            eff_max_files = (
-                mount_plan.limits.max_workspace_files if mount_plan is not None else self._settings.workspace_max_files
-            )
+            sb = await Sandbox.connect(instance_id, connection_config=self._connection_config, connect_timeout=timedelta(seconds=10))
             return OpenSandboxComputeInstance(
-                sandbox,
-                max_workspace_bytes=eff_max_bytes,
-                max_workspace_files=eff_max_files,
-                workspace_readonly=eff_readonly,
-                network_deny=eff_network_deny,
-                mount_plan=mount_plan if provisioned_contract is not None else None,
+                sb,
+                max_workspace_bytes=mount_plan.limits.max_workspace_bytes if mount_plan else self._settings.workspace_max_bytes,
+                max_workspace_files=mount_plan.limits.max_workspace_files if mount_plan else self._settings.workspace_max_files,
+                workspace_readonly=bool(provisioned_contract.workspace_readonly) if provisioned_contract else False,
+                network_deny=bool(provisioned_contract.network_deny) if provisioned_contract else False,
+                mount_plan=mount_plan if provisioned_contract else None,
             )
         except Exception as exc:
-            if _is_sandbox_missing_error(exc):
+            if _is_missing_err(exc):
                 return None
-            raise SandboxExecutionError(RunCallFailure.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
+            raise _sm.SandboxExecutionError(_RF.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
 
     def open_workspace_storage(
-        self,
-        instance: ComputeInstance,
-        *,
-        scope_key: str | None = None,
-        lock_registry: WorkspacePathLockRegistry | None = None,
+        self, instance: ComputeInstance, *, scope_key: str | None = None, lock_registry: WorkspacePathLockRegistry | None = None
     ) -> WorkspaceStorage:
-        """为 OpenSandboxComputeInstance 返回后端私有存储适配器（不向 ComputeInstance 暴露文件方法）。"""
         del scope_key, lock_registry
-        if not isinstance(instance, OpenSandboxComputeInstance):
-            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
+        inst = _as_osb(instance)
         return _OpenSandboxRemoteWorkspaceStorage(
-            instance._sandbox,
-            max_workspace_bytes=instance._max_workspace_bytes,
-            max_workspace_files=instance._max_workspace_files,
-            workspace_readonly=instance._workspace_readonly,
+            inst._sandbox, max_workspace_bytes=inst._max_bytes, max_workspace_files=inst._max_files, workspace_readonly=inst._workspace_readonly
         )
 
     async def renew_instance(self, instance: ComputeInstance, ttl_seconds: int) -> None:
-        if not isinstance(instance, OpenSandboxComputeInstance):
-            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
-        await instance._sandbox.renew(timedelta(seconds=max(60, ttl_seconds)))
+        await _as_osb(instance)._sandbox.renew(timedelta(seconds=max(60, ttl_seconds)))
 
     async def release_instance_client(self, instance: ComputeInstance) -> None:
-        """仅关闭本地 HTTP 客户端连接池，保留远端会话容器。"""
         if isinstance(instance, OpenSandboxComputeInstance):
             with suppress(Exception):
                 await instance._sandbox.close()
 
     async def seal_readonly_workspace(self, instance: ComputeInstance) -> None:
-        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限并记录不可变清单摘要；失败时 fail-closed 拒绝继续运行。"""
-        if not isinstance(instance, OpenSandboxComputeInstance):
-            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
         try:
-            execution = await _run_command_with_interrupt(
-                instance._sandbox,
-                "chmod -R a-w /workspace",
-                opts=RunCommandOpts(
-                    working_directory="/workspace",
-                    timeout=timedelta(seconds=10),
-                ),
-                wait_timeout=12,
-            )
-            exit_code, stdout, stderr = _format_execution_streams(execution)
-        except Exception as exc:
-            raise SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
-        if exit_code != 0:
-            raise SandboxConfigurationError(
-                f"无法在远端沙箱施加只读 /workspace 隔离（exit={exit_code}）：{stderr.strip()}"
-            )
-        manifest: str | None = None
-        if stdout.strip():
-            with suppress(Exception):
-                parsed = json.loads(stdout.strip().splitlines()[-1])
-                if isinstance(parsed, dict) and parsed.get("manifest"):
-                    manifest = str(parsed["manifest"]).strip()
-        if not manifest:
-            with suppress(Exception):
-                manifest = await instance._compute_readonly_workspace_manifest()
-        instance._sealed_workspace_manifest = manifest
-
-    async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
-        """通过 SandboxManager.create(self._connection_config).list_sandbox_infos 拉取 y_point_managed='1' 的全部远端沙箱实例摘要。"""
-        mgr = await SandboxManager.create(self._connection_config)
-        results: list[dict[str, Any]] = []
-        try:
-            page = 1
-            while page <= 50:
-                paged = await mgr.list_sandbox_infos(
-                    SandboxFilter(
-                        metadata={"y_point_managed": "1"},
-                        page=page,
-                        page_size=100,
-                    )
+            code, _, stderr = _format_streams(
+                await _run_cmd(
+                    _as_osb(instance)._sandbox, "chmod -R a-w /workspace", opts=_OPT(working_directory="/workspace", timeout=timedelta(seconds=10)), wait_s=12
                 )
-                for info in paged.sandbox_infos:
-                    status_state = str(info.status.state) if getattr(info, "status", None) is not None else ""
-                    results.append(
-                        {
-                            "id": str(info.id),
-                            "state": status_state,
-                            "created_at": getattr(info, "created_at", None),
-                            "metadata": dict(info.metadata or {}),
-                        }
-                    )
-                pagination = getattr(paged, "pagination", None)
-                if pagination is None or not getattr(pagination, "has_next_page", False):
-                    break
-                page += 1
+            )
+        except Exception as exc:
+            raise _sm.SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
+        if code != 0:
+            raise _sm.SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离（exit={code}）：{stderr.strip()}")
+
+    @asynccontextmanager
+    async def _manager(self) -> AsyncGenerator[SandboxManager, None]:
+        mgr = await SandboxManager.create(self._connection_config)
+        try:
+            yield mgr
         finally:
             with suppress(Exception):
                 await mgr.close()
-        return results
+
+    async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        async with self._manager() as mgr:
+            for page in range(1, 51):
+                paged = await mgr.list_sandbox_infos(SandboxFilter(metadata={"y_point_managed": "1"}, page=page, page_size=100))
+                out.extend(
+                    {
+                        "id": str(i.id),
+                        "state": str(i.status.state) if getattr(i, "status", None) else "",
+                        "created_at": getattr(i, "created_at", None),
+                        "metadata": dict(i.metadata or {}),
+                    }
+                    for i in paged.sandbox_infos
+                )
+                if not getattr(getattr(paged, "pagination", None), "has_next_page", False):
+                    break
+        return out
 
     async def kill_remote_sandbox(self, sandbox_id: str) -> None:
-        """通过 SandboxManager.kill_sandbox 幂等终止指定远端孤儿沙箱（404 视为已清理）。"""
-        mgr = await SandboxManager.create(self._connection_config)
-        try:
+        async with self._manager() as mgr:
             try:
                 await mgr.kill_sandbox(sandbox_id)
             except Exception as exc:
-                if _is_sandbox_missing_error(exc):
-                    return
-                raise
-        finally:
-            with suppress(Exception):
-                await mgr.close()
+                if not _is_missing_err(exc):
+                    raise
 
-    async def cleanup_provisioning_leak(
-        self,
-        *,
-        identity: ProvisioningIdentity | None = None,
-        active_sandbox_id: str | None = None,
-    ) -> dict[str, int]:
-        """仅精确查杀可证明由本次失败创建尝试创建、且未合法激活的远端容器；归属不明/代次不符/池实例一律保留并报告。"""
-        report = {
-            "killed": 0,
-            "skipped_pool": 0,
-            "skipped_active": 0,
-            "skipped_unproven": 0,
-            "skipped_generation_mismatch": 0,
-        }
+    async def cleanup_provisioning_leak(self, *, identity: _sm.ProvisioningIdentity | None = None, active_sandbox_id: str | None = None) -> dict[str, int]:
+        rep = {"killed": 0, "skipped_pool": 0, "skipped_active": 0, "skipped_unproven": 0, "skipped_generation_mismatch": 0}
         if identity is None:
-            return report
+            return rep
         try:
             managed = await self.list_managed_sandboxes()
-        except Exception as exc:
-            logger.warning(
-                "预创建失败后拉取远端托管沙箱列表失败 scope={} lease_id={} gen={} err={}",
-                identity.scope_key,
-                identity.lease_id,
-                identity.generation,
-                type(exc).__name__,
-            )
-            return report
-
-        target_lease, target_tenant, target_gen = str(identity.lease_id), str(int(identity.tenant_id)), str(identity.generation)
+        except Exception:
+            return rep
+        tl, tt, tg = str(identity.lease_id), str(int(identity.tenant_id)), str(identity.generation)
         for item in managed:
-            sid = str(item.get("id") or "").strip()
-            if not sid or str(item.get("state") or "").upper() in {"TERMINATED", "KILLED", "STOPPED"}:
+            sid, meta = str(item.get("id") or "").strip(), item.get("metadata")
+            if not sid or str(item.get("state") or "").upper() in _DEAD:
                 continue
-            meta = item.get("metadata") or {}
             if not isinstance(meta, dict):
-                report["skipped_unproven"] += 1
-                continue
-            if str(meta.get("y_point_pool") or "").strip():
-                report["skipped_pool"] += 1
-                continue
-            if active_sandbox_id and sid == active_sandbox_id:
-                report["skipped_active"] += 1
-                continue
-            dep_tag = str(meta.get("y_point_deployment") or "").strip()
-            tenant_tag = str(meta.get("y_point_tenant") or "").strip()
-            lease_tag = str(meta.get("y_point_lease_id") or "").strip()
-            gen_tag = str(meta.get("y_point_generation") or "").strip()
-            marker_tag = str(meta.get("y_point_marker") or "").strip()
-            if not dep_tag or not gen_tag or not marker_tag or dep_tag != identity.deployment_id:
-                if lease_tag == target_lease:
-                    report["skipped_unproven"] += 1
-                continue
-            if lease_tag != target_lease:
-                continue
-            if tenant_tag and tenant_tag != target_tenant:
-                report["skipped_unproven"] += 1
-                continue
-            if gen_tag != target_gen or marker_tag != identity.creation_marker:
-                report["skipped_generation_mismatch"] += 1
-                continue
-            try:
-                await self.kill_remote_sandbox(sid)
-                report["killed"] += 1
-            except Exception as exc:
-                logger.warning("查杀预创建泄漏沙箱失败 sid={} gen={} err={}", sid, target_gen, type(exc).__name__)
-        return report
+                rep["skipped_unproven"] += 1
+            elif str(meta.get("y_point_pool") or "").strip():
+                rep["skipped_pool"] += 1
+            elif active_sandbox_id and sid == active_sandbox_id:
+                rep["skipped_active"] += 1
+            elif (vals := tuple(str(meta.get(k) or "").strip() for k in _MKEYS))[2] == tl:
+                dep, ten, _, gen, mrk = vals
+                if not dep or not gen or not mrk or dep != identity.deployment_id or (ten and ten != tt):
+                    rep["skipped_unproven"] += 1
+                elif gen != tg or mrk != identity.creation_marker:
+                    rep["skipped_generation_mismatch"] += 1
+                else:
+                    with suppress(Exception):
+                        await self.kill_remote_sandbox(sid)
+                        rep["killed"] += 1
+        return rep
 
     async def aclose(self) -> None:
-        async with self._pool_init_lock:
-            entries = [(key, pool, self._pool_is_in_memory.get(key, False)) for key, pool in self._pools.items()]
-            self._pools.clear()
-            self._pool_is_in_memory.clear()
-        for _, pool, is_in_memory in entries:
-            if is_in_memory:
-                with suppress(Exception):
-                    await pool.release_all_idle_parallel()
-            with suppress(Exception):
-                await pool.shutdown(graceful=False)
-
-
-__all__ = [
-    "OpenSandboxBackend",
-    "OpenSandboxComputeInstance",
-    "SANDBOX_FS_HELPER",
-    "SANDBOX_KEEPALIVE_ENTRYPOINT",
-]
+        return None

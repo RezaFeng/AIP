@@ -42,7 +42,6 @@ from app.services.sandbox.compute import (
 )
 from app.services.sandbox.mounts import (
     ProvisioningIdentity,
-    WorkspaceOutputConflictError,
     WorkspaceVersionConflictError,
     resolve_mount_plan,
 )
@@ -436,9 +435,10 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
             expected_parent_base_version=base_commit.version,
             settings=settings,
         )
+        child_a_target = f"output/subagents/{child_a.id[:8]}/final.md"
         assert res_a is not None and res_a.committed is True
-        assert res_a.committed_paths == ("output/final.md",)
-        assert await parent_ws.read_bytes("/workspace/output/final.md") == b"final-report"
+        assert res_a.committed_paths == (child_a_target,)
+        assert await parent_ws.read_bytes(f"/workspace/{child_a_target}") == b"final-report"
         assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
         assert not await parent_ws.exists("/workspace/scratch.tmp")
 
@@ -479,36 +479,22 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
             assert row_c is not None
             row_c.state = RunState.COMPLETED
 
-        with pytest.raises(WorkspaceOutputConflictError) as conflict_exc:
-            await commit_isolated_run_deliverables_to_parent(
-                sessions,
-                child_c.id,
-                manager=manager,
-                declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
-                conflict_policy="reject",
-                settings=settings,
-            )
-        assert "output/shared_report.md" in conflict_exc.value.conflict_paths
-        # reject 原子性：不仅 output/shared_report.md 未被覆盖，同批 clean_c.md 也未部分写入父工作区
-        assert await parent_ws.read_bytes("/workspace/output/shared_report.md") == b"parent-report-edit"
-        assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
-        assert not await parent_ws.exists("/workspace/output/clean_c.md")
-
-        # 切换 save_conflict_copy：clean_c.md 正常提交，output/shared_report.md 冲突副本落盘 output/conflict-...，shared.md 仍为 v0
+        # 3) 子任务 C：同名 output/ 交付物写入子代理隔离命名空间，不覆盖父文件且非 output/ 继承文件绝不写回
         res_c = await commit_isolated_run_deliverables_to_parent(
             sessions,
             child_c.id,
             manager=manager,
             declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
-            conflict_policy="save_conflict_copy",
             settings=settings,
         )
+        c_prefix = f"output/subagents/{child_c.id[:8]}"
         assert res_c is not None and res_c.committed is True
-        assert "output/clean_c.md" in res_c.committed_paths
-        assert len(res_c.conflict_paths) == 1 and res_c.conflict_paths[0][0] == "output/shared_report.md"
+        assert f"{c_prefix}/clean_c.md" in res_c.committed_paths
+        assert f"{c_prefix}/shared_report.md" in res_c.committed_paths
         assert await parent_ws.read_bytes("/workspace/output/shared_report.md") == b"parent-report-edit"
         assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
-        assert await parent_ws.read_bytes(f"/workspace/{res_c.conflict_paths[0][1]}") == b"child-c-report"
+        assert await parent_ws.read_bytes(f"/workspace/{c_prefix}/shared_report.md") == b"child-c-report"
+        assert await parent_ws.read_bytes(f"/workspace/{c_prefix}/clean_c.md") == b"clean-c"
     finally:
         await manager.aclose()
         await engine.dispose()

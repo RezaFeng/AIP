@@ -26,11 +26,11 @@ tools_catalog_router = APIRouter(tags=["tools"])
 @router.get("/runtime-limits", response_model=RuntimeLimitsOut, summary="查询平台运行参数限额")
 async def get_runtime_limits(_: Admin = Depends(get_current_user)) -> RuntimeLimitsOut:
     cfg = get_config()
-    artifact_settings = cfg.to_artifact_settings()
+    art = cfg.to_artifact_settings()
     return RuntimeLimitsOut(
-        upload_max_bytes=upload_max_bytes(artifact_settings),
-        image_upload_max_bytes=image_upload_max_bytes(artifact_settings),
-        context_max_bytes=context_max_bytes(artifact_settings),
+        upload_max_bytes=upload_max_bytes(art),
+        image_upload_max_bytes=image_upload_max_bytes(art),
+        context_max_bytes=context_max_bytes(art),
         max_files=MAX_FILES,
         recursion_limit=cfg.RUNTIME_RECURSION_LIMIT,
         mcp_connect_timeout_seconds=cfg.MCP_CONNECT_TIMEOUT_SECONDS,
@@ -60,11 +60,7 @@ async def get_audit_events(
 
 
 @router.get("/default-agent", response_model=DefaultAgentSummaryOut, summary="查看个人默认助手配置")
-async def get_default_agent(
-    response: Response,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> DefaultAgentSummaryOut:
+async def get_default_agent(response: Response, actor: Admin = Depends(get_current_user), db: AsyncSession = Depends(get_db_session)) -> DefaultAgentSummaryOut:
     summary = await get_default_agent_summary(db, actor)
     set_etag(response, summary.version)
     return summary
@@ -78,8 +74,7 @@ async def update_default_agent(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
-    raw = await update_default_agent_config(db, actor.id, body, expected_version=expected_version)
-    agent_out = AgentOut.model_validate(raw)
+    agent_out = AgentOut.model_validate(await update_default_agent_config(db, actor.id, body, expected_version=expected_version))
     set_etag(response, agent_out.version)
     return agent_out
 

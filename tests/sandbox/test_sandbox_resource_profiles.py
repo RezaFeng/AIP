@@ -75,34 +75,19 @@ def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
 
 
 @pytest.mark.anyio
-async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_heavy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """standard 档走预热池，heavy 档跳过预热池并以 4.0 CPU / 4096Mi 直接创建。"""
-    settings = CodeSandboxSettings(
-        backend="opensandbox",
-        service_url="http://127.0.0.1:8080",
-        warm_pool_max_idle=1,
-    )
+async def test_opensandbox_backend_uses_standard_and_heavy_resource_specs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """standard 档按 2.0 CPU / 2048Mi 创建，heavy 档按 4.0 CPU / 4096Mi 创建。"""
+    settings = CodeSandboxSettings(backend="opensandbox", service_url="http://127.0.0.1:8080")
     backend = OpenSandboxBackend(settings)
-
-    pool_sandbox = SimpleNamespace(
-        id="sb-pool-1",
-        files=SimpleNamespace(create_directories=AsyncMock()),
-        commands=SimpleNamespace(run=AsyncMock()),
-    )
-    fake_pool = SimpleNamespace(acquire=AsyncMock(return_value=pool_sandbox))
-    ensure_pool_mock = AsyncMock(return_value=fake_pool)
-    monkeypatch.setattr(backend, "_ensure_pool", ensure_pool_mock)
-
-    direct_sandbox = SimpleNamespace(
-        id="sb-heavy-1",
-        files=SimpleNamespace(create_directories=AsyncMock()),
-        commands=SimpleNamespace(run=AsyncMock()),
-    )
     create_calls: list[dict] = []
 
     async def fake_sandbox_create(image: str, **kwargs):
         create_calls.append({"image": image, **kwargs})
-        return direct_sandbox
+        return SimpleNamespace(
+            id=f"sb-{len(create_calls)}",
+            files=SimpleNamespace(create_directories=AsyncMock()),
+            commands=SimpleNamespace(run=AsyncMock()),
+        )
 
     monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", fake_sandbox_create)
 
@@ -115,11 +100,9 @@ async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_
         backend_capabilities=backend.capabilities,
     )
     std_inst = await backend.provision(std_plan, ttl_seconds=600)
-    assert std_inst.instance_id == "sb-pool-1"
-    ensure_pool_mock.assert_awaited_once_with(image=settings.image, cpus=2.0, memory_mib=2048)
-    assert create_calls == []
+    assert std_inst.instance_id == "sb-1"
+    assert create_calls[0]["resource"] == {"cpu": "2.0", "memory": "2048Mi"}
 
-    ensure_pool_mock.reset_mock()
     heavy_plan = resolve_mount_plan(
         tenant_id=1,
         scope_key="u1:session:s-heavy",
@@ -129,10 +112,8 @@ async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_
         backend_capabilities=backend.capabilities,
     )
     heavy_inst = await backend.provision(heavy_plan, ttl_seconds=600)
-    assert heavy_inst.instance_id == "sb-heavy-1"
-    ensure_pool_mock.assert_not_called()
-    assert len(create_calls) == 1
-    assert create_calls[0]["resource"] == {"cpu": "4.0", "memory": "4096Mi"}
+    assert heavy_inst.instance_id == "sb-2"
+    assert create_calls[1]["resource"] == {"cpu": "4.0", "memory": "4096Mi"}
 
 
 class _RecordingComputeInstance:

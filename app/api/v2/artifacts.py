@@ -47,17 +47,9 @@ async def init_artifact_upload_route(
 
 @router.post("/uploads/{artifact_id}/complete", response_model=ArtifactOut, status_code=200, summary="确认 S3 直传完成并校验入库")
 async def complete_artifact_upload_route(
-    artifact_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
+    artifact_id: str, actor: Admin = Depends(get_current_user), db: AsyncSession = Depends(get_db_session)
 ) -> ArtifactOut:
-    raw = await complete_artifact_upload(
-        db,
-        artifact_id,
-        actor.id,
-        settings=get_config().to_artifact_settings(),
-    )
-    return ArtifactOut.model_validate(raw)
+    return ArtifactOut.model_validate(await complete_artifact_upload(db, artifact_id, actor.id, settings=get_config().to_artifact_settings()))
 
 
 @router.get("", response_model=ArtifactPageOut, summary="分页查询当前用户的私有文件")
@@ -69,18 +61,12 @@ async def list_artifacts_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> ArtifactPageOut:
-    raw = await list_user_artifacts(db, actor.id, source=source, run_id=run_id, page=page, page_size=page_size)
-    return ArtifactPageOut.model_validate(raw)
+    return ArtifactPageOut.model_validate(await list_user_artifacts(db, actor.id, source=source, run_id=run_id, page=page, page_size=page_size))
 
 
 @router.get("/{artifact_id}", response_model=ArtifactOut, summary="查询私有文件元数据")
-async def get_artifact_route(
-    artifact_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ArtifactOut:
-    raw = await read_artifact_detail(db, artifact_id, actor.id)
-    return ArtifactOut.model_validate(raw)
+async def get_artifact_route(artifact_id: str, actor: Admin = Depends(get_current_user), db: AsyncSession = Depends(get_db_session)) -> ArtifactOut:
+    return ArtifactOut.model_validate(await read_artifact_detail(db, artifact_id, actor.id))
 
 
 @router.get("/{artifact_id}/content", response_class=Response, summary="下载或读取私有文件原始字节流")
@@ -99,9 +85,9 @@ async def download_artifact_route(
         if_none_match=request.headers.get("if-none-match"),
         settings=get_config().to_artifact_settings(),
     )
-    effective_disposition = "inline" if (disposition == "inline" and result.artifact.media_type in SAFE_INLINE_MEDIA_TYPES) else "attachment"
+    eff_disp = "inline" if (disposition == "inline" and result.artifact.media_type in SAFE_INLINE_MEDIA_TYPES) else "attachment"
     headers = {
-        "Content-Disposition": f"{effective_disposition}; filename*=utf-8''{quote(result.artifact.filename)}",
+        "Content-Disposition": f"{eff_disp}; filename*=utf-8''{quote(result.artifact.filename)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-cache",
         "ETag": result.etag,
@@ -111,20 +97,13 @@ async def download_artifact_route(
         return Response(status_code=304, headers=headers)
     stream = result.stream
     assert stream is not None
-    content_length = (stream.range_end - stream.range_start + 1) if stream.total_size > 0 else 0
-    headers["Content-Length"] = str(content_length)
-    status_code = 200
+    headers["Content-Length"] = str((stream.range_end - stream.range_start + 1) if stream.total_size > 0 else 0)
     if stream.is_partial:
         headers["Content-Range"] = f"bytes {stream.range_start}-{stream.range_end}/{stream.total_size}"
-        status_code = 206
-    return StreamingResponse(stream.chunks, status_code=status_code, media_type=result.artifact.media_type, headers=headers)
+    return StreamingResponse(stream.chunks, status_code=206 if stream.is_partial else 200, media_type=result.artifact.media_type, headers=headers)
 
 
 @router.post("/{artifact_id}/delete", status_code=204, response_class=Response, summary="删除私有文件")
-async def delete_artifact_route(
-    artifact_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> Response:
+async def delete_artifact_route(artifact_id: str, actor: Admin = Depends(get_current_user), db: AsyncSession = Depends(get_db_session)) -> Response:
     await delete_user_artifact(db, artifact_id, actor.id, settings=get_config().to_artifact_settings())
     return Response(status_code=204)

@@ -36,8 +36,8 @@ from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
 from app.services.sandbox.lifecycle import (
     ManagedSandboxHandle,
     SandboxSessionManager,
-    _is_lease_busy,
     _is_persistent_scope_key,
+    _scope_has_other_runs,
     resolve_sandbox_scope,
 )
 from app.services.sandbox.workspace import (
@@ -445,7 +445,7 @@ async def test_readonly_scope_resolution_persistence_and_lease_busy(tmp_path: Pa
                 session_id="sess-1",
                 provider="bwrap",
             )
-            assert await _is_lease_busy(db, ro_lease) is False
+            assert await _scope_has_other_runs(db, ro_lease.scope_key, ro_lease.session_id) is False
 
 
 @pytest.mark.anyio

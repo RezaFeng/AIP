@@ -7,7 +7,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,7 +25,6 @@ from app.services.sandbox.mounts import (
     BackendCapabilities,
     MountPlan,
     ProvisioningIdentity,
-    SandboxConfigurationError,
     SandboxExecutionError,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
@@ -497,91 +495,6 @@ async def test_interleaved_gc_rounds_reclaim_right_pool_foreign_and_unproven_pre
 
 
 @pytest.mark.anyio
-async def test_warm_pool_claim_binds_verifiable_ownership_and_fails_closed_if_unpatchable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """预热池领取必须通过 patch_metadata 绑定部署/租约/代次/不可逆标记并清空池标签；无法绑定时 fail-closed 销毁。"""
-    settings = CodeSandboxSettings(
-        backend="opensandbox",
-        service_url="http://127.0.0.1:8080",
-        warm_pool_max_idle=1,
-    )
-    backend = OpenSandboxBackend(settings, deployment_id="dep-pool")
-    patched: list[dict[str, str]] = []
-    killed: list[str] = []
-
-    class _PoolSandbox:
-        def __init__(self, sid: str, *, with_patch: bool) -> None:
-            self.id = sid
-            self.files = SimpleNamespace(create_directories=self._create_dirs)
-            if with_patch:
-                self.patch_metadata = self._patch_meta
-
-        async def _create_dirs(self, entries: Any) -> None:
-            del entries
-
-        async def _patch_meta(self, meta: dict[str, str]) -> None:
-            patched.append(dict(meta))
-
-        async def kill(self) -> None:
-            killed.append(self.id)
-
-        async def close(self) -> None:
-            return None
-
-    identity = ProvisioningIdentity(
-        deployment_id="dep-pool",
-        tenant_id=1,
-        lease_id=99,
-        generation=3,
-        creation_marker="m" * 32,
-        scope_key="t1:u1:session:pool-s",
-    )
-
-    # 1. 支持 patch_metadata -> 绑定完整归属并清空 y_point_pool
-    class _FakePoolOk:
-        async def acquire(self, **kwargs: Any) -> _PoolSandbox:
-            del kwargs
-            return _PoolSandbox("pool-sbx-1", with_patch=True)
-
-    async def _fake_ensure_pool(**kwargs: Any) -> Any:
-        del kwargs
-        return _FakePoolOk()
-
-    monkeypatch.setattr(backend, "_ensure_pool", _fake_ensure_pool)
-    pool_plan = resolve_mount_plan(
-        tenant_id=1,
-        scope_key=identity.scope_key,
-        workspace_mode="shared",
-        settings=settings,
-        backend_capabilities=backend.capabilities,
-    )
-    inst = await backend.provision(pool_plan, identity, ttl_seconds=300)
-    assert inst.instance_id == "pool-sbx-1"
-    assert len(patched) == 1
-    assert patched[0]["y_point_deployment"] == "dep-pool"
-    assert patched[0]["y_point_lease_id"] == "99"
-    assert patched[0]["y_point_generation"] == "3"
-    assert patched[0]["y_point_marker"] == "m" * 32
-    assert patched[0]["y_point_pool"] == ""
-
-    # 2. 预热池实例不支持 patch_metadata -> fail-closed 拒绝并清理该实例
-    class _FakePoolNoPatch:
-        async def acquire(self, **kwargs: Any) -> _PoolSandbox:
-            del kwargs
-            return _PoolSandbox("pool-sbx-bad", with_patch=False)
-
-    async def _fake_ensure_pool_bad(**kwargs: Any) -> Any:
-        del kwargs
-        return _FakePoolNoPatch()
-
-    monkeypatch.setattr(backend, "_ensure_pool", _fake_ensure_pool_bad)
-    with pytest.raises(SandboxConfigurationError, match="归属绑定"):
-        await backend.provision(pool_plan, identity, ttl_seconds=300)
-    assert "pool-sbx-bad" in killed
-
-
-@pytest.mark.anyio
 async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_failure_preserves_old_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -635,10 +548,10 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
     handle = await mgr.acquire_for_run(sessions, run, settings, hydrate=False)
     await handle.storage.write_bytes("important.txt", b"precious-data")
 
-    async def _fail_verify(*args: Any, **kwargs: Any) -> None:
-        raise ValueError("digest mismatch")
+    async def _fail_export(*args: Any, **kwargs: Any) -> tuple[str | None, str | None, int]:
+        raise ValueError("export failed")
 
-    monkeypatch.setattr("app.services.sandbox.lifecycle.verify_blob_integrity", _fail_verify)
+    monkeypatch.setattr("app.services.sandbox.lifecycle.export_workspace_snapshot_to_blob", _fail_export)
     outcome = await _hibernate_single_lease(
         sessions,
         lease_id=handle.lease_id,

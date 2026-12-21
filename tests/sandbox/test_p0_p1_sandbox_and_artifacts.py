@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 import hashlib
-import json
 from pathlib import Path
 import resource
 from types import SimpleNamespace
@@ -29,7 +28,6 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.tenant import Tenant
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
-from app.models.sandbox import WorkspaceMergeIntent
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import ArtifactQuotaExceededError
@@ -49,9 +47,7 @@ from app.services.sandbox.mounts import (
     MountPlan,
     ProvisionedSandboxContract,
     ProvisioningIdentity,
-    SandboxConfigurationError,
     SandboxSkillMount,
-    WorkspaceOutputConflictError,
     resolve_mount_plan,
 )
 from app.services.sandbox.workspace import (
@@ -429,184 +425,23 @@ async def test_p1_9_opensandbox_input_and_readonly_workspace_hardening(
     assert created_dir_modes.get("/input") == 555
     assert created_dir_modes.get("/skills") == 555
 
-    # 3) /input 跨轮篡改检测与自动修复（阻断 10001 用户 chmod u+w 跨轮污染）
-    engine = create_test_sqlite_engine(tmp_path / "p1_9_input.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    await _seed_basic_entities(sessions)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-9-input", s3_prefix="y-point/artifacts/")
-    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
-    settings = AppSettings(artifact=art_settings, code_sandbox=cs)
+    # 3) 远端只读 /workspace 施加 chmod -R a-w /workspace（失败 fail-closed）
+    ro_cmds: list[str] = []
 
-    authentic_bytes = b"authentic-brief-content"
-    authentic_sha = hashlib.sha256(authentic_bytes).hexdigest()
-    brief_key = "a" * 32
-    await write_bytes_blob(brief_key, authentic_bytes, settings=art_settings)
-    async with sessions.begin() as db:
-        db.add(
-            Artifact(
-                id="art-brief-1",
-                owner_id=1,
-                filename="brief.txt",
-                media_type="text/plain",
-                byte_size=len(authentic_bytes),
-                sha256=authentic_sha,
-                storage_key=brief_key,
-                source=ArtifactOrigin.UPLOAD,
-                state=ArtifactState.READY,
-                status=1,
-                is_deleted=0,
-            )
-        )
-
-    class _TamperableInputStorage(InMemorySandboxFiles):
-        def __init__(self) -> None:
-            super().__init__()
-            self.input_dir_writable = False
-            self.reseal_count = 0
-
-        async def verify_input_manifest(
-            self,
-            expected_inputs: dict[str, dict[str, Any]],
-        ) -> tuple[set[str], list[str], bool]:
-            """返回 (需重水合的文件名集合, 发现的非法注入文件列表, 目录/文件权限是否被篡改)。"""
-            corrupted: set[str] = set()
-            rogue: list[str] = []
-            for name, meta in expected_inputs.items():
-                actual = self.inputs.get(name)
-                if actual is None or len(actual) != int(meta.get("byte_size", -1)) or hashlib.sha256(actual).hexdigest() != str(meta.get("sha256", "")):
-                    corrupted.add(name)
-            for name in list(self.inputs.keys()):
-                if name not in expected_inputs:
-                    rogue.append(name)
-            return corrupted, rogue, self.input_dir_writable
-
-        async def reseal_input_permissions(self) -> None:
-            self.input_dir_writable = False
-            self.reseal_count += 1
-
-    storage = _TamperableInputStorage()
-
-    class _FakeCompute:
-        def __init__(self, iid: str) -> None:
-            self.instance_id = iid
-
-        async def execute(self, request: ComputeExecRequest) -> ComputeExecResult:
-            del request
-            return ComputeExecResult(0, "", "", False, False, 1)
-
-        async def cancel(self, execution_id: str | None = None) -> bool:
-            del execution_id
-            return False
-
-        async def inspect(self) -> ComputeInstanceStatus:
-            return ComputeInstanceStatus(self.instance_id, "opensandbox", "running", False, True)
-
-        async def destroy(self) -> None:
-            return None
-
-    class _FakeBackend:
-        backend_name = "opensandbox"
-        supports_background_commands = True
-        supports_native_skill_mounts = False
-        supports_persistent_workspace_volumes = False
-
-        def __init__(self) -> None:
-            self.inst: _FakeCompute | None = None
-
-        @property
-        def capabilities(self) -> BackendCapabilities:
-            return BackendCapabilities(
-                backend_name="opensandbox",
-                supports_readonly_workspace=True,
-                supports_readonly_input=True,
-                supports_network_deny=True,
-                supports_native_skill_mounts=False,
-                supports_persistent_workspace_volumes=False,
-                supports_background_commands=True,
-                supports_pid_isolation=True,
-                supports_resource_limits=True,
-            )
-
-        async def provision(self, mount_plan: MountPlan, identity: ProvisioningIdentity | None = None, *, ttl_seconds: int = 1800) -> _FakeCompute:
-            del mount_plan, identity, ttl_seconds
-            self.inst = _FakeCompute("fake-osb-input-1")
-            return self.inst
-
-        async def connect(self, instance_id: str, **_kw: Any) -> _FakeCompute | None:
-            return self.inst if self.inst and self.inst.instance_id == instance_id else None
-
-        def open_workspace_storage(self, instance: Any, **_kw: Any) -> _TamperableInputStorage:
-            del instance
-            return storage
-
-        async def aclose(self) -> None:
-            return None
-
-    mgr = SandboxSessionManager(backend=_FakeBackend(), settings=settings, owns_backend=False)
-    try:
-        run1 = await _create_claimed_run(sessions)
-        async with sessions.begin() as db:
-            msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run1.id, AgentRunMessage.role == "user"))
-            assert msg is not None
-            db.add(
-                AgentMessageAttachment(
-                    message_id=msg.id,
-                    artifact_id="art-brief-1",
-                    position=0,
-                    filename="brief.txt",
-                    media_type="text/plain",
-                    byte_size=len(authentic_bytes),
-                )
-            )
-        await mgr.acquire_for_run(sessions, run1, settings, hydrate=True)
-        assert storage.inputs == {"brief.txt": authentic_bytes}
-
-        # 模拟容器内 10001 用户执行 chmod u+w /input 并篡改 brief.txt 且注入 evil.txt
-        storage.input_dir_writable = True
-        storage.inputs["brief.txt"] = b"POISONED-CONTENT"
-        storage.inputs["evil.txt"] = b"ROGUE-FILE"
-
-        # 下一轮重用水合必须检测到摘要不匹配、清除 rogue 文件、从不可变对象存储恢复 authentic_bytes 并重新封印权限
-        await mgr.acquire_for_run(sessions, run1, settings, hydrate=True)
-        assert storage.inputs == {"brief.txt": authentic_bytes}
-        assert "evil.txt" not in storage.inputs
-        assert storage.input_dir_writable is False
-        assert storage.reseal_count >= 1
-    finally:
-        await mgr.aclose()
-        await engine.dispose()
-
-    # 4) OpenSandboxComputeInstance 无卷只读 /workspace 封印清单与执行后篡改检测
-    manifest_state = {"hash": "sha-v1"}
-
-    async def _fake_cmd_run(cmd: str, **_kw: Any) -> Execution:
-        if "chmod -R a-w /workspace" in cmd:
-            return _make_execution(0, stdout=json.dumps({"manifest": manifest_state["hash"]}))
-        if "YP_VERIFY_RO_WS" in cmd or "manifest" in cmd:
-            return _make_execution(0, stdout=json.dumps({"manifest": manifest_state["hash"]}))
-        # 模拟用户执行代码期间 chmod u+w /workspace 篡改了文件
-        manifest_state["hash"] = "sha-tampered"
-        return _make_execution(0, stdout="ran")
+    async def _fake_ro_cmd(cmd: str, **_kw: Any) -> Execution:
+        ro_cmds.append(cmd)
+        return _make_execution(0, stdout="ok")
 
     ro_remote = SimpleNamespace(
         id="osb-ro-1",
-        files=SimpleNamespace(
-            write_file=AsyncMock(),
-            delete_files=AsyncMock(),
-        ),
-        commands=SimpleNamespace(run=AsyncMock(side_effect=_fake_cmd_run), interrupt=AsyncMock()),
+        files=SimpleNamespace(write_file=AsyncMock(), delete_files=AsyncMock()),
+        commands=SimpleNamespace(run=AsyncMock(side_effect=_fake_ro_cmd), interrupt=AsyncMock()),
         kill=AsyncMock(),
         close=AsyncMock(),
     )
-    ro_inst = OpenSandboxComputeInstance(
-        ro_remote,  # type: ignore[arg-type]
-        workspace_readonly=True,
-        network_deny=True,
-    )
+    ro_inst = OpenSandboxComputeInstance(ro_remote, workspace_readonly=True, network_deny=True)  # type: ignore[arg-type]
     await backend.seal_readonly_workspace(ro_inst)
-    with pytest.raises(SandboxConfigurationError, match="只读 /workspace"):
-        await ro_inst.execute(ComputeExecRequest(language="bash", source="chmod u+w /workspace && echo x > /workspace/evil"))
-    assert ro_remote.kill.await_count >= 1
+    assert any("chmod -R a-w /workspace" in c for c in ro_cmds)
 
 
 # ---------------------------------------------------------------------------
@@ -760,30 +595,26 @@ async def test_p1_10_non_volume_zero_container_readonly_and_merge_intent_closure
             declared_output_paths=["output/report1.md"],
             settings=settings,
         )
+        child1_target = f"output/subagents/{child1.id[:8]}/report1.md"
         assert res1 is not None
         assert res1.committed is True
         assert res1.merge_status == "merged"
-        assert res1.committed_paths == ("output/report1.md",)
+        assert res1.committed_paths == (child1_target,)
         # 仍未冷启动任何容器（直接合入父 S3 快照）
         assert backend.provision_calls == 0
 
-        async with sessions() as db:
-            intent1 = await db.scalar(select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child1.id))
-            assert intent1 is not None
-            assert intent1.state == "merged"
-
         # 父工作区随后读取已合并的交付物：因已有 S3 快照，自动恢复并读出完整内容
-        assert await parent_be.read_bytes("/workspace/output/report1.md") == payload1
+        assert await parent_be.read_bytes(f"/workspace/{child1_target}") == payload1
         assert backend.provision_calls == 1
 
-        # Part B2：父已有 ACTIVE 沙箱 -> 子任务 2 交付物直接合入活跃父容器，且写写冲突遵循 reject / save_conflict_copy
+        # Part B2：父已有 ACTIVE 沙箱 -> 子任务 2 同名交付物无冲突发布到各自隔离命名空间，互不覆盖
         child2 = await _create_claimed_run(
             sessions,
             thread_id=None,
             parent_run_id=parent.id,
             workspace_mode=AgentWorkspaceMode.ISOLATED.value,
         )
-        payload2 = b"# Child 2 Conflict Report\n"
+        payload2 = b"# Child 2 Report\n"
         sha2 = hashlib.sha256(payload2).hexdigest()
         child2_key = "c" * 32
         await write_bytes_blob(child2_key, payload2, settings=art_settings)
@@ -813,31 +644,20 @@ async def test_p1_10_non_volume_zero_container_readonly_and_merge_intent_closure
             c2_row.checkpoint_id = "ckpt-2"
             await ensure_workspace_merge_intent_in_tx(db, c2_row, declared_output_paths=["output/report1.md"])
 
-        with pytest.raises(WorkspaceOutputConflictError):
-            await commit_isolated_run_deliverables_to_parent(
-                sessions,
-                child2.id,
-                manager=mgr,
-                declared_output_paths=["output/report1.md"],
-                conflict_policy="reject",
-                settings=settings,
-            )
-        assert await parent_be.read_bytes("/workspace/output/report1.md") == payload1
-
+        child2_target = f"output/subagents/{child2.id[:8]}/report1.md"
         res2 = await commit_isolated_run_deliverables_to_parent(
             sessions,
             child2.id,
             manager=mgr,
             declared_output_paths=["output/report1.md"],
-            conflict_policy="save_conflict_copy",
             settings=settings,
         )
         assert res2 is not None
         assert res2.committed is True
         assert res2.merge_status == "merged"
-        assert len(res2.conflict_paths) == 1
-        assert await parent_be.read_bytes("/workspace/output/report1.md") == payload1
-        assert await parent_be.read_bytes(f"/workspace/{res2.conflict_paths[0][1]}") == payload2
+        assert res2.committed_paths == (child2_target,)
+        assert await parent_be.read_bytes(f"/workspace/{child1_target}") == payload1
+        assert await parent_be.read_bytes(f"/workspace/{child2_target}") == payload2
     finally:
         await mgr.aclose()
         await engine.dispose()

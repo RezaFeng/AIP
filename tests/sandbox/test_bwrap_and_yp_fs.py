@@ -15,7 +15,7 @@ import pytest
 
 from app.core.settings import CodeSandboxSettings
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
-from app.services.sandbox.compute import ComputeExecRequest
+from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
@@ -23,7 +23,6 @@ from app.services.sandbox.mounts import (
     resolve_mount_plan,
     validate_sandbox_relpath,
 )
-from app.services.sandbox.lifecycle import SandboxConfigurationError
 from tests.support.paths import REPO_ROOT
 
 
@@ -92,8 +91,9 @@ async def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(
         assert (await inst1.execute(ComputeExecRequest(language="bash", source="echo nope > /input/nope.txt", timeout_seconds=15))).exit_code != 0
         assert (await inst1.execute(ComputeExecRequest(language="bash", source="touch /ctrl/pwn", timeout_seconds=15))).exit_code != 0
 
-        archive = await store1.export_snapshot_tar()
-        assert len(archive) > 0
+        snap_file = tmp_path / "bwrap_snap.tar.gz"
+        await store1.export_snapshot_tar_to_file(snap_file)
+        assert snap_file.stat().st_size > 0
 
         await store1.delete_input_file("brief.txt")
         assert await store1.list_entries("input") == []
@@ -104,7 +104,7 @@ async def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(
     inst2 = await provider.provision(plan2, ttl_seconds=120)
     store2 = provider.open_workspace_storage(inst2)
     try:
-        await store2.import_snapshot_tar(archive)
+        await store2.import_snapshot_tar_from_file(snap_file)
         assert await store2.read_bytes("drafts/note.txt") == b"hello-bwrap"
         assert await store2.read_bytes("figs/v.txt") == b"42"
         assert await store2.read_bytes("result.txt") == b"42"
