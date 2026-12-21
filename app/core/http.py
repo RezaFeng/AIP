@@ -25,33 +25,11 @@ def utc_rfc3339(value: datetime | None) -> str | None:
 UtcDatetime = Annotated[datetime, PlainSerializer(lambda v: utc_rfc3339(v), return_type=str, when_used="json")]
 
 
-class ValidationIssue(BaseModel):
-    loc: list[str | int] = Field(description="错误字段路径", examples=[["body", "temperature"]])
-    code: str = Field(description="校验错误类型码", examples=["less_than_equal"])
-    message: str = Field(description="可读错误描述", examples=["Input should be less than or equal to 2"])
-
-
-class ProblemDetail(BaseModel):
-    code: str = Field(description="稳定的 UPPER_SNAKE_CASE 机器错误码", examples=["VERSION_CONFLICT"])
-    title: str = Field(description="HTTP 状态对应的标准英文短标题", examples=["Precondition Failed"])
-    status: int = Field(description="HTTP 状态码", examples=[412])
-    detail: str = Field(description="面向用户或调用方的错误说明", examples=["资源版本已变化，请刷新后重试"])
-    request_id: str | None = Field(default=None, description="请求追踪 ID", examples=["req_01JXYZ"])
-    errors: list[ValidationIssue] | None = Field(default=None, description="字段级校验错误列表", examples=[None])
-    data: Any = Field(default=None, description="可选的机器可读扩展上下文", examples=[None])
-
-
 class PageOut(BaseModel, Generic[T]):
     items: list[T] = Field(description="当前页数据列表", examples=[[]])
     total: int = Field(ge=0, description="符合条件的总记录数", examples=[42])
     page: int = Field(ge=1, description="当前页码，从 1 开始", examples=[1])
     page_size: int = Field(ge=1, description="每页记录数", examples=[20])
-
-
-class CursorPageOut(BaseModel, Generic[T]):
-    items: list[T] = Field(description="当前页数据列表", examples=[[]])
-    next_cursor: str | None = Field(default=None, description="下一页游标，无更多数据时为空", examples=["100", None])
-    has_more: bool = Field(default=False, description="是否存在更多记录", examples=[False])
 
 
 def http_status_title(status_code: int) -> str:
@@ -62,8 +40,14 @@ def http_status_title(status_code: int) -> str:
 
 
 def problem_response(
-    *, status_code: int, code: str, detail: str, title: str | None = None,
-    request_id: str | None = None, errors: list[dict[str, Any]] | None = None, data: Any = None,
+    *,
+    status_code: int,
+    code: str,
+    detail: str,
+    title: str | None = None,
+    request_id: str | None = None,
+    errors: list[dict[str, Any]] | None = None,
+    data: Any = None,
 ) -> JSONResponse:
     payload: dict[str, Any] = {"code": code, "title": title or http_status_title(status_code), "status": status_code, "detail": detail}
     if request_id:
@@ -136,7 +120,3 @@ def require_idempotency_key(key: str | None = Header(default=None, alias="Idempo
     resolved = parse_idempotency_key(key, required=True)
     assert resolved is not None
     return resolved
-
-
-def optional_idempotency_key(key: str | None = Header(default=None, alias="Idempotency-Key")) -> str | None:
-    return parse_idempotency_key(key, required=False)

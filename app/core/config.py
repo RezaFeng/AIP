@@ -25,45 +25,87 @@ _ENV_ALIASES = {"dev": "development", "testing": "test", "stage": "staging", "pr
 BASE_SETTINGS_CONFIG = SettingsConfigDict(env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
 _SETTINGS_MAP: dict[str, tuple[type[Any], str, dict[str, str]]] = {
     "artifact": (
-        _s.ArtifactStorageSettings, "ARTIFACT_",
+        _s.ArtifactStorageSettings,
+        "ARTIFACT_",
         {"attachment_context_max_bytes": "ATTACHMENT_CONTEXT_MAX_BYTES", "mcp_result_max_per_run": "MCP_RESULT_MAX_PER_RUN", "is_dev": "IS_DEV"},
     ),
-    "code_sandbox": (_s.CodeSandboxSettings, "CODE_SANDBOX_", {
-        "backend": "SANDBOX_BACKEND", "service_url": "SANDBOX_SERVICE_URL", "service_api_key": "SANDBOX_SERVICE_API_KEY",
-        "idle_ttl_seconds": "SANDBOX_IDLE_TTL_SECONDS", "warm_pool_max_idle": "SANDBOX_WARM_POOL_MAX_IDLE",
-        "enable_network_deny_policy": "SANDBOX_NETWORK_DENY_DEFAULT", "storage_dir": "SANDBOX_STORAGE_DIR",
-        "skill_cache_volume": "SANDBOX_SKILL_CACHE_VOLUME", "workspace_max_bytes": "SANDBOX_WORKSPACE_MAX_BYTES",
-        "workspace_max_files": "SANDBOX_WORKSPACE_MAX_FILES", "resource_grace_seconds": "TOOL_RESOURCE_GRACE_SECONDS",
-        "resource_reconcile_seconds": "TOOL_RESOURCE_RECONCILE_SECONDS",
-    }),
+    "code_sandbox": (
+        _s.CodeSandboxSettings,
+        "CODE_SANDBOX_",
+        {
+            "backend": "SANDBOX_BACKEND",
+            "service_url": "SANDBOX_SERVICE_URL",
+            "service_api_key": "SANDBOX_SERVICE_API_KEY",
+            "idle_ttl_seconds": "SANDBOX_IDLE_TTL_SECONDS",
+            "warm_pool_max_idle": "SANDBOX_WARM_POOL_MAX_IDLE",
+            "enable_network_deny_policy": "SANDBOX_NETWORK_DENY_DEFAULT",
+            "storage_dir": "SANDBOX_STORAGE_DIR",
+            "skill_cache_volume": "SANDBOX_SKILL_CACHE_VOLUME",
+            "workspace_max_bytes": "SANDBOX_WORKSPACE_MAX_BYTES",
+            "workspace_max_files": "SANDBOX_WORKSPACE_MAX_FILES",
+            "resource_grace_seconds": "TOOL_RESOURCE_GRACE_SECONDS",
+            "resource_reconcile_seconds": "TOOL_RESOURCE_RECONCILE_SECONDS",
+        },
+    ),
     "mcp": (_s.McpSettings, "MCP_", {"secret_key": "SECRET_KEY"}),
-    "run": (_s.RunRuntimeSettings, "", {
-        "recursion_limit": "RUNTIME_RECURSION_LIMIT", "stream_flush_interval_ms": "RUN_STREAM_FLUSH_INTERVAL_MS",
-        "stream_flush_max_chars": "RUN_STREAM_FLUSH_MAX_CHARS", "model_retry_max_attempts": "AGENT_MODEL_CONNECTION_MAX_RETRIES",
-        "model_retry_delay_seconds": "AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS", "session_allow_all": "MCP_SESSION_ALLOW_ALL",
-        "force_tool_approval": "MCP_FORCE_APPROVAL", "root_max_total_actions": "RUN_ROOT_MAX_TOTAL_ACTIONS",
-        "root_max_model_calls": "RUN_ROOT_MAX_MODEL_CALLS", "root_max_total_tokens": "RUN_ROOT_MAX_TOTAL_TOKENS",
-        "max_pending_unknown_model_ops": "RUN_MAX_PENDING_UNKNOWN_MODEL_OPS",
-    }),
+    "run": (
+        _s.RunRuntimeSettings,
+        "",
+        {
+            "recursion_limit": "RUNTIME_RECURSION_LIMIT",
+            "stream_flush_interval_ms": "RUN_STREAM_FLUSH_INTERVAL_MS",
+            "stream_flush_max_chars": "RUN_STREAM_FLUSH_MAX_CHARS",
+            "model_retry_max_attempts": "AGENT_MODEL_CONNECTION_MAX_RETRIES",
+            "model_retry_delay_seconds": "AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS",
+            "session_allow_all": "MCP_SESSION_ALLOW_ALL",
+            "force_tool_approval": "MCP_FORCE_APPROVAL",
+            "root_max_total_actions": "RUN_ROOT_MAX_TOTAL_ACTIONS",
+            "root_max_model_calls": "RUN_ROOT_MAX_MODEL_CALLS",
+            "root_max_total_tokens": "RUN_ROOT_MAX_TOTAL_TOKENS",
+            "max_pending_unknown_model_ops": "RUN_MAX_PENDING_UNKNOWN_MODEL_OPS",
+        },
+    ),
     "worker": (_s.WorkerSettings, "WORKER_", {}),
     "automation": (_s.AutomationSettings, "AUTOMATION_", {}),
-    "telemetry": (_s.TelemetrySettings, "", {
-        "otlp_endpoint": "OTEL_EXPORTER_OTLP_ENDPOINT", "otlp_headers": "OTEL_EXPORTER_OTLP_HEADERS",
-        "service_name": "OTEL_SERVICE_NAME", "timeout_seconds": "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS",
-    }),
+    "telemetry": (
+        _s.TelemetrySettings,
+        "",
+        {
+            "otlp_endpoint": "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "otlp_headers": "OTEL_EXPORTER_OTLP_HEADERS",
+            "service_name": "OTEL_SERVICE_NAME",
+            "timeout_seconds": "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS",
+        },
+    ),
     "memory": (_s.MemorySettings, "MEMORY_", {}),
 }
 _BOUNDS: dict[str, dict[str, Any]] = {
-    "RUN_ROOT_MAX_TOTAL_ACTIONS": {"ge": 1, "le": 100_000, "validation_alias": AliasChoices("RUN_ROOT_MAX_TOTAL_ACTIONS", "RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS")},  # noqa: E501
-    "RUN_ROOT_MAX_MODEL_CALLS": {"ge": 1, "le": 100_000}, "RUN_ROOT_MAX_TOTAL_TOKENS": {"ge": 1, "le": 100_000_000},
-    "RUN_MAX_PENDING_UNKNOWN_MODEL_OPS": {"ge": 1, "le": 100_000}, "WORKER_RUN_CONCURRENCY": {"ge": 1}, "WORKER_DRAIN_SECONDS": {"ge": 1, "le": 600},
-    "WORKER_HEARTBEAT_SECONDS": {"gt": 0.0, "le": 60.0}, "WORKER_STALE_SECONDS": {"ge": 15, "le": 600},
-    "WORKER_MAX_LOOP_LAG_SECONDS": {"ge": 15.0, "le": 600.0}, "WORKER_CONTROL_POOL_TIMEOUT_SECONDS": {"gt": 0.0, "le": 30.0},
-    "WORKER_MAINTENANCE_LEASE_SECONDS": {"ge": 10, "le": 300}, "RUNTIME_RECURSION_LIMIT": {"ge": 1},
-    "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS": {"gt": 0}, "AGENT_MAX_MODEL_TIMEOUT_SECONDS": {"gt": 0},
-    "AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS": {"gt": 0}, "AGENT_MAX_TOOL_TIMEOUT_SECONDS": {"gt": 0}, "AGENT_DEFAULT_MAX_OUTPUT_TOKENS": {"gt": 0},
-    "MAX_DELEGATION_DEPTH": {"ge": 1, "le": 5}, "MAX_SUBAGENTS_PER_WAVE": {"ge": 1, "le": 16}, "MAX_SUBAGENTS_PER_TURN": {"ge": 1, "le": 128},
-    "MAX_SUBAGENTS_PER_SESSION_WINDOW": {"ge": 1, "le": 256}, "MAX_MAP_ITEMS_PER_CALL": {"ge": 1, "le": 64},
+    "RUN_ROOT_MAX_TOTAL_ACTIONS": {
+        "ge": 1,
+        "le": 100_000,
+        "validation_alias": AliasChoices("RUN_ROOT_MAX_TOTAL_ACTIONS", "RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS"),
+    },  # noqa: E501
+    "RUN_ROOT_MAX_MODEL_CALLS": {"ge": 1, "le": 100_000},
+    "RUN_ROOT_MAX_TOTAL_TOKENS": {"ge": 1, "le": 100_000_000},
+    "RUN_MAX_PENDING_UNKNOWN_MODEL_OPS": {"ge": 1, "le": 100_000},
+    "WORKER_RUN_CONCURRENCY": {"ge": 1},
+    "WORKER_DRAIN_SECONDS": {"ge": 1, "le": 600},
+    "WORKER_HEARTBEAT_SECONDS": {"gt": 0.0, "le": 60.0},
+    "WORKER_STALE_SECONDS": {"ge": 15, "le": 600},
+    "WORKER_MAX_LOOP_LAG_SECONDS": {"ge": 15.0, "le": 600.0},
+    "WORKER_CONTROL_POOL_TIMEOUT_SECONDS": {"gt": 0.0, "le": 30.0},
+    "WORKER_MAINTENANCE_LEASE_SECONDS": {"ge": 10, "le": 300},
+    "RUNTIME_RECURSION_LIMIT": {"ge": 1},
+    "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS": {"gt": 0},
+    "AGENT_MAX_MODEL_TIMEOUT_SECONDS": {"gt": 0},
+    "AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS": {"gt": 0},
+    "AGENT_MAX_TOOL_TIMEOUT_SECONDS": {"gt": 0},
+    "AGENT_DEFAULT_MAX_OUTPUT_TOKENS": {"gt": 0},
+    "MAX_DELEGATION_DEPTH": {"ge": 1, "le": 5},
+    "MAX_SUBAGENTS_PER_WAVE": {"ge": 1, "le": 16},
+    "MAX_SUBAGENTS_PER_TURN": {"ge": 1, "le": 128},
+    "MAX_SUBAGENTS_PER_SESSION_WINDOW": {"ge": 1, "le": 256},
+    "MAX_MAP_ITEMS_PER_CALL": {"ge": 1, "le": 64},
     "MEMORY_RECALL_BUDGET_RATIO": {"gt": 0.0, "le": 1.0},
 }
 
@@ -128,8 +170,14 @@ class _BaseConfigCore(BaseSettings):
 
     ENV_NAME = property(lambda self: normalize_env(self.ENV))
     IS_DEV = property(lambda self: self.ENV_NAME == "development")
-    redis_url = property(lambda s: f"redis://{f':{s.REDIS_PWD}@' if s.REDIS_PWD else ''}{s.REDIS_HOST}:{s.REDIS_PORT}/{s.REDIS_DB}?decode_responses={s.DECODE_RESPONSES}")  # noqa: E501
-    pg_async_url = property(lambda s: f"postgresql+asyncpg://{s.POSTGRESQL_USERNAME}:{quote_plus(s.POSTGRESQL_PASSWORD)}@{s.POSTGRESQL_HOSTNAME}:{s.POSTGRESQL_PORT}/{s.POSTGRESQL_DATABASE}")  # noqa: E501
+    redis_url = property(
+        lambda s: f"redis://{f':{s.REDIS_PWD}@' if s.REDIS_PWD else ''}{s.REDIS_HOST}:{s.REDIS_PORT}/{s.REDIS_DB}?decode_responses={s.DECODE_RESPONSES}"
+    )  # noqa: E501
+    pg_async_url = property(
+        lambda s: (
+            f"postgresql+asyncpg://{s.POSTGRESQL_USERNAME}:{quote_plus(s.POSTGRESQL_PASSWORD)}@{s.POSTGRESQL_HOSTNAME}:{s.POSTGRESQL_PORT}/{s.POSTGRESQL_DATABASE}"
+        )
+    )  # noqa: E501
     database_url = property(lambda self: self.pg_async_url)
 
     def _build(self, key: str) -> Any:
@@ -178,11 +226,16 @@ def _validate_runtime_defaults(self: Any) -> Any:
 
 
 BaseConfig: Any = cast(Any, create_model)(
-    "BaseConfig", __base__=_BaseConfigCore,
+    "BaseConfig",
+    __base__=_BaseConfigCore,
     __validators__={
         "normalize_optional_runtime_int": field_validator(
-            "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "AGENT_DEFAULT_MAX_OUTPUT_TOKENS",
-            "RUN_ROOT_MAX_TOTAL_ACTIONS", "RUN_ROOT_MAX_MODEL_CALLS", "RUN_ROOT_MAX_TOTAL_TOKENS", mode="before",
+            "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS",
+            "AGENT_DEFAULT_MAX_OUTPUT_TOKENS",
+            "RUN_ROOT_MAX_TOTAL_ACTIONS",
+            "RUN_ROOT_MAX_MODEL_CALLS",
+            "RUN_ROOT_MAX_TOTAL_TOKENS",
+            mode="before",
         )(lambda cls, v: None if isinstance(v, str) and not v.strip() else v),
         "validate_runtime_defaults": model_validator(mode="after")(_validate_runtime_defaults),
     },

@@ -177,9 +177,7 @@ def _desc_webhook(cfg: dict[str, Any], _tz: str) -> str:
 
 
 _TriggerOps = tuple[
-    Callable[[dict[str, Any], str, int], dict[str, Any]],
-    Callable[[dict[str, Any], datetime, str], datetime | None],
-    Callable[[dict[str, Any], str], str],
+    Callable[[dict[str, Any], str, int], dict[str, Any]], Callable[[dict[str, Any], datetime, str], datetime | None], Callable[[dict[str, Any], str], str]
 ]
 _TRIGGER_OPS: dict[AutomationTriggerType, _TriggerOps] = {
     AutomationTriggerType.ONCE: (_norm_once, _next_once, _desc_once),
@@ -210,11 +208,7 @@ def normalize_trigger_spec(
 
 
 def compute_next_run_at(
-    trigger_type: AutomationTriggerType | str,
-    trigger_config: dict[str, Any],
-    timezone_name: str,
-    *,
-    after_dt: datetime | None = None,
+    trigger_type: AutomationTriggerType | str, trigger_config: dict[str, Any], timezone_name: str, *, after_dt: datetime | None = None
 ) -> datetime | None:
     _key, (_norm_fn, next_fn, _desc_fn) = _resolve_trigger(trigger_type)
     return to_shanghai_naive(next_fn(trigger_config, _now_in_tz(timezone_name, after_dt), timezone_name))

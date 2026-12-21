@@ -877,9 +877,7 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
                 "topic_title": "",
             }
             if info.output_tools:
-                return ModelResponse(
-                    parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
-                )
+                return ModelResponse(parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)])
             return ModelResponse(parts=[TextPart(content=json.dumps(payload, ensure_ascii=False))])
 
         monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_router_fn))
@@ -980,11 +978,7 @@ async def test_space_blackboard_endpoint_and_membership_boundary(tmp_path: Path)
                     request_key="space-run-1",
                 )
                 sp_run = await claim_run(db, sp_run.id)
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == sp_run.id)
-                    .values(execution_phase=RunExecutionPhase.COMPACTING.value)
-                )
+                await db.execute(update(AgentRun).where(AgentRun.id == sp_run.id).values(execution_phase=RunExecutionPhase.COMPACTING.value))
                 cf_art = str(uuid4())
                 pending_art = str(uuid4())
                 internal_art = str(uuid4())

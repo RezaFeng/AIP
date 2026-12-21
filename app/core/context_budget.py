@@ -27,9 +27,13 @@ class ContextLayer(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ResolvedModelCapabilities:
-    effective_context_window: int; source: ContextWindowSource; declared_context_window: int | None = None  # noqa: E702
-    probed_context_window: int | None = None; catalog_context_window: int | None = None  # noqa: E702
-    max_output_tokens: int | None = None; strict_window: bool = True  # noqa: E702
+    effective_context_window: int
+    source: ContextWindowSource
+    declared_context_window: int | None = None  # noqa: E702
+    probed_context_window: int | None = None
+    catalog_context_window: int | None = None  # noqa: E702
+    max_output_tokens: int | None = None
+    strict_window: bool = True  # noqa: E702
 
     def __post_init__(self) -> None:
         if int(self.effective_context_window) <= 0:
@@ -43,10 +47,16 @@ class ResolvedModelCapabilities:
 
 @dataclass(frozen=True, slots=True)
 class CompactionPolicy:
-    trigger_ratio: float = 0.80; target_ratio: float = 0.55; keep_ratio: float = 0.20; clear_tool_keep_turns: int = 4  # noqa: E702
-    clamp_part_ratio: float = 0.45; clamp_part_max_cap: int = 50_000  # noqa: E702
-    compact_on_request_ratio: float = 0.30; compact_on_request_max_cap: int = 16_000  # noqa: E702
-    clear_tool_ratio: float = 0.15; clear_tool_max_cap: int = 2_000  # noqa: E702
+    trigger_ratio: float = 0.80
+    target_ratio: float = 0.55
+    keep_ratio: float = 0.20
+    clear_tool_keep_turns: int = 4  # noqa: E702
+    clamp_part_ratio: float = 0.45
+    clamp_part_max_cap: int = 50_000  # noqa: E702
+    compact_on_request_ratio: float = 0.30
+    compact_on_request_max_cap: int = 16_000  # noqa: E702
+    clear_tool_ratio: float = 0.15
+    clear_tool_max_cap: int = 2_000  # noqa: E702
 
     def thresholds(self, input_budget: int, *, min_input_tokens: int = MIN_COMPACTION_INPUT_FLOOR) -> tuple[int, int]:
         base = max(min_input_tokens, int(input_budget))
@@ -74,19 +84,31 @@ def estimate_tokens(text: str) -> int:
 
 @dataclass(frozen=True, slots=True)
 class ContextBudgetAllocation:
-    effective_window: int; memory_tokens: int; blackboard_tokens: int; timeline_tokens: int  # noqa: E702
+    effective_window: int
+    memory_tokens: int
+    blackboard_tokens: int
+    timeline_tokens: int  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
 class ProportionalContextBudgeter:
-    memory_ratio: float = 0.05; blackboard_ratio: float = 0.08; timeline_ratio: float = 0.12  # noqa: E702
-    default_window: int = DEFAULT_CONTEXT_WINDOW; min_section_tokens: int = MIN_SECTION_TOKENS  # noqa: E702
+    memory_ratio: float = 0.05
+    blackboard_ratio: float = 0.08
+    timeline_ratio: float = 0.12  # noqa: E702
+    default_window: int = DEFAULT_CONTEXT_WINDOW
+    min_section_tokens: int = MIN_SECTION_TOKENS  # noqa: E702
 
     def __post_init__(self) -> None:
-        if any(not 0.0 <= r <= 1.0 for r in (self.memory_ratio, self.blackboard_ratio, self.timeline_ratio)) or self.default_window <= 0 or self.min_section_tokens < 0:  # noqa: E501
+        if (
+            any(not 0.0 <= r <= 1.0 for r in (self.memory_ratio, self.blackboard_ratio, self.timeline_ratio))
+            or self.default_window <= 0
+            or self.min_section_tokens < 0
+        ):  # noqa: E501
             raise ValueError("比例必须在 [0, 1] 区间且 default_window > 0, min_section_tokens >= 0")
 
-    resolve_effective_window = lambda self, input_budget=None, *, context_window=None: next((int(v) for v in (input_budget, context_window) if v is not None and v > 0), self.default_window)  # noqa: E501, E731
+    def resolve_effective_window(self, input_budget=None, *, context_window=None):
+        return next((int(v) for v in (input_budget, context_window) if v is not None and v > 0), self.default_window)
+
     _sec = lambda self, eff, ratio: 0 if ratio <= 0.0 else max(min(self.min_section_tokens, eff), int(eff * ratio))  # noqa: E731
 
     def allocate(self, input_budget: int | None = None, *, context_window: int | None = None) -> ContextBudgetAllocation:
@@ -101,14 +123,19 @@ def pack_items_within_budget(items: Sequence[_T], budget_tokens: int, *, render_
     for item in items:
         if used + (cost := estimate_tokens(render_fn(item)) + extra) > budget_tokens:
             break
-        selected.append(item); used += cost  # noqa: E702
+        selected.append(item)
+        used += cost  # noqa: E702
     return selected, len(items) - len(selected)
 
 
 @dataclass(frozen=True, slots=True)
 class ContextVisibilityScope:
-    tenant_id: int | None = None; user_id: int | None = None; space_id: str | None = None; project_id: str | None = None  # noqa: E702
-    allowed_scopes: frozenset[str] = field(default_factory=frozenset); revoked_source_ids: frozenset[str] = field(default_factory=frozenset)  # noqa: E702
+    tenant_id: int | None = None
+    user_id: int | None = None
+    space_id: str | None = None
+    project_id: str | None = None  # noqa: E702
+    allowed_scopes: frozenset[str] = field(default_factory=frozenset)
+    revoked_source_ids: frozenset[str] = field(default_factory=frozenset)  # noqa: E702
     revoked_scopes: frozenset[str] = field(default_factory=frozenset)
 
     def allows(self, *, visibility_scope: str | None, source_id: str | None = None) -> bool:
@@ -124,58 +151,99 @@ class ContextVisibilityScope:
 
 @dataclass(frozen=True, slots=True)
 class ContextDocumentItem:
-    source: str; content: str; title: str | None = None; metadata: dict[str, object] | None = None  # noqa: E702
-    fragment_id: str | None = None; source_version: str | None = None; visibility_scope: str | None = None  # noqa: E702
-    layer: str | None = None; estimated_tokens: int | None = None  # noqa: E702
+    source: str
+    content: str
+    title: str | None = None
+    metadata: dict[str, object] | None = None  # noqa: E702
+    fragment_id: str | None = None
+    source_version: str | None = None
+    visibility_scope: str | None = None  # noqa: E702
+    layer: str | None = None
+    estimated_tokens: int | None = None  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
 class RunContextContribution:
-    header: str; documents: tuple[ContextDocumentItem, ...]; guidance: str | None = None  # noqa: E702
-    layer: str = "L4"; visibility_scope: str | None = None; source_version: str | None = None  # noqa: E702
+    header: str
+    documents: tuple[ContextDocumentItem, ...]
+    guidance: str | None = None  # noqa: E702
+    layer: str = "L4"
+    visibility_scope: str | None = None
+    source_version: str | None = None  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
 class ContextFragment:
-    fragment_id: str; layer: ContextLayer; source_type: str; content: str  # noqa: E702
-    visibility_scope: str = "global"; source_version: str = "v1"; estimated_tokens: int | None = None  # noqa: E702
-    source_id: str | None = None; label: str | None = None; header: str | None = None  # noqa: E702
-    guidance: str | None = None; required: bool = False; metadata: Mapping[str, Any] = field(default_factory=dict)  # noqa: E702
+    fragment_id: str
+    layer: ContextLayer
+    source_type: str
+    content: str  # noqa: E702
+    visibility_scope: str = "global"
+    source_version: str = "v1"
+    estimated_tokens: int | None = None  # noqa: E702
+    source_id: str | None = None
+    label: str | None = None
+    header: str | None = None  # noqa: E702
+    guidance: str | None = None
+    required: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)  # noqa: E702
     token_cost = lambda self: max(0, int(self.estimated_tokens)) if self.estimated_tokens is not None else estimate_tokens(self.content)  # noqa: E731
 
 
 @dataclass(frozen=True, slots=True)
 class DroppedFragmentRecord:
-    fragment_id: str; layer: str; reason: str; estimated_tokens: int; source_version: str = "v1"  # noqa: E702
+    fragment_id: str
+    layer: str
+    reason: str
+    estimated_tokens: int
+    source_version: str = "v1"  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
 class LayerBudgetUsage:
-    layer: str; budget_tokens: int; used_tokens: int; kept_count: int; dropped_count: int  # noqa: E702
+    layer: str
+    budget_tokens: int
+    used_tokens: int
+    kept_count: int
+    dropped_count: int  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
 class ContextAssemblyReport:
-    effective_window: int; output_reserve_tokens: int; protocol_overhead_tokens: int  # noqa: E702
-    tool_schema_tokens: int; image_tokens: int; serialization_overhead_tokens: int  # noqa: E702
-    final_estimated_tokens: int; duplicate_count: int; layers: Mapping[str, LayerBudgetUsage]  # noqa: E702
-    kept_fragment_ids: tuple[str, ...]; dropped: tuple[DroppedFragmentRecord, ...]  # noqa: E702
+    effective_window: int
+    output_reserve_tokens: int
+    protocol_overhead_tokens: int  # noqa: E702
+    tool_schema_tokens: int
+    image_tokens: int
+    serialization_overhead_tokens: int  # noqa: E702
+    final_estimated_tokens: int
+    duplicate_count: int
+    layers: Mapping[str, LayerBudgetUsage]  # noqa: E702
+    kept_fragment_ids: tuple[str, ...]
+    dropped: tuple[DroppedFragmentRecord, ...]  # noqa: E702
 
     def to_log_dict(self) -> dict[str, Any]:
         return {
-            "effective_window": self.effective_window, "output_reserve_tokens": self.output_reserve_tokens,
-            "protocol_overhead_tokens": self.protocol_overhead_tokens, "tool_schema_tokens": self.tool_schema_tokens,
-            "image_tokens": self.image_tokens, "serialization_overhead_tokens": self.serialization_overhead_tokens,
-            "final_estimated_tokens": self.final_estimated_tokens, "duplicate_count": self.duplicate_count,
+            "effective_window": self.effective_window,
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "protocol_overhead_tokens": self.protocol_overhead_tokens,
+            "tool_schema_tokens": self.tool_schema_tokens,
+            "image_tokens": self.image_tokens,
+            "serialization_overhead_tokens": self.serialization_overhead_tokens,
+            "final_estimated_tokens": self.final_estimated_tokens,
+            "duplicate_count": self.duplicate_count,
             "layers": {k: {"budget": v.budget_tokens, "used": v.used_tokens, "kept": v.kept_count, "dropped": v.dropped_count} for k, v in self.layers.items()},
             "kept_ids": list(self.kept_fragment_ids),
-            "dropped": [{"id": d.fragment_id, "layer": d.layer, "reason": d.reason, "tokens": d.estimated_tokens, "version": d.source_version} for d in self.dropped],  # noqa: E501
+            "dropped": [
+                {"id": d.fragment_id, "layer": d.layer, "reason": d.reason, "tokens": d.estimated_tokens, "version": d.source_version} for d in self.dropped
+            ],  # noqa: E501
         }
 
 
 class ContextBudgetExceededError(ValueError):
     def __init__(self, message: str, *, report: ContextAssemblyReport) -> None:
-        super().__init__(message); self.report = report  # noqa: E702
+        super().__init__(message)
+        self.report = report  # noqa: E702
 
 
 def estimate_tool_schemas_tokens(tool_definitions: Sequence[Any]) -> int:
@@ -183,6 +251,14 @@ def estimate_tool_schemas_tokens(tool_definitions: Sequence[Any]) -> int:
     for td in tool_definitions:
         m = isinstance(td, Mapping)
         schema = (td.get("parameters_json_schema") or td.get("parameters") or {}) if m else (getattr(td, "parameters_json_schema", None) or {})
-        blob = json.dumps({"name": td.get("name", "") if m else getattr(td, "name", ""), "description": (td.get("description", "") if m else getattr(td, "description", "")) or "", "parameters_json_schema": schema}, ensure_ascii=False, separators=(",", ":"))  # noqa: E501
+        blob = json.dumps(
+            {
+                "name": td.get("name", "") if m else getattr(td, "name", ""),
+                "description": (td.get("description", "") if m else getattr(td, "description", "")) or "",
+                "parameters_json_schema": schema,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )  # noqa: E501
         total += estimate_tokens(blob) + 12
     return total

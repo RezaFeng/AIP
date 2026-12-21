@@ -10,13 +10,39 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.core.http import problem_response
 from app.core.tenant import unset_tenant_scope
 
-SENSITIVE_FIELDS = frozenset({
-    "env", "bearertoken", "password", "passwd", "pwd", "secret", "secretkey", "clientsecret",
-    "token", "accesstoken", "refreshtoken", "apikey", "authorization", "cookie", "sessionid",
-    "credential", "customheaders", "sensitiveheaders", "headers", "mcpbearertoken", "sourcecode",
-    "currentpassword", "newpassword", "oldpassword", "passwordconfirmation", "files", "query",
-    "extractedtext", "samples",
-})
+SENSITIVE_FIELDS = frozenset(
+    {
+        "env",
+        "bearertoken",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "secretkey",
+        "clientsecret",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "apikey",
+        "authorization",
+        "cookie",
+        "sessionid",
+        "credential",
+        "customheaders",
+        "sensitiveheaders",
+        "headers",
+        "mcpbearertoken",
+        "sourcecode",
+        "currentpassword",
+        "newpassword",
+        "oldpassword",
+        "passwordconfirmation",
+        "files",
+        "query",
+        "extractedtext",
+        "samples",
+    }
+)
 _PRIVATE_PREFIXES = ("/api/v2/protocols/ag-ui", "/api/v2/sessions", "/api/v2/spaces", "/api/v2/runs", "/api/v2/automations", "/api/v2/projects")
 
 
@@ -97,8 +123,15 @@ class RequestLoggingMiddleware:
     """请求级 UNSET 租户重置、请求 ID 透传、耗时头与脱敏访问日志中间件。"""
 
     def __init__(
-        self, app: ASGIApp, *, log_headers: bool = False, log_body: bool = False, max_body_size: int = 1024 * 1024,
-        exclude_paths: Iterable[str] | None = None, sensitive_headers: str | Iterable[str] | None = None, mask_sensitive_headers: bool = True,
+        self,
+        app: ASGIApp,
+        *,
+        log_headers: bool = False,
+        log_body: bool = False,
+        max_body_size: int = 1024 * 1024,
+        exclude_paths: Iterable[str] | None = None,
+        sensitive_headers: str | Iterable[str] | None = None,
+        mask_sensitive_headers: bool = True,
     ):
         del log_body, max_body_size
         self.app = app

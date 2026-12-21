@@ -19,9 +19,7 @@ class ResourceGrantUpsertIn(BaseModel):
     grantee_id: str = Field(min_length=1, max_length=36, description="授权接收方主体标识", examples=["14"])
     access_level: GrantAccessLevel = Field(default=GrantAccessLevel.USE, description="授权访问级别（use 使用 / manage 管理）", examples=["use"])
     policy_payload: dict[str, Any] = Field(
-        default_factory=dict,
-        description="资产细粒度授权策略载荷（如 MCP 工具白名单、Skill 版本锚定等）",
-        examples=[{"max_approved_version": 2}],
+        default_factory=dict, description="资产细粒度授权策略载荷（如 MCP 工具白名单、Skill 版本锚定等）", examples=[{"max_approved_version": 2}]
     )
     expires_at: datetime | None = Field(default=None, description="授权过期时间（为空表示永不过期）", examples=["2027-01-01T00:00:00Z"])
 
@@ -96,9 +94,7 @@ class ApprovalTicketOut(BaseModel):
     resource_name: str | None = Field(default=None, description="目标资产名称（批量反查填充）", examples=["代码审查技能"])
     resource_version: int | None = Field(default=None, description="目标资产锁定版本号", examples=[2])
     requested_grant_payload: dict[str, Any] = Field(
-        default_factory=dict,
-        description="申请落地的授权载荷",
-        examples=[{"grants": [{"grantee_type": "tenant", "grantee_id": "1", "access_level": "use"}]}],
+        default_factory=dict, description="申请落地的授权载荷", examples=[{"grants": [{"grantee_type": "tenant", "grantee_id": "1", "access_level": "use"}]}]
     )
     reason: str = Field(default="", description="申请说明或业务理由", examples=["申请发布至全租户"])
     state: ApprovalTicketState = Field(description="工单状态", examples=["pending"])
@@ -124,11 +120,7 @@ class PublicationGrantItemIn(BaseModel):
     grantee_type: GranteeType = Field(description="发布授权接收方主体类型", examples=["org_subtree"])
     grantee_id: str = Field(min_length=1, max_length=36, description="发布授权接收方主体标识", examples=["14"])
     access_level: GrantAccessLevel = Field(default=GrantAccessLevel.USE, description="授权访问级别（use 使用 / manage 管理）", examples=["use"])
-    policy_payload: dict[str, Any] = Field(
-        default_factory=dict,
-        description="资产细粒度授权策略载荷（如 MCP 工具子集白名单、Skill 版本锁等）",
-        examples=[{}],
-    )
+    policy_payload: dict[str, Any] = Field(default_factory=dict, description="资产细粒度授权策略载荷（如 MCP 工具子集白名单、Skill 版本锁等）", examples=[{}])
     expires_at: datetime | None = Field(default=None, description="授权过期时间（为空表示永不过期）", examples=["2027-01-01T00:00:00Z"])
 
 
@@ -138,16 +130,14 @@ class PublicationPreviewIn(BaseModel):
     resource_type: ResourceType = Field(description="待发布资产类型", examples=["skill"])
     resource_id: int = Field(ge=1, description="待发布资产主键 ID", examples=[101])
     publish_layer: Literal["platform", "tenant"] = Field(
-        default="tenant", description="发布层级：platform 平台统发层 / tenant 租户发布或二次分发层", examples=["tenant"],
+        default="tenant", description="发布层级：platform 平台统发层 / tenant 租户发布或二次分发层", examples=["tenant"]
     )
     grants: list[PublicationGrantItemIn] = Field(
         default_factory=list,
         description="目标授权接收方列表",
         examples=[[{"grantee_type": "tenant", "grantee_id": "1", "access_level": "use", "policy_payload": {}}]],
     )
-    keep_existing_grants: bool = Field(
-        default=False, description="是否保留当前层已有活跃授权对象（用于仅发布新版本并沿用存量范围）", examples=[False],
-    )
+    keep_existing_grants: bool = Field(default=False, description="是否保留当前层已有活跃授权对象（用于仅发布新版本并沿用存量范围）", examples=[False])
 
 
 class PublicationDependencyWarningOut(BaseModel):
@@ -160,14 +150,12 @@ class PublicationDependencyWarningOut(BaseModel):
 
 class PublicationPreviewOut(BaseModel):
     mode: Literal["direct", "approval_required"] = Field(
-        description="本次发布的生效模式：direct 免审直发 / approval_required 需走多级审批", examples=["approval_required"],
+        description="本次发布的生效模式：direct 免审直发 / approval_required 需走多级审批", examples=["approval_required"]
     )
     reason: str = Field(description="发布模式判定原因说明", examples=["当前租户治理策略要求普通成员发布资产须先通过审批"])
-    approval_chain: list[ApprovalChainStepOut] = Field(
-        default_factory=list, description="需审批时的预演组织冒泡审批链（直发模式为空列表）", examples=[[]],
-    )
+    approval_chain: list[ApprovalChainStepOut] = Field(default_factory=list, description="需审批时的预演组织冒泡审批链（直发模式为空列表）", examples=[[]])
     dependency_warnings: list[PublicationDependencyWarningOut] = Field(
-        default_factory=list, description="发布前依赖资产授权范围与可用性检查告警列表", examples=[[]],
+        default_factory=list, description="发布前依赖资产授权范围与可用性检查告警列表", examples=[[]]
     )
 
 
@@ -181,7 +169,7 @@ class PublicationSubmitIn(PublicationPreviewIn):
 
 class PublicationSubmitOut(BaseModel):
     status: Literal["published", "pending_approval"] = Field(
-        description="提交结果状态：published 已直接发布生效 / pending_approval 已生成待审工单", examples=["published"],
+        description="提交结果状态：published 已直接发布生效 / pending_approval 已生成待审工单", examples=["published"]
     )
     published_version: int | None = Field(default=None, description="直发成功后的生效版本号（审批中为空）", examples=[2])
     grants: list[ResourceGrantOut] = Field(default_factory=list, description="直发成功后该层当前生效的授权记录列表", examples=[[]])
@@ -194,7 +182,7 @@ class UnpublishIn(BaseModel):
     resource_type: ResourceType = Field(description="待下架资产类型", examples=["skill"])
     resource_id: int = Field(ge=1, description="待下架资产主键 ID", examples=[101])
     publish_layer: Literal["platform", "tenant"] = Field(
-        default="tenant", description="下架层级：platform 平台统发层 / tenant 租户发布或二次分发层", examples=["tenant"],
+        default="tenant", description="下架层级：platform 平台统发层 / tenant 租户发布或二次分发层", examples=["tenant"]
     )
 
 

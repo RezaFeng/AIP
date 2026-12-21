@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """模型供应商、模型目录、默认槽位与连通性探测接口契约（v2）。"""
+
 from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from app.core.enums.governance import AssetOwnerScope, AssetPublishStatus
-from app.core.enums.model import (
-    ModelCapability, ModelDefaultSlot, ModelKind, ModelProbeFailure, ModelProbeStatus, ProviderAuthType, ProviderKind)
+from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, ModelProbeFailure, ModelProbeStatus, ProviderAuthType, ProviderKind
 from app.core.enums.run import SessionModelReason
 from app.core.http import UtcDatetime
 
@@ -14,6 +14,7 @@ BaseUrl = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, 
 ExternalModelId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 DisplayName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 _ConnFailureLiteral = Literal["authentication", "rate_limit", "model_list_unavailable", "timeout", "network", "upstream", "invalid_response"]
+
 
 class ProviderCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -36,6 +37,7 @@ class ProviderCreateIn(BaseModel):
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
     scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="推理通道归属作用域", examples=["tenant"])
 
+
 class ProviderUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: ConnectionName | None = Field(default=None, description="推理通道连接名称", examples=["DeepSeek 通道"])
@@ -55,6 +57,7 @@ class ProviderUpdateIn(BaseModel):
     max_concurrency: int | None = Field(default=None, ge=1, le=4096, description="单通道最大在途请求并发数", examples=[64])
     remark: str | None = Field(default=None, max_length=512, description="备注", examples=["已完成密钥轮换"])
     status: Literal[0, 1] | None = Field(default=None, description="状态：1 启用，0 停用", examples=[1])
+
 
 class ProviderOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -79,11 +82,13 @@ class ProviderOut(BaseModel):
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
 
+
 class ProviderPageOut(BaseModel):
     items: list[ProviderOut] = Field(description="当前页推理通道列表", examples=[[]])
     total: int = Field(ge=0, description="符合条件的推理通道总数", examples=[2])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
 
 class ProviderKindOut(BaseModel):
     kind: ProviderKind = Field(description="上游协议类型标识", examples=["openai_chat"])
@@ -92,12 +97,14 @@ class ProviderKindOut(BaseModel):
     supported_model_kinds: list[ModelKind] = Field(description="该协议常见支持的模型模态", examples=[["chat", "embedding", "rerank"]])
     suggested_base_url: str | None = Field(default=None, description="建议的服务根地址示例", examples=["http://127.0.0.1:8000/v1"])
 
+
 class StandardModelOut(BaseModel):
     canonical_id: str = Field(description="标准模型唯一标识（provider:model_id）", examples=["openai:gpt-5"])
     provider_id: str = Field(description="标准厂商标识", examples=["openai"])
     model_id: str = Field(description="标准模型 ID", examples=["gpt-5"])
     display_name: str = Field(description="标准模型显示名称", examples=["GPT-5"])
     context_window: int | None = Field(default=None, description="权威上下文窗口大小（Token 数）", examples=[400000])
+
 
 class ModelCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -114,6 +121,7 @@ class ModelCreateIn(BaseModel):
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
     scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="逻辑模型归属作用域", examples=["tenant"])
 
+
 class ModelUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider_id: int | None = Field(default=None, gt=0, description="所属推理通道连接 ID", examples=[1])
@@ -128,11 +136,13 @@ class ModelUpdateIn(BaseModel):
     dialect_config: dict[str, Any] | None = Field(default=None, description="协议参数与方言覆盖配置", examples=[{}])
     status: Literal[0, 1] | None = Field(default=None, description="状态：1 启用，0 停用", examples=[1])
 
+
 class ModelDefaultsOut(BaseModel):
     chat_default: int | None = Field(default=None, description="平台默认对话模型 ID", examples=[1, None])
     summary_default: int | None = Field(default=None, description="平台默认摘要快模型 ID", examples=[2, None])
     embedding_default: int | None = Field(default=None, description="平台默认向量模型 ID", examples=[None])
     rerank_default: int | None = Field(default=None, description="平台默认重排模型 ID", examples=[None])
+
 
 class ModelDefaultsUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -140,6 +150,7 @@ class ModelDefaultsUpdateIn(BaseModel):
     summary_default: int | None = Field(default=None, gt=0, description="摘要默认槽位模型 ID；传 null 清除", examples=[2, None])
     embedding_default: int | None = Field(default=None, gt=0, description="向量默认槽位模型 ID；传 null 清除", examples=[None])
     rerank_default: int | None = Field(default=None, gt=0, description="重排默认槽位模型 ID；传 null 清除", examples=[None])
+
 
 class ModelOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -183,11 +194,13 @@ class ModelOut(BaseModel):
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
 
+
 class ModelPageOut(BaseModel):
     items: list[ModelOut] = Field(description="当前页逻辑模型列表", examples=[[]])
     total: int = Field(ge=0, description="符合条件的模型总数", examples=[10])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
 
 class ModelImportItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -201,14 +214,17 @@ class ModelImportItem(BaseModel):
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
 
+
 class ModelImportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider_id: int = Field(gt=0, description="所属推理通道连接 ID", examples=[1])
     models: list[ModelImportItem] = Field(min_length=1, max_length=100, description="选中后要批量导入的模型列表", examples=[[{"external_id": "Qwen3-32B"}]])
 
+
 class ModelImportOut(BaseModel):
     created: list[ModelOut] = Field(description="本次新增的模型", examples=[[]])
     skipped_existing: list[str] = Field(description="已存在并跳过的上游模型 ID", examples=[["Qwen3-32B"]])
+
 
 class DiscoveredModelOut(BaseModel):
     external_id: str = Field(description="上游返回的模型 ID", examples=["Qwen3-32B"])
@@ -217,6 +233,7 @@ class DiscoveredModelOut(BaseModel):
     detected_context_window: int | None = Field(default=None, description="上游 /models 返回的上下文窗口长度", examples=[32768, None])
     already_added: bool = Field(description="该模型是否已录入目录", examples=[False])
 
+
 class ModelDiscoveryOut(BaseModel):
     available: bool = Field(description="模型列表接口是否可用", examples=[True])
     latency_ms: int = Field(description="模型列表请求耗时（毫秒）", examples=[120])
@@ -224,6 +241,7 @@ class ModelDiscoveryOut(BaseModel):
     model_count: int | None = Field(default=None, description="上游返回的模型数量", examples=[2])
     models: list[DiscoveredModelOut] = Field(default_factory=list, description="可选择的模型列表", examples=[[]])
     failure: _ConnFailureLiteral | None = Field(default=None, description="模型列表获取失败原因", examples=["timeout"])
+
 
 class ConnectionTestOut(BaseModel):
     available: bool = Field(description="连接是否可用", examples=[True])
@@ -234,6 +252,7 @@ class ConnectionTestOut(BaseModel):
     model_names: dict[str, str] = Field(default_factory=dict, description="上游提供的模型显示名称", examples=[{"Qwen3-32B": "Qwen3 32B"}])
     model_context_windows: dict[str, int] = Field(default_factory=dict, description="上游返回的各模型上下文窗口大小", examples=[{"Qwen3-32B": 32768}])
     failure: _ConnFailureLiteral | None = Field(default=None, description="连接失败原因", examples=["timeout"])
+
 
 class ModelTestOut(BaseModel):
     model_id: int = Field(description="被测试的模型 ID", examples=[1])
@@ -250,6 +269,7 @@ class ModelTestOut(BaseModel):
     embedding_dimensions: int | None = Field(default=None, description="Embedding 实测维度", examples=[1024])
     failure: ModelProbeFailure | None = Field(default=None, description="探测失败原因", examples=["rate_limit"])
 
+
 class ModelAgentReferenceOut(BaseModel):
     agent_id: int = Field(description="引用该模型的智能体 ID", examples=[10])
     name: str = Field(description="智能体名称", examples=["财务分析助手"])
@@ -257,6 +277,7 @@ class ModelAgentReferenceOut(BaseModel):
     tenant_id: int | None = Field(default=None, description="智能体所属租户 ID", examples=[1, None])
     tenant_name: str | None = Field(default=None, description="智能体所属租户名称", examples=["默认租户", None])
     usage_fields: list[Literal["default", "summary", "fallback"]] = Field(description="智能体引用该模型的字段位置集合", examples=[["default", "fallback"]])
+
 
 class ModelReferencesOut(BaseModel):
     model_id: int = Field(description="被盘点的逻辑模型 ID", examples=[1])
@@ -267,11 +288,13 @@ class ModelReferencesOut(BaseModel):
     space_count: int = Field(ge=0, description="绑定该模型的协作空间数量", examples=[1])
     automation_count: int = Field(ge=0, description="绑定该模型的自动化规则数量", examples=[0])
 
+
 class ProviderReferencesOut(BaseModel):
     provider_id: int = Field(description="被盘点的推理通道连接 ID", examples=[1])
     model_ids: list[int] = Field(default_factory=list, description="该通道下未删除的模型 ID 列表", examples=[[1, 2]])
     total_agents: int = Field(ge=0, description="引用该通道下任意模型的去重智能体总数", examples=[3])
     models: list[ModelReferencesOut] = Field(default_factory=list, description="该通道下各模型的引用盘点明细", examples=[[]])
+
 
 class ModelMigrationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -280,10 +303,12 @@ class ModelMigrationIn(BaseModel):
     agent_overrides: dict[int, int | None] = Field(default_factory=dict, description="按智能体 ID 细粒度指定替换目标模型 ID", examples=[{10: 3, 11: None}])
     inherit_tenant_grants: bool = Field(default=False, description="是否自动为受影响租户补发目标平台模型授权", examples=[False])
 
+
 class ProviderDeactivateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     migration: ModelMigrationIn | None = Field(default=None, description="通道下所有受影响模型的默认迁移策略", examples=[{"mode": "follow_conversation"}])
     per_model: dict[int, ModelMigrationIn] = Field(default_factory=dict, description="按模型 ID 指定的迁移策略覆写", examples=[{1: {"mode": "replace"}}])
+
 
 class _DeactivateCountsMixin(BaseModel):
     status: int = Field(description="操作后的状态（0 表示已停用）", examples=[0])
@@ -293,8 +318,10 @@ class _DeactivateCountsMixin(BaseModel):
     updated_spaces: int = Field(ge=0, description="本次事务迁移或清空模型的协作空间数量", examples=[1])
     updated_automations: int = Field(ge=0, description="本次事务迁移或清空覆写模型的自动化规则数量", examples=[0])
 
+
 class ModelDeactivateOut(_DeactivateCountsMixin):
     model_id: int = Field(description="已停用或删除的逻辑模型 ID", examples=[1])
+
 
 class ProviderDeactivateOut(_DeactivateCountsMixin):
     provider_id: int = Field(description="已停用的推理通道连接 ID", examples=[1])

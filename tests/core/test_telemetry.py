@@ -179,8 +179,12 @@ def test_settings_config_ssot_and_context_visibility_scope() -> None:
     assert cfg_both.to_run_runtime_settings().root_max_total_actions == 300
 
     scope = ContextVisibilityScope(
-        tenant_id=1, user_id=7, project_id="p1", space_id="s1",
-        allowed_scopes=frozenset({"custom:a"}), revoked_scopes=frozenset({"revoked:1"}),
+        tenant_id=1,
+        user_id=7,
+        project_id="p1",
+        space_id="s1",
+        allowed_scopes=frozenset({"custom:a"}),
+        revoked_scopes=frozenset({"revoked:1"}),
     )
     assert scope.allows(visibility_scope="global") is True
     assert scope.allows(visibility_scope="tenant:1") is True

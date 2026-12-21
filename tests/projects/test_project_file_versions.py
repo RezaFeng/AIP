@@ -35,6 +35,7 @@ from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, v2_test_env
 
+
 @pytest.fixture(autouse=True)
 def _register_project_test_plugins() -> None:
     register_artifact_plugins()
@@ -353,9 +354,7 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
         assert by_name["metrics.csv"]["run_id"] == child_run_id
 
         # 校验版本链包含子运行 v1 与主运行 v2，并保留各自真实的 source_run.id
-        summary_versions = (
-            await env.client.get(f"/api/v2/projects/{pid}/files/{by_name['summary.md']['id']}/versions", headers=h1)
-        ).json()
+        summary_versions = (await env.client.get(f"/api/v2/projects/{pid}/files/{by_name['summary.md']['id']}/versions", headers=h1)).json()
         assert [item["artifact_id"] for item in summary_versions] == [child_summary_id, main_summary_id]
         assert [item["run_id"] for item in summary_versions] == [child_run_id, main_run_id]
 
@@ -530,9 +529,7 @@ async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: 
             assert v2_row is not None and v2_row.is_latest is False and v2_row.version_no == 2
 
         # 2) 通过 pin_project_file 工具固定旧活跃版本 v2 -> 晋升为 v4 且返回非空 file_id / version_no
-        sid = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "工具固定会话", "project_id": pid})
-        ).json()["id"]
+        sid = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "工具固定会话", "project_id": pid})).json()["id"]
         run_resp = await env.client.post(
             f"/api/v2/sessions/{sid}/runs",
             headers={**h1, "Idempotency-Key": str(uuid4())},
@@ -596,9 +593,7 @@ async def test_background_subagent_completion_after_parent_archives_deliverable(
             )
         ).json()["id"]
         pid = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "后台归档项目"})).json()["id"]
-        sid = (
-            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "后台委派会话", "project_id": pid})
-        ).json()["id"]
+        sid = (await env.client.post("/api/v2/sessions", headers=h1, json={"title": "后台委派会话", "project_id": pid})).json()["id"]
         main_run_id = (
             await env.client.post(
                 f"/api/v2/sessions/{sid}/runs",

@@ -29,12 +29,19 @@ SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 class SpaceAgentAttachIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_id: int = Field(gt=0, description="待拉入空间的专职智能体 ID", examples=[1])
-    access_tier: SpaceAgentAccessTier = Field(default=SpaceAgentAccessTier.INHERIT,
-        description="单员工具权限档位：inherit / read_only / controlled_write / auto_approve", examples=["inherit", "controlled_write"])
-    approval_policy: SpaceApprovalPolicy | None = Field(default=SpaceApprovalPolicy.INHERIT,
-        description="单员工具审批策略覆写：inherit / trigger_user / space_admin / agent_owner", examples=["inherit", "trigger_user", None])
-    workspace_mode: Literal["isolated", "readonly"] = Field(default="isolated", description="群内任务沙箱工作区模式：isolated 或 readonly",
-        examples=["isolated", "readonly"])
+    access_tier: SpaceAgentAccessTier = Field(
+        default=SpaceAgentAccessTier.INHERIT,
+        description="单员工具权限档位：inherit / read_only / controlled_write / auto_approve",
+        examples=["inherit", "controlled_write"],
+    )
+    approval_policy: SpaceApprovalPolicy | None = Field(
+        default=SpaceApprovalPolicy.INHERIT,
+        description="单员工具审批策略覆写：inherit / trigger_user / space_admin / agent_owner",
+        examples=["inherit", "trigger_user", None],
+    )
+    workspace_mode: Literal["isolated", "readonly"] = Field(
+        default="isolated", description="群内任务沙箱工作区模式：isolated 或 readonly", examples=["isolated", "readonly"]
+    )
 
 
 class SpaceAgentUpdateIn(BaseModel):
@@ -48,24 +55,32 @@ class SpaceAgentUpdateIn(BaseModel):
 class SpaceCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: SpaceTitle = Field(description="协作空间名称", examples=["迎峰度冬保电协同群"])
-    context_prompt: str = Field(default="", max_length=16384, description="群协作背景与目标，自动注入群内智能体上下文",
-        examples=["围绕华东片区迎峰度冬负荷预测与检修安排协同工作"])
+    context_prompt: str = Field(
+        default="", max_length=16384, description="群协作背景与目标，自动注入群内智能体上下文", examples=["围绕华东片区迎峰度冬负荷预测与检修安排协同工作"]
+    )
     default_model_id: int | None = Field(default=None, gt=0, description="空间默认模型 ID", examples=[1, None])
-    default_approval_policy: SpaceApprovalPolicy = Field(default=SpaceApprovalPolicy.TRIGGER_USER,
-        description="空间默认工具审批策略：trigger_user / space_admin / agent_owner", examples=["trigger_user"])
-    default_access_tier: SpaceAgentAccessTier = Field(default=SpaceAgentAccessTier.CONTROLLED_WRITE, description="空间默认工具权限档位（不可为 inherit）",
-        examples=["controlled_write"])
-    ambient_access_tier: SpaceAmbientAccessTier = Field(default=SpaceAmbientAccessTier.INHERIT, description="智能感知触发时的工具权限档位上限",
-        examples=["inherit", "controlled_write", "read_only"])
-    automation_manage_policy: SpaceAutomationManagePolicy = Field(default=SpaceAutomationManagePolicy.ALL_MEMBERS, description="群自动任务创建权限策略",
-        examples=["all_members", "admins_only"])
-    auto_respond_mode: SpaceAutoRespondMode = Field(default=SpaceAutoRespondMode.SMART_ASSIST, description="智能感知自动响应模式：smart_assist 或 mention_only",
-        examples=["smart_assist", "mention_only"])
-    router_prompt: str = Field(default="", max_length=4096, description="话题路由与智能感知自定义路由提示词",
-        examples=["涉及电网负荷或报表统计时优先由数据分析助手响应"])
+    default_approval_policy: SpaceApprovalPolicy = Field(
+        default=SpaceApprovalPolicy.TRIGGER_USER, description="空间默认工具审批策略：trigger_user / space_admin / agent_owner", examples=["trigger_user"]
+    )
+    default_access_tier: SpaceAgentAccessTier = Field(
+        default=SpaceAgentAccessTier.CONTROLLED_WRITE, description="空间默认工具权限档位（不可为 inherit）", examples=["controlled_write"]
+    )
+    ambient_access_tier: SpaceAmbientAccessTier = Field(
+        default=SpaceAmbientAccessTier.INHERIT, description="智能感知触发时的工具权限档位上限", examples=["inherit", "controlled_write", "read_only"]
+    )
+    automation_manage_policy: SpaceAutomationManagePolicy = Field(
+        default=SpaceAutomationManagePolicy.ALL_MEMBERS, description="群自动任务创建权限策略", examples=["all_members", "admins_only"]
+    )
+    auto_respond_mode: SpaceAutoRespondMode = Field(
+        default=SpaceAutoRespondMode.SMART_ASSIST, description="智能感知自动响应模式：smart_assist 或 mention_only", examples=["smart_assist", "mention_only"]
+    )
+    router_prompt: str = Field(
+        default="", max_length=4096, description="话题路由与智能感知自定义路由提示词", examples=["涉及电网负荷或报表统计时优先由数据分析助手响应"]
+    )
     router_model_id: int | None = Field(default=None, gt=0, description="话题路由与智能感知专用模型 ID", examples=[1, None])
-    router_thinking_mode: ModelThinkingMode = Field(default=ModelThinkingMode.DISABLED, description="话题路由与智能感知专用模型的思考模式与强度",
-        examples=["disabled", "auto"])
+    router_thinking_mode: ModelThinkingMode = Field(
+        default=ModelThinkingMode.DISABLED, description="话题路由与智能感知专用模型的思考模式与强度", examples=["disabled", "auto"]
+    )
     member_user_ids: list[int] = Field(default_factory=list, max_length=200, description="建群时同步邀请的真人成员用户 ID 列表", examples=[[2, 3]])
     agents: list[SpaceAgentAttachIn] = Field(default_factory=list, max_length=32, description="建群时同步拉入的专职智能体及单员权限列表", examples=[[]])
 
@@ -103,16 +118,19 @@ class SpaceUpdateIn(BaseModel):
     context_prompt: str | None = Field(default=None, max_length=16384, description="更新群协作背景与目标", examples=["更新后的保电背景"])
     default_model_id: int | None = Field(default=None, gt=0, description="更新空间默认模型 ID；null 清除", examples=[1, None])
     default_approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="更新空间默认工具审批策略", examples=["space_admin"])
-    default_access_tier: SpaceAgentAccessTier | None = Field(default=None, description="更新空间默认工具权限档位（不可为 inherit）",
-        examples=["controlled_write"])
-    ambient_access_tier: SpaceAmbientAccessTier | None = Field(default=None, description="更新智能感知触发时的工具权限档位上限",
-        examples=["inherit", "controlled_write", "read_only"])
+    default_access_tier: SpaceAgentAccessTier | None = Field(
+        default=None, description="更新空间默认工具权限档位（不可为 inherit）", examples=["controlled_write"]
+    )
+    ambient_access_tier: SpaceAmbientAccessTier | None = Field(
+        default=None, description="更新智能感知触发时的工具权限档位上限", examples=["inherit", "controlled_write", "read_only"]
+    )
     automation_manage_policy: SpaceAutomationManagePolicy | None = Field(default=None, description="更新自动任务管理策略", examples=["all_members"])
     auto_respond_mode: SpaceAutoRespondMode | None = Field(default=None, description="更新智能感知自动响应模式", examples=["smart_assist"])
     router_prompt: str | None = Field(default=None, max_length=4096, description="更新话题路由与智能感知自定义提示词", examples=["优先由群助手统一分派"])
     router_model_id: int | None = Field(default=None, gt=0, description="更新话题路由与智能感知专用模型 ID；null 清除", examples=[1, None])
-    router_thinking_mode: ModelThinkingMode | None = Field(default=None, description="更新话题路由与智能感知专用模型的思考模式与强度", examples=["disabled",
-        "low"])
+    router_thinking_mode: ModelThinkingMode | None = Field(
+        default=None, description="更新话题路由与智能感知专用模型的思考模式与强度", examples=["disabled", "low"]
+    )
     archived: bool | None = Field(default=None, description="归档或取消归档协作空间", examples=[False])
 
     @field_validator("default_approval_policy")
@@ -147,16 +165,19 @@ class SpaceOut(BaseModel):
     context_prompt: str = Field(description="群协作背景与目标", examples=["聚焦迎峰度冬保电协同"])
     default_model_id: int | None = Field(default=None, description="空间默认模型 ID", examples=[1, None])
     default_approval_policy: SpaceApprovalPolicy = Field(description="空间默认工具审批策略", examples=["trigger_user"])
-    default_access_tier: SpaceAgentAccessTier = Field(default=SpaceAgentAccessTier.CONTROLLED_WRITE, description="空间默认工具权限档位",
-        examples=["controlled_write"])
-    ambient_access_tier: SpaceAmbientAccessTier = Field(default=SpaceAmbientAccessTier.INHERIT, description="智能感知触发时的工具权限档位上限",
-        examples=["inherit"])
+    default_access_tier: SpaceAgentAccessTier = Field(
+        default=SpaceAgentAccessTier.CONTROLLED_WRITE, description="空间默认工具权限档位", examples=["controlled_write"]
+    )
+    ambient_access_tier: SpaceAmbientAccessTier = Field(
+        default=SpaceAmbientAccessTier.INHERIT, description="智能感知触发时的工具权限档位上限", examples=["inherit"]
+    )
     automation_manage_policy: SpaceAutomationManagePolicy = Field(description="空间自动任务管理策略", examples=["all_members"])
     auto_respond_mode: SpaceAutoRespondMode = Field(description="智能感知自动响应模式", examples=["smart_assist"])
     router_prompt: str = Field(default="", description="话题路由与智能感知自定义路由提示词", examples=[""])
     router_model_id: int | None = Field(default=None, description="话题路由与智能感知专用模型 ID", examples=[None])
-    router_thinking_mode: ModelThinkingMode = Field(default=ModelThinkingMode.DISABLED, description="话题路由与智能感知专用模型的思考模式与强度",
-        examples=["disabled"])
+    router_thinking_mode: ModelThinkingMode = Field(
+        default=ModelThinkingMode.DISABLED, description="话题路由与智能感知专用模型的思考模式与强度", examples=["disabled"]
+    )
     last_seq: int = Field(ge=0, description="空间最新消息序号", examples=[12])
     archived: bool = Field(description="是否已归档", examples=[False])
     version: int = Field(ge=1, description="并发乐观锁版本号", examples=[1])
@@ -227,8 +248,9 @@ class SpaceAgentOut(BaseModel):
     credential_notice: str | None = Field(default=None, description="凭据不可用时的原因提示", examples=[None])
     skill_count: int = Field(default=0, ge=0, description="当前已挂载的技能数量", examples=[0, 2])
     mcp_connection_count: int = Field(default=0, ge=0, description="当前已挂载的 MCP 连接数量", examples=[0, 1])
-    latest_session_id: str | None = Field(default=None, description="该智能体在当前空间最近活跃的话题会话 ID",
-        examples=["550e8400-e29b-41d4-a716-446655440000", None])
+    latest_session_id: str | None = Field(
+        default=None, description="该智能体在当前空间最近活跃的话题会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000", None]
+    )
 
 
 class SpaceAssistantConfigOut(BaseModel):
@@ -243,8 +265,9 @@ class SpaceAssistantConfigOut(BaseModel):
     access_tier: SpaceAgentAccessTier = Field(description="群助手配置的工具权限档位", examples=["inherit", "controlled_write"])
     effective_access_tier: SpaceAgentAccessTier = Field(description="按空间默认权限解析后的实际生效权限档位", examples=["controlled_write"])
     approval_policy: SpaceApprovalPolicy = Field(description="群助手生效的写操作审批策略", examples=["trigger_user"])
-    explicit_approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="群助手显式覆写的审批策略；null 继承空间默认",
-        examples=["space_admin", None])
+    explicit_approval_policy: SpaceApprovalPolicy | None = Field(
+        default=None, description="群助手显式覆写的审批策略；null 继承空间默认", examples=["space_admin", None]
+    )
     delegated_by_user_id: int | None = Field(default=None, description="群助手外部工具与私有技能凭据授权管理员 ID", examples=[1, None])
     delegated_by_name: str | None = Field(default=None, description="凭据授权管理员展示名称", examples=["管理员", None])
     credential_healthy: bool = Field(default=True, description="群助手凭据授权是否健康", examples=[True])
@@ -262,8 +285,9 @@ class SpaceAssistantUpdateIn(BaseModel):
     default_model_id: int | None = Field(default=None, gt=0, description="更新群助手专用模型 ID；传 null 跟随空间默认模型", examples=[1, None])
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="更新群助手模型思考模式", examples=["auto", "disabled"])
     access_tier: SpaceAgentAccessTier | None = Field(default=None, description="更新群助手外部 MCP 工具权限档位", examples=["inherit", "controlled_write"])
-    approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="覆写群助手写操作审批策略；传 null 继承空间默认", examples=["space_admin",
-        None])
+    approval_policy: SpaceApprovalPolicy | None = Field(
+        default=None, description="覆写群助手写操作审批策略；传 null 继承空间默认", examples=["space_admin", None]
+    )
     skill_ids: list[int] | None = Field(default=None, description="替换群助手挂载的 Skill ID 列表", examples=[[1, 2]])
     mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换群助手挂载的 MCP 连接列表", examples=[[]])
 
@@ -405,8 +429,9 @@ class SpaceFilesAttachIn(BaseModel):
     """向协作空间群文件库批量归档已上传文件请求体。"""
 
     model_config = ConfigDict(extra="forbid")
-    artifact_ids: list[ArtifactId] = Field(min_length=1, max_length=MAX_UPLOAD_FILES, description="待归档至群文件库的已上传文件 ID 列表",
-        examples=[["550e8400-e29b-41d4-a716-446655440000"]])
+    artifact_ids: list[ArtifactId] = Field(
+        min_length=1, max_length=MAX_UPLOAD_FILES, description="待归档至群文件库的已上传文件 ID 列表", examples=[["550e8400-e29b-41d4-a716-446655440000"]]
+    )
 
 
 class SpaceFileOut(BaseModel):

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.enums.governance import OrgSyncMode, OrgUnitKind, PermissionCode, RoleSubjectType, TenantKind, TenantMemberStatus
 from app.core.http import UtcDatetime
 
+
 class TenantCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$", description="租户唯一标识（小写字母、数字、连字符或下划线）", examples=["acme-corp"])
@@ -19,6 +20,7 @@ class TenantCreateIn(BaseModel):
     governance_policy: dict[str, Any] = Field(default_factory=dict, description="租户治理策略", examples=[{}])
     root_org_name: str = Field(default="总部", min_length=1, max_length=128, description="默认根组织名称", examples=["总部"])
 
+
 class TenantUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=128, description="租户显示名称", examples=["星辰集团"])
@@ -27,6 +29,7 @@ class TenantUpdateIn(BaseModel):
     quota_policy: dict[str, Any] | None = Field(default=None, description="租户配额策略", examples=[{}])
     governance_policy: dict[str, Any] | None = Field(default=None, description="租户治理策略", examples=[{}])
     status: Literal[0, 1] | None = Field(default=None, description="租户状态：1 启用，0 停用", examples=[1])
+
 
 class TenantOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -42,11 +45,13 @@ class TenantOut(BaseModel):
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
 
+
 class TenantPageOut(BaseModel):
     items: list[TenantOut] = Field(description="当前页租户列表", examples=[[]])
     total: int = Field(ge=0, description="租户总数", examples=[2])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
 
 class UserTenantMembershipOut(BaseModel):
     tenant_id: int = Field(description="租户 ID", examples=[1])
@@ -57,9 +62,11 @@ class UserTenantMembershipOut(BaseModel):
     member_status: TenantMemberStatus = Field(description="成员状态", examples=["active"])
     is_active: bool = Field(default=False, description="是否为当前会话的活动租户", examples=[True])
 
+
 class SwitchTenantIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tenant_id: int = Field(ge=1, description="目标切换的租户 ID", examples=[2])
+
 
 class SwitchTenantOut(BaseModel):
     access_token: str = Field(description="切换租户后重新签发的访问令牌", examples=["eyJhbGciOi...access"])
@@ -68,6 +75,7 @@ class SwitchTenantOut(BaseModel):
     tenant_slug: str = Field(description="切换后的活动租户唯一标识", examples=["acme-corp"])
     token_type: str = Field(default="bearer", description="令牌类型", examples=["bearer"])
     expires_in: int = Field(description="访问令牌有效期（秒）", examples=[604800])
+
 
 class OrgUnitCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -78,6 +86,7 @@ class OrgUnitCreateIn(BaseModel):
     leader_user_id: int | None = Field(default=None, ge=1, description="组织负责人用户 ID", examples=[1])
     external_id: str | None = Field(default=None, max_length=128, description="外部目录系统映射 ID", examples=["ext-dept-01"])
 
+
 class OrgUnitUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=128, description="组织单元名称", examples=["基础研发部"])
@@ -86,9 +95,11 @@ class OrgUnitUpdateIn(BaseModel):
     leader_user_id: int | None = Field(default=None, ge=1, description="组织负责人用户 ID", examples=[2])
     external_id: str | None = Field(default=None, max_length=128, description="外部目录系统映射 ID", examples=["ext-dept-02"])
 
+
 class OrgUnitMoveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     new_parent_id: int = Field(ge=1, description="目标新上级组织单元 ID", examples=[2])
+
 
 class OrgUnitOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -106,18 +117,22 @@ class OrgUnitOut(BaseModel):
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
 
+
 class MemberOrgAffiliationItemIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     org_unit_id: int = Field(ge=1, description="归属组织单元 ID", examples=[1])
     is_primary: bool = Field(default=False, description="是否为主归属组织", examples=[True])
     position_title: str | None = Field(default=None, max_length=64, description="岗位或职务名称", examples=["高级工程师"])
 
+
 class MemberOrgAffiliationsSetIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     affiliations: list[MemberOrgAffiliationItemIn] = Field(
-        min_length=1, description="成员在当前租户内的完整组织归属列表（有且仅有一个主归属组织）",
+        min_length=1,
+        description="成员在当前租户内的完整组织归属列表（有且仅有一个主归属组织）",
         examples=[[{"org_unit_id": 1, "is_primary": True, "position_title": "工程师"}]],
     )
+
 
 class MemberOrgAffiliationOut(BaseModel):
     id: int = Field(description="归属关系 ID", examples=[1])
@@ -128,6 +143,7 @@ class MemberOrgAffiliationOut(BaseModel):
     is_primary: bool = Field(description="是否为主归属组织", examples=[True])
     position_title: str | None = Field(default=None, description="岗位或职务名称", examples=["工程师"])
 
+
 class TenantMemberAddIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: int = Field(ge=1, description="待加入租户的用户 ID", examples=[2])
@@ -136,10 +152,12 @@ class TenantMemberAddIn(BaseModel):
     position_title: str | None = Field(default=None, max_length=64, description="主组织岗位名称", examples=["研发工程师"])
     role_ids: list[int] = Field(default_factory=list, description="初始绑定的角色 ID 列表", examples=[[5, 6]])
 
+
 class TenantMemberUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     employee_no: str | None = Field(default=None, max_length=64, description="租户内工号", examples=["E10002"])
     member_status: TenantMemberStatus | None = Field(default=None, description="成员状态", examples=["active"])
+
 
 class TenantMemberOut(BaseModel):
     id: int = Field(description="租户成员记录 ID", examples=[1])
@@ -154,11 +172,13 @@ class TenantMemberOut(BaseModel):
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     affiliations: list[MemberOrgAffiliationOut] = Field(default_factory=list, description="成员组织归属列表", examples=[[]])
 
+
 class TenantMemberPageOut(BaseModel):
     items: list[TenantMemberOut] = Field(description="当前页租户成员列表", examples=[[]])
     total: int = Field(ge=0, description="成员总数", examples=[10])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
 
 class RoleCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -167,11 +187,13 @@ class RoleCreateIn(BaseModel):
     description: str | None = Field(default=None, max_length=255, description="角色描述", examples=["负责部门组织与成员维护"])
     permissions: list[PermissionCode] = Field(default_factory=list, description="角色拥有的权限编码列表", examples=[["org:read", "member:read"]])
 
+
 class RoleUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=64, description="角色名称", examples=["高级部门管理员"])
     description: str | None = Field(default=None, max_length=255, description="角色描述", examples=["可审批并管理部门资产"])
     permissions: list[PermissionCode] | None = Field(default=None, description="角色权限编码列表", examples=[["org:read", "approval:review"]])
+
 
 class RoleOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -185,12 +207,14 @@ class RoleOut(BaseModel):
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
 
+
 class RoleBindingCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role_id: int = Field(ge=1, description="角色 ID", examples=[1])
     subject_type: RoleSubjectType = Field(description="绑定主体类型", examples=["user"])
     subject_id: int = Field(ge=1, description="绑定主体 ID（用户 ID 或组织单元 ID）", examples=[2])
     scope_org_unit_id: int = Field(default=0, ge=0, description="权限生效组织范围 ID（0 表示全租户生效）", examples=[0])
+
 
 class RoleBindingOut(BaseModel):
     id: int = Field(description="角色绑定 ID", examples=[1])
@@ -203,6 +227,7 @@ class RoleBindingOut(BaseModel):
     scope_org_unit_id: int = Field(description="权限生效组织范围 ID（0 表示全租户）", examples=[0])
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
 
+
 class ExternalOrgSyncUnitIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     external_id: str = Field(min_length=1, max_length=128, description="外部目录组织唯一标识", examples=["ext-dept-01"])
@@ -214,29 +239,32 @@ class ExternalOrgSyncUnitIn(BaseModel):
     unit_kind: OrgUnitKind = Field(default=OrgUnitKind.DEPARTMENT, description="组织单元类型", examples=["department"])
     sort_order: int = Field(default=0, description="同级排序序号", examples=[10])
 
+
 class ExternalOrgSyncMemberIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: int | None = Field(default=None, ge=1, description="平台用户 ID（与 username/employee_no 至少提供一个）", examples=[2])
     username: str | None = Field(default=None, max_length=255, description="平台用户名或邮箱（用于匹配已有账号）", examples=["alice"])
     employee_no: str | None = Field(default=None, max_length=64, description="租户内工号或人员编号", examples=["E10002"])
-    member_status: TenantMemberStatus = Field(
-        default=TenantMemberStatus.ACTIVE, description="成员状态：active 正常，suspended 已停用", examples=["active"]
-    )
+    member_status: TenantMemberStatus = Field(default=TenantMemberStatus.ACTIVE, description="成员状态：active 正常，suspended 已停用", examples=["active"])
     primary_org_external_id: str | None = Field(default=None, max_length=128, description="主归属组织的外部目录 ID", examples=["ext-dept-01"])
     secondary_org_external_ids: list[str] = Field(default_factory=list, description="兼职或副归属组织的外部目录 ID 列表", examples=[["ext-dept-02"]])
     position_title: str | None = Field(default=None, max_length=64, description="主组织岗位或职务名称", examples=["架构师"])
 
+
 class ExternalOrgSyncIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     org_units: list[ExternalOrgSyncUnitIn] = Field(
-        default_factory=list, description="外部目录全量或增量组织单元列表（按外部 ID 拓扑同步）",
+        default_factory=list,
+        description="外部目录全量或增量组织单元列表（按外部 ID 拓扑同步）",
         examples=[[{"external_id": "ext-root", "parent_external_id": None, "code": "root", "name": "总部", "unit_kind": "company", "sort_order": 0}]],
     )
     members: list[ExternalOrgSyncMemberIn] = Field(
-        default_factory=list, description="外部目录成员状态与组织归属列表",
+        default_factory=list,
+        description="外部目录成员状态与组织归属列表",
         examples=[[{"user_id": 2, "employee_no": "E10002", "member_status": "active", "primary_org_external_id": "ext-root"}]],
     )
     prune_missing_orgs: bool = Field(default=True, description="是否安全软删除本次快照中已移除且无活跃子组织与成员的外部组织节点", examples=[True])
+
 
 class ExternalOrgSyncOut(BaseModel):
     tenant_id: int = Field(description="执行同步的目标租户 ID", examples=[2])

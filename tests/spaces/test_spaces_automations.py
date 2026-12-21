@@ -633,11 +633,7 @@ async def test_space_automation_builtin_assistant_and_default_model_fallback(tmp
 
         # 2) 到期定时派发应成功创建 Run，执行完成后一次性任务收敛为 completed
         async with env.sessions.begin() as db:
-            await db.execute(
-                update(Automation)
-                .where(Automation.id == auto_id)
-                .values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=10))
-            )
+            await db.execute(update(Automation).where(Automation.id == auto_id).values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=10)))
 
         dispatched = await dispatch_due_automations(env.sessions, settings=AppSettings())
         assert dispatched == 1
@@ -659,10 +655,7 @@ async def test_space_automation_builtin_assistant_and_default_model_fallback(tmp
         assert auto_after["next_run_at"] is None
 
         msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=alice_h)).json()["items"]
-        assert any(
-            (m.get("payload") or {}).get("state") == "completed" and "今日 IT 新闻摘要已发布" in m["content"]
-            for m in msgs
-        )
+        assert any((m.get("payload") or {}).get("state") == "completed" and "今日 IT 新闻摘要已发布" in m["content"] for m in msgs)
 
 
 @pytest.mark.anyio
@@ -730,17 +723,13 @@ async def test_space_automation_unexpected_dispatch_error_isolates_and_circuit_b
             assert bad_auto["pause_reason"] == "consecutive_failures"
             assert bad_auto["next_run_at"] is None
 
-            bad_dispatches = (
-                await client.get(f"/api/v2/spaces/{space_id}/automations/{bad_auto_id}/dispatches", headers=alice_h)
-            ).json()["items"]
+            bad_dispatches = (await client.get(f"/api/v2/spaces/{space_id}/automations/{bad_auto_id}/dispatches", headers=alice_h)).json()["items"]
             assert len(bad_dispatches) == 1
             assert bad_dispatches[0]["dispatch_state"] == "failed"
             assert bad_dispatches[0]["reason_code"] == "internal_dispatch_error"
 
             # 同批次正常任务不受影响，已正常派发
-            good_dispatches = (
-                await client.get(f"/api/v2/spaces/{space_id}/automations/{good_auto_id}/dispatches", headers=alice_h)
-            ).json()["items"]
+            good_dispatches = (await client.get(f"/api/v2/spaces/{space_id}/automations/{good_auto_id}/dispatches", headers=alice_h)).json()["items"]
             assert len(good_dispatches) == 1
             assert good_dispatches[0]["run_id"] is not None
 
@@ -859,9 +848,7 @@ async def test_space_automation_interval_reuse_internal_error_advances_without_p
             assert detail["dedicated_session_id"] is None
             assert detail["next_run_at"] is not None
 
-            dispatches = (
-                await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}/dispatches", headers=alice_h)
-            ).json()["items"]
+            dispatches = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}/dispatches", headers=alice_h)).json()["items"]
             assert len(dispatches) == 1
             assert dispatches[0]["dispatch_state"] == "failed"
             assert dispatches[0]["reason_code"] == "internal_dispatch_error"

@@ -10,9 +10,7 @@ class MemoryKind(StrEnum):
 
 
 class MemoryItemState(StrEnum):
-    PENDING_REVIEW, ACTIVE, APPLIED, REJECTED, INVALIDATED, FORGOTTEN = (
-        "pending_review", "active", "applied", "rejected", "invalidated", "forgotten",
-    )
+    PENDING_REVIEW, ACTIVE, APPLIED, REJECTED, INVALIDATED, FORGOTTEN = ("pending_review", "active", "applied", "rejected", "invalidated", "forgotten")
 
 
 class MemoryItemOrigin(StrEnum):
@@ -28,9 +26,7 @@ class ProjectMemoryMode(StrEnum):
 
 
 class MemorySourceType(StrEnum):
-    MANUAL, RUN_MESSAGE, RUN_STEERING, ASK_USER_ANSWER, SPACE_MESSAGE = (
-        "manual", "run_message", "run_steering", "ask_user_answer", "space_message",
-    )
+    MANUAL, RUN_MESSAGE, RUN_STEERING, ASK_USER_ANSWER, SPACE_MESSAGE = ("manual", "run_message", "run_steering", "ask_user_answer", "space_message")
 
 
 class MemorySourceState(StrEnum):

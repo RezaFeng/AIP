@@ -312,11 +312,7 @@ async def test_shared_artifact_cross_project_and_space_retention_and_gc(
 
         # 5) 模拟到期后运行 GC -> 产物软删除且底层对象被回收
         async with sessions() as db:
-            await db.execute(
-                update(Artifact)
-                .where(Artifact.id == art_id)
-                .values(expires_at=shanghai_now(naive=True) - timedelta(hours=1))
-            )
+            await db.execute(update(Artifact).where(Artifact.id == art_id).values(expires_at=shanghai_now(naive=True) - timedelta(hours=1)))
             await db.commit()
         deleted_db, _deleted_orphans = await prune_artifacts(sessions, settings=settings)
         assert deleted_db == 1
@@ -413,11 +409,7 @@ async def test_space_file_availability_consistent_across_list_stats_blackboard_a
                 run_id=run.id,
             )
             # 模拟历史过期对象
-            await db.execute(
-                update(Artifact)
-                .where(Artifact.id == expired_art.id)
-                .values(expires_at=shanghai_now(naive=True) - timedelta(minutes=5))
-            )
+            await db.execute(update(Artifact).where(Artifact.id == expired_art.id).values(expires_at=shanghai_now(naive=True) - timedelta(minutes=5)))
             await db.commit()
 
             # 1) 列表与版本链明确标注 available=False
@@ -588,13 +580,7 @@ async def test_pg16_concurrent_bind_and_run_completion_no_deadlock_or_duplicate_
             assert len(latest_rows) == 1
             assert int(latest_rows[0].version_no) == expected_total
 
-            arts = list(
-                (
-                    await db.scalars(
-                        select(Artifact).where(Artifact.id.in_([r.artifact_id for r in rows]))
-                    )
-                ).all()
-            )
+            arts = list((await db.scalars(select(Artifact).where(Artifact.id.in_([r.artifact_id for r in rows])))).all())
             assert len(arts) == expected_total
             assert all(art.expires_at is None for art in arts)
 
@@ -621,10 +607,7 @@ async def test_pg16_concurrent_bind_and_run_completion_no_deadlock_or_duplicate_
         try:
             async with admin_engine.connect() as conn:
                 await conn.execute(
-                    text(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                        "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                    ),
+                    text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
                     {"db_name": db_name},
                 )
                 await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))

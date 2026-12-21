@@ -373,9 +373,7 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
         carol_h = env.auth("carol")
 
         # 植入：1) 公开 Skill + 私有 Skill（归 Bob） + Carol 自有 Skill；2) Bob 私有 MCP（含 read + write 工具）
-        pub_skill_id, _ = await _seed_skill_and_mcp(
-            env, owner_id=1, skill_name="public-report-skill", skill_visibility="public"
-        )
+        pub_skill_id, _ = await _seed_skill_and_mcp(env, owner_id=1, skill_name="public-report-skill", skill_visibility="public")
         bob_priv_skill_id, bob_mcp_id = await _seed_skill_and_mcp(
             env,
             owner_id=2,
@@ -385,9 +383,7 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             mcp_visibility="private",
             share_credentials=False,
         )
-        carol_skill_id, _ = await _seed_skill_and_mcp(
-            env, owner_id=3, skill_name="carol-extra-skill", skill_visibility="private"
-        )
+        carol_skill_id, _ = await _seed_skill_and_mcp(env, owner_id=3, skill_name="carol-extra-skill", skill_visibility="private")
         assert bob_mcp_id is not None
 
         # 创建两个空间：space_a（Alice 群主，Bob 管理员，Carol 普通成员）与 space_b（用于跨空间隔离断言）
@@ -493,13 +489,9 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             assert run_obj.agent_id is None
             assert run_obj.credential_actor_id == 2
             assert run_obj.agent_thinking_mode == "disabled"
-            run_skill_ids = set(
-                (await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == explicit_run_id))).all()
-            )
+            run_skill_ids = set((await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == explicit_run_id))).all())
             assert run_skill_ids == {pub_skill_id, bob_priv_skill_id, carol_skill_id}
-            mcp_rows = list(
-                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == explicit_run_id))).all()
-            )
+            mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == explicit_run_id))).all())
             assert {r.remote_name for r in mcp_rows} == {"search_kb", "create_ticket"}
 
         # 4) 无 `@` 智能感知（AMBIENT）派发群助手：收紧为 read_only 时按 V1 不隐藏工具，写工具标记 write_blocked=True
@@ -513,25 +505,27 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
         from app.services.sessions.service import create_space_topic_session
         from app.services.spaces.timeline import launch_space_task_run, resolve_space_execution_target
         from app.core.enums.run import RunTriggerSource
+
         async with env.sessions() as db:
             sp = await db.get(CollabSpace, space_a)
-            tmsg = await db.scalar(
-                select(CollabMessage).where(CollabMessage.space_id == space_a, CollabMessage.seq == ambient_seq)
-            )
+            tmsg = await db.scalar(select(CollabMessage).where(CollabMessage.space_id == space_a, CollabMessage.seq == ambient_seq))
             assert sp is not None and tmsg is not None
             sp.ambient_access_tier = "read_only"
             exec_t = await resolve_space_execution_target(db, sp, None)
-            topic = await create_space_topic_session(
-                db, space_id=space_a, creator_id=3, agent_id=None, model_id=exec_t.model.id, title="查接口文档"
-            )
+            topic = await create_space_topic_session(db, space_id=space_a, creator_id=3, agent_id=None, model_id=exec_t.model.id, title="查接口文档")
             amb_run = await launch_space_task_run(
-                db, sp, target=exec_t, actor_id=3, actor_display_name="Carol",
-                input_text=tmsg.content, request_key=f"amb-test-{uuid4().hex}",
-                topic_session=topic, trigger_message_seq=ambient_seq, trigger_source=RunTriggerSource.AMBIENT.value,
+                db,
+                sp,
+                target=exec_t,
+                actor_id=3,
+                actor_display_name="Carol",
+                input_text=tmsg.content,
+                request_key=f"amb-test-{uuid4().hex}",
+                topic_session=topic,
+                trigger_message_seq=ambient_seq,
+                trigger_source=RunTriggerSource.AMBIENT.value,
             )
-            amb_mcp_rows = list(
-                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == amb_run.id))).all()
-            )
+            amb_mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == amb_run.id))).all())
             amb_by_name = {r.remote_name: r for r in amb_mcp_rows}
             assert set(amb_by_name) == {"search_kb", "create_ticket"}
             assert (amb_by_name["search_kb"].approval_policy or {}).get("outcome") == "allow"
@@ -563,13 +557,9 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             deg_run = await db.get(AgentRun, degraded_run_id)
             assert deg_run is not None
             assert deg_run.credential_actor_id is None
-            deg_skills = set(
-                (await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == degraded_run_id))).all()
-            )
+            deg_skills = set((await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == degraded_run_id))).all())
             assert deg_skills == {pub_skill_id}
-            deg_mcps = list(
-                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == degraded_run_id))).all()
-            )
+            deg_mcps = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == degraded_run_id))).all())
             assert deg_mcps == []
 
         # 6) 群主 Alice 重新保存群助手配置（仅保留公开 Skill，清空失效私有绑定）-> 健康态恢复为 True
@@ -670,9 +660,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             alice_run = await db.get(AgentRun, alice_queued_id)
             assert alice_run is not None
             assert alice_run.state == RunState.QUEUED
-            alice_input = await db.scalar(
-                select(AgentRunMessage.content).where(AgentRunMessage.run_id == alice_queued_id)
-            )
+            alice_input = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == alice_queued_id))
             assert alice_input == "Alice 排队任务原文"
 
         # Alice 本人 @群助手 可以修改并取消自己的排队任务
@@ -730,9 +718,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             b_ctl_run_id,
             ScriptedChatModel(
                 responses=[
-                    ai_tool_calls(
-                        [{"name": "update_queued_workspace_task", "args": {"run_id": bob_own_queued_id, "input_text": "Bob 新正文"}, "id": "bo1"}]
-                    ),
+                    ai_tool_calls([{"name": "update_queued_workspace_task", "args": {"run_id": bob_own_queued_id, "input_text": "Bob 新正文"}, "id": "bo1"}]),
                     ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": bob_own_queued_id}, "id": "bo2"}]),
                     ai_text("已处理 Bob 任务"),
                 ]
@@ -747,11 +733,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
 
         # AMBIENT 触发源校验：默认 inherit 跟随群权限暴露全部工具；收紧为 read_only 时 V1 保留可见且写工具 write_blocked=True
         async with env.sessions() as db:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == alice_ctl_run_id)
-                .values(trigger_source=RunTriggerSource.AMBIENT.value)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == alice_ctl_run_id).values(trigger_source=RunTriggerSource.AMBIENT.value))
             await db.commit()
             ambient_run = await db.get(AgentRun, alice_ctl_run_id)
             model = await db.get(ModelCatalog, ambient_run.model_id)
@@ -791,9 +773,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             assert ro_space_by_name["cancel_workspace_task"].decision.is_denied is True
 
             ro_auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
-            assert all(
-                s.decision.is_denied and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations"
-            )
+            assert all(s.decision.is_denied and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations")
 
             # 通过真实 WorkerToolResolver 装配后调用只读拦截写工具，返回 read_only_permission JSON
             ambient_run.state = RunState.RUNNING
@@ -808,9 +788,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             )
             ro_resolved = await ro_resolver(db, ambient_run)
             ro_tools = {t.name: t for t in ro_resolved.tools}
-            upd_res = json.loads(
-                await ro_tools["update_queued_workspace_task"].function(None, run_id=r1["run_id"], input_text="不应生效")
-            )
+            upd_res = json.loads(await ro_tools["update_queued_workspace_task"].function(None, run_id=r1["run_id"], input_text="不应生效"))
             assert upd_res["blocked"] is True and upd_res["reason"] == "read_only_permission"
 
             cancel_res = json.loads(await ro_tools["cancel_workspace_task"].function(None, run_id=r1["run_id"]))

@@ -22,20 +22,8 @@ def register_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> Non
     _STARTUP_HOOKS.register(name, hook)
 
 
-def unregister_startup_hook(name: str) -> None:
-    _STARTUP_HOOKS.unregister(name)
-
-
 def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     _SHUTDOWN_HOOKS.register(name, hook)
-
-
-def unregister_shutdown_hook(name: str) -> None:
-    _SHUTDOWN_HOOKS.unregister(name)
-
-
-def snapshot_lifespan_hooks() -> dict[str, tuple[str, ...]]:
-    return {"startup": _STARTUP_HOOKS.keys(), "shutdown": _SHUTDOWN_HOOKS.keys()}
 
 
 async def _safe_close(fn: Callable[[], Awaitable[None]], label: str) -> None:
@@ -49,7 +37,13 @@ async def _safe_close(fn: Callable[[], Awaitable[None]], label: str) -> None:
 async def startup_event(app: FastAPI) -> None:
     logger.info(
         ">>> startup env={} os={} pid={} ppid={} tid={} cwd={} at={}",
-        project_config.ENV, platform.system(), os.getpid(), os.getppid(), threading.get_ident(), os.getcwd(), datetime.datetime.now(),
+        project_config.ENV,
+        platform.system(),
+        os.getpid(),
+        os.getppid(),
+        threading.get_ident(),
+        os.getcwd(),
+        datetime.datetime.now(),
     )
     if project_config.ENV_NAME in {"production", "staging"} and (
         len(project_config.SECRET_KEY) < 32 or project_config.SECRET_KEY in {"change-me", "your-secret-key"}

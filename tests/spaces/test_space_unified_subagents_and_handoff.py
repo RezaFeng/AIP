@@ -100,11 +100,7 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
         async with env.sessions.begin() as db:
             space = await db.get(CollabSpace, space_id)
             assert space is not None
-            await db.execute(
-                update(AgentConfig)
-                .where(AgentConfig.space_id == space_id)
-                .values(builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value])
-            )
+            await db.execute(update(AgentConfig).where(AgentConfig.space_id == space_id).values(builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value]))
             await db.flush()
             healed = await ensure_space_assistant_agent(db, space)
             assert BuiltinCapability.SUBAGENT_DELEGATION.value in (healed.builtin_capabilities or [])
@@ -224,16 +220,8 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
         # 5) 模拟子代理完成并产出 READY 交付物，随后父群助手完成输出唯一终稿 -> 自动归档子代理交付物至群文件与群消息
         child_artifact_id = str(uuid4())
         async with env.sessions.begin() as db:
-            await db.execute(
-                update(RunInterrupt)
-                .where(RunInterrupt.run_id == child_run_id)
-                .values(state=InterruptState.RESOLVED)
-            )
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == child_run_id)
-                .values(state=RunState.COMPLETED)
-            )
+            await db.execute(update(RunInterrupt).where(RunInterrupt.run_id == child_run_id).values(state=InterruptState.RESOLVED))
+            await db.execute(update(AgentRun).where(AgentRun.id == child_run_id).values(state=RunState.COMPLETED))
             db.add(
                 Artifact(
                     id=child_artifact_id,
@@ -251,11 +239,7 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
                     status=1,
                 )
             )
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == parent_run_id)
-                .values(state=RunState.QUEUED, lease_token=None, active_thread_id=None)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == parent_run_id).values(state=RunState.QUEUED, lease_token=None, active_thread_id=None))
             await db.flush()
             claimed_parent = await claim_run(db, parent_run_id)
             assert claimed_parent is not None
@@ -777,16 +761,8 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
         tail = await current_stream_tail(stream_key)
         async with LiveStreamSubscription({stream_key: tail}) as sub:
             async with env.sessions() as db:
-                await db.execute(
-                    update(RunInterrupt)
-                    .where(RunInterrupt.run_id == child_run_id)
-                    .values(state=InterruptState.RESOLVED)
-                )
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == child_run_id)
-                    .values(state=RunState.QUEUED, lease_token=None, active_thread_id=None)
-                )
+                await db.execute(update(RunInterrupt).where(RunInterrupt.run_id == child_run_id).values(state=InterruptState.RESOLVED))
+                await db.execute(update(AgentRun).where(AgentRun.id == child_run_id).values(state=RunState.QUEUED, lease_token=None, active_thread_id=None))
                 db.add(
                     Artifact(
                         id=late_art_id,
@@ -834,10 +810,9 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
             )
             assert child_msg is None
 
-        assert any(
-            entry.get("event_type") == "file.updated" and (entry.get("payload") or {}).get("artifact_id") == late_art_id
-            for _k, entry in sse_entries
-        ), f"sse_entries={sse_entries}"
+        assert any(entry.get("event_type") == "file.updated" and (entry.get("payload") or {}).get("artifact_id") == late_art_id for _k, entry in sse_entries), (
+            f"sse_entries={sse_entries}"
+        )
 
 
 @pytest.mark.anyio

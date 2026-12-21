@@ -17,9 +17,7 @@ class SpaceAmbientAccessTier(StrEnum):
     INHERIT, CONTROLLED_WRITE, READ_ONLY = "inherit", "controlled_write", "read_only"
 
 
-def resolve_space_access_tier(
-    configured_tier: str | None, *, space_default_tier: str | None, ambient_tier: str | None = None, is_ambient: bool = False,
-) -> str:
+def resolve_space_access_tier(configured_tier: str | None, *, space_default_tier: str | None, ambient_tier: str | None = None, is_ambient: bool = False) -> str:
     base = (
         str(space_default_tier or SpaceAgentAccessTier.CONTROLLED_WRITE.value)
         if (configured_tier is None or str(configured_tier) == SpaceAgentAccessTier.INHERIT.value)

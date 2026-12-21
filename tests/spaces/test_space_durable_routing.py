@@ -94,9 +94,7 @@ async def test_ambient_debounce_supersedes_only_ambient_and_preserves_explicit(
 
         # 为群助手预置 1 个空闲话题，使显式 @ 进入持久化 explicit 路由队列
         async with env.sessions() as db:
-            idle_sess = await create_space_topic_session(
-                db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="历史话题"
-            )
+            idle_sess = await create_space_topic_session(db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="历史话题")
             await db.commit()
 
         # 1) 显式 @ 入队 pending explicit（due_at = now）
@@ -144,12 +142,7 @@ async def test_ambient_debounce_supersedes_only_ambient_and_preserves_explicit(
 
         # 4) 挂载真实 BackgroundJobPool 消费：先处理到期 explicit，再调前 amb2 due_at 消费 ambient
         def _router_payload(messages, _info):
-            text = "\n".join(
-                pt.content
-                for msg in messages
-                for pt in getattr(msg, "parts", ())
-                if hasattr(pt, "content") and isinstance(pt.content, str)
-            )
+            text = "\n".join(pt.content for msg in messages for pt in getattr(msg, "parts", ()) if hasattr(pt, "content") and isinstance(pt.content, str))
             if "现有空闲话题" in text:
                 return {
                     "match_reason": "延续历史话题",
@@ -208,13 +201,7 @@ async def test_ambient_debounce_supersedes_only_ambient_and_preserves_explicit(
                 await pool.force_stop()
 
         async with env.sessions() as db:
-            runs = list(
-                (
-                    await db.scalars(
-                        select(AgentRun).where(AgentRun.space_id == space_id, AgentRun.is_deleted == 0)
-                    )
-                ).all()
-            )
+            runs = list((await db.scalars(select(AgentRun).where(AgentRun.space_id == space_id, AgentRun.is_deleted == 0))).all())
             by_seq = {r.trigger_message_seq: r for r in runs}
             assert set(by_seq) == {exp_seq, amb2_seq}
             assert by_seq[exp_seq].request_key == f"space_route:{space_id}:{exp_seq}:assistant"
@@ -260,12 +247,7 @@ async def test_claim_concurrency_lease_expiry_idempotency_transient_retry_and_ze
         m1_seq = m1.json()["message"]["seq"]
         future_due = shanghai_now(naive=True) + timedelta(seconds=5)
 
-        claims = await asyncio.gather(
-            *(
-                claim_due_space_routing_job(f"w-{i}", sessions=env.sessions, now=future_due)
-                for i in range(5)
-            )
-        )
+        claims = await asyncio.gather(*(claim_due_space_routing_job(f"w-{i}", sessions=env.sessions, now=future_due) for i in range(5)))
         winners = [c for c in claims if c is not None]
         assert len(winners) == 1
         first_claim = winners[0]
@@ -505,9 +487,7 @@ async def test_member_for_update_lock_and_flush_drain(tmp_path: Path) -> None:
 
         # 验证 flush_pending_space_routing_tasks 同步排空 DB 中的到期路由作业
         async with env.sessions() as db:
-            await create_space_topic_session(
-                db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="已有话题"
-            )
+            await create_space_topic_session(db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="已有话题")
             await db.commit()
 
         post_resp = await env.client.post(

@@ -142,10 +142,6 @@ class TaskIntentKind(StrEnum):
     CONTINUE, START_NEW, RESUME = "continue", "start_new", "resume"
 
 
-class AgUiConflictReason(StrEnum):
-    PROTOCOL_INPUT, HISTORY_MISMATCH, MESSAGE_ID_CONFLICT = "protocol_input", "history_mismatch", "message_id_conflict"
-
-
 class SessionModelReason(StrEnum):
     UNAVAILABLE, CAPABILITY, CONTEXT = "model_unavailable", "model_capability_mismatch", "model_context_insufficient"
     BUSY, ARCHIVED, VERSION = "session_busy", "session_archived", "session_version_changed"
@@ -167,5 +163,10 @@ class ToolFailureDisposition(StrEnum):
 
 class CursorPhase(StrEnum):
     BEFORE_MODEL, TOOL_PLANNED, WAITING, CANDIDATE_OUTPUT, COMPLETED, TERMINAL = (
-        "before_model", "tool_planned", "waiting", "candidate_output", "completed", "terminal",
+        "before_model",
+        "tool_planned",
+        "waiting",
+        "candidate_output",
+        "completed",
+        "terminal",
     )

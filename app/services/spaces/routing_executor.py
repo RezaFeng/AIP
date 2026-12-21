@@ -65,8 +65,12 @@ async def _cas_settle(db: AsyncSession, claim: SpaceRoutingClaim, state: Literal
     return (
         await db.execute(
             update(CollabMessage)
-            .where(CollabMessage.id == claim.message_id, CollabMessage.routing_state == SPACE_ROUTING_STATE_CLAIMED,
-                CollabMessage.routing_lease_token == claim.lease_token, CollabMessage.is_deleted == 0)
+            .where(
+                CollabMessage.id == claim.message_id,
+                CollabMessage.routing_state == SPACE_ROUTING_STATE_CLAIMED,
+                CollabMessage.routing_lease_token == claim.lease_token,
+                CollabMessage.is_deleted == 0,
+            )
             .values(routing_state=state, routing_lease_token=None, routing_lease_expires_at=None, update_time=shanghai_now(naive=True))
             .execution_options(synchronize_session=False)
         )
@@ -86,10 +90,19 @@ async def _requeue_tx(sessions: async_sessionmaker[AsyncSession], claim: SpaceRo
         now = shanghai_now(naive=True)
         await db.execute(
             update(CollabMessage)
-            .where(CollabMessage.id == claim.message_id, CollabMessage.routing_state == SPACE_ROUTING_STATE_CLAIMED,
-                CollabMessage.routing_lease_token == claim.lease_token, CollabMessage.is_deleted == 0)
-            .values(routing_state=SPACE_ROUTING_STATE_PENDING, routing_due_at=now + timedelta(seconds=delay), routing_lease_token=None,
-                routing_lease_expires_at=None, update_time=now)
+            .where(
+                CollabMessage.id == claim.message_id,
+                CollabMessage.routing_state == SPACE_ROUTING_STATE_CLAIMED,
+                CollabMessage.routing_lease_token == claim.lease_token,
+                CollabMessage.is_deleted == 0,
+            )
+            .values(
+                routing_state=SPACE_ROUTING_STATE_PENDING,
+                routing_due_at=now + timedelta(seconds=delay),
+                routing_lease_token=None,
+                routing_lease_expires_at=None,
+                update_time=now,
+            )
             .execution_options(synchronize_session=False)
         )
 
@@ -146,33 +159,57 @@ async def _commit_routed_target_dispatch(
                 cand = await get_space_topic_session(db, space.id, candidate_session_id)
                 if cand is not None and not cand.archived and cand.automation_id is None and cand.agent_id == target_aid:
                     hi = await db.scalar(
-                        select(AgentRun.id).where(
-                            AgentRun.space_id == space.id, AgentRun.session_id == cand.id, AgentRun.parent_run_id.is_(None),
+                        select(AgentRun.id)
+                        .where(
+                            AgentRun.space_id == space.id,
+                            AgentRun.session_id == cand.id,
+                            AgentRun.parent_run_id.is_(None),
                             AgentRun.state == RunState.INTERRUPTED,
                             or_(AgentRun.active_interrupt_kind.is_(None), AgentRun.active_interrupt_kind.in_(tuple(HUMAN_WAIT_INTERRUPT_KINDS))),
                             AgentRun.is_deleted == 0,
-                        ).limit(1)
+                        )
+                        .limit(1)
                     )
                     if hi is None:
                         sess, allow_q = cand, allow_queue_when_reusing
             if sess is None:
-                sess = await create_space_topic_session(db, space_id=space.id, creator_id=actor_id, agent_id=target_aid, model_id=exec_target.model.id,
-                    title=topic_title)
+                sess = await create_space_topic_session(
+                    db, space_id=space.id, creator_id=actor_id, agent_id=target_aid, model_id=exec_target.model.id, title=topic_title
+                )
                 allow_q = False
             run = await launch_space_task_run(
-                db, space, target=exec_target, actor_id=actor_id, actor_display_name=actor_display,
-                input_text=msg.content, request_key=rk, topic_session=sess, allow_thread_queue=allow_q,
-                trigger_message_seq=int(msg.seq), trigger_source=trigger_source, artifacts=artifacts,
-                context_artifact_ids=context_artifact_ids, extra_skill_ids=extra_skill_ids,
-                require_mcp_approval=require_mcp_approval, thinking_mode_override=thinking_mode_override,
-                mcp_settings=mcp_settings, run_settings=run_settings,
+                db,
+                space,
+                target=exec_target,
+                actor_id=actor_id,
+                actor_display_name=actor_display,
+                input_text=msg.content,
+                request_key=rk,
+                topic_session=sess,
+                allow_thread_queue=allow_q,
+                trigger_message_seq=int(msg.seq),
+                trigger_source=trigger_source,
+                artifacts=artifacts,
+                context_artifact_ids=context_artifact_ids,
+                extra_skill_ids=extra_skill_ids,
+                require_mcp_approval=require_mcp_approval,
+                thinking_mode_override=thinking_mode_override,
+                mcp_settings=mcp_settings,
+                run_settings=run_settings,
             )
     except (CustomException, RunConflictError, IntegrityError) as exc:
-        logger.warning("协作空间路由派发跳过 worker_id={} space_id={} seq={} agent_id={}: {}", worker_id, space.id, msg.seq, target_aid, getattr(exc, "detail",
-            str(exc)))
+        logger.warning(
+            "协作空间路由派发跳过 worker_id={} space_id={} seq={} agent_id={}: {}", worker_id, space.id, msg.seq, target_aid, getattr(exc, "detail", str(exc))
+        )
         return None, None, False
-    ev_payload: dict[str, Any] = {"run_id": run.id, "state": run.state, "agent_id": run.agent_id, "session_id": sess.id, "topic_title": sess.title,
-        "trigger_message_seq": int(msg.seq)}
+    ev_payload: dict[str, Any] = {
+        "run_id": run.id,
+        "state": run.state,
+        "agent_id": run.agent_id,
+        "session_id": sess.id,
+        "topic_title": sess.title,
+        "trigger_message_seq": int(msg.seq),
+    }
     if auto_sensed:
         ev_payload["auto_sensed"] = True
     queue_space_event(db, space.id, "run.state", payload=ev_payload)
@@ -180,8 +217,9 @@ async def _commit_routed_target_dispatch(
 
 
 async def _load_claimed_msg_and_space(db: AsyncSession, claim: SpaceRoutingClaim) -> tuple[CollabMessage | None, CollabSpace | None]:
-    msg = await db.scalar(select(CollabMessage).where(CollabMessage.id == claim.message_id,
-        CollabMessage.is_deleted == 0).execution_options(populate_existing=True))
+    msg = await db.scalar(
+        select(CollabMessage).where(CollabMessage.id == claim.message_id, CollabMessage.is_deleted == 0).execution_options(populate_existing=True)
+    )
     if msg is None or msg.routing_state != SPACE_ROUTING_STATE_CLAIMED or msg.routing_lease_token != claim.lease_token:
         return None, None
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == claim.space_id, CollabSpace.is_deleted == 0).execution_options(populate_existing=True))
@@ -189,8 +227,12 @@ async def _load_claimed_msg_and_space(db: AsyncSession, claim: SpaceRoutingClaim
 
 
 async def _execute_explicit(
-    claim: SpaceRoutingClaim, worker_id: str, *, sessions: async_sessionmaker[AsyncSession],
-    mcp_settings: McpSettings | None, run_settings: RunRuntimeSettings | None,
+    claim: SpaceRoutingClaim,
+    worker_id: str,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    mcp_settings: McpSettings | None,
+    run_settings: RunRuntimeSettings | None,
 ) -> list[AgentRun]:
     payload = claim.routing_payload
     raw_targets = payload.get("targets")
@@ -220,17 +262,28 @@ async def _execute_explicit(
         if msg.withdrawn_at is not None or space is None or space.archived:
             await _settle_tx(sessions, claim, SPACE_ROUTING_STATE_SKIPPED)
             return []
-        replied = await ro_db.scalar(select(CollabMessage).where(CollabMessage.space_id == claim.space_id, CollabMessage.seq == replied_seq,
-            CollabMessage.is_deleted == 0)) if replied_seq is not None else None
+        replied = (
+            await ro_db.scalar(
+                select(CollabMessage).where(CollabMessage.space_id == claim.space_id, CollabMessage.seq == replied_seq, CollabMessage.is_deleted == 0)
+            )
+            if replied_seq is not None
+            else None
+        )
         for aid, name, _cids in target_specs:
-            prepared.append(await prepare_space_target_session_routing(ro_db, space, target_agent_id=aid, target_name=name, message_content=msg.content,
-                replied_msg=replied, before_seq=claim.seq))
+            prepared.append(
+                await prepare_space_target_session_routing(
+                    ro_db, space, target_agent_id=aid, target_name=name, message_content=msg.content, replied_msg=replied, before_seq=claim.seq
+                )
+            )
 
     async def _plan(det: PlannedTopicRoute | None, ctx: TopicRoutingPromptContext | None, name: str) -> PlannedTopicRoute:
         if det is not None:
             return det
-        return PlannedTopicRoute(None, False, derive_space_topic_title("", name)) if ctx is None else await invoke_topic_routing_model(ctx,
-            raise_on_model_error=False)
+        return (
+            PlannedTopicRoute(None, False, derive_space_topic_title("", name))
+            if ctx is None
+            else await invoke_topic_routing_model(ctx, raise_on_model_error=False)
+        )
 
     plans = list(await asyncio.gather(*(_plan(d, c, n) for (d, c), (_a, n, _x) in zip(prepared, target_specs, strict=True))))
     spawned: list[AgentRun] = []
@@ -243,19 +296,34 @@ async def _execute_explicit(
             await _cas_settle(bg_db, claim, SPACE_ROUTING_STATE_SKIPPED)
             await bg_db.commit()
             return []
-        actor_id = int(payload["actor_id"]) if isinstance(payload.get("actor_id"), int) and not isinstance(payload.get("actor_id"),
-            bool) else int(msg.sender_user_id or space.owner_id)
+        actor_id = (
+            int(payload["actor_id"])
+            if isinstance(payload.get("actor_id"), int) and not isinstance(payload.get("actor_id"), bool)
+            else int(msg.sender_user_id or space.owner_id)
+        )
         actor_display = await _load_actor_display(bg_db, actor_id, str(payload.get("actor_display") or ""))
         artifacts = await _load_msg_artifacts(bg_db, actor_id, msg, worker_id)
         first_sess: SpaceTopicSessionSummary | None = None
         already = False
         for (aid, _n, cids), plan in zip(target_specs, plans, strict=True):
             run, sess, dup = await _commit_routed_target_dispatch(
-                bg_db, worker_id=worker_id, space=space, msg=msg, actor_id=actor_id, actor_display=actor_display,
-                target_aid=aid, candidate_session_id=plan.existing_session.id if plan.existing_session else None,
-                allow_queue_when_reusing=plan.allow_thread_queue, topic_title=plan.topic_title, artifacts=artifacts,
-                context_artifact_ids=cids, extra_skill_ids=extra_skills, require_mcp_approval=require_appr,
-                thinking_mode_override=think_ov, mcp_settings=mcp_settings, run_settings=run_settings,
+                bg_db,
+                worker_id=worker_id,
+                space=space,
+                msg=msg,
+                actor_id=actor_id,
+                actor_display=actor_display,
+                target_aid=aid,
+                candidate_session_id=plan.existing_session.id if plan.existing_session else None,
+                allow_queue_when_reusing=plan.allow_thread_queue,
+                topic_title=plan.topic_title,
+                artifacts=artifacts,
+                context_artifact_ids=cids,
+                extra_skill_ids=extra_skills,
+                require_mcp_approval=require_appr,
+                thinking_mode_override=think_ov,
+                mcp_settings=mcp_settings,
+                run_settings=run_settings,
             )
             already = already or dup
             if run is not None:
@@ -275,16 +343,26 @@ async def _execute_explicit(
 
 
 async def _execute_ambient(
-    claim: SpaceRoutingClaim, worker_id: str, *, sessions: async_sessionmaker[AsyncSession],
-    artifact_settings: ArtifactStorageSettings | None, mcp_settings: McpSettings | None,
-    run_settings: RunRuntimeSettings | None, max_attempts: int, retry_delay_seconds: float,
+    claim: SpaceRoutingClaim,
+    worker_id: str,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    artifact_settings: ArtifactStorageSettings | None,
+    mcp_settings: McpSettings | None,
+    run_settings: RunRuntimeSettings | None,
+    max_attempts: int,
+    retry_delay_seconds: float,
 ) -> list[AgentRun]:
     async with sessions() as ro_db:
         msg, _sp = await _load_claimed_msg_and_space(ro_db, claim)
         if msg is None:
             return []
-        if await ro_db.scalar(select(AgentRun.id).where(AgentRun.space_id == claim.space_id, AgentRun.trigger_message_seq == claim.seq,
-            AgentRun.is_deleted == 0).limit(1)) is not None:
+        if (
+            await ro_db.scalar(
+                select(AgentRun.id).where(AgentRun.space_id == claim.space_id, AgentRun.trigger_message_seq == claim.seq, AgentRun.is_deleted == 0).limit(1)
+            )
+            is not None
+        ):
             await _settle_tx(sessions, claim, SPACE_ROUTING_STATE_DONE)
             return []
         prompt_ctx = await prepare_ambient_space_routing_context(ro_db, claim.space_id, claim.seq)
@@ -306,18 +384,34 @@ async def _execute_ambient(
         if msg is None:
             await bg_db.rollback()
             return []
-        newer = await bg_db.scalar(select(CollabMessage.seq).where(CollabMessage.space_id == claim.space_id,
-            CollabMessage.sender_type == SpaceSenderType.USER.value, CollabMessage.seq > msg.seq,
-            CollabMessage.withdrawn_at.is_(None), CollabMessage.is_deleted == 0).limit(1))
+        newer = await bg_db.scalar(
+            select(CollabMessage.seq)
+            .where(
+                CollabMessage.space_id == claim.space_id,
+                CollabMessage.sender_type == SpaceSenderType.USER.value,
+                CollabMessage.seq > msg.seq,
+                CollabMessage.withdrawn_at.is_(None),
+                CollabMessage.is_deleted == 0,
+            )
+            .limit(1)
+        )
         if (
-            space is None or space.archived or space.auto_respond_mode != SpaceAutoRespondMode.SMART_ASSIST.value
-            or msg.withdrawn_at is not None or (isinstance(msg.payload, dict) and msg.payload.get("suppress_ambient") is True) or newer is not None
+            space is None
+            or space.archived
+            or space.auto_respond_mode != SpaceAutoRespondMode.SMART_ASSIST.value
+            or msg.withdrawn_at is not None
+            or (isinstance(msg.payload, dict) and msg.payload.get("suppress_ambient") is True)
+            or newer is not None
         ):
             await _cas_settle(bg_db, claim, SPACE_ROUTING_STATE_SKIPPED)
             await bg_db.commit()
             return []
-        if await bg_db.scalar(select(AgentRun.id).where(AgentRun.space_id == space.id, AgentRun.trigger_message_seq == msg.seq,
-            AgentRun.is_deleted == 0).limit(1)) is not None:
+        if (
+            await bg_db.scalar(
+                select(AgentRun.id).where(AgentRun.space_id == space.id, AgentRun.trigger_message_seq == msg.seq, AgentRun.is_deleted == 0).limit(1)
+            )
+            is not None
+        ):
             await _cas_settle(bg_db, claim, SPACE_ROUTING_STATE_DONE)
             await bg_db.commit()
             return []
@@ -330,18 +424,34 @@ async def _execute_ambient(
         actor_id = int(msg.sender_user_id or space.owner_id)
         actor_display = await _load_actor_display(bg_db, actor_id)
         artifacts = await _load_msg_artifacts(bg_db, actor_id, msg, worker_id)
-        raw_ctx = {str(a)
-            for a in ((msg.payload.get("context_artifact_ids") if isinstance(msg.payload, dict)
-            and msg.payload.get("context_artifact_ids") else msg.artifact_ids) or ())}
+        raw_ctx = {
+            str(a)
+            for a in (
+                (msg.payload.get("context_artifact_ids") if isinstance(msg.payload, dict) and msg.payload.get("context_artifact_ids") else msg.artifact_ids)
+                or ()
+            )
+        }
         exec_target = await resolve_space_execution_target(bg_db, space, target_aid)
-        ctx_ids = await filter_and_check_context_files(artifacts, raw_ctx, ModelCapability.VISION in effective_capabilities(exec_target.model),
-            artifact_settings)
+        ctx_ids = await filter_and_check_context_files(
+            artifacts, raw_ctx, ModelCapability.VISION in effective_capabilities(exec_target.model), artifact_settings
+        )
         run, sess, dup = await _commit_routed_target_dispatch(
-            bg_db, worker_id=worker_id, space=space, msg=msg, actor_id=actor_id, actor_display=actor_display,
-            target_aid=target_aid, candidate_session_id=target.session_id if target.session_action == "continue" else None,
-            allow_queue_when_reusing=True, topic_title=derive_space_topic_title(target.topic_title or msg.content, SPACE_ASSISTANT_NAME),
-            artifacts=artifacts, context_artifact_ids=ctx_ids, trigger_source=RunTriggerSource.AMBIENT.value,
-            auto_sensed=True, mcp_settings=mcp_settings, run_settings=run_settings,
+            bg_db,
+            worker_id=worker_id,
+            space=space,
+            msg=msg,
+            actor_id=actor_id,
+            actor_display=actor_display,
+            target_aid=target_aid,
+            candidate_session_id=target.session_id if target.session_action == "continue" else None,
+            allow_queue_when_reusing=True,
+            topic_title=derive_space_topic_title(target.topic_title or msg.content, SPACE_ASSISTANT_NAME),
+            artifacts=artifacts,
+            context_artifact_ids=ctx_ids,
+            trigger_source=RunTriggerSource.AMBIENT.value,
+            auto_sensed=True,
+            mcp_settings=mcp_settings,
+            run_settings=run_settings,
         )
         if run is not None and sess is not None:
             spawned.append(run)
@@ -358,17 +468,30 @@ async def _execute_ambient(
 
 
 async def execute_space_routing_job(
-    claim: SpaceRoutingClaim, worker_id: str, *, sessions: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
-    artifact_settings: ArtifactStorageSettings | None = None, mcp_settings: McpSettings | None = None,
-    run_settings: RunRuntimeSettings | None = None, max_attempts: int = SPACE_ROUTING_MAX_ATTEMPTS,
+    claim: SpaceRoutingClaim,
+    worker_id: str,
+    *,
+    sessions: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    max_attempts: int = SPACE_ROUTING_MAX_ATTEMPTS,
     retry_delay_seconds: float = SPACE_ROUTING_RETRY_DELAY_SECONDS,
 ) -> list[AgentRun]:
     with tenant_scope(claim.tenant_id):
         if claim.routing_mode == SPACE_ROUTING_MODE_EXPLICIT:
             return await _execute_explicit(claim, worker_id, sessions=sessions, mcp_settings=mcp_settings, run_settings=run_settings)
         if claim.routing_mode == SPACE_ROUTING_MODE_AMBIENT:
-            return await _execute_ambient(claim, worker_id, sessions=sessions, artifact_settings=artifact_settings, mcp_settings=mcp_settings,
-                run_settings=run_settings, max_attempts=max_attempts, retry_delay_seconds=retry_delay_seconds)
+            return await _execute_ambient(
+                claim,
+                worker_id,
+                sessions=sessions,
+                artifact_settings=artifact_settings,
+                mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                max_attempts=max_attempts,
+                retry_delay_seconds=retry_delay_seconds,
+            )
         await _settle_tx(sessions, claim, SPACE_ROUTING_STATE_SKIPPED)
         return []
 

@@ -22,11 +22,7 @@ async def publish_to_tenant(
             "resource_type": resource_type,
             "resource_id": int(resource_id),
             "publish_layer": "tenant",
-            "grants": (
-                grants
-                if grants is not None
-                else [{"grantee_type": "tenant", "grantee_id": str(tenant_id)}]
-            ),
+            "grants": (grants if grants is not None else [{"grantee_type": "tenant", "grantee_id": str(tenant_id)}]),
         },
     )
     assert resp.status_code == 200, resp.text

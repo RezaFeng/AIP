@@ -22,10 +22,9 @@ from app.services.runtime.streaming.sse import SSE_AUTH_RECHECK_SECONDS, verify_
 SPACE_SSE_HEARTBEAT_SECONDS = 10.0
 SPACE_SSE_MAX_IDLE_SECONDS = 60.0
 _MESSAGE_BATCH_SIZE = 100
-_PASSTHROUGH_EVENTS = frozenset({
-    "message.withdrawn", "run.state", "run.interrupt", "file.updated",
-    "automation.dispatch", "member.updated", "session.updated", "blackboard.updated",
-})
+_PASSTHROUGH_EVENTS = frozenset(
+    {"message.withdrawn", "run.state", "run.interrupt", "file.updated", "automation.dispatch", "member.updated", "session.updated", "blackboard.updated"}
+)
 
 
 def space_stream_key(space_id: str) -> str:
@@ -107,8 +106,11 @@ async def is_active_space_member(db: AsyncSession, space_id: str, user_id: int) 
             select(CollabSpaceMember.id)
             .join(CollabSpace, CollabSpace.id == CollabSpaceMember.space_id)
             .where(
-                CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == user_id,
-                CollabSpaceMember.removed_at.is_(None), CollabSpaceMember.is_deleted == 0, CollabSpace.is_deleted == 0,
+                CollabSpaceMember.space_id == space_id,
+                CollabSpaceMember.user_id == user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+                CollabSpace.is_deleted == 0,
             )
             .limit(1)
         )
@@ -140,8 +142,9 @@ async def build_space_event_stream(
 
     async def _still_ok() -> bool:
         await db.rollback()
-        return await verify_auth_session(db, owner_id=actor_id, session_id=sid, token_version=tv, token_expires_at=exp,
-            expected_tenant_id=tid) and await is_active_space_member(db, space_id, actor_id)
+        return await verify_auth_session(
+            db, owner_id=actor_id, session_id=sid, token_version=tv, token_expires_at=exp, expected_tenant_id=tid
+        ) and await is_active_space_member(db, space_id, actor_id)
 
     async def _replay_messages(cursor: int) -> list[str]:
         chunks: list[str] = []
@@ -151,7 +154,8 @@ async def build_space_event_stream(
                     await db.scalars(
                         select(CollabMessage)
                         .where(CollabMessage.space_id == space_id, CollabMessage.is_deleted == 0, CollabMessage.seq > cursor)
-                        .order_by(CollabMessage.seq.asc()).limit(_MESSAGE_BATCH_SIZE)
+                        .order_by(CollabMessage.seq.asc())
+                        .limit(_MESSAGE_BATCH_SIZE)
                     )
                 ).all()
             )
@@ -188,8 +192,14 @@ async def build_space_event_stream(
                     rem = exp - time.time()
                     if rem <= 0:
                         break
-                    items = await sub.read(timeout=min(1.0, max(0.02, SPACE_SSE_HEARTBEAT_SECONDS - (now - last_heartbeat)),
-                        max(0.02, SPACE_SSE_MAX_IDLE_SECONDS - (now - last_activity)), max(0.01, rem)))
+                    items = await sub.read(
+                        timeout=min(
+                            1.0,
+                            max(0.02, SPACE_SSE_HEARTBEAT_SECONDS - (now - last_heartbeat)),
+                            max(0.02, SPACE_SSE_MAX_IDLE_SECONDS - (now - last_activity)),
+                            max(0.01, rem),
+                        )
+                    )
                     if not items:
                         tick = time.monotonic()
                         if tick - last_heartbeat >= SPACE_SSE_HEARTBEAT_SECONDS:
@@ -198,8 +208,10 @@ async def build_space_event_stream(
                         if tick - last_activity >= SPACE_SSE_MAX_IDLE_SECONDS:
                             break
                         continue
-                    if any(str(e.get("event_type") or "") in ("member.updated", "space.deleted") for _k,
-                        e in items) or (time.monotonic() - last_auth) >= SSE_AUTH_RECHECK_SECONDS:
+                    if (
+                        any(str(e.get("event_type") or "") in ("member.updated", "space.deleted") for _k, e in items)
+                        or (time.monotonic() - last_auth) >= SSE_AUTH_RECHECK_SECONDS
+                    ):
                         if not await _still_ok():
                             return
                         last_auth = time.monotonic()

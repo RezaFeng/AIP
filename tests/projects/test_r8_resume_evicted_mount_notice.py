@@ -156,11 +156,7 @@ async def test_r8_resume_mandatory_attachment_evicts_old_project_and_space_files
                 from sqlalchemy import update
                 from app.models.project import ProjectFile
 
-                await db.execute(
-                    update(ProjectFile)
-                    .where(ProjectFile.project_id == project.id)
-                    .values(create_time=old_ts, update_time=old_ts)
-                )
+                await db.execute(update(ProjectFile).where(ProjectFile.project_id == project.id).values(create_time=old_ts, update_time=old_ts))
 
                 proj_run = await create_run(
                     db,
@@ -272,22 +268,12 @@ async def test_r8_resume_mandatory_attachment_evicts_old_project_and_space_files
                 proj_contribs = await _project_run_context_provider(db, proj_run, catalog_model=None, resume=True)
                 space_contribs = await _space_run_context_provider(db, space_run, catalog_model=None, resume=True)
 
-            proj_unmounted_docs = [
-                doc
-                for contrib in proj_contribs
-                for doc in contrib.documents
-                if doc.source == "project_files_unmounted_delta"
-            ]
+            proj_unmounted_docs = [doc for contrib in proj_contribs for doc in contrib.documents if doc.source == "project_files_unmounted_delta"]
             assert len(proj_unmounted_docs) == 1
             assert "old_project_spec.pdf" in proj_unmounted_docs[0].content
             assert "已从 /input 卸载" in proj_unmounted_docs[0].content
 
-            space_unmounted_docs = [
-                doc
-                for contrib in space_contribs
-                for doc in contrib.documents
-                if doc.source == "collab_space_files_unmounted_delta"
-            ]
+            space_unmounted_docs = [doc for contrib in space_contribs for doc in contrib.documents if doc.source == "collab_space_files_unmounted_delta"]
             assert len(space_unmounted_docs) == 1
             assert "old_space_brief.pdf" in space_unmounted_docs[0].content
             assert "已从 /input 卸载" in space_unmounted_docs[0].content
@@ -432,11 +418,7 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
                 )
 
             async with sessions.begin() as db:
-                await db.execute(
-                    update(ProjectFile)
-                    .where(ProjectFile.project_id == project.id)
-                    .values(create_time=old_ts, update_time=old_ts)
-                )
+                await db.execute(update(ProjectFile).where(ProjectFile.project_id == project.id).values(create_time=old_ts, update_time=old_ts))
                 proj_run = await create_run(
                     db,
                     1,
@@ -491,12 +473,8 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
                 )
                 space_run.create_time = now
 
-                p_msg = await db.scalar(
-                    select(AgentRunMessage).where(AgentRunMessage.run_id == proj_run.id, AgentRunMessage.role == MessageRole.USER)
-                )
-                s_msg = await db.scalar(
-                    select(AgentRunMessage).where(AgentRunMessage.run_id == space_run.id, AgentRunMessage.role == MessageRole.USER)
-                )
+                p_msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == proj_run.id, AgentRunMessage.role == MessageRole.USER))
+                s_msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == space_run.id, AgentRunMessage.role == MessageRole.USER))
                 assert p_msg is not None and s_msg is not None
                 db.add(
                     AgentMessageAttachment(
@@ -526,22 +504,14 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
 
             async with sessions() as db:
                 proj_contribs = [
-                    contrib
-                    for provider in iter_run_context_providers()
-                    for contrib in await provider(db, proj_run, catalog_model=None, resume=True)
+                    contrib for provider in iter_run_context_providers() for contrib in await provider(db, proj_run, catalog_model=None, resume=True)
                 ]
                 space_contribs = [
-                    contrib
-                    for provider in iter_run_context_providers()
-                    for contrib in await provider(db, space_run, catalog_model=None, resume=True)
+                    contrib for provider in iter_run_context_providers() for contrib in await provider(db, space_run, catalog_model=None, resume=True)
                 ]
 
-            proj_unmounted = [
-                d for c in proj_contribs for d in c.documents if d.source == "project_files_unmounted_delta"
-            ]
-            space_unmounted = [
-                d for c in space_contribs for d in c.documents if d.source == "collab_space_files_unmounted_delta"
-            ]
+            proj_unmounted = [d for c in proj_contribs for d in c.documents if d.source == "project_files_unmounted_delta"]
+            space_unmounted = [d for c in space_contribs for d in c.documents if d.source == "collab_space_files_unmounted_delta"]
             assert len(proj_unmounted) == 1
             assert "assembled_old_project.pdf" in proj_unmounted[0].content
             assert "已从 /input 卸载" in proj_unmounted[0].content
