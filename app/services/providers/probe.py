@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """内网与云端供应商及逻辑模型轻量连通性探测。"""
+
 import asyncio
 import time
 from typing import Any, Literal, cast
@@ -17,24 +18,27 @@ import app.services.providers.gateway as G
 
 _CW_KEYS = ("max_model_len", "context_length", "context_window", "max_context_length", "input_token_limit")
 _ConnFailure = Literal["authentication", "rate_limit", "model_list_unavailable", "timeout", "network", "upstream", "invalid_response"]
-_PROBE_MAP: dict[str, _MPF] = {
-    "timeout": _MPF.TIMEOUT, "connection": _MPF.NETWORK, "auth": _MPF.AUTHENTICATION, "access_denied": _MPF.AUTHENTICATION,
-    "not_found": _MPF.MODEL_NOT_FOUND, "invalid_request": _MPF.INVALID_REQUEST, "quota": _MPF.RATE_LIMIT, "rate_limit": _MPF.RATE_LIMIT,
-    "upstream": _MPF.UPSTREAM, "output_limit": _MPF.OUTPUT_LIMIT, "invalid_response": _MPF.INVALID_RESPONSE}
-_CONN_MAP: dict[str, _ConnFailure] = {
-    "auth": "authentication", "access_denied": "authentication", "rate_limit": "rate_limit",
-    "timeout": "timeout", "connection": "network", "upstream": "upstream"}
+_PROBE_MAP: dict[str, _MPF] = {"timeout": _MPF.TIMEOUT, "connection": _MPF.NETWORK, "auth": _MPF.AUTHENTICATION, "access_denied": _MPF.AUTHENTICATION}
+_PROBE_MAP |= {"not_found": _MPF.MODEL_NOT_FOUND, "invalid_request": _MPF.INVALID_REQUEST, "quota": _MPF.RATE_LIMIT, "rate_limit": _MPF.RATE_LIMIT}
+_PROBE_MAP |= {"upstream": _MPF.UPSTREAM, "output_limit": _MPF.OUTPUT_LIMIT, "invalid_response": _MPF.INVALID_RESPONSE}
+_CONN_MAP: dict[str, _ConnFailure] = {"auth": "authentication", "access_denied": "authentication", "rate_limit": "rate_limit", "timeout": "timeout"}
+_CONN_MAP |= {"connection": "network", "upstream": "upstream"}
+
+
 async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient | None = None) -> ConnectionTestOut:
     t0, pool, ft = time.perf_counter(), get_provider_client_pool(), int(provider.first_token_timeout_seconds or 120)
-    prof = TransportProfile(
-        int(provider.id or 0), provider.base_url, int(provider.connect_timeout_seconds or 5), ft, int(provider.stream_idle_timeout_seconds or 30),
-        int(getattr(provider, "version", 0) or 0), api_key_sha256=credential_fingerprint(provider.auth_type, provider.encrypted_credentials))
+    fp = credential_fingerprint(provider.auth_type, provider.encrypted_credentials)
+    t = (int(provider.connect_timeout_seconds or 5), ft, int(provider.stream_idle_timeout_seconds or 30))
+    prof = TransportProfile(int(provider.id or 0), provider.base_url, *t, int(getattr(provider, "version", 0) or 0), api_key_sha256=fp)
     url = f"{provider.base_url.rstrip('/')}/models"
+
     def _fail(reason: _ConnFailure, status: int | None = None) -> ConnectionTestOut:
         return ConnectionTestOut(available=False, latency_ms=round((time.perf_counter() - t0) * 1000), upstream_status_code=status, failure=reason)
+
     try:
         signer = pool.get_signer(
-            prof.provider_id, provider.auth_type, provider.auth_config, provider.encrypted_credentials, provider_version=prof.provider_version)
+            prof.provider_id, provider.auth_type, provider.auth_config, provider.encrypted_credentials, provider_version=prof.provider_version
+        )
         active = client if client is not None else pool.get_client(prof)
         resp = await active.get(url, headers=await signer.sign("GET", url, {"Accept": "application/json"}, b"", client=active), timeout=float(min(ft, 30)))
         if resp.status_code != 200:
@@ -50,16 +54,20 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
                     mnames[cid] = dn.strip()
                 if (cw := next((v for k in _CW_KEYS if type(v := it.get(k)) is int and 512 <= v <= 10_000_000), None)) is not None:
                     mcws[cid] = cw
-        return ConnectionTestOut(available=True, latency_ms=round((time.perf_counter() - t0) * 1000), upstream_status_code=resp.status_code,
-                                 model_count=len(mids), models=mids, model_names=mnames, model_context_windows=mcws)
+        ms = round((time.perf_counter() - t0) * 1000)
+        kw: dict[str, Any] = dict(available=True, latency_ms=ms, upstream_status_code=resp.status_code, model_count=len(mids), models=mids)
+        return ConnectionTestOut(**kw, model_names=mnames, model_context_windows=mcws)
     except Exception as exc:
         if (cat := classify_upstream_error(exc).category) in ("timeout", "connection"):
             return _fail(_CONN_MAP[cat])
         if isinstance(exc, (ValueError, KeyError, TypeError)):
             return _fail("invalid_response")
         raise
-async def probe_model(model: ModelCatalog | None = None, provider: ProviderConnection | None = None, *,
-                      target: G.ModelTarget | None = None, chat_model: Model | None = None) -> ModelTestOut:
+
+
+async def probe_model(
+    model: ModelCatalog | None = None, provider: ProviderConnection | None = None, *, target: G.ModelTarget | None = None, chat_model: Model | None = None
+) -> ModelTestOut:
     if target is None:
         if model is None or provider is None:
             raise ValueError("缺少有效的模型目标配置")
@@ -75,12 +83,15 @@ async def probe_model(model: ModelCatalog | None = None, provider: ProviderConne
             extra["input_tokens"], failure = rr.input_tokens, (None if rr.results else _MPF.INVALID_RESPONSE)
         else:
             active = chat_model or G.build_chat_model(
-                targets=[target], max_output_tokens=64, request_context=RequestContext(call_role=ModelCallRole.ADMIN_PROBE.value))
+                targets=[target], max_output_tokens=64, request_context=RequestContext(call_role=ModelCallRole.ADMIN_PROBE.value)
+            )
             async with asyncio.timeout(float(max(target.first_token_timeout_seconds, 30) + 5)):
                 resp = await model_request(active, [ModelRequest.user_text_prompt("Hi")], model_settings=ModelSettings(max_tokens=64))
             d, r_text = G.reported_detailed_usage(resp), public_reasoning_text(resp).strip()
-            extra.update(**{k: d[k] for k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_tokens", "ttft_ms")},
-                         reasoning_detected=bool(r_text or (d["reasoning_tokens"] is not None and d["reasoning_tokens"] > 0)))
+            extra.update(
+                **{k: d[k] for k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_tokens", "ttft_ms")},
+                reasoning_detected=bool(r_text or (d["reasoning_tokens"] is not None and d["reasoning_tokens"] > 0)),
+            )
             if not ((resp.text or "").strip() or r_text):
                 failure = _MPF.OUTPUT_LIMIT if resp.finish_reason == "length" else _MPF.INVALID_RESPONSE
     except Exception as exc:
@@ -90,5 +101,5 @@ async def probe_model(model: ModelCatalog | None = None, provider: ProviderConne
             failure = _MPF.INVALID_RESPONSE
         else:
             raise
-    return ModelTestOut(model_id=target.model_id, external_id=target.external_id, available=failure is None,
-                        latency_ms=round((time.perf_counter() - t0) * 1000), failure=failure, **extra)
+    ms = round((time.perf_counter() - t0) * 1000)
+    return ModelTestOut(model_id=target.model_id, external_id=target.external_id, available=failure is None, latency_ms=ms, failure=failure, **extra)
