@@ -479,10 +479,14 @@ async def test_lca_approval_bubbling_hollow_org_escalation_and_sod(tmp_path: Pat
                 "resource_id": skill_id,
                 "resource_version": 2,
                 "requested_grant_payload": {
-                    "grantee_type": GranteeType.ORG_SUBTREE.value,
-                    "grantee_id": str(dept_b["id"]),
-                    "access_level": GrantAccessLevel.USE.value,
-                    "policy_payload": {},
+                    "grants": [
+                        {
+                            "grantee_type": GranteeType.ORG_SUBTREE.value,
+                            "grantee_id": str(dept_b["id"]),
+                            "access_level": GrantAccessLevel.USE.value,
+                            "policy_payload": {},
+                        }
+                    ]
                 },
                 "reason": "申请共享给 B 部",
             },
@@ -926,7 +930,7 @@ async def test_privilege_escalation_blocked_platform_revoke_model_self_grant_and
                 "resource_type": "skill",
                 "resource_id": t2_skill_id,
                 "resource_version": 1,
-                "requested_grant_payload": {"grantee_type": "platform_all", "grantee_id": "*"},
+                "requested_grant_payload": {"grants": [{"grantee_type": "platform_all", "grantee_id": "*"}]},
                 "reason": "attempt platform_all escalation",
             },
         )
@@ -940,7 +944,7 @@ async def test_privilege_escalation_blocked_platform_revoke_model_self_grant_and
                 "resource_type": "skill",
                 "resource_id": t2_skill_id,
                 "resource_version": 1,
-                "requested_grant_payload": {"grantee_type": "tenant", "grantee_id": "1"},
+                "requested_grant_payload": {"grants": [{"grantee_type": "tenant", "grantee_id": "1"}]},
                 "reason": "attempt cross-tenant grant",
             },
         )

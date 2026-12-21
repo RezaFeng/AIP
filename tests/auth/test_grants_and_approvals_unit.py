@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums.common import Visibility
 from app.core.enums.governance import (
     ApprovalTicketKind,
     ApprovalTicketState,
@@ -31,7 +30,6 @@ from app.schemas.tenant import (
     MemberOrgAffiliationItemIn,
     MemberOrgAffiliationsSetIn,
     OrgUnitCreateIn,
-    TenantUpdateIn,
 )
 from app.services.auth.approvals import (
     approve_ticket,
@@ -56,7 +54,6 @@ from app.services.auth.grants import (
     resolve_skill_max_approved_version,
     revoke_all_grants_for_resource,
     revoke_resource_grant,
-    sync_tenant_visibility_grant,
     upsert_resource_grant,
 )
 from app.services.auth.hooks import (
@@ -70,7 +67,6 @@ from app.services.auth.tenants import (
     create_org_unit,
     ensure_default_tenant,
     set_member_org_affiliations,
-    update_tenant,
 )
 from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks
 
@@ -591,85 +587,6 @@ async def test_resource_grant_crud_resolution_and_hooks(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_sync_tenant_visibility_grant_policy_gate(tmp_path: Path) -> None:
-    async with _unit_db(tmp_path, "visibility-gate.db") as session_factory:
-        async with session_factory() as db:
-            env = await _seed_org_and_users(db)
-            tenant = env["tenant"]
-            admin = env["admin"]
-            alice = env["alice"]
-
-            with system_cross_tenant_scope("update_policy"):
-                await update_tenant(
-                    db,
-                    tenant_id=tenant.id,
-                    actor_id=admin.id,
-                    body=TenantUpdateIn(
-                        governance_policy={
-                            "require_approval_for_tenant_publish": False,
-                            "require_approval_for_script_skills": True,
-                        }
-                    ),
-                    expected_version=tenant.version,
-                )
-
-            with tenant_scope(tenant.id):
-                alice_actor = await build_actor_context(db, alice, tenant.id, "sid-alice")
-                admin_actor = await build_actor_context(db, admin, tenant.id, "sid-admin")
-
-                # 普通用户发布含脚本技能 -> 403 APPROVAL_REQUIRED
-                with pytest.raises(CustomException) as exc:
-                    await sync_tenant_visibility_grant(
-                        db,
-                        tenant_id=tenant.id,
-                        resource_type=ResourceType.SKILL,
-                        resource_id=50,
-                        visibility=Visibility.PUBLIC,
-                        actor=alice_actor,
-                        has_scripts=True,
-                    )
-                assert exc.value.status_code == 403
-                assert exc.value.error_code == "APPROVAL_REQUIRED"
-
-                # 无脚本技能允许直接发布至租户
-                await sync_tenant_visibility_grant(
-                    db,
-                    tenant_id=tenant.id,
-                    resource_type=ResourceType.SKILL,
-                    resource_id=50,
-                    visibility=Visibility.PUBLIC,
-                    actor=alice_actor,
-                    has_scripts=False,
-                )
-                grants = await list_resource_grants(db, resource_type=ResourceType.SKILL, resource_id=50)
-                assert len(grants) == 1
-                assert grants[0].grantee_type == GranteeType.TENANT.value
-
-                # 平台/租户管理员可直发含脚本技能
-                await sync_tenant_visibility_grant(
-                    db,
-                    tenant_id=tenant.id,
-                    resource_type=ResourceType.SKILL,
-                    resource_id=51,
-                    visibility=Visibility.PUBLIC,
-                    actor=admin_actor,
-                    has_scripts=True,
-                )
-                assert len(await list_resource_grants(db, resource_type=ResourceType.SKILL, resource_id=51)) == 1
-
-                # 切回 private -> 自动撤销租户级授权
-                await sync_tenant_visibility_grant(
-                    db,
-                    tenant_id=tenant.id,
-                    resource_type=ResourceType.SKILL,
-                    resource_id=50,
-                    visibility=Visibility.PRIVATE,
-                    actor=alice_actor,
-                )
-                assert await list_resource_grants(db, resource_type=ResourceType.SKILL, resource_id=50) == []
-
-
-@pytest.mark.anyio
 async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -> None:
     async with _unit_db(tmp_path, "approvals-lca.db") as session_factory:
         async with session_factory() as db:
@@ -709,9 +626,13 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     resource_id=201,
                     resource_version=3,
                     requested_grant_payload={
-                        "grantee_type": GranteeType.ORG_UNIT.value,
-                        "grantee_id": str(team_a2.id),
-                        "access_level": GrantAccessLevel.USE.value,
+                        "grants": [
+                            {
+                                "grantee_type": GranteeType.ORG_UNIT.value,
+                                "grantee_id": str(team_a2.id),
+                                "access_level": GrantAccessLevel.USE.value,
+                            }
+                        ]
                     },
                     reason="分享给前端体验组",
                     external_oa_ref="OA-1001",
@@ -765,8 +686,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     resource_type=ResourceType.AGENT,
                     resource_id=301,
                     requested_grant_payload={
-                        "grantee_type": GranteeType.ORG_SUBTREE.value,
-                        "grantee_id": str(dept_a.id),
+                        "grants": [{"grantee_type": GranteeType.ORG_SUBTREE.value, "grantee_id": str(dept_a.id)}]
                     },
                 )
                 assert t2.approval_chain[0]["org_unit_id"] == team_a1.id
@@ -794,8 +714,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     resource_type=ResourceType.MCP_CONNECTION,
                     resource_id=401,
                     requested_grant_payload={
-                        "grantee_type": GranteeType.TENANT.value,
-                        "grantee_id": str(tenant.id),
+                        "grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]
                     },
                 )
                 assert [s["org_unit_id"] for s in t3.approval_chain] == [dept_a.id, root_org.id]
@@ -810,8 +729,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     resource_id=402,
                     target_org_id=dept_b.id,
                     requested_grant_payload={
-                        "grantee_type": GranteeType.USER.value,
-                        "grantee_id": str(alice.id),
+                        "grants": [{"grantee_type": GranteeType.USER.value, "grantee_id": str(alice.id)}]
                     },
                 )
                 assert [s["org_unit_id"] for s in t4.approval_chain] == [dept_a.id, dept_b.id]
@@ -833,8 +751,7 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                         resource_type=ResourceType.SKILL,
                         resource_id=209,
                         requested_grant_payload={
-                            "grantee_type": GranteeType.TENANT.value,
-                            "grantee_id": str(tenant.id),
+                            "grants": [{"grantee_type": GranteeType.TENANT.value, "grantee_id": str(tenant.id)}]
                         },
                     )
                 assert exc_no_approver.value.status_code == 409

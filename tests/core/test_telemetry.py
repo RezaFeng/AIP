@@ -166,3 +166,81 @@ async def test_distributed_concurrency_limiter_redis_lua_and_error_fallback() ->
             )
     finally:
         limiter.reset()
+
+
+def test_settings_config_ssot_and_context_visibility_scope() -> None:
+    from app.core.config import BaseConfig
+    from app.core.context_budget import ContextVisibilityScope
+    from app.core.settings import AppSettings
+
+    assert BaseConfig(_env_file=()).to_app_settings() == AppSettings()
+    assert BaseConfig(_env_file=(), RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS=150).to_run_runtime_settings().root_max_total_actions == 150
+    cfg_both = BaseConfig(_env_file=(), RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS=150, RUN_ROOT_MAX_TOTAL_ACTIONS=300)
+    assert cfg_both.to_run_runtime_settings().root_max_total_actions == 300
+
+    scope = ContextVisibilityScope(
+        tenant_id=1, user_id=7, project_id="p1", space_id="s1",
+        allowed_scopes=frozenset({"custom:a"}), revoked_scopes=frozenset({"revoked:1"}),
+    )
+    assert scope.allows(visibility_scope="global") is True
+    assert scope.allows(visibility_scope="tenant:1") is True
+    assert scope.allows(visibility_scope="tenant:2") is False
+    assert scope.allows(visibility_scope="user:7") is True
+    assert scope.allows(visibility_scope="project:p1") is True
+    assert scope.allows(visibility_scope="space:s2") is False
+    assert scope.allows(visibility_scope="custom:a") is True
+    assert scope.allows(visibility_scope="custom:b") is False
+    assert scope.allows(visibility_scope="revoked:1") is False
+
+
+@pytest.mark.anyio
+async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+    from app.core.exception_handlers import register_exception_handlers
+    from app.core.execution import RunConflictError, RunNotFoundError
+    from app.db.session import is_postgres_session, tx_advisory_lock, with_skip_locked
+
+    class _FakeDialect:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeDb:
+        def __init__(self, dialect_name: str) -> None:
+            self.bind = type("_B", (), {"dialect": _FakeDialect(dialect_name)})()
+            self.executed: list[tuple[str, dict[str, Any] | None]] = []
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> None:
+            self.executed.append((str(stmt), params))
+
+    pg_db, sq_db = _FakeDb("postgresql"), _FakeDb("sqlite")
+    assert is_postgres_session(pg_db) is True  # type: ignore[arg-type]
+    assert is_postgres_session(sq_db) is False  # type: ignore[arg-type]
+    await tx_advisory_lock(pg_db, "k1")  # type: ignore[arg-type]
+    await tx_advisory_lock(sq_db, "k1")  # type: ignore[arg-type]
+    assert len(pg_db.executed) == 1 and pg_db.executed[0][1] == {"lock_key": "k1"}
+    assert sq_db.executed == []
+    stmt = select(1)
+    assert with_skip_locked(stmt, sq_db) is stmt  # type: ignore[arg-type]
+    assert with_skip_locked(stmt, pg_db) is not stmt  # type: ignore[arg-type]
+
+    app = FastAPI()
+    register_exception_handlers(app, debug=False)
+
+    @app.get("/perm")
+    async def _perm():
+        raise PermissionError("denied")
+
+    @app.get("/nf")
+    async def _nf():
+        raise RunNotFoundError("missing")
+
+    @app.get("/cf")
+    async def _cf():
+        raise RunConflictError("stale")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/perm")).status_code == 403
+        assert (await client.get("/nf")).status_code == 404
+        assert (await client.get("/cf")).status_code == 409

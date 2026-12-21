@@ -1,120 +1,51 @@
-# -*- coding: utf-8 -*-
-"""Run 生命周期、审批、调度、调用审计与事件协议枚举。"""
-
 from enum import StrEnum
 
 
 class RunState(StrEnum):
-    """运行任务的持久化状态。"""
-
-    QUEUED = "queued"
-    RUNNING = "running"
-    INTERRUPTED = "interrupted"
-    CANCEL_REQUESTED = "cancel_requested"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    TIMED_OUT = "timed_out"
+    QUEUED, RUNNING, INTERRUPTED, CANCEL_REQUESTED = "queued", "running", "interrupted", "cancel_requested"
+    COMPLETED, FAILED, CANCELLED, TIMED_OUT = "completed", "failed", "cancelled", "timed_out"
 
 
 class RunExecutionPhase(StrEnum):
-    """运行任务的细粒度执行阶段投影。"""
-
-    QUEUED = "queued"
-    PREPARING = "preparing"
-    THINKING = "thinking"
-    TOOL_EXECUTING = "tool_executing"
-    COMPACTING = "compacting"
-    WAITING_HUMAN = "waiting_human"
-    WAITING_SUBAGENTS = "waiting_subagents"
-    SLEEPING = "sleeping"
-    FINISHING = "finishing"
-    TERMINAL = "terminal"
+    QUEUED, PREPARING, THINKING, TOOL_EXECUTING, COMPACTING = "queued", "preparing", "thinking", "tool_executing", "compacting"
+    WAITING_HUMAN, WAITING_SUBAGENTS, SLEEPING, FINISHING, TERMINAL = "waiting_human", "waiting_subagents", "sleeping", "finishing", "terminal"
 
 
 class RunTriggerSource(StrEnum):
-    """运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察、专职智能体受控转交或收件箱响应式唤醒。"""
-
-    USER = "user"
-    DELEGATION = "delegation"
-    USER_DIRECT = "user_direct"
-    AMBIENT = "ambient"
-    HANDOFF = "handoff"
-    REACTIVE_WAKEUP = "reactive_wakeup"
+    USER, DELEGATION, USER_DIRECT = "user", "delegation", "user_direct"
+    AMBIENT, HANDOFF, REACTIVE_WAKEUP = "ambient", "handoff", "reactive_wakeup"
 
 
 class RunExecutionMode(StrEnum):
-    """子代理执行编排模式：随父轮次同步或独立后台异步。"""
-
-    SYNC = "sync"
-    BACKGROUND = "background"
+    SYNC, BACKGROUND = "sync", "background"
 
 
 class RunTimeoutReason(StrEnum):
-    """运行超时的机器可读原因，区分上游请求与执行预算。"""
-
-    MODEL = "model_execution_timeout"
-    EXECUTION = "execution_timeout"
-    PROVIDER = "provider_timeout"
-    TOOL = "tool_execution_timeout"
+    MODEL, EXECUTION, PROVIDER, TOOL = "model_execution_timeout", "execution_timeout", "provider_timeout", "tool_execution_timeout"
 
 
 class RunRuntimeFailureReason(StrEnum):
-    """运行编排失败的机器可读原因。"""
-
-    GRAPH_STEP_LIMIT = "graph_step_limit_exceeded"
-    TOOL_CAPACITY = "tool_capacity_exceeded"
-    TOOL = "tool_error"
-    MCP_SESSION_LOST = "mcp_session_lost"
-    DELEGATION_UNAVAILABLE = "delegation_unavailable"
-    DOOM_LOOP = "doom_loop_detected"
-    ROOT_ACTION_BUDGET_EXHAUSTED = "root_budget_exceeded"
-    WORKER_RESTARTED = "worker_restarted"
+    GRAPH_STEP_LIMIT, TOOL_CAPACITY, TOOL = "graph_step_limit_exceeded", "tool_capacity_exceeded", "tool_error"
+    MCP_SESSION_LOST, DELEGATION_UNAVAILABLE, DOOM_LOOP = "mcp_session_lost", "delegation_unavailable", "doom_loop_detected"
+    ROOT_ACTION_BUDGET_EXHAUSTED, WORKER_RESTARTED = "root_budget_exceeded", "worker_restarted"
 
 
 class RunModelFailureReason(StrEnum):
-    """模型生成失败的机器可读原因。"""
-
-    UPSTREAM = "model_error"
-    NOT_FOUND = "model_not_found"
-    AUTHENTICATION = "model_authentication"
-    ACCESS_DENIED = "model_access_denied"
-    CONTEXT = "context_window_exceeded"
-    EMPTY = "empty_response"
-    SUMMARY = "summary_error"
-    OUTPUT_LIMIT = "model_output_limit_exceeded"
+    UPSTREAM, NOT_FOUND, AUTHENTICATION, ACCESS_DENIED = "model_error", "model_not_found", "model_authentication", "model_access_denied"
+    CONTEXT, EMPTY, SUMMARY, OUTPUT_LIMIT = "context_window_exceeded", "empty_response", "summary_error", "model_output_limit_exceeded"
 
 
 class RunCallKind(StrEnum):
-    """公开调用摘要的资源类型。"""
-
-    SKILL = "skill"
-    TOOL = "tool"
-    MCP = "mcp"
-    PLAN = "plan"
+    SKILL, TOOL, MCP, PLAN = "skill", "tool", "mcp", "plan"
 
 
 class RunCallFailure(StrEnum):
-    """调用公开失败原因，只允许受控类别进入事件与会话页面。"""
-
-    TIMEOUT = "tool_timeout"
-    INVALID_ARGUMENTS = "invalid_tool_arguments"
-    INPUT_REJECTED = "script_input_rejected"
-    ARTIFACT_UNAVAILABLE = "generated_artifact_unavailable"
-    PERMISSION_DENIED = "permission_denied"
-    CONNECTION_FAILED = "connection_failed"
-    AUTHENTICATION_FAILED = "authentication_failed"
-    RATE_LIMITED = "rate_limited"
-    REMOTE_ERROR = "remote_error"
-    CONFIGURATION_ERROR = "configuration_error"
-    SCRIPT_FAILED = "script_failed"
-    MEMORY_LIMIT = "sandbox_memory_limit"
-    INVALID_OUTPUT = "invalid_output"
-    RESPONSE_LIMIT = "response_limit"
-    USER_REJECTED = "user_rejected"
-    TOOL_CHANGED = "tool_changed"
-    EXECUTION_ERROR = "execution_error"
-    INTERRUPTED = "execution_interrupted"
+    TIMEOUT, INVALID_ARGUMENTS, INPUT_REJECTED = "tool_timeout", "invalid_tool_arguments", "script_input_rejected"
+    ARTIFACT_UNAVAILABLE, PERMISSION_DENIED, CONNECTION_FAILED = "generated_artifact_unavailable", "permission_denied", "connection_failed"
+    AUTHENTICATION_FAILED, RATE_LIMITED, REMOTE_ERROR = "authentication_failed", "rate_limited", "remote_error"
+    CONFIGURATION_ERROR, SCRIPT_FAILED, MEMORY_LIMIT = "configuration_error", "script_failed", "sandbox_memory_limit"
+    INVALID_OUTPUT, RESPONSE_LIMIT, USER_REJECTED = "invalid_output", "response_limit", "user_rejected"
+    TOOL_CHANGED, EXECUTION_ERROR, INTERRUPTED = "tool_changed", "execution_error", "execution_interrupted"
 
 
 FAILURE_MESSAGES: dict[RunCallFailure, str] = {
@@ -180,135 +111,61 @@ RUN_FAILURE_MESSAGES: dict[str, str] = {
 
 
 def describe_run_failure(failure_code: str | None) -> str:
-    """将运行级故障码映射为可安全向终端用户展示的中文说明（SSOT）。"""
     return RUN_FAILURE_MESSAGES.get(failure_code or "", "运行过程中发生未预期异常，请稍后重试")
 
 
 class RunEventType(StrEnum):
-    """平台公开运行事件类型。"""
-
-    APPROVAL_POLICY_CHANGED = "approval_policy_changed"
-    MCP_APPROVAL_ALLOWED = "mcp_approval_allowed"
-    STATE = "state"
-    TEXT_DELTA = "text_delta"
-    REASONING_DELTA = "reasoning_delta"
-    MODEL_STARTED = "model_started"
-    MODEL_FINISHED = "model_finished"
-    DELIVERY_COMPLETED = "delivery_completed"
-    TOOL_STARTED = "tool_started"
-    TOOL_PROGRESS = "tool_progress"
-    TOOL_FAILED = "tool_failed"
-    TASK_LIST_UPDATED = "task_list_updated"
-    ARTIFACT_PUBLISHED = "artifact_published"
-    USER_STEERING = "user_steering"
+    APPROVAL_POLICY_CHANGED, MCP_APPROVAL_ALLOWED, STATE = "approval_policy_changed", "mcp_approval_allowed", "state"
+    TEXT_DELTA, REASONING_DELTA, MODEL_STARTED, MODEL_FINISHED = "text_delta", "reasoning_delta", "model_started", "model_finished"
+    DELIVERY_COMPLETED, TOOL_STARTED, TOOL_PROGRESS, TOOL_FAILED = "delivery_completed", "tool_started", "tool_progress", "tool_failed"
+    TASK_LIST_UPDATED, ARTIFACT_PUBLISHED, USER_STEERING = "task_list_updated", "artifact_published", "user_steering"
 
 
 class InterruptKind(StrEnum):
-    TOOL_APPROVAL = "tool_approval"
-    TOOL_RECONCILIATION = "tool_reconciliation"
-    USER_QUESTION = "user_question"
-    DELEGATION = "delegation"
-    TIMER = "timer"
-    EXTERNAL_EVENT = "external_event"
-    STAGNATION_ALERT = "stagnation_alert"
+    TOOL_APPROVAL, TOOL_RECONCILIATION, USER_QUESTION = "tool_approval", "tool_reconciliation", "user_question"
+    DELEGATION, TIMER, EXTERNAL_EVENT, STAGNATION_ALERT = "delegation", "timer", "external_event", "stagnation_alert"
 
 
 class InterruptState(StrEnum):
-    """运行中断请求的状态。"""
-
-    PENDING = "pending"
-    RESOLVED = "resolved"
-    CANCELLED = "cancelled"
-    EXPIRED = "expired"
+    PENDING, RESOLVED, CANCELLED, EXPIRED = "pending", "resolved", "cancelled", "expired"
 
 
 class InterruptDecision(StrEnum):
-    """用户提交的中断处置决定。"""
-
-    APPROVE = "approve"
-    REJECT = "reject"
-    REJECT_CONTINUE = "reject_continue"
-    STOP = "stop"
-    RESOLVE = "resolve"
-    ANSWER = "answer"
+    APPROVE, REJECT, REJECT_CONTINUE, STOP, RESOLVE, ANSWER = "approve", "reject", "reject_continue", "stop", "resolve", "answer"
 
 
 class SessionSubmissionReason(StrEnum):
-    """会话提交在幂等校验和并发写入时的冲突原因。"""
-
-    REQUEST_CONFLICT = "request_conflict"
-    REQUEST_WITHDRAWN = "request_withdrawn"
-    SUBMISSION_CONFLICT = "submission_conflict"
+    REQUEST_CONFLICT, REQUEST_WITHDRAWN, SUBMISSION_CONFLICT = "request_conflict", "request_withdrawn", "submission_conflict"
 
 
 class TaskIntentKind(StrEnum):
-    """会话提交任务操作意图的规范化类别（唯一派生源）。"""
-
-    CONTINUE = "continue"
-    START_NEW = "start_new"
-    RESUME = "resume"
+    CONTINUE, START_NEW, RESUME = "continue", "start_new", "resume"
 
 
 class AgUiConflictReason(StrEnum):
-    """AG-UI 协议输入与服务器公开历史的冲突原因。"""
-
-    PROTOCOL_INPUT = "protocol_input"
-    HISTORY_MISMATCH = "history_mismatch"
-    MESSAGE_ID_CONFLICT = "message_id_conflict"
+    PROTOCOL_INPUT, HISTORY_MISMATCH, MESSAGE_ID_CONFLICT = "protocol_input", "history_mismatch", "message_id_conflict"
 
 
 class SessionModelReason(StrEnum):
-    """会话模型选择失败的机器可读原因。"""
-
-    UNAVAILABLE = "model_unavailable"
-    CAPABILITY = "model_capability_mismatch"
-    CONTEXT = "model_context_insufficient"
-    BUSY = "session_busy"
-    ARCHIVED = "session_archived"
-    VERSION = "session_version_changed"
-    SELECTION = "session_model_changed"
-    THINKING = "model_thinking_mode_unsupported"
-    OUTPUT = "model_output_limit_required"
+    UNAVAILABLE, CAPABILITY, CONTEXT = "model_unavailable", "model_capability_mismatch", "model_context_insufficient"
+    BUSY, ARCHIVED, VERSION = "session_busy", "session_archived", "session_version_changed"
+    SELECTION, THINKING, OUTPUT = "session_model_changed", "model_thinking_mode_unsupported", "model_output_limit_required"
 
 
 class TaskItemStatus(StrEnum):
-    """运行期动态任务清单项状态。"""
-
-    PENDING = "pending"
-    IN_PROGRESS = "in_progress"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    SKIPPED = "skipped"
-    CANCELLED = "cancelled"
+    PENDING, IN_PROGRESS, COMPLETED, FAILED, SKIPPED, CANCELLED = "pending", "in_progress", "completed", "failed", "skipped", "cancelled"
 
 
 class ToolActionState(StrEnum):
-    """有副作用工具操作记录的五边界状态机。"""
-
-    PREPARED = "prepared"
-    WAITING_APPROVAL = "waiting_approval"
-    AUTHORIZED = "authorized"
-    REJECTED = "rejected"
-    DISPATCHING = "dispatching"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    UNKNOWN = "unknown"
+    PREPARED, WAITING_APPROVAL, AUTHORIZED, REJECTED = "prepared", "waiting_approval", "authorized", "rejected"
+    DISPATCHING, SUCCEEDED, FAILED, UNKNOWN = "dispatching", "succeeded", "failed", "unknown"
 
 
 class ToolFailureDisposition(StrEnum):
-    """工具执行失败或异常的副作用归因分类。"""
-
-    NOT_SENT = "not_sent"
-    REMOTE_PERSISTENT_FAILURE = "remote_persistent_failure"
-    UNCERTAIN = "uncertain"
+    NOT_SENT, REMOTE_PERSISTENT_FAILURE, UNCERTAIN = "not_sent", "remote_persistent_failure", "uncertain"
 
 
 class CursorPhase(StrEnum):
-    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
-
-    BEFORE_MODEL = "before_model"
-    TOOL_PLANNED = "tool_planned"
-    WAITING = "waiting"
-    CANDIDATE_OUTPUT = "candidate_output"
-    COMPLETED = "completed"
-    TERMINAL = "terminal"
+    BEFORE_MODEL, TOOL_PLANNED, WAITING, CANDIDATE_OUTPUT, COMPLETED, TERMINAL = (
+        "before_model", "tool_planned", "waiting", "candidate_output", "completed", "terminal",
+    )

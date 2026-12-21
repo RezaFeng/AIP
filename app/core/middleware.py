@@ -1,13 +1,7 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
-# @Author  : yangyuexiong
-# @File    : middleware.py
-
-from collections.abc import Callable, MutableMapping
-import json
+from collections.abc import Callable, Iterable, MutableMapping
 import time
-from typing import Any, Iterable, Optional, Union
-from urllib.parse import parse_qs, parse_qsl, urlencode
+from typing import Any
+from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 
 from loguru import logger
@@ -16,92 +10,76 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.core.http import problem_response
 from app.core.tenant import unset_tenant_scope
 
-
-SENSITIVE_FIELDS = {
-    "env",
-    "bearertoken",
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "secretkey",
-    "clientsecret",
-    "token",
-    "accesstoken",
-    "refreshtoken",
-    "apikey",
-    "authorization",
-    "cookie",
-    "sessionid",
-    "credential",
-    "customheaders",
-    "sensitiveheaders",
-    "headers",
-    "mcpbearertoken",
-    "sourcecode",
-    "currentpassword",
-    "newpassword",
-    "oldpassword",
-    "passwordconfirmation",
-    "files",
-    "query",
-    "extractedtext",
-    "samples",
-}
+SENSITIVE_FIELDS = frozenset({
+    "env", "bearertoken", "password", "passwd", "pwd", "secret", "secretkey", "clientsecret",
+    "token", "accesstoken", "refreshtoken", "apikey", "authorization", "cookie", "sessionid",
+    "credential", "customheaders", "sensitiveheaders", "headers", "mcpbearertoken", "sourcecode",
+    "currentpassword", "newpassword", "oldpassword", "passwordconfirmation", "files", "query",
+    "extractedtext", "samples",
+})
+_PRIVATE_PREFIXES = ("/api/v2/protocols/ag-ui", "/api/v2/sessions", "/api/v2/spaces", "/api/v2/runs", "/api/v2/automations", "/api/v2/projects")
 
 
 class UploadTooLargeError(Exception):
     """上传请求在接收过程中超过总字节上限。"""
 
 
+def _decode_headers(raw_headers: Any) -> dict[str, str]:
+    return {k.decode().lower(): v.decode() for k, v in raw_headers}
+
+
+def _parse_header_list(value: str | Iterable[str] | None) -> set[str]:
+    if not value:
+        return set()
+    items = value.split(",") if isinstance(value, str) else value
+    return {str(h).strip().lower() for h in items if str(h).strip()}
+
+
+def _is_sensitive_field(key: str, sensitive_headers: set[str]) -> bool:
+    norm = "".join(c for c in key.lower() if c.isalnum())
+    return norm in SENSITIVE_FIELDS or norm in {"".join(c for c in h if c.isalnum()) for h in sensitive_headers}
+
+
+def _get_client_ip(headers: dict[str, str], client: Any) -> str:
+    if xff := headers.get("x-forwarded-for"):
+        return xff.split(",")[0].strip()
+    return client[0] if client else "0.0.0.0"
+
+
 class ArtifactUploadLimitMiddleware:
     """在 multipart 解析前限制文件上传请求的实际接收字节数。"""
 
-    def __init__(
-        self,
-        app: ASGIApp,
-        limit_resolver: Callable[[str, str], int | None],
-        max_bytes: int | None = None,
-    ):
-        """保存下游应用、路由限额解析器与可选全局上限。"""
-        self.app = app
-        self.limit_resolver = limit_resolver
-        self.max_bytes = max_bytes
+    def __init__(self, app: ASGIApp, limit_resolver: Callable[[str, str], int | None], max_bytes: int | None = None):
+        self.app, self.limit_resolver, self.max_bytes = app, limit_resolver, max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        request_limit = self.limit_resolver(scope.get("method", ""), scope.get("path", ""))
-        if request_limit is None:
+        limit = self.limit_resolver(scope.get("method", ""), scope.get("path", ""))
+        if limit is None:
             await self.app(scope, receive, send)
             return
-        headers = _decode_headers(scope.get("headers", []))
-        content_length = headers.get("content-length")
         if self.max_bytes is not None:
-            request_limit = min(self.max_bytes, request_limit)
-        if content_length and content_length.isdecimal() and int(content_length) > request_limit:
+            limit = min(self.max_bytes, limit)
+        cl = _decode_headers(scope.get("headers", [])).get("content-length")
+        if cl and cl.isdecimal() and int(cl) > limit:
             await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
             return
-        received = 0
+        received, limit_sent = 0, False
 
         async def limited_receive() -> MutableMapping[str, Any]:
-            """逐块累计实际请求字节数。"""
             nonlocal received
             message = await receive()
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
-                if received > request_limit:
+                if received > limit:
                     raise UploadTooLargeError()
             return message
 
-        limit_sent = False
-
         async def limited_send(message: MutableMapping[str, Any]) -> None:
-            """multipart 解析器可能转译异常，仍按实际接收量统一返回 413。"""
             nonlocal limit_sent
-            if received > request_limit:
+            if received > limit:
                 if not limit_sent:
                     limit_sent = True
                     await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
@@ -115,189 +93,49 @@ class ArtifactUploadLimitMiddleware:
                 await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
 
 
-def _is_sensitive_field(key: str, sensitive_headers: set) -> bool:
-    """根据字段名判断是否需要隐藏密码或凭据信息。"""
-    normalized = "".join(char for char in key.lower() if char.isalnum())
-    return normalized in SENSITIVE_FIELDS or normalized in {"".join(char for char in header if char.isalnum()) for header in sensitive_headers}
-
-
-def _mask_fields(value, sensitive_headers: set):
-    """递归屏蔽字典和列表中的敏感字段值。"""
-    if isinstance(value, dict):
-        return {key: "***" if _is_sensitive_field(str(key), sensitive_headers) else _mask_fields(item, sensitive_headers) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_mask_fields(item, sensitive_headers) for item in value]
-    return value
-
-
-def _decode_headers(raw_headers) -> dict:
-    """将 ASGI 字节请求头转换为字符串字典。"""
-    return {k.decode().lower(): v.decode() for k, v in raw_headers}
-
-
-def _mask_headers(headers: dict, sensitive_headers: set, mask: bool) -> dict:
-    """按敏感请求头名单隐藏日志中的凭据。"""
-    if not mask:
-        return headers
-    return {k: ("***" if k in sensitive_headers else v) for k, v in headers.items()}
-
-
-def _parse_header_list(value: Union[str, Iterable[str], None]) -> set:
-    """将逗号分隔的请求头名单解析为小写集合。"""
-    if not value:
-        return set()
-    if isinstance(value, str):
-        return {h.strip().lower() for h in value.split(",") if h.strip()}
-    return {str(h).strip().lower() for h in value if str(h).strip()}
-
-
-def _get_client_ip(headers: dict, client) -> str:
-    """从代理请求头或连接信息提取客户端地址。"""
-    xff = headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    if client:
-        return client[0]
-    return "0.0.0.0"
-
-
 class RequestLoggingMiddleware:
+    """请求级 UNSET 租户重置、请求 ID 透传、耗时头与脱敏访问日志中间件。"""
+
     def __init__(
-        self,
-        app: ASGIApp,
-        *,
-        log_headers: bool = False,
-        log_body: bool = False,
-        max_body_size: int = 1024 * 1024,
-        exclude_paths: Optional[Iterable[str]] = None,
-        sensitive_headers: Union[str, Iterable[str], None] = None,
-        mask_sensitive_headers: bool = True,
+        self, app: ASGIApp, *, log_headers: bool = False, log_body: bool = False, max_body_size: int = 1024 * 1024,
+        exclude_paths: Iterable[str] | None = None, sensitive_headers: str | Iterable[str] | None = None, mask_sensitive_headers: bool = True,
     ):
-        """加载日志排除规则、请求体限制和敏感信息屏蔽配置。"""
+        del log_body, max_body_size
         self.app = app
         self.log_headers = log_headers
-        self.log_body = log_body
-        self.max_body_size = max_body_size
         self.exclude_paths = set(exclude_paths or [])
         self.sensitive_headers = _parse_header_list(sensitive_headers)
         self.mask_sensitive_headers = mask_sensitive_headers
 
     def _is_excluded(self, path: str) -> bool:
-        """判断请求路径是否命中日志排除路径或前缀。"""
-        for p in self.exclude_paths:
-            if p.endswith("*") and path.startswith(p[:-1]):
-                return True
-            if path == p:
-                return True
-        return False
+        return any((p.endswith("*") and path.startswith(p[:-1])) or path == p for p in self.exclude_paths)
 
-    def _should_read_body(self, method: str, headers: dict) -> bool:
-        """按方法、媒体类型和长度判断是否读取请求体用于日志。"""
-        if not self.log_body:
-            return False
-        if method in {"GET", "HEAD", "OPTIONS"}:
-            return False
-        content_type = headers.get("content-type", "").lower()
-        if content_type.startswith("multipart/form-data"):
-            return False
-        try:
-            content_length = int(headers.get("content-length", "0") or 0)
-        except ValueError:
-            return False
-        if content_length <= 0 or content_length > self.max_body_size:
-            return False
-        return True
-
-    async def _receive_body(self, receive: Receive) -> tuple[bytes, bool]:
-        """收集 ASGI 请求体消息并返回可供后续回放的数据。"""
-        body = b""
-        disconnected = False
-
-        while True:
-            message = await receive()
-            msg_type = message.get("type")
-            if msg_type == "http.request":
-                body += message.get("body", b"")
-                if not message.get("more_body", False):
-                    break
-                continue
-            if msg_type == "http.disconnect":
-                disconnected = True
-                break
-        return body, disconnected
-
-    def _build_receive(self, body: bytes, original_receive: Receive, disconnected: bool) -> Receive:
-        """构建先回放已读请求体、再读取原通道的接收函数。"""
-        sent = False
-
-        async def receive() -> MutableMapping[str, Any]:
-            """回放缓存的请求体消息，耗尽后继续读取原接收通道。"""
-            nonlocal sent
-            if not sent:
-                sent = True
-                return {
-                    "type": "http.request",
-                    "body": body,
-                    "more_body": False,
-                }
-            if disconnected:
-                return {
-                    "type": "http.disconnect",
-                }
-            return await original_receive()
-
-        return receive
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        """记录请求与响应信息，并按配置截断和脱敏日志内容；每个 HTTP 请求严格以 UNSET 租户态起步。"""
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
         with unset_tenant_scope():
             path = scope.get("path", "")
             if self._is_excluded(path):
                 await self.app(scope, receive, send)
                 return
-
             start = time.perf_counter()
             headers = _decode_headers(scope.get("headers", []))
             method = scope.get("method", "")
             query_string = scope.get("query_string", b"").decode(errors="replace")
-            client = scope.get("client")
             request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or uuid4().hex[:12]
             scope.setdefault("state", {})["request_id"] = request_id
-
-            body = b""
-            route = path.rstrip("/")
-            private_body = route.startswith(
-                (
-                    "/api/v2/protocols/ag-ui",
-                    "/api/v2/sessions",
-                    "/api/v2/spaces",
-                    "/api/v2/runs",
-                    "/api/v2/automations",
-                    "/api/v2/projects",
-                )
-            )
-            if not private_body and self._should_read_body(method, headers):
-                body, disconnected = await self._receive_body(receive)
-                receive = self._build_receive(body, receive, disconnected)
-
             status_code = None
-            response_headers = []
 
-            async def send_wrapper(message):
-                """截获响应状态供日志使用，并继续发送原始响应消息。"""
-                nonlocal status_code, response_headers
+            async def send_wrapper(message: MutableMapping[str, Any]) -> None:
+                nonlocal status_code
                 if message["type"] == "http.response.start":
                     status_code = message.get("status")
-                    response_headers = list(message.get("headers", []))
-                    process_time = time.perf_counter() - start
-                    response_headers.append((b"x-process-time", f"{process_time:.6f}".encode()))
-                    if not any(k.lower() == b"x-request-id" for k, _ in response_headers):
-                        response_headers.append((b"x-request-id", request_id.encode()))
-                    message["headers"] = response_headers
+                    resp_headers = list(message.get("headers", []))
+                    resp_headers.append((b"x-process-time", f"{time.perf_counter() - start:.6f}".encode()))
+                    if not any(k.lower() == b"x-request-id" for k, _ in resp_headers):
+                        resp_headers.append((b"x-request-id", request_id.encode()))
+                    message["headers"] = resp_headers
                 await send(message)
 
             try:
@@ -307,25 +145,14 @@ class RequestLoggingMiddleware:
                 raise
             finally:
                 elapsed_ms = (time.perf_counter() - start) * 1000
-                query_params = parse_qsl(query_string, keep_blank_values=True)
-                masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
-                full_path = f"{path}?{masked_query}" if query_string else path
-                ip = _get_client_ip(headers, client)
-                logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
-                if self.log_headers and not private_body:
-                    logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
-                if self.log_body and body:
-                    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                    if content_type == "application/json" or content_type.endswith("+json"):
-                        try:
-                            body_data = _mask_fields(json.loads(body), self.sensitive_headers)
-                        except (ValueError, UnicodeDecodeError):
-                            body_data = "[invalid JSON omitted]"
-                    elif content_type == "application/x-www-form-urlencoded":
-                        body_data = _mask_fields(parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True), self.sensitive_headers)
-                    else:
-                        body_data = "[body omitted]"
-                    logger.info("body: {}", body_data)
+                masked_q = urlencode(
+                    [(k, "***" if _is_sensitive_field(k, self.sensitive_headers) else v) for k, v in parse_qsl(query_string, keep_blank_values=True)]
+                )
+                full_path = f"{path}?{masked_q}" if query_string else path
+                logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={_get_client_ip(headers, scope.get('client'))} rid={request_id}")
+                if self.log_headers and not path.rstrip("/").startswith(_PRIVATE_PREFIXES):
+                    logged = {k: ("***" if self.mask_sensitive_headers and k in self.sensitive_headers else v) for k, v in headers.items()}
+                    logger.info("headers: {}", logged)
 
 
 MyMiddleware = RequestLoggingMiddleware
