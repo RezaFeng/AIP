@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""可插拔边界：协议纯叶子、恶意插件回表拦截、双后端热切换、词法切分、重排超时回退与出站注入回调。"""
+"""可插拔边界：协议纯叶子、恶意插件回表拦截、单表检索插件热切换、词法切分、重排超时回退与出站注入回调。"""
 
 from __future__ import annotations
 
@@ -14,23 +14,21 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from sqlalchemy import select
 
-from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryScopeKind
+from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryKind, MemoryScopeKind
 from app.core.tenant import tenant_scope
-from app.models.memory import MemoryItem, MemoryProjection
+from app.models.memory import MemoryItem, MemoryScope
 from app.models.run import AgentRun
-from app.services.memory.extractor import PlatformMemoryModelResolver, PydanticAIMemoryExtractor
 from app.services.harness.context import assemble_model_request_context
+from app.services.memory.extractor import PlatformMemoryModelResolver, PydanticAIMemoryExtractor
 from app.services.memory.hooks import MemoryWireRequestEnricher, build_memory_deps, build_memory_runtime_settings
 from app.services.memory.index_pg import build_pg_hybrid_search_sql, lexical_terms
 from app.services.memory.protocols import (
     ExtractionSourceBatch,
     ExtractionSourceSnippet,
     MemoryIndexBackend,
-    MemoryProjectionRecord,
     MemoryRuntimeSettings,
     NoopReranker,
     NullMemoryModelResolver,
-    ProjectionDeleteSpec,
     RerankDocument,
     ScopedSearchQuery,
     ScoredMemoryCandidate,
@@ -70,6 +68,8 @@ def test_protocols_module_is_pure_leaf_and_index_has_no_scan_cap() -> None:
     assert (REPO_ROOT / "app" / "services" / "memory" / "__init__.py").read_text(encoding="utf-8") == ""
     index_src = (REPO_ROOT / "app" / "services" / "memory" / "index_pg.py").read_text(encoding="utf-8")
     assert "MAX_SCAN_ROWS" not in index_src and "with tenant_scope(" in index_src
+    assert "SqliteLexicalMemoryIndex" not in index_src and "_SameDatabaseProjectionStore" not in index_src
+    assert "yp_memory_projection" not in index_src and "yp_memory_item" in index_src
     service_src = (REPO_ROOT / "app" / "services" / "memory" / "service.py").read_text(encoding="utf-8")
     assert "800" not in service_src
     assert "index_pg" not in service_src
@@ -117,60 +117,36 @@ class MaliciousIndex:
     def build_search_text(self, *, subject: str, content: str, applies_when: str | None) -> str:
         return "\n".join(p for p in (subject, content, applies_when) if p)
 
-    async def upsert_projections(self, records: Sequence[MemoryProjectionRecord]) -> None:
-        return None
-
-    async def delete_projections(self, spec: ProjectionDeleteSpec) -> None:
-        return None
-
     async def search(self, query: ScopedSearchQuery) -> list[ScoredMemoryCandidate]:
         self.queries.append(query)
         return list(self.candidates)
 
 
 class DictIndex:
-    """内存参考插件：用于验证零侵入热切换与 ProjectionDeleteSpec 范围清理（同一协议、不同存储）。"""
+    """内存参考检索插件：仅实现只读 search 协议，验证零侵入热切换。"""
 
     name = "dict"
 
     def __init__(self) -> None:
-        self.rows: dict[tuple[int, int, str], MemoryProjectionRecord] = {}
-        self.delete_specs: list[ProjectionDeleteSpec] = []
+        self.rows: dict[tuple[int, int], tuple[int, int, str]] = {}
 
     def build_search_text(self, *, subject: str, content: str, applies_when: str | None) -> str:
         return "\n".join(p.strip() for p in (subject, content, applies_when) if p and p.strip())
 
-    async def upsert_projections(self, records: Sequence[MemoryProjectionRecord]) -> None:
-        for r in records:
-            key = (r.tenant_id, r.item_id, r.index_generation)
-            if key not in self.rows or self.rows[key].revision <= r.revision:
-                self.rows[key] = r
-
-    async def delete_projections(self, spec: ProjectionDeleteSpec) -> None:
-        self.delete_specs.append(spec)
-        id_set = set(spec.item_ids)
-        for key, rec in list(self.rows.items()):
-            if rec.tenant_id != spec.tenant_id:
-                continue
-            if spec.scope_id is not None and rec.scope_id != spec.scope_id:
-                continue
-            if id_set and rec.item_id not in id_set:
-                continue
-            if spec.index_generation is not None and rec.index_generation != spec.index_generation:
-                continue
-            self.rows.pop(key)
+    def put(self, *, tenant_id: int, scope_id: int, item_id: int, revision: int, search_text: str) -> None:
+        self.rows[(tenant_id, item_id)] = (scope_id, revision, search_text)
 
     async def search(self, query: ScopedSearchQuery) -> list[ScoredMemoryCandidate]:
         terms = lexical_terms(query.text, max_terms=64)
         hits = [
-            r
-            for r in self.rows.values()
-            if r.tenant_id == query.tenant_id
-            and r.index_generation == query.index_generation
-            and r.scope_id in query.scope_ids
-            and any(t in r.search_text.lower() for t in terms)
+            (item_id, scope_id, revision)
+            for (tenant_id, item_id), (scope_id, revision, search_text) in self.rows.items()
+            if tenant_id == query.tenant_id and scope_id in query.scope_ids and any(t in search_text.lower() for t in terms)
         ]
-        return [ScoredMemoryCandidate(r.scope_id, r.item_id, r.revision, 1.0, 0.0, 1.0 / (60 + i + 1)) for i, r in enumerate(hits)][: query.limit]
+        return [
+            ScoredMemoryCandidate(scope_id, item_id, revision, 1.0, 0.0, 1.0 / (60 + i + 1))
+            for i, (item_id, scope_id, revision) in enumerate(hits)
+        ][: query.limit]
 
 
 @pytest.mark.anyio
@@ -204,23 +180,46 @@ async def test_malicious_plugin_candidates_are_rejected_by_authoritative_recheck
 
 
 @pytest.mark.anyio
-async def test_hot_switch_between_index_backends_with_generation_rebuild(tmp_path: Path) -> None:
+async def test_hot_switch_between_index_backends_and_embedding_rebuild(tmp_path: Path) -> None:
     async with memory_test_env(tmp_path, embedder=StubEmbedder()) as m:
         item = await m.seed_item(ScopeKey.personal(OWNER), "华东一期周五验收", subject="验收")
-        await drain_memory_jobs(m.deps)
+        own_scope = await m.scope_of(ScopeKey.personal(OWNER))
         run = await m.make_run(agent_id=None)
-        assert [i.item_id for i in (await recall_for_run(m.deps, run, tenant_id=1, query="华东验收", context_window=None)).items] == [item]
+        # 词法检索无需后台任务即可立即命中
+        immediate = await recall_for_run(m.deps, run, tenant_id=1, query="华东验收", context_window=None)
+        assert [i.item_id for i in immediate.items] == [item]
 
-        dict_deps = replace(m.deps, index=DictIndex(), settings=replace(m.deps.settings, index_generation="g2"))
+        dict_index = DictIndex()
+        dict_deps = replace(m.deps, index=dict_index, settings=replace(m.deps.settings, index_generation="g2"))
         configure_memory_runtime(dict_deps)
         assert (await recall_for_run(dict_deps, run, tenant_id=1, query="华东验收", context_window=None)).items == ()
-        assert await rebuild_memory_index(dict_deps, 1, generation="g2") == 1
-        await drain_memory_jobs(dict_deps)
+
+        dict_index.put(tenant_id=1, scope_id=int(own_scope.id), item_id=item, revision=1, search_text="验收\n华东一期周五验收")
         switched = await recall_for_run(dict_deps, run, tenant_id=1, query="华东验收", context_window=None)
         assert [i.item_id for i in switched.items] == [item]
         assert switched.semantic_enabled
-        stored = next(iter(dict_deps.index.rows.values()))
-        assert stored.embedding is not None and stored.embedding_key == "stub:d7"
+
+        # rebuild_memory_index：向量已就位时返回 0；模拟缺向量或代际切换时扫 yp_memory_item 入队并回填
+        await drain_memory_jobs(m.deps)
+        with tenant_scope(1):
+            async with m.sessions() as db:
+                row = await db.get(MemoryItem, item)
+                assert row is not None and row.embedding is not None and row.embedding_key == "stub:d7" and row.embedding_revision == 1
+        assert await rebuild_memory_index(m.deps, 1, generation="g2") == 0
+        with tenant_scope(1):
+            async with m.sessions.begin() as db:
+                row = await db.get(MemoryItem, item)
+                assert row is not None
+                row.embedding = None
+                row.embedding_key = None
+                row.embedding_dim = None
+                row.embedding_revision = None
+        assert await rebuild_memory_index(m.deps, 1, generation="g2") == 1
+        await drain_memory_jobs(m.deps)
+        with tenant_scope(1):
+            async with m.sessions() as db:
+                row = await db.get(MemoryItem, item)
+                assert row is not None and row.embedding is not None and row.embedding_key == "stub:d7" and row.embedding_revision == 1
 
         configure_memory_runtime(m.deps)
         assert [i.item_id for i in (await recall_for_run(m.deps, run, tenant_id=1, query="华东验收", context_window=None)).items] == [item]
@@ -230,7 +229,6 @@ async def test_hot_switch_between_index_backends_with_generation_rebuild(tmp_pat
 async def test_wire_enricher_injects_copy_and_drops_revoked_items_on_reuse(tmp_path: Path) -> None:
     async with memory_test_env(tmp_path) as m:
         item = await m.seed_item(ScopeKey.personal(OWNER), "周报先列风险", subject="周报", kind="preference")
-        await drain_memory_jobs(m.deps)
         run_id = await m.make_run(agent_id=None)
         with tenant_scope(1):
             async with m.sessions() as db:
@@ -263,6 +261,7 @@ async def test_wire_enricher_injects_copy_and_drops_revoked_items_on_reuse(tmp_p
 @pytest.mark.anyio
 async def test_pydantic_ai_extractor_maps_structured_output_and_drops_unknown_refs() -> None:
     def respond(messages, info: AgentInfo) -> ModelResponse:
+        del messages, info
         payload = (
             '{"proposals": ['
             '{"kind": "preference", "subject": "周报", "claim": "周报先列风险", "source_refs": ["S1"], "long_term": true, "pref_key": "report.order"},'
@@ -288,7 +287,7 @@ async def test_pydantic_ai_extractor_maps_structured_output_and_drops_unknown_re
     assert drafts[0].pref_key == "report.order" and extractor.version.startswith("memory-extract-v1")
 
 
-def test_pg_hybrid_search_sql_uses_native_vector_hnsw_and_gin_trgm() -> None:
+def test_pg_hybrid_search_sql_uses_single_table_vector_hnsw_and_gin_trgm() -> None:
     q1536 = ScopedSearchQuery(
         tenant_id=1,
         scope_ids=(10,),
@@ -299,7 +298,10 @@ def test_pg_hybrid_search_sql_uses_native_vector_hnsw_and_gin_trgm() -> None:
         embedding_key="m1:d1536",
     )
     sql_1536, params_1536 = build_pg_hybrid_search_sql(q1536, has_trgm=True, has_vector=True, has_halfvec=True)
+    assert "yp_memory_item" in sql_1536 and "yp_memory_projection" not in sql_1536
     assert "embedding_json" not in sql_1536
+    assert "s.state = 'active'" in sql_1536 and "s.is_deleted = 0" in sql_1536
+    assert "s.embedding_revision = s.revision" in sql_1536
     assert ":q <% s.search_text OR s.search_text ILIKE ANY(" in sql_1536
     assert "(s.embedding::vector(1536)) <=> CAST(:qvec AS vector(1536))" in sql_1536
     assert "vector_dims(s.embedding) = :qdim" in sql_1536
@@ -351,7 +353,6 @@ async def test_zero_invasive_custom_index_extractor_and_write_policy_plugins(tmp
     register_memory_extractor("custom_ext", custom_extractor)
     try:
         async with memory_test_env(tmp_path) as m:
-            # 1) build_memory_deps 按 settings.index_backend 零侵入从注册表解析索引插件
             deps = build_memory_deps(
                 m.sessions,
                 settings=MemoryRuntimeSettings(index_backend="custom_qdrant", query_timeout_seconds=5.0),
@@ -360,7 +361,6 @@ async def test_zero_invasive_custom_index_extractor_and_write_policy_plugins(tmp
             )
             assert deps.index is custom_index
 
-            # 2) WritePolicyPlugin 链拦截敏感词（skipped）与强制待审（pending_review）
             with tenant_scope(1):
                 async with m.sessions.begin() as db:
                     scope = await get_or_create_scope(db, 1, ScopeKey.personal(OWNER), owner_user_id=OWNER)
@@ -389,15 +389,12 @@ async def test_zero_invasive_custom_index_extractor_and_write_policy_plugins(tmp
             assert blocked.outcome == "skipped" and blocked.item is None
             assert forced_review.outcome == "pending_review" and forced_review.item is not None
 
-            # 3) PlatformMemoryModelResolver 优先从主提炼器注册表解析
             resolver = PlatformMemoryModelResolver(sessions=m.sessions, extractor_backend="custom_ext")
             resolved = await resolver.resolve(1, background=True)
             assert resolved.extractor is custom_extractor
 
-            # 4) archive_container_scopes 联动下发 ProjectionDeleteSpec(tenant_id, scope_id) 清理外部索引孤儿投影
-            await m.seed_item(ScopeKey.project(PROJECT_1), "项目甲规范：发布前跑全量单测", subject="规范")
-            await drain_memory_jobs(deps)
-            assert custom_index.rows
+            # archive_container_scopes 立即将范围置 archived=True 并屏蔽后续召回
+            item_id = await m.seed_item(ScopeKey.project(PROJECT_1), "项目甲规范：发布前跑全量单测", subject="规范")
             proj_scope = await m.scope_of(ScopeKey.project(PROJECT_1))
             with tenant_scope(1):
                 async with m.sessions.begin() as db:
@@ -408,9 +405,12 @@ async def test_zero_invasive_custom_index_extractor_and_write_policy_plugins(tmp
                         subject_key=PROJECT_1,
                     )
             assert int(proj_scope.id) in archived
-            await drain_memory_jobs(deps)
-            assert any(s.tenant_id == 1 and s.scope_id == int(proj_scope.id) for s in custom_index.delete_specs)
-            assert not any(rec.scope_id == int(proj_scope.id) for rec in custom_index.rows.values())
+            with tenant_scope(1):
+                async with m.sessions() as db:
+                    scope_row = await db.get(MemoryScope, proj_scope.id)
+                    assert scope_row is not None and scope_row.archived is True
+                    item_row = await db.get(MemoryItem, item_id)
+                    assert item_row is not None and item_row.kind == MemoryKind.FACT.value
     finally:
         unregister_memory_index_backend("custom_qdrant")
         unregister_write_policy_plugin("pii_blocker")
@@ -431,59 +431,8 @@ async def test_native_embedding_column_written_and_runtime_settings_builder(tmp_
         await drain_memory_jobs(m.deps)
         with tenant_scope(1):
             async with m.sessions() as db:
-                proj = await db.scalar(select(MemoryProjection).where(MemoryProjection.item_id == item_id))
-                assert proj is not None
-                assert proj.embedding is not None and proj.embedding == proj.embedding_json
-                assert proj.embedding_dim == 7 and proj.embedding_key == "stub:d7"
-
-
-def test_migration_009_sqlite_upgrade_and_downgrade(tmp_path: Path) -> None:
-    import importlib.util
-    import sqlalchemy as sa
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
-    mig_path = REPO_ROOT / "migrations" / "versions" / "009_memory_pgvector_hnsw.py"
-    spec = importlib.util.spec_from_file_location("mig_009", mig_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert mod.revision == "009" and mod.down_revision == "008"
-
-    engine = sa.create_engine(f"sqlite:///{tmp_path / 'mig009.db'}")
-    with engine.begin() as conn:
-        conn.execute(
-            sa.text(
-                "CREATE TABLE yp_memory_projection ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "tenant_id INTEGER NOT NULL, "
-                "scope_id INTEGER NOT NULL, "
-                "item_id INTEGER NOT NULL, "
-                "revision INTEGER NOT NULL, "
-                "index_generation VARCHAR(64) NOT NULL, "
-                "search_text TEXT NOT NULL, "
-                "embedding_json TEXT, "
-                "embedding_key VARCHAR(64), "
-                "embedding_dim INTEGER)"
-            )
-        )
-        conn.execute(
-            sa.text(
-                "INSERT INTO yp_memory_projection "
-                "(tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding_json, embedding_key, embedding_dim) "
-                "VALUES (1, 10, 1, 1, 'g1', '周报', '[0.1,0.2]', 'm1:d2', 2)"
-            )
-        )
-        ctx = MigrationContext.configure(conn)
-        with Operations.context(ctx):
-            mod.upgrade()
-        cols = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(yp_memory_projection)")).all()}
-        assert "embedding" in cols
-        backfilled = conn.execute(sa.text("SELECT embedding FROM yp_memory_projection WHERE item_id = 1")).scalar_one()
-        assert backfilled == "[0.1,0.2]"
-
-        with Operations.context(ctx):
-            mod.downgrade()
-        cols_after = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(yp_memory_projection)")).all()}
-        assert "embedding" not in cols_after
-    engine.dispose()
+                row = await db.scalar(select(MemoryItem).where(MemoryItem.id == item_id))
+                assert row is not None
+                assert "华东一期周五验收" in row.search_text
+                assert row.embedding is not None and not hasattr(row, "embedding_json")
+                assert row.embedding_dim == 7 and row.embedding_key == "stub:d7" and row.embedding_revision == 1

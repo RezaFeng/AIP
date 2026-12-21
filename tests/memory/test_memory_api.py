@@ -44,7 +44,8 @@ async def test_memory_api_crud_etag_and_isolation(tmp_path: Path) -> None:
 
         search = await client.get("/api/v2/memories/search", params={"scope_kind": "personal", "q": "周报阻塞", "context_window": 32768}, headers=owner)
         assert search.status_code == 200, search.text
-        assert search.json()["budget_tokens"] == int(32768 * 0.05) and search.json()["items"] == []
+        assert search.json()["budget_tokens"] == int(32768 * 0.05)
+        assert [row["item"]["id"] for row in search.json()["items"]] == [item["id"]]
 
         forgotten = await client.post(f"/api/v2/memories/{item['id']}/forget", json={}, headers={**owner, "If-Match": '"v2"'})
         assert forgotten.status_code == 200 and forgotten.json()["state"] == "forgotten" and forgotten.json()["content"] == ""

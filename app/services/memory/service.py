@@ -62,9 +62,7 @@ from app.services.memory.jobs import (
     execute_memory_extract_job,
     execute_memory_index_job,
     get_memory_source_loader,
-    list_memory_reconcile_tenant_ids,
     rebuild_memory_index,
-    reconcile_memory_projections,
     register_memory_source_loader,
     register_run_sources_for_extraction,
     register_space_message_for_extraction,
@@ -114,8 +112,8 @@ from app.services.memory.store_pg import (
     PgMemoryStore,
     add_evidence,
     archive_container_scopes,
+    build_search_text,
     claim_digest,
-    enqueue_index_delete,
     enqueue_index_upsert,
     enqueue_memory_job,
     get_or_create_scope,
@@ -169,7 +167,6 @@ __all__ = [
     "derive_delegated_access",
     "disabled_plan",
     "drain_memory_jobs",
-    "enqueue_index_delete",
     "enqueue_index_upsert",
     "enqueue_memory_extraction",
     "enqueue_memory_job",
@@ -187,7 +184,6 @@ __all__ = [
     "invalidate_memory_sources",
     "list_memory_items",
     "load_scopes",
-    "list_memory_reconcile_tenant_ids",
     "memory_runtime_or_none",
     "on_run_messages_deleted",
     "on_space_message_withdrawn",
@@ -197,7 +193,6 @@ __all__ = [
     "recall_budget_tokens",
     "recall_for_run",
     "recall_in_scopes",
-    "reconcile_memory_projections",
     "register_memory_source_loader",
     "register_run_sources_for_extraction",
     "register_space_message_for_extraction",
@@ -584,20 +579,36 @@ async def create_memory_item(db: AsyncSession, actor: MemoryActor, body: MemoryC
 
 
 async def revise_memory_item(db: AsyncSession, actor: MemoryActor, item_id: int, expected_revision: int, body: MemoryReviseIn) -> MemoryItemOut:
-    """条件更新生效条目：scope + id + expected_revision + state 校验，旧版本返回 412。"""
+    """条件更新生效条目：同事务同步维护 search_text，文本变更时清空旧向量并入队异步回填，旧版本返回 412。"""
     item, scope = await load_item_and_scope(db, actor.tenant_id, item_id)
     await authorize_scope_row(db, actor, scope, manage=True)
-    values: dict[str, Any] = {"revision": MemoryItem.revision + 1, "confirmed_by_user_id": actor.user_id, "confirmed_at": shanghai_now(naive=True)}
+    new_subject = body.subject.strip() if body.subject is not None else item.subject
+    new_content = body.content.strip() if body.content is not None else item.content
+    new_applies_when = (body.applies_when.strip() or None) if body.applies_when is not None else item.applies_when
+    text_changed = (new_subject != item.subject) or (new_content != item.content) or (new_applies_when != item.applies_when)
+    values: dict[str, Any] = {
+        "revision": MemoryItem.revision + 1,
+        "confirmed_by_user_id": actor.user_id,
+        "confirmed_at": shanghai_now(naive=True),
+    }
     if body.subject is not None:
-        values["subject"] = body.subject.strip()
+        values["subject"] = new_subject
     if body.content is not None:
-        values["content"] = body.content.strip()
+        values["content"] = new_content
     if body.applies_when is not None:
-        values["applies_when"] = body.applies_when.strip() or None
+        values["applies_when"] = new_applies_when
     if body.valid_to is not None:
         values["valid_to"] = body.valid_to
     if body.pinned is not None:
         values["pinned"] = body.pinned
+    if text_changed:
+        values["search_text"] = build_search_text(new_subject, new_content, new_applies_when)
+        values["embedding"] = None
+        values["embedding_key"] = None
+        values["embedding_dim"] = None
+        values["embedding_revision"] = None
+    else:
+        values["embedding_revision"] = case((MemoryItem.embedding.is_not(None), MemoryItem.revision + 1), else_=None)
     result = await db.execute(
         update(MemoryItem)
         .where(
@@ -615,16 +626,19 @@ async def revise_memory_item(db: AsyncSession, actor: MemoryActor, item_id: int,
         raise _precondition_failed()
     await db.refresh(item)
     add_evidence(db, item, (EvidenceRef(MemorySourceType.MANUAL.value, f"user:{actor.user_id}", f"r{item.revision}"),))
-    await enqueue_index_upsert(db, item, generation=_generation())
+    needs_embed = text_changed or item.embedding is None
+    if needs_embed:
+        await enqueue_index_upsert(db, item, generation=_generation())
     await db.flush()
     out = (await serialize_items(db, [item], {int(scope.id): scope}))[0]
     await db.commit()
-    await _wake(MEMORY_INDEX_WAKEUP)
+    if needs_embed:
+        await _wake(MEMORY_INDEX_WAKEUP)
     return out
 
 
 async def forget_memory_item(db: AsyncSession, actor: MemoryActor, item_id: int, expected_revision: int, body: MemoryForgetIn) -> MemoryItemOut:
-    """遗忘：取消可见性、清空正文与关联待审副本、保留不含正文的抑制墓碑并异步清理派生索引。"""
+    """遗忘：同事务取消可见性、清空正文/search_text/向量与关联待审副本，并保留不含正文的抑制墓碑。"""
     item, scope = await load_item_and_scope(db, actor.tenant_id, item_id)
     await authorize_scope_row(db, actor, scope, manage=True)
     result = await db.execute(
@@ -640,6 +654,11 @@ async def forget_memory_item(db: AsyncSession, actor: MemoryActor, item_id: int,
             revision=MemoryItem.revision + 1,
             content="",
             applies_when=None,
+            search_text="",
+            embedding=None,
+            embedding_key=None,
+            embedding_dim=None,
+            embedding_revision=None,
             pinned=False,
             pref_key=None,
             review_note=(body.note or None),
@@ -662,14 +681,17 @@ async def forget_memory_item(db: AsyncSession, actor: MemoryActor, item_id: int,
     for proposal in pending:
         proposal.state = MemoryItemState.INVALIDATED.value
         proposal.content = ""
+        proposal.search_text = ""
+        proposal.embedding = None
+        proposal.embedding_key = None
+        proposal.embedding_dim = None
+        proposal.embedding_revision = None
         proposal.revision = int(proposal.revision) + 1
         await suppress_item_evidence(db, proposal, MemorySuppressionReason.FORGOTTEN)
     await db.refresh(item)
-    await enqueue_index_delete(db, item)
     await db.flush()
     out = (await serialize_items(db, [item], {int(scope.id): scope}))[0]
     await db.commit()
-    await _wake(MEMORY_INDEX_WAKEUP)
     return out
 
 
@@ -702,6 +724,11 @@ async def review_memory_proposal(
                 state=MemoryItemState.REJECTED.value,
                 revision=MemoryItem.revision + 1,
                 content="",
+                search_text="",
+                embedding=None,
+                embedding_key=None,
+                embedding_dim=None,
+                embedding_revision=None,
                 review_note=body.note,
                 confirmed_by_user_id=actor.user_id,
                 confirmed_at=now,
@@ -728,6 +755,11 @@ async def review_memory_proposal(
             .values(
                 state=MemoryItemState.APPLIED.value,
                 revision=MemoryItem.revision + 1,
+                search_text="",
+                embedding=None,
+                embedding_key=None,
+                embedding_dim=None,
+                embedding_revision=None,
                 confirmed_by_user_id=actor.user_id,
                 confirmed_at=now,
                 review_note=body.note or proposal.review_note,
@@ -737,10 +769,17 @@ async def review_memory_proposal(
         if proposal_applied.rowcount != 1:
             await db.rollback()
             raise _precondition_failed()
+        new_subject = (body.subject or proposal.subject).strip()
+        new_content = (body.content or proposal.content).strip()
         target_values: dict[str, Any] = {
-            "subject": (body.subject or proposal.subject).strip(),
-            "content": (body.content or proposal.content).strip(),
+            "subject": new_subject,
+            "content": new_content,
             "applies_when": proposal.applies_when,
+            "search_text": build_search_text(new_subject, new_content, proposal.applies_when),
+            "embedding": None,
+            "embedding_key": None,
+            "embedding_dim": None,
+            "embedding_revision": None,
             "valid_from": proposal.valid_from,
             "valid_to": proposal.valid_to,
             "revision": MemoryItem.revision + 1,
@@ -781,17 +820,24 @@ async def review_memory_proposal(
         await db.flush()
         result_item = target
     else:
+        new_subject = body.subject.strip() if body.subject is not None else proposal.subject
+        new_content = body.content.strip() if body.content is not None else proposal.content
         activate_values: dict[str, Any] = {
             "state": MemoryItemState.ACTIVE.value,
             "revision": MemoryItem.revision + 1,
+            "search_text": build_search_text(new_subject, new_content, proposal.applies_when),
+            "embedding": None,
+            "embedding_key": None,
+            "embedding_dim": None,
+            "embedding_revision": None,
             "confirmed_by_user_id": actor.user_id,
             "confirmed_at": now,
             "review_note": body.note or proposal.review_note,
         }
         if body.subject is not None:
-            activate_values["subject"] = body.subject.strip()
+            activate_values["subject"] = new_subject
         if body.content is not None:
-            activate_values["content"] = body.content.strip()
+            activate_values["content"] = new_content
         try:
             async with db.begin_nested():
                 activated = await db.execute(

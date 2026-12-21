@@ -38,6 +38,7 @@ from app.services.memory.store_pg import (
     MemoryWriteCommand,
     MemoryWriteResult,
     add_evidence,
+    build_search_text,
     enqueue_index_upsert,
     find_conflict,
     load_scopes,
@@ -541,6 +542,7 @@ async def write_memory(
         confirmed_at=now if state == MemoryItemState.ACTIVE else None,
         extractor_version=extractor_version,
         review_note=review_note,
+        search_text=build_search_text(cmd.subject, cmd.content, cmd.applies_when) if state == MemoryItemState.ACTIVE else "",
     )
     try:
         async with db.begin_nested():

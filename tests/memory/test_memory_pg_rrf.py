@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""真 PostgreSQL（pgvector/pgvector:pg16）SQL CTE 双路 RRF、无扫描截断、范围与租户过滤、SKIP LOCKED 领取实测。
+"""真 PostgreSQL（pgvector/pgvector:pg16）单表 yp_memory_item SQL CTE 双路 RRF、范围与租户过滤、SKIP LOCKED 领取实测。
 
 需设置 YPOINT_MEMORY_PG_URL（如 postgresql+asyncpg://postgres:pw@127.0.0.1:55731/ypmem）指向临时库，否则跳过。
 """
@@ -15,9 +15,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemorySourceType
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import Base
-from app.models.memory import MemoryScope
+from app.models.memory import MemoryItem, MemoryScope
 from app.services.memory.index_pg import RRF_K, MemoryIndexDeps, PgHybridMemoryIndex
-from app.services.memory.protocols import MemoryProjectionRecord, ProjectionDeleteSpec, ScopedSearchQuery
+from app.services.memory.protocols import ScopedSearchQuery
 from app.services.memory.service import (
     EvidenceRef,
     MemoryDeps,
@@ -29,12 +29,13 @@ from app.services.memory.service import (
     recall_in_scopes,
     write_memory,
 )
+from app.services.memory.store_pg import encode_embedding
 from tests.memory.support import StubEmbedder, StubResolver, item_of
 
 PG_URL = os.environ.get("YPOINT_MEMORY_PG_URL")
 pytestmark = pytest.mark.skipif(not PG_URL, reason="未配置 YPOINT_MEMORY_PG_URL 临时 PostgreSQL")
 
-TABLES = [Base.metadata.tables[name] for name in ("yp_memory_scope", "yp_memory_item", "yp_memory_evidence", "yp_memory_job", "yp_memory_projection")]
+TABLES = [Base.metadata.tables[name] for name in ("yp_memory_scope", "yp_memory_item", "yp_memory_evidence", "yp_memory_job")]
 DIM = 7
 
 
@@ -50,7 +51,6 @@ async def pg_sessions():
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(lambda c: MemoryScope.metadata.drop_all(c, tables=TABLES))
         await conn.run_sync(lambda c: MemoryScope.metadata.create_all(c, tables=TABLES))
-        await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_yp_memory_projection_trgm ON yp_memory_projection USING gin (search_text gin_trgm_ops)"))
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
@@ -59,32 +59,62 @@ async def pg_sessions():
         await engine.dispose()
 
 
-def _rec(item_id: int, text_: str, vec: tuple[float, ...] | None, *, scope_id: int = 10, tenant_id: int = 1, revision: int = 1) -> MemoryProjectionRecord:
-    return MemoryProjectionRecord(
+def _item(
+    item_id: int,
+    text_: str,
+    vec: tuple[float, ...] | None,
+    *,
+    scope_id: int = 10,
+    tenant_id: int = 1,
+    revision: int = 1,
+    state: str = "active",
+) -> MemoryItem:
+    return MemoryItem(
+        id=item_id,
         tenant_id=tenant_id,
         scope_id=scope_id,
-        item_id=item_id,
-        revision=revision,
-        index_generation="g1",
+        kind="fact",
+        subject="测试",
+        content=text_,
         search_text=text_,
-        embedding=vec,
+        revision=revision,
+        state=state,
+        origin=MemoryItemOrigin.MANUAL.value,
+        embedding=encode_embedding(vec) if vec is not None else None,
         embedding_key=f"stub:d{DIM}" if vec is not None else None,
+        embedding_dim=DIM if vec is not None else None,
+        embedding_revision=revision if vec is not None else None,
+    )
+
+
+def _replace_text(query: ScopedSearchQuery, new_text: str) -> ScopedSearchQuery:
+    return ScopedSearchQuery(
+        tenant_id=query.tenant_id,
+        scope_ids=query.scope_ids,
+        text=new_text,
+        index_generation=query.index_generation,
+        limit=query.limit,
+        query_embedding=query.query_embedding,
+        embedding_key=query.embedding_key,
     )
 
 
 @pytest.mark.anyio
 async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_sessions) -> None:
     index = PgHybridMemoryIndex(MemoryIndexDeps(sessions=pg_sessions))
-    await index.upsert_projections(
-        [
-            _rec(1, "华东一期验收日期定在周五", _vec(0, 4)),
-            _rec(2, "华南一期验收日期定在周三", _vec(0, 5)),
-            _rec(3, "华东一期合同按含税金额统计", _vec(3, 4)),
-            _rec(4, "默认周报先列风险", _vec(1, 2)),
-            _rec(5, "华东一期验收日期定在周五（他人范围）", _vec(0, 4), scope_id=11),
-            _rec(6, "华东一期验收日期定在周五（他租户）", _vec(0, 4), tenant_id=2),
-        ]
-    )
+    with system_cross_tenant_scope("seed_pg_rrf"):
+        async with pg_sessions.begin() as db:
+            db.add_all(
+                [
+                    _item(1, "华东一期验收日期定在周五", _vec(0, 4)),
+                    _item(2, "华南一期验收日期定在周三", _vec(0, 5)),
+                    _item(3, "华东一期合同按含税金额统计", _vec(3, 4)),
+                    _item(4, "默认周报先列风险", _vec(1, 2)),
+                    _item(5, "华东一期验收日期定在周五（他人范围）", _vec(0, 4), scope_id=11),
+                    _item(6, "华东一期验收日期定在周五（他租户）", _vec(0, 4), tenant_id=2),
+                    _item(7, "华东一期验收日期定在周五（已遗忘）", _vec(0, 4), state="forgotten"),
+                ]
+            )
     assert await index.available_extensions(1) == frozenset({"pg_trgm", "vector"})
     query = ScopedSearchQuery(
         tenant_id=1, scope_ids=(10,), text="华东一期哪天验收", index_generation="g1", limit=5, query_embedding=_vec(0, 4), embedding_key=f"stub:d{DIM}"
@@ -95,26 +125,21 @@ async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_session
     assert hits[0].lexical_score > 0 and hits[0].semantic_score > 0.99
     assert all(h.scope_id == 10 for h in hits)
 
-    semantic_only = await index.search(replace_text(query, "完全无关的词"))
+    semantic_only = await index.search(_replace_text(query, "完全无关的词"))
     assert semantic_only[0].item_id == 1 and semantic_only[0].lexical_score == 0.0
-
-    await index.upsert_projections([_rec(1, "旧版本不应覆盖", _vec(1), revision=0)])
-    await index.upsert_projections([_rec(4, "默认周报先列风险和阻塞", _vec(1, 2), revision=2)])
-    with tenant_scope(1):
-        async with pg_sessions() as db:
-            rows = dict((await db.execute(text("SELECT item_id, search_text FROM yp_memory_projection WHERE tenant_id = 1 AND item_id IN (1, 4)"))).all())
-    assert rows[1] == "华东一期验收日期定在周五" and rows[4].endswith("和阻塞")
 
     with tenant_scope(1):
         async with pg_sessions.begin() as db:
             await db.execute(
                 text(
-                    "INSERT INTO yp_memory_projection "
-                    "(tenant_id, scope_id, item_id, revision, index_generation, search_text, create_time, update_time, is_deleted, status) "
-                    "SELECT 1, 10, 100000 + g, 1, 'g1', '填充记录 ' || g, now(), now(), 0, 1 FROM generate_series(1, 25000) AS g"
+                    "INSERT INTO yp_memory_item "
+                    "(id, tenant_id, scope_id, kind, subject, content, search_text, revision, state, pinned, origin, "
+                    "create_time, update_time, is_deleted, status) "
+                    "SELECT 100000 + g, 1, 10, 'fact', '填充', '填充记录 ' || g, '填充记录 ' || g, 1, 'active', false, 'manual', now(), now(), 0, 1 "
+                    "FROM generate_series(1, 25000) AS g"
                 )
             )
-    await index.upsert_projections([_rec(999999, "蓝桥付款条件预付三成", None)])
+            db.add(_item(999999, "蓝桥付款条件预付三成", None))
     deep = await index.search(ScopedSearchQuery(tenant_id=1, scope_ids=(10,), text="蓝桥预付", index_generation="g1", limit=3))
     assert deep and deep[0].item_id == 999999
 
@@ -128,21 +153,6 @@ async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_session
         async with pg_sessions.begin() as db:
             await db.execute(text("CREATE EXTENSION vector"))
     index.reset_capabilities()
-
-    await index.delete_projections(ProjectionDeleteSpec(tenant_id=1, item_ids=(1,)))
-    assert 1 not in {h.item_id for h in await index.search(query)}
-
-
-def replace_text(query: ScopedSearchQuery, new_text: str) -> ScopedSearchQuery:
-    return ScopedSearchQuery(
-        tenant_id=query.tenant_id,
-        scope_ids=query.scope_ids,
-        text=new_text,
-        index_generation=query.index_generation,
-        limit=query.limit,
-        query_embedding=query.query_embedding,
-        embedding_key=query.embedding_key,
-    )
 
 
 @pytest.mark.anyio

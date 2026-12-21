@@ -28,7 +28,8 @@ from app.services.memory.protocols import (
 from app.services.memory.store_pg import (
     MEMORY_INDEX_WAKEUP,
     MemoryDeps,
-    enqueue_embedding_key_rebuilds,
+    enqueue_stale_embeddings,
+    has_stale_embedding_items,
 )
 from app.services.runtime.streaming.bus import notify_worker_wakeup
 
@@ -144,25 +145,23 @@ class RecallCoordinator:
                 logger.info("记忆检索插件超时或失败，仅保留常驻条目：{}", type(exc).__name__)
 
         store = deps.store_backend
-        mismatch_detected = False
-        uses_pg_projection = bool(getattr(deps.index, "uses_projection_table", False))
+        stale_embeddings_detected = False
         with tenant_scope(tenant_id):
             async with deps.sessions() as db:
                 residents = await store.load_resident_items(db, tenant_id, scope_ids)
                 verified = await store.verify_recallable_items(db, tenant_id, scope_ids, candidates)
-                if embedding_key is not None and uses_pg_projection:
+                if embedding_key is not None:
                     try:
-                        mismatch_detected = await store.has_embedding_key_mismatch(
+                        stale_embeddings_detected = await has_stale_embedding_items(
                             db,
                             tenant_id,
                             scope_ids,
-                            index_generation=settings.index_generation,
                             active_embedding_key=embedding_key,
                         )
                     except Exception as exc:
-                        logger.debug("向量键漂移探测跳过：{}", type(exc).__name__)
+                        logger.debug("向量陈旧状态探测跳过：{}", type(exc).__name__)
 
-        if mismatch_detected and embedding_key is not None:
+        if stale_embeddings_detected and embedding_key is not None:
             await self._trigger_embedding_rebuild(tenant_id, scope_ids, active_embedding_key=embedding_key)
 
         resident_ids = {int(r.id) for r in residents}
@@ -217,32 +216,32 @@ class RecallCoordinator:
         return RecallResult(items=tuple(picked), budget_tokens=budget_tokens, used_tokens=used, semantic_enabled=query_vec is not None), by_item
 
     async def _trigger_embedding_rebuild(self, tenant_id: int, scope_ids: tuple[int, ...], *, active_embedding_key: str) -> None:
-        """检测到当前活跃 embedding_key 与范围内源条目投影存在缺行/漂移时，仅记录有界修复提示（常数级 SQL 开销）。"""
+        """检测到当前活跃 embedding_key 与范围内生效条目向量缺失或陈旧时，登记有界异步回填任务。"""
         deps = self._deps
         created = 0
         hint_limit = min(16, max(1, int(deps.settings.index_batch_size)))
         try:
             with tenant_scope(tenant_id):
                 async with deps.sessions.begin() as db:
-                    created = await enqueue_embedding_key_rebuilds(
+                    created, _cursor, _has_more = await enqueue_stale_embeddings(
                         db,
                         tenant_id,
                         scope_ids,
-                        index_generation=deps.settings.index_generation,
+                        generation=deps.settings.index_generation,
                         active_embedding_key=active_embedding_key,
                         max_items=hint_limit,
                     )
             if created > 0:
                 await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
                 logger.info(
-                    "检测到记忆投影缺失或向量模型漂移，已登记有界修复提示 tenant_id={} scopes={} key={} jobs={}",
+                    "检测到记忆向量缺失或模型变更，已登记异步回填 tenant_id={} scopes={} key={} jobs={}",
                     tenant_id,
                     len(scope_ids),
                     active_embedding_key,
                     created,
                 )
         except Exception as exc:
-            logger.warning("记忆向量漂移补建入队失败：{}", type(exc).__name__)
+            logger.warning("记忆向量回填补建入队失败：{}", type(exc).__name__)
 
     async def recall_for_run(self, run_id: str, *, tenant_id: int, query: str, context_window: int | None) -> RecallResult:
         deps = self._deps

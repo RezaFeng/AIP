@@ -23,7 +23,7 @@ from app.core.enums.memory import (
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection, MemoryScope
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.schemas.memory import MemoryCreateIn, MemoryForgetIn, MemoryReviewIn, MemoryReviseIn, MemoryScopeTargetIn
 from app.services.memory.hooks import (
@@ -127,14 +127,14 @@ async def test_forget_clears_content_tombstones_and_blocks_reextraction(tmp_path
             async with m.sessions() as db:
                 item = await db.scalar(select(MemoryItem).where(MemoryItem.state == MemoryItemState.ACTIVE.value))
                 assert item is not None and item.origin == "extractor" and item.content == "周报先列风险"
-                assert await db.scalar(select(MemoryProjection.id).where(MemoryProjection.item_id == item.id)) is not None
+                assert item.search_text and "周报先列风险" in item.search_text
             async with m.sessions() as db:
                 forgotten = await forget_memory_item(db, ACTOR, item.id, item.revision, MemoryForgetIn(note="不再需要"))
         assert forgotten.state == MemoryItemState.FORGOTTEN and forgotten.content == "" and not forgotten.recallable
-        await drain_memory_jobs(m.deps)
         with tenant_scope(1):
             async with m.sessions() as db:
-                assert await db.scalar(select(MemoryProjection.id).where(MemoryProjection.item_id == item.id)) is None
+                refreshed = await db.get(MemoryItem, item.id)
+                assert refreshed is not None and refreshed.search_text == "" and refreshed.embedding is None and refreshed.embedding_key is None
                 tombstones = (await db.scalars(select(MemoryEvidence).where(MemoryEvidence.item_id == item.id))).all()
                 assert tombstones and all(t.suppressed and t.suppression_reason == "forgotten" for t in tombstones)
 
@@ -501,5 +501,5 @@ async def test_micro_batch_indexing_and_embedding_key_drift_self_healing(tmp_pat
         await drain_memory_jobs(m.deps)
         with tenant_scope(1):
             async with m.sessions() as db:
-                keys = set((await db.scalars(select(MemoryProjection.embedding_key))).all())
+                keys = set((await db.scalars(select(MemoryItem.embedding_key).where(MemoryItem.state == MemoryItemState.ACTIVE.value))).all())
                 assert keys == {"stub:d8"}
