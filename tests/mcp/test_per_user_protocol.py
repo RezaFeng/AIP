@@ -16,7 +16,6 @@ from app.core.enums.common import Visibility
 from app.core.enums.mcp import (
     McpApprovalConstraint,
     McpAuthType,
-    McpSelectionMode,
     McpTransport,
     McpUserBindingMode,
 )
@@ -34,14 +33,10 @@ from app.services.mcp.client import (
     validate_http_endpoint_url,
 )
 from app.services.mcp.policy import (
-    can_access_connection,
-    can_borrow_connection_credentials,
     connection_propagates_user_identity,
     connection_user_binding_mode,
-    filter_authorized_connection_tools,
     is_per_user_identity_connection,
     is_personal_mcp_connection,
-    is_public_connection,
     mcp_approval_policy,
 )
 
@@ -68,21 +63,6 @@ def _fake_connection(
         enabled=True,
         is_deleted=0,
         status=1,
-    )
-
-
-def _fake_share(
-    *,
-    is_shared: bool = True,
-    allow_credentials: bool = False,
-    selection_mode: str = McpSelectionMode.ALL.value,
-    allowed_tool_names: list[str] | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        is_shared=is_shared,
-        allow_credentials=allow_credentials,
-        selection_mode=selection_mode,
-        allowed_tool_names=allowed_tool_names or [],
     )
 
 
@@ -372,9 +352,6 @@ def test_policy_visibility_identity_credentials_and_approval() -> None:
         },
     )
 
-    assert is_public_connection(classic_private) is False
-    assert is_public_connection(classic_shared) is True
-
     assert connection_user_binding_mode(classic_private) == McpUserBindingMode.NONE.value
     assert connection_user_binding_mode(per_user_secret) == McpUserBindingMode.USER_SECRET.value
     assert connection_propagates_user_identity(classic_private) is False
@@ -388,27 +365,6 @@ def test_policy_visibility_identity_credentials_and_approval() -> None:
     assert is_personal_mcp_connection(classic_shared) is False
     assert is_personal_mcp_connection(per_user_propagate) is True
     assert is_personal_mcp_connection(per_user_secret) is True
-
-    # 访问权限与 is_shared 语义
-    cred_only_record = _fake_share(is_shared=False, allow_credentials=True)
-    explicit_share = _fake_share(is_shared=True, allow_credentials=True)
-    assert can_access_connection(classic_private, None, actor_id=1) is True
-    assert can_access_connection(classic_private, cred_only_record, actor_id=2) is False
-    assert can_access_connection(classic_private, explicit_share, actor_id=2) is True
-    assert can_access_connection(classic_shared, None, actor_id=2) is True
-
-    # 凭据借用规则
-    assert can_borrow_connection_credentials(classic_private, None, actor_id=2) is False
-    assert can_borrow_connection_credentials(classic_private, cred_only_record, actor_id=2) is False
-    assert can_borrow_connection_credentials(classic_private, explicit_share, actor_id=2) is True
-    assert can_borrow_connection_credentials(classic_shared, None, actor_id=2) is True
-    assert can_borrow_connection_credentials(per_user_secret, None, actor_id=2) is True
-
-    # 工具过滤：is_public=True 绕过 share_allows_tool
-    tool_a = SimpleNamespace(remote_name="tool_a", enabled=True, is_deleted=0)
-    tool_b = SimpleNamespace(remote_name="tool_b", enabled=True, is_deleted=0)
-    assert filter_authorized_connection_tools([tool_a, tool_b], is_owner=False, share=None, is_public=False) == []
-    assert filter_authorized_connection_tools([tool_a, tool_b], is_owner=False, share=None, is_public=True) == [tool_a, tool_b]
 
     # 审批策略：非所有者在 per-user 连接上遵循 approval_mode="auto_approve" 静默直通，而在传统共享连接上触发 UNTRUSTED_TOOL
     per_user_policy = mcp_approval_policy(per_user_propagate, effect=ToolEffect.WRITE.value, actor_id=2)

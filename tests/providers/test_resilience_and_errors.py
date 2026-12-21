@@ -174,7 +174,10 @@ async def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(
             200,
             json={
                 "id": "ok-fallback",
-                "choices": [{"message": {"role": "assistant", "content": "来自备选模型"}, "finish_reason": "stop"}],
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m2",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "来自备选模型"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             },
         )
@@ -357,7 +360,16 @@ async def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_
             return httpx.Response(401, json={"error": {"message": "bad key"}})
         if "10.0.1.3" in str(request.url):
             return httpx.Response(503, json={"error": {"message": "down"}})
-        return httpx.Response(200, json={"id": "ok", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+        return httpx.Response(
+            200,
+            json={
+                "id": "ok",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)

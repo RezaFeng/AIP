@@ -1,1243 +1,525 @@
 # -*- coding: utf-8 -*-
-"""基于 Pydantic AI 原生 OpenAIChatModel / OpenAIResponsesModel 的薄 B2B 弹性装饰层：并发准入、半开熔断、Fallback 与 Embedding/Rerank。"""
-
+"""基于 Pydantic AI 2.81 原生 OpenAIChatModel / OpenAIResponsesModel 的弹性网关与 Embedding/Rerank。"""
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections import namedtuple
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 import time
-from types import EllipsisType
-from typing import Any, ClassVar, Literal, cast
-
+from types import EllipsisType, MappingProxyType
+from typing import Any, Literal, TypeVar, cast
 import httpx
 import openai
 from openai.types import chat
+from pydantic_ai import ModelSettings, RequestUsage, RunContext
 from pydantic_ai.embeddings.openai import OpenAIEmbeddingModel, OpenAIEmbeddingSettings
-from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelRequestTimeout, ModelTimeoutError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.openai import (
-    OMIT, LenientChatCompletion, OpenAIChatModel, OpenAIChatModelSettings,
-    OpenAIResponsesModel, OpenAIResponsesModelSettings, OpenAIStreamedResponse,
-)
+import pydantic_ai.exceptions as pe
+import pydantic_ai.messages as pm
+from pydantic_ai.models import Model, ModelRequestParameters as _Params, StreamedResponse
+import pydantic_ai.models.openai as poai
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+from pydantic_ai.settings import merge_model_settings
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
+from sqlalchemy.ext.asyncio import AsyncSession as _DB, async_sessionmaker
 from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCallRole, ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCapability as _CAP, ModelKind as _MK, ModelThinkingMode as _MTM, ProviderKind as _PK
 from app.core.lifespan import register_shutdown_hook
 from app.core.registry import PluginSlot
 from app.core.security import RequestActorContext
 from app.core.tenant import system_cross_tenant_scope
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog as _MC, ProviderConnection as _PC
 from app.services.auth.grants import GrantPrincipalContext
 from app.services.auth.tenants import get_tenant_max_model_concurrency
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
-from app.services.providers.availability import (
-    effective_capabilities, filter_authorized_model_ids, resolve_grant_principal_context,
-)
-from app.services.providers.client_pool import (
-    ClientRevokedError, TransportProfile, close_all_provider_clients, credential_fingerprint, get_provider_client_pool,
-)
-from app.services.providers.dialects import (
-    DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
-    ProviderStatusError, ProviderTimeoutError, allows_sampling_params, build_thinking_payload, is_model_context_overflow,
-    resolve_dialect, resolve_effective_context_window, resolve_native_model_profile, strip_thinking_for_policy,
-    supports_max_completion_tokens,
-)
+import app.services.providers.availability as A
+import app.services.providers.client_pool as CP
+import app.services.providers.dialects as D
+import app.services.providers.resilience as R
 from app.services.providers.resilience import (
-    FAILOVER_EXCEPTIONS, MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, TargetSlotGuard,
-    get_resilience_registry, guarded_target_slot, handle_target_failure,
-    invoke_with_provider_retry as invoke_with_provider_retry, model_retry_hint as model_retry_hint,
-)
+    MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, invoke_with_provider_retry as invoke_with_provider_retry,
+    model_retry_hint as model_retry_hint)
 
-_NO_THINK_TAGS: tuple[str, str] = ("\x00__ypoint_no_think_open__\x00", "\x00__ypoint_no_think_close__\x00")
-_DEFAULT_PROFILE = OpenAIModelProfile(
-    supports_tools=True, supports_text_output=True, supports_json_schema_output=True,
-    supports_json_object_output=True, supports_image_input=True, default_structured_output_mode="native",
-)
-_GATEWAY_ROLE_USAGE: dict[str, dict[str, int]] = {}
-_CACHE_DETAIL_KEYS = ("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens")
-_REASONING_DETAIL_KEYS = ("reasoning_tokens", "output_reasoning_tokens")
-
-
-def record_gateway_role_usage(role: str | None, *, calls: int = 1, failed: bool = False, total_tokens: int = 0) -> None:
-    key = str(role or ModelCallRole.PRIMARY.value).strip() or ModelCallRole.PRIMARY.value
-    bucket = _GATEWAY_ROLE_USAGE.setdefault(key, {"calls": 0, "failed_calls": 0, "total_tokens": 0})
-    n = max(0, int(calls))
-    bucket["calls"] += n
-    if failed:
-        bucket["failed_calls"] += n
-    bucket["total_tokens"] += max(0, int(total_tokens))
-
-
-def get_gateway_role_usage_snapshot() -> dict[str, dict[str, int]]:
-    return {k: dict(v) for k, v in _GATEWAY_ROLE_USAGE.items()}
-
-
-def reset_gateway_role_usage_snapshot() -> None:
-    _GATEWAY_ROLE_USAGE.clear()
-
-
-@dataclass(frozen=True, slots=True)
-class ModelTarget:
-    """单一可执行逻辑模型与上游协议通道绑定快照。"""
-
-    model_id: int
-    provider_id: int
-    provider_kind: str
-    base_url: str
-    external_id: str
-    auth_type: str
-    model_kind: str = ModelKind.CHAT
-    auth_config: Mapping[str, Any] = field(default_factory=dict)
-    encrypted_credentials: str | None = None
-    connect_timeout_seconds: int = 5
-    first_token_timeout_seconds: int = 120
-    stream_idle_timeout_seconds: int = 30
-    max_concurrency: int | None = None
-    context_window: int | None = None
-    standard_model: str | None = None
-    max_output_tokens: int | None = None
-    embedding_dimensions: int | None = None
-    dialect: DialectProfile = field(default_factory=DialectProfile)
-    has_reasoning: bool | None = None
-    capabilities: frozenset[str] | None = None
-    tenant_max_concurrency: int | None = None
-    provider_version: int = 0
-
-    def transport_profile(self) -> TransportProfile:
-        return TransportProfile(
-            self.provider_id, self.base_url, self.connect_timeout_seconds,
-            self.first_token_timeout_seconds, self.stream_idle_timeout_seconds, self.provider_version,
-        )
-
+_T = TypeVar("_T")
+_EOF, _NO_THINK = object(), ("\x00__ypoint_no_think_open__\x00", "\x00__ypoint_no_think_close__\x00")
+_DEFAULT_PROF = OpenAIModelProfile(supports_tools=True, supports_text_output=True, supports_json_schema_output=True,
+                                   supports_json_object_output=True, supports_image_input=True, default_structured_output_mode="native")
+_CACHE_KEYS = ("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens")
+_REASONING_KEYS = ("reasoning_tokens", "output_reasoning_tokens")
+_NORM_EXCS = (D.ProviderContextOverflowError, pe.ModelContextWindowExceededError, D.ProviderTimeoutError, pe.ModelTimeoutError, pe.ModelRequestTimeout)
+_COPY_ATTRS = ("provider_response_id", "finish_reason", "state", "canonical_system", "pricing_provider", "_usage", "_usage_received")
+_PROVIDER_AUTHORITY_SESSIONS: PluginSlot[async_sessionmaker[_DB]] = PluginSlot("providers.gateway.authority_sessions")
+_MTBase = namedtuple("_MTBase", (
+    "model_id", "provider_id", "provider_kind", "base_url", "external_id", "auth_type", "model_kind", "auth_config", "encrypted_credentials",
+    "connect_timeout_seconds", "first_token_timeout_seconds", "stream_idle_timeout_seconds", "max_concurrency", "context_window", "standard_model",
+    "max_output_tokens", "embedding_dimensions", "dialect", "has_reasoning", "capabilities", "tenant_max_concurrency", "provider_version"), defaults=(
+    _MK.CHAT, MappingProxyType({}), None, 5, 120, 30, None, None, None, None, None, D.DialectProfile(), None, None, None, 0))
+class ModelTarget(_MTBase):
+    __slots__ = ()
+    def transport_profile(self) -> CP.TransportProfile:
+        fp = CP.credential_fingerprint(self.auth_type, self.encrypted_credentials)
+        return CP.TransportProfile(self.provider_id, self.base_url, self.connect_timeout_seconds,
+                                   self.first_token_timeout_seconds, self.stream_idle_timeout_seconds, self.provider_version, fp)
     def endpoint_url(self, path: str) -> str:
         return f"{self.base_url.rstrip('/')}{path if path.startswith('/') else f'/{path}'}"
-
-
-@dataclass(frozen=True, slots=True)
-class EmbeddingResult:
-    embeddings: list[list[float]]
-    dimensions: int | None
-    input_tokens: int | None
-    model_id: int
-    provider_id: int
-    latency_ms: int
-
-
-@dataclass(frozen=True, slots=True)
-class RerankItem:
-    index: int
-    score: float
-    document: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RerankResult:
-    results: list[RerankItem]
-    input_tokens: int | None
-    model_id: int
-    provider_id: int
-    latency_ms: int
-
-
-def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> ModelTarget:
-    provider_kind = provider.kind or ProviderKind.OPENAI_CHAT
-    caps = frozenset(effective_capabilities(model, provider_kind=provider_kind))
+EmbeddingResult = namedtuple("EmbeddingResult", ("embeddings", "dimensions", "input_tokens", "model_id", "provider_id", "latency_ms"))
+RerankItem = namedtuple("RerankItem", ("index", "score", "document"), defaults=(None,))
+RerankResult = namedtuple("RerankResult", ("results", "input_tokens", "model_id", "provider_id", "latency_ms"))
+def build_model_target(m: _MC, p: _PC) -> ModelTarget:
+    pk, g = p.kind or _PK.OPENAI_CHAT, getattr
+    caps = frozenset(A.effective_capabilities(m, provider_kind=pk))
+    cw = D.resolve_effective_context_window(explicit_context_window=g(m, "context_window", None), probed_context_window=g(m, "probed_context_window", None),
+                                            standard_model=g(m, "standard_model", None), external_id=m.external_id)
     return ModelTarget(
-        model_id=int(model.id or 0), provider_id=int(provider.id or 0), provider_kind=provider_kind,
-        base_url=provider.base_url, external_id=model.external_id, auth_type=getattr(provider, "auth_type", "bearer"),
-        model_kind=str(getattr(model, "model_kind", ModelKind.CHAT) or ModelKind.CHAT),
-        auth_config=dict(getattr(provider, "auth_config", None) or {}),
-        encrypted_credentials=provider.encrypted_credentials,
-        connect_timeout_seconds=int(getattr(provider, "connect_timeout_seconds", 5) or 5),
-        first_token_timeout_seconds=int(getattr(provider, "first_token_timeout_seconds", 120) or 120),
-        stream_idle_timeout_seconds=int(getattr(provider, "stream_idle_timeout_seconds", 30) or 30),
-        max_concurrency=getattr(provider, "max_concurrency", None),
-        context_window=resolve_effective_context_window(
-            explicit_context_window=getattr(model, "context_window", None),
-            probed_context_window=getattr(model, "probed_context_window", None),
-            standard_model=getattr(model, "standard_model", None), external_id=model.external_id,
-        ),
-        standard_model=getattr(model, "standard_model", None),
-        max_output_tokens=getattr(model, "max_output_tokens", None),
-        embedding_dimensions=getattr(model, "embedding_dimensions", None),
-        dialect=resolve_dialect(getattr(model, "dialect_config", None)),
-        has_reasoning=(ModelCapability.REASONING.value in caps), capabilities=caps or None,
-        provider_version=int(getattr(provider, "version", 0) or 0),
-    )
-
-
-async def resolve_model_targets(
-    db: AsyncSession, primary_model_id: int, fallback_model_ids: Sequence[int] | None = None, *,
-    actor_id: int | None = None, actor: RequestActorContext | None = None, principal_ctx: GrantPrincipalContext | None = None,
-) -> list[ModelTarget]:
-    """按 [primary, *fallback_model_ids] 批量加载已发布且具备两层 ResourceGrant 授权的模型目标（含租户并发配额）。"""
-    ordered_ids = list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))
-    if not ordered_ids:
+        int(m.id or 0), int(p.id or 0), pk, p.base_url, m.external_id, g(p, "auth_type", "bearer"), str(g(m, "model_kind", _MK.CHAT) or _MK.CHAT),
+        dict(g(p, "auth_config", None) or {}), p.encrypted_credentials, int(g(p, "connect_timeout_seconds", 5) or 5),
+        int(g(p, "first_token_timeout_seconds", 120) or 120), int(g(p, "stream_idle_timeout_seconds", 30) or 30), g(p, "max_concurrency", None),
+        cw, g(m, "standard_model", None), g(m, "max_output_tokens", None), g(m, "embedding_dimensions", None),
+        D.resolve_dialect(g(m, "dialect_config", None)), _CAP.REASONING.value in caps, caps or None, provider_version=int(g(p, "version", 0) or 0))
+async def resolve_model_targets(db: _DB, primary_model_id: int, fallback_model_ids: Sequence[int] | None = None, *, actor_id: int | None = None,
+                                actor: RequestActorContext | None = None, principal_ctx: GrantPrincipalContext | None = None) -> list[ModelTarget]:
+    ordered = list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))
+    if not ordered or not (rows := (await db.execute(select(_MC, _PC).join(_PC, _PC.id == _MC.provider_id).where(
+            _MC.id.in_(ordered), _MC.is_deleted == 0, _MC.status == 1, _MC.published_version.is_not(None),
+            _MC.model_kind == _MK.CHAT, _PC.is_deleted == 0, _PC.status == 1))).all()):
         return []
-    rows = (
-        await db.execute(
-            select(ModelCatalog, ProviderConnection)
-            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(
-                ModelCatalog.id.in_(ordered_ids), ModelCatalog.is_deleted == 0, ModelCatalog.status == 1,
-                ModelCatalog.published_version.is_not(None), ModelCatalog.model_kind == ModelKind.CHAT,
-                ProviderConnection.is_deleted == 0, ProviderConnection.status == 1,
-            )
-        )
-    ).all()
-    if not rows:
-        return []
-    resolved_tid, ctx = await resolve_grant_principal_context(db, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx)
-    authorized_ids = await filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
-    tenant_conc = await get_tenant_max_model_concurrency(db, resolved_tid) if resolved_tid is not None else None
-    by_id: dict[int, ModelTarget] = {}
-    for model, provider in rows:
-        if authorized_ids is not None and int(model.id) not in authorized_ids:
-            continue
-        target = build_model_target(model, provider)
-        by_id[int(model.id)] = replace(target, tenant_max_concurrency=tenant_conc) if tenant_conc is not None else target
-    return [by_id[mid] for mid in ordered_ids if mid in by_id]
-
-
-def reported_model_usage(response: ModelResponse) -> tuple[int | None, int | None, int | None]:
-    usage = getattr(response, "usage", None)
-    if not isinstance(usage, RequestUsage):
-        return None, None, None
-    usage_reported = (getattr(response, "provider_details", None) or {}).get("usage_reported")
-    if usage_reported is False:
-        return None, None, None
-    reported_total = usage.details.get("reported_total_tokens") if isinstance(usage.details, Mapping) else None
-    if usage_reported is None and (
-        (usage.unmeasured_requests > 0 and not usage.has_values())
-        or not (usage.input_tokens > 0 or usage.output_tokens > 0 or (isinstance(reported_total, int) and reported_total > 0))
-    ):
-        return None, None, None
-    combined = usage.input_tokens + usage.output_tokens
-    return (max(reported_total, combined) if isinstance(reported_total, int) and reported_total >= 0 else combined), usage.input_tokens, usage.output_tokens
-
-
-@dataclass(frozen=True, slots=True)
-class DetailedModelUsage(Mapping[str, Any]):
-    total_tokens: int | None = None
-    input_tokens: int | None = None
-    cached_input_tokens: int | None = None
-    output_tokens: int | None = None
-    reasoning_tokens: int | None = None
-    ttft_ms: int | None = None
-    served_model_id: int | None = None
-    served_provider_id: int | None = None
-    model_name: str | None = None
-    _KEYS: ClassVar[tuple[str, ...]] = (
-        "total_tokens", "input_tokens", "cached_input_tokens", "output_tokens",
-        "reasoning_tokens", "ttft_ms", "served_model_id", "served_provider_id", "model_name",
-    )
-
-    def __getitem__(self, key: str) -> Any:
-        if key in self._KEYS:
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._KEYS)
-
-    def __len__(self) -> int:
-        return len(self._KEYS)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {key: getattr(self, key) for key in self._KEYS}
-
-
-def _usage_detail_int(usage: RequestUsage, primary: int, keys: tuple[str, ...], reported: bool) -> int | None:
-    if primary > 0:
-        return int(primary)
-    details = usage.details if isinstance(usage.details, Mapping) else {}
-    for key in keys:
-        if type(raw := details.get(key)) is int and raw >= 0:
-            return raw
-    return int(primary) if reported else None
-
-
-def reported_detailed_usage(response: ModelResponse) -> DetailedModelUsage:
-    total, input_tokens, output_tokens = reported_model_usage(response)
-    usage, meta = getattr(response, "usage", None), getattr(response, "provider_details", None) or {}
-    present = isinstance(usage, RequestUsage) and (total is not None or input_tokens is not None or output_tokens is not None)
-    served_prov = meta.get("served_provider_id")
-    if type(served_prov) is not int:
-        served_prov = meta.get("provider_id")
-    raw_name = meta.get("model_name")
-    return DetailedModelUsage(
-        total_tokens=total, input_tokens=input_tokens, output_tokens=output_tokens,
-        cached_input_tokens=(
-            _usage_detail_int(usage, usage.cache_read_tokens, _CACHE_DETAIL_KEYS, bool(meta.get("cached_input_tokens_reported")))
-            if present else None
-        ),
-        reasoning_tokens=(
-            _usage_detail_int(usage, usage.output_reasoning_tokens, _REASONING_DETAIL_KEYS, bool(meta.get("reasoning_tokens_reported")))
-            if present else None
-        ),
-        ttft_ms=meta.get("ttft_ms") if type(meta.get("ttft_ms")) is int else None,
-        served_model_id=meta.get("served_model_id") if type(meta.get("served_model_id")) is int else None,
-        served_provider_id=served_prov if type(served_prov) is int else None,
-        model_name=raw_name if isinstance(raw_name, str) else (response.model_name if isinstance(response.model_name, str) else None),
-    )
-
-
-def _safe_header_text(value: str | None) -> str | None:
-    text = value.strip() if value else ""
-    return None if (not text or len(text) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)) else text
-
-
-def _usage_total_tokens(usage: Any) -> int:
-    return int(getattr(usage, "total_tokens", 0) or 0) or (
-        int(getattr(usage, "input_tokens", 0) or 0) + int(getattr(usage, "output_tokens", 0) or 0)
-    )
-
-
-def _build_target_profile(target: ModelTarget) -> OpenAIModelProfile:
-    d = target.dialect
-    native = resolve_native_model_profile(
-        target.external_id, standard_model=target.standard_model,
-        provider_kind=target.provider_kind, model_kind=target.model_kind,
-    )
-    if target.capabilities is not None:
-        has_tools = ModelCapability.TOOLS.value in target.capabilities
-        has_vision = ModelCapability.VISION.value in target.capabilities
-        has_structured = ModelCapability.STRUCTURED_OUTPUT.value in target.capabilities
-        has_reasoning = ModelCapability.REASONING.value in target.capabilities
-    else:
-        has_tools = bool(native.get("supports_tools", True))
-        has_vision = bool(native.get("supports_image_input", True))
-        has_structured = bool(native.get("supports_json_schema_output", True))
-        has_reasoning = bool(target.has_reasoning) if target.has_reasoning is not None else bool(
-            native.get("supports_thinking", False) or native.get("openai_supports_reasoning", False)
-        )
-    if d.structured_output_mode == "prompted":
-        structured_mode: Literal["native", "tool", "prompted"] = "prompted"
-        supports_json_schema = False
-    elif d.structured_output_mode in {"json_schema", "native"}:
-        structured_mode = "native" if has_structured else ("tool" if has_tools else "prompted")
-        supports_json_schema = has_structured
-    else:
-        structured_mode = "tool" if has_tools else "prompted"
-        supports_json_schema = False
-    thinking_tags = (
-        _NO_THINK_TAGS if not d.parse_inline_think_tags
-        else (d.think_open_tag, d.think_close_tag)
-        if (d.think_open_tag, d.think_close_tag) != ("<think>", "</think>") or "thinking_tags" not in native
-        else native["thinking_tags"]
-    )
-    overlay: OpenAIModelProfile = {
-        "supports_tools": has_tools, "supports_image_input": has_vision,
-        "supports_json_schema_output": supports_json_schema, "default_structured_output_mode": structured_mode,
-        "supports_thinking": has_reasoning, "openai_supports_reasoning": has_reasoning,
-        "thinking_tags": thinking_tags,
-        "context_window": target.context_window if target.context_window is not None else native.get("context_window"),
-        "openai_chat_thinking_field": native.get("openai_chat_thinking_field") or "reasoning_content",
+    tid, ctx = await A.resolve_grant_principal_context(db, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx)
+    auth_ids = await A.filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
+    tc = await get_tenant_max_model_concurrency(db, tid) if tid is not None else None
+    by_id = {int(m.id): (t._replace(tenant_max_concurrency=tc) if tc is not None else t)
+             for m, p in rows if (auth_ids is None or int(m.id) in auth_ids) and (t := build_model_target(m, p))}
+    return [by_id[mid] for mid in ordered if mid in by_id]
+def reported_detailed_usage(resp: pm.ModelResponse) -> dict[str, Any]:
+    u, meta, tot, it, ot = getattr(resp, "usage", None), getattr(resp, "provider_details", None) or {}, None, None, None
+    ud = u.details if isinstance(u, RequestUsage) and isinstance(u.details, Mapping) else {}
+    if isinstance(u, RequestUsage) and meta.get("usage_reported") is not False:
+        rt, comb = ud.get("reported_total_tokens"), u.input_tokens + u.output_tokens
+        if meta.get("usage_reported") is True or (not (u.unmeasured_requests > 0 and not u.has_values())
+                                                  and (comb > 0 or (isinstance(rt, int) and rt > 0))):
+            tot, it, ot = (max(rt, comb) if isinstance(rt, int) and rt >= 0 else comb), u.input_tokens, u.output_tokens
+    ok = isinstance(u, RequestUsage) and (tot is not None or it is not None or ot is not None)
+    def _d(v: int, ks: tuple[str, ...], flg: str) -> int | None:
+        return None if not ok else (int(v) if v > 0 else next((x for k in ks if type(x := ud.get(k)) is int and x >= 0), int(v) if meta.get(flg) else None))
+    sp = meta.get("served_provider_id") if type(meta.get("served_provider_id")) is int else meta.get("provider_id")
+    return {"total_tokens": tot, "input_tokens": it, "output_tokens": ot,
+            "cached_input_tokens": _d(u.cache_read_tokens if ok and isinstance(u, RequestUsage) else 0, _CACHE_KEYS, "cached_input_tokens_reported"),
+            "reasoning_tokens": _d(u.output_reasoning_tokens if ok and isinstance(u, RequestUsage) else 0, _REASONING_KEYS, "reasoning_tokens_reported"),
+            "ttft_ms": meta.get("ttft_ms") if type(meta.get("ttft_ms")) is int else None,
+            "served_model_id": meta.get("served_model_id") if type(meta.get("served_model_id")) is int else None,
+            "served_provider_id": sp if type(sp) is int else None,
+            "model_name": meta["model_name"] if isinstance(meta.get("model_name"), str) else (resp.model_name if isinstance(resp.model_name, str) else None)}
+def _provider_for_target(t: ModelTarget, client: openai.AsyncOpenAI) -> OpenAIProvider | OpenAICompatibleProvider:
+    host = ""
+    with suppress(httpx.InvalidURL):
+        host = (httpx.URL(t.base_url).host or "").lower()
+    return (OpenAIProvider(openai_client=client) if (host == "api.openai.com" or host.endswith(".openai.com"))
+            else OpenAICompatibleProvider(f"provider_{t.provider_id}", openai_client=client))
+def _pool_signer(t: ModelTarget) -> tuple[CP.ProviderClientPool, Any]:
+    pool = CP.get_provider_client_pool()
+    return pool, pool.get_signer(t.provider_id, t.auth_type, t.auth_config, t.encrypted_credentials, provider_version=t.provider_version)
+def _build_target_profile(t: ModelTarget) -> OpenAIModelProfile:
+    d, caps, nat = t.dialect, t.capabilities, D.resolve_native_model_profile(
+        t.external_id, standard_model=t.standard_model, provider_kind=t.provider_kind, model_kind=t.model_kind)
+    ht, hv, hj = ((_CAP.TOOLS.value in caps) if caps is not None else bool(nat.get("supports_tools", True)),
+                  (_CAP.VISION.value in caps) if caps is not None else bool(nat.get("supports_image_input", True)),
+                  (_CAP.STRUCTURED_OUTPUT.value in caps) if caps is not None else bool(nat.get("supports_json_schema_output", True)))
+    hr = ((_CAP.REASONING.value in caps) if caps is not None else bool(t.has_reasoning) if t.has_reasoning is not None
+          else bool(nat.get("supports_thinking") or nat.get("openai_supports_reasoning")))
+    is_nat = d.structured_output_mode in {"json_schema", "native"}
+    smode: Literal["native", "tool", "prompted"] = (
+        "prompted" if d.structured_output_mode == "prompted" else ("native" if hj else ("tool" if ht else "prompted"))
+        if is_nat else ("tool" if ht else "prompted"))
+    tags = (_NO_THINK if not d.parse_inline_think_tags else (d.think_open_tag, d.think_close_tag)
+            if (d.think_open_tag, d.think_close_tag) != ("<think>", "</think>") or "thinking_tags" not in nat else nat["thinking_tags"])
+    ov: OpenAIModelProfile = {
+        "supports_tools": ht, "supports_image_input": hv, "supports_json_schema_output": hj if is_nat else False, "default_structured_output_mode": smode,
+        "supports_thinking": hr, "openai_supports_reasoning": hr, "thinking_tags": tags,
+        "context_window": t.context_window if t.context_window is not None else nat.get("context_window"),
+        "openai_chat_thinking_field": nat.get("openai_chat_thinking_field") or "reasoning_content",
         "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
-        "openai_supports_strict_tool_definition": False,
-        "openai_chat_supports_max_completion_tokens": supports_max_completion_tokens(target.external_id),
-        "openai_chat_function_tools_require_reasoning_off": False,
-        "openai_chat_supports_allowed_tools": False,
-    }
-    if not has_reasoning:
-        overlay["thinking_always_enabled"] = False
-        overlay["thinking_enabled_by_default"] = False
-    return cast(OpenAIModelProfile, merge_profile(native, overlay))
-
-
-def _stamp_details(
-    existing: Mapping[str, Any] | None, *, target: ModelTarget, model_name: str | None,
-    usage: RequestUsage, usage_reported: bool, ttft_ms: int | None, upstream_id: str | None,
-) -> dict[str, Any]:
-    details, u_det = dict(existing or {}), usage.details if isinstance(usage.details, Mapping) else {}
-    details.update({
-        "model_name": model_name or target.external_id,
-        "served_model_id": target.model_id, "served_provider_id": target.provider_id, "provider_id": target.provider_id,
-        "usage_reported": usage_reported,
-        "cached_input_tokens_reported": bool(usage_reported and (usage.cache_read_tokens > 0 or any(k in u_det for k in _CACHE_DETAIL_KEYS))),
-        "reasoning_tokens_reported": bool(usage_reported and (usage.output_reasoning_tokens > 0 or any(k in u_det for k in _REASONING_DETAIL_KEYS))),
-    })
-    if ttft_ms is not None:
-        details["ttft_ms"] = ttft_ms
-    if upstream_id:
-        details.setdefault("upstream_id", upstream_id)
-    return details
-
-
-def _has_dedicated_reasoning(obj: Any, custom_field: str | None = None) -> bool:
-    for field_name in (custom_field, "reasoning", "reasoning_content"):
-        if field_name and isinstance(val := (obj.get(field_name) if isinstance(obj, Mapping) else getattr(obj, field_name, None)), str) and val:
-            return True
-    return False
-
-
-class _PrefillThinkStreamedResponse(OpenAIStreamedResponse):
-    """仅用于 initial_in_think=True：短缓冲前缀并在非专用推理流首片正文前补齐开标签。"""
-
+        "openai_supports_strict_tool_definition": False, "openai_chat_supports_max_completion_tokens": D.supports_max_completion_tokens(t.external_id),
+        "openai_chat_function_tools_require_reasoning_off": False, "openai_chat_supports_allowed_tools": False,
+        **({} if hr else {"thinking_always_enabled": False, "thinking_enabled_by_default": False})}
+    return cast(OpenAIModelProfile, merge_profile(nat, ov))
+def _stamp(existing: Mapping[str, Any] | None, t: ModelTarget, name: str | None, u: RequestUsage,
+           rep: bool, ttft: int | None, uid: str | None) -> dict[str, Any]:
+    det, ud = dict(existing or {}), u.details if isinstance(u.details, Mapping) else {}
+    det.update({"model_name": name or t.external_id, "served_model_id": t.model_id, "served_provider_id": t.provider_id, "provider_id": t.provider_id,
+                "usage_reported": rep, "cached_input_tokens_reported": bool(rep and (u.cache_read_tokens > 0 or any(k in ud for k in _CACHE_KEYS))),
+                "reasoning_tokens_reported": bool(rep and (u.output_reasoning_tokens > 0 or any(k in ud for k in _REASONING_KEYS))),
+                **({"ttft_ms": ttft} if ttft is not None else {})})
+    if uid:
+        det.setdefault("upstream_id", uid)
+    return det
+def _has_reasoning(obj: Any, custom: str | None = None) -> bool:
+    return any(bool(f and isinstance(v := (obj.get(f) if isinstance(obj, Mapping) else getattr(obj, f, None)), str) and v)
+               for f in (custom, "reasoning", "reasoning_content"))
+class _PrefillThinkStreamedResponse(poai.OpenAIStreamedResponse):
     async def validate_chunks(self) -> AsyncIterator[chat.ChatCompletionChunk]:
-        open_tag = self._model_profile.get("thinking_tags", ("<think>", "</think>"))[0]
-        custom_field = self._model_profile.get("openai_chat_thinking_field")
-        decided = not isinstance(open_tag, str) or not open_tag
-        prefix_buf, pending = "", []
-
-        def _drain(attach_text: str | None = None) -> list[chat.ChatCompletionChunk]:
-            nonlocal prefix_buf
-            if attach_text:
-                for item in reversed(pending):
-                    if item.choices and item.choices[0].delta is not None:
-                        item.choices[0].delta.content = attach_text
-                        break
-            prefix_buf = ""
-            drained = list(pending)
-            pending.clear()
-            return drained
-
+        tag, cf = self._model_profile.get("thinking_tags", ("<think>", "</think>"))[0], self._model_profile.get("openai_chat_thinking_field")
+        decided, buf = (not isinstance(tag, str) or not tag), ""
         async for chunk in super().validate_chunks():
-            if decided:
-                yield chunk
-                continue
-            choice = chunk.choices[0] if chunk.choices else None
-            delta = choice.delta if choice is not None else None
-            if delta is not None and _has_dedicated_reasoning(delta, custom_field):
-                decided = True
-                for buffered in _drain(prefix_buf or None):
-                    yield buffered
-                yield chunk
-                continue
-            content = delta.content if delta is not None else None
-            terminating = bool(choice is None or choice.finish_reason or (delta is not None and (delta.tool_calls or delta.refusal)))
-            if isinstance(content, str) and content and delta is not None:
-                combined = prefix_buf + content
-                if len(combined) < len(open_tag) and open_tag.startswith(combined) and not terminating:
-                    prefix_buf, delta.content = combined, None
-                    pending.append(chunk)
-                    continue
-                decided = True
-                for buffered in _drain():
-                    yield buffered
-                delta.content = combined if combined.startswith(open_tag) else (open_tag + combined)
-                yield chunk
-            elif content is not None and not isinstance(content, str):
-                decided = True
-                for buffered in _drain((open_tag + prefix_buf) if prefix_buf else None):
-                    yield buffered
-                yield chunk
-            elif pending:
-                if terminating:
-                    decided = True
-                    for buffered in _drain((open_tag + prefix_buf) if prefix_buf else None):
-                        yield buffered
-                    yield chunk
-                else:
-                    if delta is not None and content == "":
-                        delta.content = None
-                    pending.append(chunk)
-            else:
-                yield chunk
-
-        if pending:
-            attach = (prefix_buf if (decided or prefix_buf.startswith(open_tag)) else (open_tag + prefix_buf)) if prefix_buf else None
-            for buffered in _drain(attach):
-                yield buffered
-
-
-class _GatewayOpenAIChatModel(OpenAIChatModel):
-    """薄包装原生 OpenAIChatModel：处理 stream_options、initial_in_think 预填与最小兼容字段补全。"""
-
+            if not decided:
+                ch, dl = (chunk.choices[0] if chunk.choices else None), (chunk.choices[0].delta if chunk.choices else None)
+                cnt, term = (dl.content if dl else None), bool(ch is None or ch.finish_reason or (dl and (dl.tool_calls or dl.refusal)))
+                if dl and _has_reasoning(dl, cf):
+                    decided, dl.content, buf = True, (buf or dl.content), ""
+                elif dl and isinstance(cnt, str) and cnt:
+                    if len(comb := buf + cnt) < len(tag) and tag.startswith(comb) and not term:
+                        buf, dl.content = comb, None
+                    else:
+                        decided, dl.content, buf = True, (comb if comb.startswith(tag) else tag + comb), ""
+                elif (cnt is not None and not isinstance(cnt, str)) or (buf and term):
+                    decided, buf = True, ("" if not (buf and dl) else (setattr(dl, "content", tag + buf) or ""))
+                elif buf and dl and cnt == "":
+                    dl.content = None
+            yield chunk
+class _GatewayOpenAIChatModel(poai.OpenAIChatModel):
     def __init__(self, *args: Any, supports_stream_usage: bool = True, initial_in_think: bool = False, **kwargs: Any) -> None:
-        self._supports_stream_usage, self._initial_in_think = supports_stream_usage, initial_in_think
+        self._ssu, self._iit = supports_stream_usage, initial_in_think
         super().__init__(*args, **kwargs)
-
-    @property
-    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        return _PrefillThinkStreamedResponse if self._initial_in_think else OpenAIStreamedResponse
-
-    def _get_stream_options(self, model_settings: OpenAIChatModelSettings) -> Any:
-        return OMIT if not self._supports_stream_usage else super()._get_stream_options(model_settings)
-
-    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-        payload = response.model_dump(warnings=False)
-        payload["object"] = payload.get("object") or "chat.completion"
-        payload["created"] = 0 if payload.get("created") is None else payload["created"]
-        payload["model"] = payload.get("model") or self.model_name
-        open_tag = self.profile.get("thinking_tags", ("<think>", "</think>"))[0]
-        custom_field = self.profile.get("openai_chat_thinking_field")
-        for idx, choice in enumerate(payload.get("choices") or ()):
-            if not isinstance(choice, dict):
-                continue
-            choice["index"] = idx if choice.get("index") is None else choice["index"]
-            choice["finish_reason"] = choice.get("finish_reason") or "stop"
-            msg = choice.get("message")
-            if (
-                self._initial_in_think and isinstance(open_tag, str) and open_tag and isinstance(msg, dict)
-                and not _has_dedicated_reasoning(msg, custom_field)
-                and isinstance(msg.get("content"), str) and msg["content"] and not msg["content"].startswith(open_tag)
-            ):
-                msg["content"] = open_tag + msg["content"]
-        return LenientChatCompletion.model_validate(payload)
-
-
-def _reraise_normalized(exc: Exception, *, phase: str = "first_token", emitted: bool = False) -> None:
-    if isinstance(exc, (ProviderContextOverflowError, ModelContextWindowExceededError, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout)):
-        norm = exc
-    elif is_model_context_overflow(exc):
-        norm = ProviderContextOverflowError("模型上下文窗口已满")
-        norm.__cause__ = exc
-    elif isinstance(exc, (TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
-        norm = ProviderTimeoutError("模型上游响应超时", phase=phase)
-    else:
-        norm = exc
+    streamed_response_cls = cast(Any, property(lambda self: _PrefillThinkStreamedResponse if self._iit else poai.OpenAIStreamedResponse))
+    def _get_stream_options(self, model_settings: poai.OpenAIChatModelSettings) -> Any:
+        return poai.OMIT if not self._ssu else super()._get_stream_options(model_settings)
+    def validate_completion(self, response: chat.ChatCompletion) -> poai.LenientChatCompletion:
+        if not self._iit:
+            return super().validate_completion(response)
+        pl, tag = response.model_dump(warnings=False), self.profile.get("thinking_tags", ("<think>", "</think>"))[0]
+        cf = self.profile.get("openai_chat_thinking_field")
+        for ch in pl.get("choices") or ():
+            if (isinstance(tag, str) and tag and isinstance(msg := (ch.get("message") if isinstance(ch, dict) else None), dict)
+                    and not _has_reasoning(msg, cf) and isinstance(msg.get("content"), str) and msg["content"] and not msg["content"].startswith(tag)):
+                msg["content"] = tag + msg["content"]
+        return poai.LenientChatCompletion.model_validate(pl)
+def _mark(exc: BaseException, attr: str) -> None:
+    with suppress(Exception):
+        setattr(exc, attr, True)
+def _reraise_norm(exc: Exception, *, phase: str = "first_token", emitted: bool = False) -> None:
+    norm = (exc if isinstance(exc, _NORM_EXCS) else D.ProviderContextOverflowError("模型上下文窗口已满") if D.is_model_context_overflow(exc)
+            else D.ProviderTimeoutError("模型上游响应超时", phase=phase)
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException, openai.APITimeoutError)) else exc)
     if emitted:
-        _mark_flag(norm, "_gateway_emitted_data")
+        _mark(norm, "_gateway_emitted_data")
     if norm is not exc:
         raise norm from exc
     raise exc
-
-
-def _mark_flag(exc: BaseException, attr: str) -> None:
-    with suppress(Exception):
-        setattr(exc, attr, True)
-
-
-def _resolve_qos_context(qos_lane: QoSLane | None, request_context: RequestContext | None) -> tuple[QoSLane, RequestContext | None]:
-    lane = qos_lane if qos_lane is not None else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
-    ctx = replace(request_context, qos_lane=lane) if request_context is not None and request_context.qos_lane != lane else request_context
-    return lane, ctx
-
-
-def _target_slot(
-    target: ModelTarget, *, sync_redis: bool = True, lease_ttl_seconds: float | None = None,
-    tenant_id: int | None = None, tenant_max_concurrency: int | None = None, qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
-):
-    ttl = lease_ttl_seconds if lease_ttl_seconds is not None else float(target.first_token_timeout_seconds + target.stream_idle_timeout_seconds + 60)
-    wait_cap = 5.0 if qos_lane == QoSLane.P2_BACKGROUND else 30.0
-    return guarded_target_slot(
-        target.model_id, target.provider_id, max_concurrency=target.max_concurrency,
-        wait_timeout_seconds=min(float(target.first_token_timeout_seconds), wait_cap), lease_ttl_seconds=ttl,
-        sync_redis=sync_redis, tenant_id=tenant_id,
-        tenant_max_concurrency=tenant_max_concurrency if tenant_max_concurrency is not None else target.tenant_max_concurrency,
-        qos_lane=qos_lane,
-    )
-
-
-async def _failover_or_cooldown(
-    exc: Exception, target: ModelTarget, remaining: Sequence[ModelTarget], slot: TargetSlotGuard, *, emitted: bool = False,
-) -> bool:
-    return await handle_target_failure(
-        exc, model_id=target.model_id, current_context_window=target.context_window,
-        remaining_context_windows=[c.context_window for c in remaining],
-        is_probe=slot.is_probe, emitted_to_caller=emitted,
-    )
-
-
+def _resolve_qos(qos_lane: QoSLane | None, ctx: RequestContext | None) -> tuple[QoSLane, RequestContext | None]:
+    lane = qos_lane if qos_lane is not None else (ctx.qos_lane if ctx is not None else QoSLane.P0_INTERACTIVE)
+    return lane, (replace(ctx, qos_lane=lane) if ctx is not None and ctx.qos_lane != lane else ctx)
+async def _failover_stream(
+    candidates: Sequence[ModelTarget], iterate: Callable[[ModelTarget], AsyncIterator[_T]], *, sync_redis: bool = False,
+    tenant_id: int | None = None, tenant_conc: int | None = None, qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
+    failover_excs: tuple[type[Exception], ...] = R.FAILOVER_EXCEPTIONS, is_cancelled: Callable[[], bool] | None = None,
+    on_reset: Callable[[], None] | None = None, on_success: Callable[[ModelTarget], None] | None = None,
+) -> AsyncIterator[_T]:
+    cands, last = list(candidates), cast(Exception | None, None)
+    for idx, t in enumerate(cands):
+        if is_cancelled and is_cancelled():
+            return
+        emitted, slot = False, cast(R.TargetSlotGuard | None, None)
+        ttl = float(t.first_token_timeout_seconds + t.stream_idle_timeout_seconds + 60)
+        wait = min(float(t.first_token_timeout_seconds), 5.0 if qos_lane == QoSLane.P2_BACKGROUND else 30.0)
+        try:
+            async with R.guarded_target_slot(
+                t.model_id, t.provider_id, max_concurrency=t.max_concurrency, wait_timeout_seconds=wait, lease_ttl_seconds=ttl, sync_redis=sync_redis,
+                tenant_id=tenant_id, tenant_max_concurrency=tenant_conc if tenant_conc is not None else t.tenant_max_concurrency,
+            ) as slot:
+                async for ev in iterate(t):
+                    emitted = True
+                    yield ev
+                if not (is_cancelled and is_cancelled()):
+                    slot.succeeded = True
+                    await R.get_resilience_registry().record_success(t.model_id)
+                    if on_success:
+                        on_success(t)
+                return
+        except (*failover_excs, D.ModelCircuitOpenError) as exc:
+            last, rem = exc, cands[idx + 1 :]
+            if is_cancelled and is_cancelled():
+                raise
+            if (bool(rem) and not emitted) if slot is None else await R.handle_target_failure(
+                exc, model_id=t.model_id, current_context_window=t.context_window, remaining_context_windows=[c.context_window for c in rem],
+                is_probe=slot.is_probe, emitted_to_caller=emitted):
+                if on_reset:
+                    on_reset()
+                continue
+            if idx > 0:
+                _mark(exc, "_gateway_failed_over")
+            raise
+    if last is not None:
+        if len(cands) > 1:
+            _mark(last, "_gateway_failed_over")
+        raise last
+async def _failover_run(candidates: Sequence[ModelTarget], invoke: Callable[[ModelTarget], Awaitable[_T]], **kw: Any) -> _T:
+    async def _once(t: ModelTarget) -> AsyncIterator[_T]:
+        yield await invoke(t)
+    res: Any = None
+    async for item in _failover_stream(candidates, _once, **kw):
+        res = item
+    return cast(_T, res)
 @dataclass
 class GatewayStreamedResponse(StreamedResponse):
-    """原生 OpenAIStreamedResponse / OpenAIResponsesStreamedResponse 的薄 B2B 弹性装饰流。"""
-
     _gateway: "GatewayModel"
-    _messages: list[ModelMessage]
+    _messages: list[pm.ModelMessage]
     _model_settings: Mapping[str, Any]
     _candidates: list[ModelTarget]
-    _model_name: str = field(init=False)
-    _provider_url: str = field(init=False)
-    _provider_name: str = field(init=False)
-    _timestamp: datetime = field(default_factory=lambda: datetime.now(UTC), init=False)
-    _active_inner: StreamedResponse | None = field(default=None, init=False, repr=False)
-    _raw_model_request_parameters: ModelRequestParameters = field(init=False, repr=False)
-
+    model_name = cast(Any, property(lambda self: self._mn))
+    provider_name = cast(Any, property(lambda self: self._pn))
+    provider_url = cast(Any, property(lambda self: self._pu))
+    timestamp = cast(Any, property(lambda self: self._ts))
     def __post_init__(self) -> None:
         p = self._candidates[0]
-        self._model_name, self._provider_url, self._provider_name = p.external_id, p.base_url, p.provider_kind
-        self._raw_model_request_parameters = self.model_request_parameters
-
-    @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
-    def provider_name(self) -> str:
-        return self._provider_name
-
-    @property
-    def provider_url(self) -> str:
-        return self._provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self._timestamp
-
+        self._mn, self._pu, self._pn, self._ts, self._active_inner, self._raw_params = (
+            p.external_id, p.base_url, p.provider_kind, datetime.now(UTC), cast(StreamedResponse | None, None), self.model_request_parameters)
     async def close_stream(self) -> None:
         if self._active_inner is not None:
             with suppress(Exception):
                 await self._active_inner.cancel()
-
     async def aclose(self) -> None:
-        if self._event_iterator is not None and callable(close_fn := getattr(self._event_iterator, "aclose", None)):
+        if self._event_iterator is not None and callable(fn := getattr(self._event_iterator, "aclose", None)):
             with suppress(Exception):
-                await close_fn()
+                await fn()
         await self.close_stream()
-
-    def _reset_for_next_candidate(self) -> None:
+    def _reset(self) -> None:
         self.__dict__.pop("_parts_manager", None)
-        self.model_request_parameters = self._raw_model_request_parameters
-        self._usage, self._usage_received, self.state = RequestUsage(), None, "complete"
+        self.model_request_parameters, self._usage, self._usage_received, self.state = self._raw_params, RequestUsage(), None, "complete"
         self.provider_response_id = self.provider_details = self.finish_reason = self._active_inner = None
-
-    def _sync_from_inner(self, inner: StreamedResponse, target: ModelTarget, *, ttft_ms: int) -> None:
-        self._model_name = inner.model_name or target.external_id
-        self._provider_url, self._provider_name = inner.provider_url or target.base_url, target.provider_kind
-        self.provider_response_id, self.finish_reason, self.state = inner.provider_response_id, inner.finish_reason, inner.state
-        self.canonical_system, self.pricing_provider = inner.canonical_system, inner.pricing_provider
-        self._usage, self._usage_received = inner._usage, inner._usage_received
-        inner_details = inner.provider_details
-        if self.finish_reason is None and not self._parts_manager.get_parts():
-            fb = inner.get()
-            self.finish_reason, inner_details = fb.finish_reason, fb.provider_details or inner_details
-        usage_reported = inner._usage_received is True or (
-            inner._usage_received is None and inner._usage.has_values() and inner._usage.unmeasured_requests == 0
-        )
-        self.provider_details = _stamp_details(
-            inner_details, target=target, model_name=self._model_name, usage=inner._usage,
-            usage_reported=usage_reported, ttft_ms=ttft_ms, upstream_id=self.provider_response_id,
-        )
-
-    async def _stream_target_once(self, target: ModelTarget) -> AsyncIterator[ModelResponseStreamEvent]:
-        messages = strip_thinking_for_policy(self._messages, target.dialect.reasoning_history_policy)
-        settings = self._gateway.build_target_settings(target, self._model_settings, stream=True)
-        started, loop = time.perf_counter(), asyncio.get_running_loop()
-        first_deadline, received_any, ttft_ms = loop.time() + float(target.first_token_timeout_seconds), False, None
-        self._model_name, self._provider_url, self._provider_name = target.external_id, target.base_url, target.provider_kind
-
-        async with self._gateway._borrow_delegate(target) as (delegate, _lease, abort_event, aborted_reason):
-            def _raise_if_aborted(cause: BaseException | None = None) -> None:
-                if abort_event.is_set():
-                    err = ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked")
-                    raise err from cause if cause is not None else err
-
-            stream_cm = delegate.request_stream(messages, settings, self._raw_model_request_parameters)
-            try:
-                inner = await asyncio.wait_for(stream_cm.__aenter__(), timeout=max(0.01, first_deadline - loop.time()))
-            except Exception as exc:
-                _raise_if_aborted(exc)
-                _reraise_normalized(exc, phase="first_token")
-
-            self._active_inner = inner
-            self.model_request_parameters = inner.model_request_parameters
-            self.__dict__["_parts_manager"] = inner._parts_manager
-            exit_exc: tuple[Any, Any, Any] = (None, None, None)
-            try:
-                if self.cancelled:
-                    with suppress(Exception):
-                        await inner.cancel()
-                    return
-                it = inner._get_event_iterator()
-                while True:
-                    if abort_event.is_set():
-                        with suppress(Exception):
-                            await inner.cancel()
-                        _raise_if_aborted()
-                    step_timeout = float(target.stream_idle_timeout_seconds) if received_any else max(0.01, first_deadline - loop.time())
-                    try:
-                        event = await asyncio.wait_for(anext(it), timeout=step_timeout)
-                    except StopAsyncIteration:
-                        break
-                    except TimeoutError as exc:
-                        err = ProviderTimeoutError("模型上游响应超时", phase="stream_idle" if received_any else "first_token")
-                        if received_any:
-                            _mark_flag(err, "_gateway_emitted_data")
-                        raise err from exc
-                    if abort_event.is_set():
-                        with suppress(Exception):
-                            await inner.cancel()
-                        _raise_if_aborted()
-                    if not received_any:
-                        received_any, ttft_ms = True, round((time.perf_counter() - started) * 1000)
-                    yield event
-                self._sync_from_inner(inner, target, ttft_ms=ttft_ms if ttft_ms is not None else round((time.perf_counter() - started) * 1000))
-            except ClientRevokedError as exc:
-                exit_exc = (type(exc), exc, exc.__traceback__)
-                raise
-            except BaseException as exc:
-                exit_exc = (type(exc), exc, exc.__traceback__)
-                _raise_if_aborted(exc)
-                if isinstance(exc, Exception):
-                    _reraise_normalized(exc, phase="stream_idle" if received_any else "first_token", emitted=received_any)
-                raise
-            finally:
-                self._active_inner = None
-                with suppress(Exception):
-                    await stream_cm.__aexit__(*exit_exc)
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        registry, last_error = get_resilience_registry(), None
-        for idx, target in enumerate(self._candidates):
-            if self.cancelled:
-                return
-            remaining, emitted = self._candidates[idx + 1 :], False
-            try:
-                async with _target_slot(
-                    target, sync_redis=False,
-                    tenant_id=self._gateway.tenant_id, tenant_max_concurrency=self._gateway.tenant_max_concurrency,
-                    qos_lane=self._gateway.qos_lane,
-                ) as slot:
-                    try:
-                        async for event in self._stream_target_once(target):
-                            emitted = True
-                            yield event
-                    except FAILOVER_EXCEPTIONS as exc:
-                        if self.cancelled:
-                            raise
-                        last_error = exc
-                        if await _failover_or_cooldown(exc, target, remaining, slot, emitted=emitted):
-                            self._reset_for_next_candidate()
-                            continue
-                        if idx > 0:
-                            _mark_flag(exc, "_gateway_failed_over")
-                        raise
-                    if self.cancelled:
-                        return
-                    slot.succeeded = True
-                    await registry.record_success(target.model_id)
-                    self._gateway.record_served_target(target)
-                    return
-            except ModelCircuitOpenError as exc:
-                if self.cancelled:
-                    raise
-                last_error = exc
-                if remaining and not emitted:
-                    self._reset_for_next_candidate()
-                    continue
-                if idx > 0:
-                    _mark_flag(exc, "_gateway_failed_over")
-                raise
-        if last_error is not None:
-            if len(self._candidates) > 1:
-                _mark_flag(last_error, "_gateway_failed_over")
-            raise last_error
-
-
-class GatewayModel(Model):
-    """委托原生 OpenAIChatModel / OpenAIResponsesModel 的薄 B2B 弹性装饰器。"""
-
-    def __init__(
-        self, *, model_name: str, targets: Sequence[ModelTarget], temperature: float | None = None,
-        max_tokens: int | None = None, thinking_mode: str = ModelThinkingMode.AUTO, session_id: str | None = None,
-        request_context: RequestContext | None = None, extra_body: Mapping[str, Any] | None = None,
-        tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
-    ) -> None:
-        self._model_name, self.targets = model_name, tuple(targets)
-        self._temperature, self._max_tokens = temperature, max_tokens
-        self._thinking_mode = thinking_mode or ModelThinkingMode.AUTO
-        self.qos_lane, effective_context = _resolve_qos_context(qos_lane, request_context)
-        self._session_id, self._request_context = session_id, effective_context
-        self._extra_body = dict(extra_body or {})
-        self.tenant_id = effective_context.tenant_id if effective_context is not None else None
-        self.tenant_max_concurrency = tenant_max_concurrency
-        self.last_served_model_id: int | None = None
-        self.last_served_provider_id: int | None = None
-        default_settings: ModelSettings = {}
-        primary_allows = not self.targets or allows_sampling_params(
-            self.targets[0].dialect, self._thinking_mode, provider_kind=self.targets[0].provider_kind,
-            external_id=self.targets[0].external_id, has_reasoning=self.targets[0].has_reasoning,
-        )
-        if temperature is not None and primary_allows:
-            default_settings["temperature"] = float(temperature)
-        if max_tokens is not None:
-            default_settings["max_tokens"] = int(max_tokens)
-        super().__init__(settings=default_settings or None, profile=_build_target_profile(self.targets[0]) if self.targets else _DEFAULT_PROFILE)
-
-    @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
-    def system(self) -> str:
-        return "openai"
-
-    @property
-    def _role_label(self) -> str:
-        return self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value
-
-    def prepare_request(
-        self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters,
-    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
-        return model_settings, model_request_parameters
-
-    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
-        return model_request_parameters
-
-    def record_served_target(self, target: ModelTarget) -> None:
-        self.last_served_model_id, self.last_served_provider_id = target.model_id, target.provider_id
-
-    def client_for_target(self, target: ModelTarget) -> openai.AsyncOpenAI:
-        pool = get_provider_client_pool()
-        signer = pool.get_signer(
-            target.provider_id, target.auth_type, target.auth_config,
-            target.encrypted_credentials, provider_version=target.provider_version,
-        )
-        return pool.get_openai_client(target.transport_profile(), signer, request_context=self._request_context)
-
-    def build_delegate_model(self, target: ModelTarget, *, openai_client: openai.AsyncOpenAI | None = None) -> OpenAIChatModel | OpenAIResponsesModel:
-        client = openai_client if openai_client is not None else self.client_for_target(target)
-        provider, profile = OpenAIProvider(openai_client=client), _build_target_profile(target)
-        if target.provider_kind == ProviderKind.OPENAI_RESPONSES:
-            return OpenAIResponsesModel(target.external_id, provider=provider, profile=profile)
-        return _GatewayOpenAIChatModel(
-            target.external_id, provider=provider, profile=profile,
-            supports_stream_usage=target.dialect.supports_stream_usage,
-            initial_in_think=target.dialect.parse_inline_think_tags and target.dialect.initial_in_think,
-        )
-
-    @asynccontextmanager
-    async def _borrow_delegate(self, target: ModelTarget):
-        await verify_provider_target_fresh(target.provider_id, target.provider_version)
-        async with get_provider_client_pool().borrow_openai_client(
-            target.transport_profile(), auth_type=target.auth_type, auth_config=target.auth_config,
-            encrypted_credentials=target.encrypted_credentials, request_context=self._request_context,
-        ) as lease:
-            assert lease.openai_client is not None
-            delegate = (
-                self.build_delegate_model(target)
-                if "build_delegate_model" in self.__dict__
-                else self.build_delegate_model(target, openai_client=lease.openai_client)
-            )
-            abort_event = asyncio.Event()
-            aborted_reason: list[str] = []
-
-            def _on_abort(reason: str) -> None:
-                aborted_reason.append(reason)
-                abort_event.set()
-
-            lease.register_abort_callback(_on_abort)
-            if abort_event.is_set():
-                raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked")
-            yield delegate, lease, abort_event, aborted_reason
-
-    def build_target_settings(
-        self, target: ModelTarget, model_settings: Mapping[str, Any], *, stream: bool,
-    ) -> OpenAIChatModelSettings | OpenAIResponsesModelSettings:
-        settings: dict[str, Any] = dict(model_settings)
-        if allows_sampling_params(
-            target.dialect, self._thinking_mode, provider_kind=target.provider_kind,
-            external_id=target.external_id, has_reasoning=target.has_reasoning,
-        ):
-            if (temp := settings.get("temperature", self._temperature)) is not None:
-                settings["temperature"] = float(temp)
-        else:
-            settings.pop("temperature", None)
-            settings.pop("top_p", None)
-        if (max_tokens := settings.get("max_tokens", self._max_tokens)) is not None:
-            settings["max_tokens"] = int(max_tokens)
-        if settings.get("parallel_tool_calls") is not None:
-            settings["parallel_tool_calls"] = bool(settings["parallel_tool_calls"])
-        elif target.dialect.supports_parallel_tool_calls:
-            settings["parallel_tool_calls"] = True
-        extra_headers = {str(k): str(v) for k, v in settings["extra_headers"].items()} if isinstance(settings.get("extra_headers"), Mapping) else {}
-        if self._session_id:
-            settings.setdefault("openai_user", self._session_id)
-            if (safe_sid := _safe_header_text(self._session_id)) is not None:
-                extra_headers.setdefault("X-Session-Id", safe_sid)
-            if target.provider_kind == ProviderKind.OPENAI_RESPONSES or target.dialect.send_prompt_cache_key:
-                settings.setdefault("openai_prompt_cache_key", self._session_id)
-        if extra_headers:
-            settings["extra_headers"] = extra_headers
-        thinking_patch = dict(
-            build_thinking_payload(
-                target.dialect, self._thinking_mode, provider_kind=target.provider_kind,
-                external_id=target.external_id, has_reasoning=target.has_reasoning,
-            )
-        )
-        if "reasoning_effort" in thinking_patch:
-            settings.setdefault("openai_reasoning_effort", thinking_patch.pop("reasoning_effort"))
-        extra_body = {**thinking_patch, **self._extra_body, **(dict(settings["extra_body"]) if isinstance(settings.get("extra_body"), Mapping) else {})}
-        if extra_body:
-            settings["extra_body"] = extra_body
-        if stream:
-            settings["timeout"] = target.transport_profile().build_timeout()
-            settings["first_event_timeout"] = float(target.first_token_timeout_seconds)
-        else:
-            settings["timeout"] = target.transport_profile().build_timeout(read_seconds=float(target.first_token_timeout_seconds))
-        return cast(OpenAIResponsesModelSettings if target.provider_kind == ProviderKind.OPENAI_RESPONSES else OpenAIChatModelSettings, settings)
-
-    async def _ordered_candidates(self) -> list[ModelTarget]:
-        if not self.targets:
-            return []
-        registry = get_resilience_registry()
-        await registry.sync_cooldowns_from_redis([t.model_id for t in self.targets])
-        if len(self.targets) <= 1:
-            return list(self.targets)
-        healthy = [t for t in self.targets if not registry.is_cooling(t.model_id)]
-        return healthy if healthy else sorted(self.targets, key=lambda t: registry.cooldown_remaining(t.model_id))
-
-    async def _invoke_target_once(
-        self, target: ModelTarget, messages: Sequence[ModelMessage], model_settings: Mapping[str, Any], params: ModelRequestParameters,
-    ) -> tuple[ModelResponse, int]:
-        delegated = strip_thinking_for_policy(messages, target.dialect.reasoning_history_policy)
-        settings, started = self.build_target_settings(target, model_settings, stream=False), time.perf_counter()
-        async with self._borrow_delegate(target) as (delegate, lease, _abort_event, _aborted_reason):
-            try:
-                response = await asyncio.wait_for(delegate.request(delegated, settings, params), timeout=float(target.first_token_timeout_seconds))
-            except Exception as exc:
-                if lease.is_aborted:
-                    raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
-                _reraise_normalized(exc, phase="first_token")
-        ttft_ms = round((time.perf_counter() - started) * 1000)
-        stamped = _stamp_details(
-            response.provider_details, target=target, model_name=response.model_name or target.external_id, usage=response.usage,
-            usage_reported=bool(response.usage.has_values() and response.usage.unmeasured_requests == 0),
-            ttft_ms=ttft_ms, upstream_id=response.provider_response_id,
-        )
-        return (
-            replace(response, model_name=response.model_name or target.external_id, provider_name=target.provider_kind,
-                    provider_url=response.provider_url or target.base_url, provider_details=stamped),
-            ttft_ms,
-        )
-
-    async def request(
-        self, messages: list[ModelMessage], model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        settings_map = dict(merge_model_settings(self.settings, model_settings) or {})
-        registry, candidates = get_resilience_registry(), await self._ordered_candidates()
-        if not candidates:
-            raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
-        last_error: Exception | None = None
-        for idx, target in enumerate(candidates):
-            remaining = candidates[idx + 1 :]
-            try:
-                async with _target_slot(
-                    target, sync_redis=False,
-                    tenant_id=self.tenant_id, tenant_max_concurrency=self.tenant_max_concurrency, qos_lane=self.qos_lane,
-                ) as slot:
-                    try:
-                        response, _ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
-                    except FAILOVER_EXCEPTIONS as exc:
-                        record_gateway_role_usage(self._role_label, calls=1, failed=True)
-                        last_error = exc
-                        if await _failover_or_cooldown(exc, target, remaining, slot):
-                            continue
-                        if idx > 0:
-                            _mark_flag(exc, "_gateway_failed_over")
-                        raise
-                    except BaseException:
-                        record_gateway_role_usage(self._role_label, calls=1, failed=True)
-                        raise
-                    record_gateway_role_usage(self._role_label, calls=1, failed=False, total_tokens=_usage_total_tokens(response.usage))
-                    slot.succeeded = True
-                    await registry.record_success(target.model_id)
-                    self.record_served_target(target)
-                    return response
-            except ModelCircuitOpenError as exc:
-                last_error = exc
-                if remaining:
-                    continue
-                if idx > 0:
-                    _mark_flag(exc, "_gateway_failed_over")
-                raise
-        assert last_error is not None
-        if len(candidates) > 1:
-            _mark_flag(last_error, "_gateway_failed_over")
-        raise last_error
-
-    @asynccontextmanager
-    async def request_stream(
-        self, messages: list[ModelMessage], model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters, run_context: RunContext[Any] | None = None,
-    ) -> AsyncGenerator[StreamedResponse, None]:
-        del run_context
-        settings_map = dict(merge_model_settings(self.settings, model_settings) or {})
-        candidates = await self._ordered_candidates()
-        if not candidates:
-            raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
-        streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), settings_map, candidates)
-        stream_failed = False
+    async def _stream_once(self, t: ModelTarget) -> AsyncIterator[pm.ModelResponseStreamEvent]:
+        msgs = D.strip_thinking_for_policy(self._messages, t.dialect.reasoning_history_policy)
+        started, loop, got_any, ttft, inner = time.perf_counter(), asyncio.get_running_loop(), False, None, cast(StreamedResponse | None, None)
+        first_dl, exit_exc = loop.time() + float(t.first_token_timeout_seconds), cast(tuple[Any, Any, Any], (None, None, None))
+        self._mn, self._pu, self._pn = t.external_id, t.base_url, t.provider_kind
+        t_set = self._gateway.build_target_settings(t, self._model_settings, stream=True)
+        cm = self._gateway.build_delegate_model(t).request_stream(msgs, t_set, self._raw_params)
         try:
-            yield streamed
-        except BaseException:
-            stream_failed = True
+            inner = await asyncio.wait_for(cm.__aenter__(), timeout=max(0.01, first_dl - loop.time()))
+            self._active_inner, self.model_request_parameters, self.__dict__["_parts_manager"] = inner, inner.model_request_parameters, inner._parts_manager
+            if self.cancelled:
+                await self.close_stream()
+                return
+            it = inner._get_event_iterator()
+            while (ev := await asyncio.wait_for(anext(it, _EOF), timeout=float(t.stream_idle_timeout_seconds) if got_any
+                                                else max(0.01, first_dl - loop.time()))) is not _EOF:
+                if not got_any:
+                    got_any, ttft = True, round((time.perf_counter() - started) * 1000)
+                yield cast(pm.ModelResponseStreamEvent, ev)
+            self._mn, self._pu, self._pn = inner.model_name or t.external_id, inner.provider_url or t.base_url, t.provider_kind
+            for attr in _COPY_ATTRS:
+                setattr(self, attr, getattr(inner, attr))
+            det = inner.provider_details
+            if self.finish_reason is None and not self._parts_manager.get_parts():
+                self.finish_reason, det = (fb := inner.get()).finish_reason, fb.provider_details or det
+            rep = inner._usage_received is True or (inner._usage_received is None and inner._usage.has_values() and inner._usage.unmeasured_requests == 0)
+            self.provider_details = _stamp(det, t, self._mn, inner._usage, rep,
+                                           ttft if ttft is not None else round((time.perf_counter() - started) * 1000), self.provider_response_id)
+        except BaseException as exc:
+            exit_exc = (type(exc), exc, exc.__traceback__)
+            if isinstance(exc, Exception):
+                _reraise_norm(exc, phase="stream_idle" if got_any else "first_token", emitted=got_any)
             raise
         finally:
-            stream_tokens = 0
-            with suppress(Exception):
-                stream_tokens = _usage_total_tokens(streamed.usage)
-            record_gateway_role_usage(self._role_label, calls=1, failed=stream_failed, total_tokens=stream_tokens)
+            self._active_inner = None
+            if inner is not None:
+                with suppress(Exception):
+                    await cm.__aexit__(*exit_exc)
+    def _get_event_iterator(self) -> AsyncIterator[pm.ModelResponseStreamEvent]:
+        return _failover_stream(
+            self._candidates, self._stream_once, tenant_id=self._gateway.tenant_id, tenant_conc=self._gateway.tenant_max_concurrency,
+            qos_lane=self._gateway.qos_lane, is_cancelled=lambda: self.cancelled, on_reset=self._reset, on_success=self._gateway.record_served_target)
+class GatewayModel(Model):
+    model_name = cast(Any, property(lambda self: self._model_name))
+    system = cast(Any, property(lambda _self: "openai"))
+    def __init__(
+        self, *, model_name: str, targets: Sequence[ModelTarget], temperature: float | None = None, max_tokens: int | None = None,
+        thinking_mode: str = _MTM.AUTO, session_id: str | None = None, request_context: RequestContext | None = None,
+        extra_body: Mapping[str, Any] | None = None, tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
+    ) -> None:
+        self._model_name, self.targets, self._temperature, self._max_tokens = model_name, tuple(targets), temperature, max_tokens
+        self._thinking_mode, (self.qos_lane, eff_ctx) = thinking_mode or _MTM.AUTO, _resolve_qos(qos_lane, request_context)
+        self._session_id, self._request_context, self._extra_body = session_id, eff_ctx, dict(extra_body or {})
+        self.tenant_id, self.tenant_max_concurrency = (eff_ctx.tenant_id if eff_ctx else None), tenant_max_concurrency
+        self.last_served_model_id = self.last_served_provider_id = cast(int | None, None)
+        t0 = self.targets[0] if self.targets else None
+        allow_t = t0 is None or D.allows_sampling_params(
+            t0.dialect, self._thinking_mode, provider_kind=t0.provider_kind, external_id=t0.external_id, has_reasoning=t0.has_reasoning)
+        defaults = cast(ModelSettings, {**({"temperature": float(temperature)} if temperature is not None and allow_t else {}),
+                                        **({"max_tokens": int(max_tokens)} if max_tokens is not None else {})})
+        super().__init__(settings=defaults or None, profile=_build_target_profile(t0) if t0 else _DEFAULT_PROF)
+    def prepare_request(self, model_settings: ModelSettings | None, model_request_parameters: _Params) -> tuple[ModelSettings | None, _Params]:
+        return model_settings, model_request_parameters
+    def customize_request_parameters(self, model_request_parameters: _Params) -> _Params:
+        return model_request_parameters
+    def record_served_target(self, target: ModelTarget) -> None:
+        self.last_served_model_id, self.last_served_provider_id = target.model_id, target.provider_id
+    def build_delegate_model(self, t: ModelTarget, *, openai_client: openai.AsyncOpenAI | None = None) -> poai.OpenAIChatModel | poai.OpenAIResponsesModel:
+        if openai_client is None:
+            pool, signer = _pool_signer(t)
+            openai_client = pool.get_openai_client(t.transport_profile(), signer, request_context=self._request_context)
+        prov, prof = _provider_for_target(t, openai_client), _build_target_profile(t)
+        return (poai.OpenAIResponsesModel(t.external_id, provider=prov, profile=prof) if t.provider_kind == _PK.OPENAI_RESPONSES else _GatewayOpenAIChatModel(
+            t.external_id, provider=prov, profile=prof, supports_stream_usage=t.dialect.supports_stream_usage,
+            initial_in_think=t.dialect.parse_inline_think_tags and t.dialect.initial_in_think))
+    def build_target_settings(self, t: ModelTarget, model_settings: Mapping[str, Any], *, stream: bool) -> Any:
+        s, kw = dict[str, Any](model_settings), {"provider_kind": t.provider_kind, "external_id": t.external_id, "has_reasoning": t.has_reasoning}
+        if not D.allows_sampling_params(t.dialect, self._thinking_mode, **kw):
+            [s.pop(k, None) for k in ("temperature", "top_p")]
+        elif (temp := s.get("temperature", self._temperature)) is not None:
+            s["temperature"] = float(temp)
+        s.update({**({"max_tokens": int(mt)} if (mt := s.get("max_tokens", self._max_tokens)) is not None else {}),
+                  **({"parallel_tool_calls": bool(s.get("parallel_tool_calls", True))}
+                     if s.get("parallel_tool_calls") is not None or t.dialect.supports_parallel_tool_calls else {}),
+                  "timeout": t.transport_profile().build_timeout(read_seconds=None if stream else float(t.first_token_timeout_seconds)),
+                  **({"first_event_timeout": float(t.first_token_timeout_seconds)} if stream else {})})
+        hdrs = {str(k): str(v) for k, v in s["extra_headers"].items()} if isinstance(s.get("extra_headers"), Mapping) else {}
+        if self._session_id:
+            s.setdefault("openai_user", self._session_id)
+            if (sid := self._session_id.strip()) and len(sid) <= 512 and not any(ord(c) < 32 or ord(c) == 127 for c in sid):
+                hdrs.setdefault("X-Session-Id", sid)
+            if t.provider_kind == _PK.OPENAI_RESPONSES or t.dialect.send_prompt_cache_key:
+                s.setdefault("openai_prompt_cache_key", self._session_id)
+        if hdrs:
+            s["extra_headers"] = hdrs
+        if "reasoning_effort" in (think := dict(D.build_thinking_payload(t.dialect, self._thinking_mode, **kw))):
+            s.setdefault("openai_reasoning_effort", think.pop("reasoning_effort"))
+        if extra := {**think, **self._extra_body, **(dict(s["extra_body"]) if isinstance(s.get("extra_body"), Mapping) else {})}:
+            s["extra_body"] = extra
+        return s
+    async def _prepare_call(self, model_settings: ModelSettings | None) -> tuple[dict[str, Any], list[ModelTarget]]:
+        if not self.targets:
+            raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
+        await (reg := R.get_resilience_registry()).sync_cooldowns_from_redis([t.model_id for t in self.targets])
+        cands = (list(self.targets) if len(self.targets) <= 1
+                 else ([t for t in self.targets if not reg.is_cooling(t.model_id)] or sorted(self.targets, key=lambda t: reg.cooldown_remaining(t.model_id))))
+        return dict(merge_model_settings(self.settings, model_settings) or {}), cands
+    async def _invoke_once(self, t: ModelTarget, messages: Sequence[pm.ModelMessage], model_settings: Mapping[str, Any], params: _Params) -> pm.ModelResponse:
+        delegated, started = D.strip_thinking_for_policy(messages, t.dialect.reasoning_history_policy), time.perf_counter()
+        try:
+            resp = await asyncio.wait_for(
+                self.build_delegate_model(t).request(delegated, self.build_target_settings(t, model_settings, stream=False), params),
+                timeout=float(t.first_token_timeout_seconds))
+        except Exception as exc:
+            _reraise_norm(exc, phase="first_token")
+        st = _stamp(resp.provider_details, t, resp.model_name or t.external_id, resp.usage,
+                    bool(resp.usage.has_values() and resp.usage.unmeasured_requests == 0),
+                    round((time.perf_counter() - started) * 1000), resp.provider_response_id)
+        return replace(resp, model_name=resp.model_name or t.external_id, provider_name=t.provider_kind,
+                       provider_url=resp.provider_url or t.base_url, provider_details=st)
+    async def request(self, messages: list[pm.ModelMessage], model_settings: ModelSettings | None, model_request_parameters: _Params) -> pm.ModelResponse:
+        smap, cands = await self._prepare_call(model_settings)
+        return await _failover_run(
+            cands, lambda t: self._invoke_once(t, messages, smap, model_request_parameters),
+            tenant_id=self.tenant_id, tenant_conc=self.tenant_max_concurrency, qos_lane=self.qos_lane, on_success=self.record_served_target)
+    @asynccontextmanager
+    async def request_stream(self, messages: list[pm.ModelMessage], model_settings: ModelSettings | None,
+                             model_request_parameters: _Params, run_context: RunContext[Any] | None = None) -> AsyncGenerator[StreamedResponse, None]:
+        del run_context
+        smap, cands = await self._prepare_call(model_settings)
+        streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), smap, cands)
+        try:
+            yield streamed
+        finally:
             await streamed.aclose()
-
-
 def build_chat_model(
-    model: ModelCatalog | None = None, provider: ProviderConnection | None = None, *,
-    targets: Sequence[ModelTarget] | None = None, temperature: Decimal | float | None = None,
-    max_output_tokens: int | None | EllipsisType = ..., thinking_mode: str | None = ModelThinkingMode.AUTO,
-    session_id: str | None = None, request_context: RequestContext | None = None,
-    tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
+    model: _MC | None = None, provider: _PC | None = None, *, targets: Sequence[ModelTarget] | None = None, temperature: Decimal | float | None = None,
+    max_output_tokens: int | None | EllipsisType = ..., thinking_mode: str | None = _MTM.AUTO, session_id: str | None = None,
+    request_context: RequestContext | None = None, tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
 ) -> Model:
-    if targets:
-        resolved = tuple(targets)
-    elif (
-        model is not None and provider is not None and model.provider_id == provider.id
-        and model.status == provider.status == 1 and model.is_deleted == provider.is_deleted == 0
-    ):
-        resolved = (build_model_target(model, provider),)
-    else:
+    res = (tuple(targets) if targets else (build_model_target(model, provider),)
+           if (model and provider and model.provider_id == provider.id and model.status == provider.status == 1
+               and model.is_deleted == provider.is_deleted == 0) else None)
+    if res is None:
         raise CustomException(status_code=409, custom_code=10005, detail="模型或推理通道不可用")
     return GatewayModel(
-        model_name=resolved[0].external_id, targets=resolved,
-        temperature=float(temperature) if temperature is not None else None,
-        max_tokens=None if max_output_tokens is ... else max_output_tokens,
-        thinking_mode=thinking_mode or ModelThinkingMode.AUTO, session_id=session_id,
-        request_context=request_context, 
-        tenant_max_concurrency=tenant_max_concurrency, qos_lane=qos_lane,
-    )
-
-
-async def _run_non_chat_op(
-    target: ModelTarget, *, request_context: RequestContext | None, qos_lane: QoSLane | None,
-    failover_excs: tuple[type[Exception], ...], op: Callable[[RequestContext | None, float], Awaitable[Any]],
-) -> Any:
-    lane, ctx = _resolve_qos_context(qos_lane, request_context)
-    started = time.perf_counter()
-    async with _target_slot(
-        target, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
-        tenant_id=ctx.tenant_id if ctx is not None else None, qos_lane=lane,
-    ) as slot:
-        try:
-            await verify_provider_target_fresh(target.provider_id, target.provider_version)
-            result = await op(ctx, started)
-            slot.succeeded = True
-            await get_resilience_registry().record_success(target.model_id)
-            return result
-        except failover_excs as exc:
-            await _failover_or_cooldown(exc, target, (), slot)
-            raise
-
-
+        model_name=res[0].external_id, targets=res, temperature=float(temperature) if temperature is not None else None,
+        max_tokens=None if max_output_tokens is ... else max_output_tokens, thinking_mode=thinking_mode or _MTM.AUTO,
+        session_id=session_id, request_context=request_context, tenant_max_concurrency=tenant_max_concurrency, qos_lane=qos_lane)
 async def embed_texts(
     target: ModelTarget, texts: Sequence[str], *, dimensions: int | None = None, batch_size: int = 32,
-    input_type: Literal["query", "document"] = "document", request_context: RequestContext | None = None,
-    qos_lane: QoSLane | None = None,
+    input_type: Literal["query", "document"] = "document", request_context: RequestContext | None = None, qos_lane: QoSLane | None = None,
 ) -> EmbeddingResult:
-    """基于原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入并发排队与模型熔断。"""
     if not texts:
         return EmbeddingResult([], dimensions, 0, target.model_id, target.provider_id, 0)
-    resolved_dim = dimensions or target.embedding_dimensions
-    batches = [list(texts[i : i + batch_size]) for i in range(0, len(texts), max(1, batch_size))]
-    embed_settings = OpenAIEmbeddingSettings(dimensions=int(resolved_dim)) if resolved_dim is not None else None
-
-    async def _op(ctx: RequestContext | None, started: float) -> EmbeddingResult:
-        async with get_provider_client_pool().borrow_openai_client(
-            target.transport_profile(), auth_type=target.auth_type, auth_config=target.auth_config,
-            encrypted_credentials=target.encrypted_credentials, request_context=ctx,
-        ) as lease:
-            assert lease.openai_client is not None
-            embed_model = OpenAIEmbeddingModel(target.external_id, provider=OpenAIProvider(openai_client=lease.openai_client))
-            all_vectors: list[list[float]] = []
-            total_input, saw_usage = 0, False
-            for batch in batches:
-                if lease.is_aborted:
-                    raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked")
-                try:
-                    res = await asyncio.wait_for(
-                        embed_model.embed(batch, input_type=input_type, settings=embed_settings),
-                        timeout=float(target.first_token_timeout_seconds),
-                    )
-                except Exception as exc:
-                    if lease.is_aborted:
-                        raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
-                    _reraise_normalized(exc, phase="first_token")
-                if len(res.embeddings) != len(batch):
-                    raise ValueError("Embedding 响应向量数量不匹配")
-                for vec in res.embeddings:
-                    if not vec:
-                        raise ValueError("Embedding 向量格式无效")
-                    all_vectors.append([float(v) for v in vec])
-                if res.usage.has_values() and res.usage.unmeasured_requests == 0:
-                    total_input, saw_usage = total_input + res.usage.input_tokens, True
-        dim = len(all_vectors[0]) if all_vectors else resolved_dim
-        return EmbeddingResult(
-            all_vectors, dim, total_input if saw_usage else None, target.model_id,
-            target.provider_id, round((time.perf_counter() - started) * 1000),
-        )
-
-    return await _run_non_chat_op(
-        target, request_context=request_context, 
-        qos_lane=qos_lane, failover_excs=FAILOVER_EXCEPTIONS, op=_op,
-    )
-
-
-async def rerank_documents(
-    target: ModelTarget, query: str, documents: Sequence[str], *, top_n: int | None = None,
-    request_context: RequestContext | None = None, qos_lane: QoSLane | None = None,
-) -> RerankResult:
-    """通过共享长连接池与 ProviderHttpxAuth 调用 /rerank 接口。"""
+    dim, started, (lane, eff) = dimensions or target.embedding_dimensions, time.perf_counter(), _resolve_qos(qos_lane, request_context)
+    batches, settings = [list(texts[i : i + batch_size]) for i in range(0, len(texts), max(1, batch_size))], (
+        OpenAIEmbeddingSettings(dimensions=int(dim)) if dim is not None else None)
+    async def _invoke(t: ModelTarget) -> EmbeddingResult:
+        pool, signer = _pool_signer(t)
+        em = OpenAIEmbeddingModel(t.external_id, provider=_provider_for_target(t, pool.get_openai_client(t.transport_profile(), signer, request_context=eff)))
+        vecs, total_in, saw = [], 0, False
+        for batch in batches:
+            try:
+                res = await asyncio.wait_for(em.embed(batch, input_type=input_type, settings=settings), timeout=float(t.first_token_timeout_seconds))
+            except Exception as exc:
+                _reraise_norm(exc, phase="first_token")
+            if len(res.embeddings) != len(batch) or any(not v for v in res.embeddings):
+                raise ValueError("Embedding 响应向量格式无效")
+            vecs.extend([float(v) for v in vec] for vec in res.embeddings)
+            if res.usage.has_values() and res.usage.unmeasured_requests == 0:
+                total_in, saw = total_in + res.usage.input_tokens, True
+        return EmbeddingResult(vecs, len(vecs[0]) if vecs else dim, total_in if saw else None, t.model_id, t.provider_id,
+                               round((time.perf_counter() - started) * 1000))
+    return await _failover_run([target], _invoke, sync_redis=True, tenant_id=eff.tenant_id if eff else None, qos_lane=lane)
+async def rerank_documents(target: ModelTarget, query: str, documents: Sequence[str], *, top_n: int | None = None,
+                           request_context: RequestContext | None = None, qos_lane: QoSLane | None = None) -> RerankResult:
     if not documents:
         return RerankResult([], 0, target.model_id, target.provider_id, 0)
-
-    async def _op(ctx: RequestContext | None, started: float) -> RerankResult:
-        payload: dict[str, Any] = {"model": target.external_id, "query": query, "documents": list(documents)}
-        if top_n is not None:
-            payload["top_n"] = int(top_n)
-        async with get_provider_client_pool().borrow(
-            target.transport_profile(), auth_type=target.auth_type, auth_config=target.auth_config, encrypted_credentials=target.encrypted_credentials,
-        ) as lease:
-            assert lease.signer is not None
-            try:
-                response = await lease.client.post(
-                    target.endpoint_url(target.dialect.rerank_path), json=payload, headers={"Accept": "application/json"},
-                    auth=ProviderHttpxAuth(lease.signer, http_client=lease.client, context=ctx),
-                )
-            except httpx.TimeoutException as exc:
-                raise ProviderTimeoutError("Rerank 请求超时", phase="first_token") from exc
-            except httpx.RequestError as exc:
-                if lease.is_aborted:
-                    raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
-                raise ProviderConnectionError("Rerank 连接失败") from exc
-        if response.status_code != 200:
-            try:
-                body: Any = response.json()
-            except ValueError:
-                body = response.text[:1024]
-            err = ProviderStatusError(response.status_code, body=body, headers=dict(response.headers))
-            if is_model_context_overflow(err):
-                raise ProviderContextOverflowError("模型上下文窗口已满") from err
-            raise err
-        data = response.json()
-        raw_list = data.get("results") if isinstance(data, dict) else data if isinstance(data, list) else None
-        if not isinstance(raw_list, list):
+    started, (lane, eff) = time.perf_counter(), _resolve_qos(qos_lane, request_context)
+    async def _invoke(t: ModelTarget) -> RerankResult:
+        pool, signer = _pool_signer(t)
+        http = pool.get_client(t.transport_profile())
+        pl: dict[str, Any] = {"model": t.external_id, "query": query, "documents": list(documents), **({"top_n": int(top_n)} if top_n is not None else {})}
+        try:
+            resp = await http.post(t.endpoint_url(t.dialect.rerank_path), json=pl, headers={"Accept": "application/json"},
+                                   auth=ProviderHttpxAuth(signer, http_client=http, context=eff))
+        except httpx.TimeoutException as exc:
+            raise D.ProviderTimeoutError("Rerank 请求超时", phase="first_token") from exc
+        except httpx.RequestError as exc:
+            raise D.ProviderConnectionError("Rerank 连接失败") from exc
+        if resp.status_code != 200:
+            body: Any = resp.text[:1024]
+            with suppress(ValueError):
+                body = resp.json()
+            err = D.ProviderStatusError(resp.status_code, body=body, headers=dict(resp.headers))
+            raise (D.ProviderContextOverflowError("模型上下文窗口已满") if D.is_model_context_overflow(err) else err) from err
+        data = resp.json()
+        if not isinstance(raw := (data.get("results") if isinstance(data, dict) else data if isinstance(data, list) else None), list):
             raise ValueError("Rerank 响应格式无效")
-        parsed = sorted(
-            (
-                RerankItem(
-                    int(e.get("index", 0)), float(e.get("relevance_score", e.get("score", 0.0))),
-                    e["document"].get("text") if isinstance(e.get("document"), dict)
-                    else (e.get("document") if isinstance(e.get("document"), str) else None),
-                )
-                for e in raw_list if isinstance(e, dict)
-            ),
-            key=lambda it: it.score, reverse=True,
-        )
-        usage = data.get("usage") if isinstance(data, dict) else None
-        in_tokens = usage.get("total_tokens") if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int) else None
-        return RerankResult(
-            parsed[:top_n] if top_n is not None else parsed, in_tokens, target.model_id,
-            target.provider_id, round((time.perf_counter() - started) * 1000),
-        )
-
-    return await _run_non_chat_op(
-        target, request_context=request_context, qos_lane=qos_lane,
-        failover_excs=(ProviderStatusError, ProviderConnectionError, ProviderTimeoutError), op=_op,
-    )
-
-
+        parsed = sorted((RerankItem(int(e.get("index", 0)), float(e.get("relevance_score", e.get("score", 0.0))),
+                                    e["document"].get("text") if isinstance(e.get("document"), dict)
+                                    else (e.get("document") if isinstance(e.get("document"), str) else None))
+                         for e in raw if isinstance(e, dict)), key=lambda it: it.score, reverse=True)
+        u = data.get("usage") if isinstance(data, dict) else None
+        in_tok = u.get("total_tokens") if isinstance(u, dict) and isinstance(u.get("total_tokens"), int) else None
+        return RerankResult(parsed[:top_n] if top_n is not None else parsed, in_tok, t.model_id, t.provider_id, round((time.perf_counter() - started) * 1000))
+    return await _failover_run([target], _invoke, sync_redis=True, tenant_id=eff.tenant_id if eff else None, qos_lane=lane,
+                               failover_excs=(D.ProviderStatusError, D.ProviderConnectionError, D.ProviderTimeoutError))
 def register_provider_lifecycle() -> None:
     register_shutdown_hook("provider_gateway", shutdown_provider_gateway)
-
-
-def invalidate_provider_client_sync(provider_id: int, *, abort_active: bool = False, reason: str = "config_changed", revoked_version: int | None = None) -> int:
-    return get_provider_client_pool().invalidate(provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version)
-
-
-async def invalidate_provider_client(
-    provider_id: int, *, abort_active: bool = False, reason: str = "config_changed",
-    revoked_version: int | None = None, drain_timeout_seconds: float | None = None,
-) -> list[Exception]:
-    return await get_provider_client_pool().invalidate_async(
-        provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version, drain_timeout_seconds=drain_timeout_seconds,
-    )
-
-
-_PROVIDER_AUTHORITY_SESSIONS: PluginSlot[async_sessionmaker[AsyncSession]] = PluginSlot("providers.gateway.authority_sessions")
-
-
-def register_provider_authority_sessions(sessions: async_sessionmaker[AsyncSession] | None) -> None:
+def register_provider_authority_sessions(sessions: async_sessionmaker[_DB] | None) -> None:
     _PROVIDER_AUTHORITY_SESSIONS.set(sessions)
-
-
-async def _reconcile_provider_row(
-    pid: int, row: tuple[Any, ...] | None, *, fallback_version: int, reason_suffix: str, default_abort_reason: str,
-) -> tuple[bool, str | None]:
-    """统一执行单供应商 DB 权威行与连接池版本/凭据指纹对账，返回 (是否变更/失效, 中止原因)。"""
-    pool = get_provider_client_pool()
-    if row is None:
-        reason = f"provider_missing{reason_suffix}"
-        await pool.invalidate_async(pid, abort_active=True, reason=reason, revoked_version=max(0, fallback_version))
-        return True, reason
-    db_version, db_status, db_deleted, db_auth_type, db_encrypted_creds = (
-        int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), row[3], row[4],
-    )
-    if db_deleted != 0 or db_status != 1:
-        reason = f"provider_{'deleted' if db_deleted != 0 else 'disabled'}{reason_suffix}"
-        await pool.invalidate_async(pid, abort_active=True, reason=reason, revoked_version=max(db_version, fallback_version))
-        return True, reason
-    reconciled = await pool.reconcile_provider_version_async(
-        pid, db_version=db_version, db_cred_fingerprint=credential_fingerprint(db_auth_type, db_encrypted_creds),
-        default_abort_reason=default_abort_reason,
-    )
-    return reconciled > 0, None
-
-
-async def verify_provider_target_fresh(provider_id: int, provider_version: int, *, sessions: async_sessionmaker[AsyncSession] | None = None) -> None:
-    """借用连接前对照 DB 权威版本/状态与凭据指纹对账。"""
-    session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS.get()
-    if session_factory is None or int(provider_id) <= 0:
-        return
-    with system_cross_tenant_scope("verify_provider_target_fresh"):
-        async with session_factory() as db:
-            row = (await db.execute(
-                select(
-                    ProviderConnection.version, ProviderConnection.status, ProviderConnection.is_deleted,
-                    ProviderConnection.auth_type, ProviderConnection.encrypted_credentials,
-                ).where(ProviderConnection.id == int(provider_id))
-            )).one_or_none()
-    _changed, abort_reason = await _reconcile_provider_row(
-        int(provider_id), row, fallback_version=int(provider_version), reason_suffix="", default_abort_reason="provider_version_stale",
-    )
-    if abort_reason is not None:
-        raise ClientRevokedError(int(provider_id), abort_reason)
-    if row is not None and int(row[0] or 0) > int(provider_version):
-        get_provider_client_pool().invalidate(
-            int(provider_id), abort_active=False, reason="provider_version_stale", revoked_version=max(0, int(row[0] or 0) - 1),
-        )
-        raise ClientRevokedError(int(provider_id), "provider_version_stale")
-
-
-async def sync_provider_pool_versions_from_db(sessions: async_sessionmaker[AsyncSession]) -> int:
-    """将连接池内已跟踪的全部供应商与 DB 权威状态对账，弥补漏播。"""
-    pool = get_provider_client_pool()
-    tracked_ids = sorted(pid for pid in pool.tracked_provider_ids() if int(pid) > 0)
-    if not tracked_ids:
+def invalidate_provider_client_sync(provider_id: int, *, abort_active: bool = False, reason: str = "config_changed", revoked_version: int | None = None) -> int:
+    return CP.get_provider_client_pool().invalidate(provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version)
+async def invalidate_provider_client(provider_id: int, **kw: Any) -> list[Exception]:
+    return await CP.get_provider_client_pool().invalidate_async(provider_id, **kw)
+async def sync_provider_pool_versions_from_db(sessions: async_sessionmaker[_DB]) -> int:
+    pool = CP.get_provider_client_pool()
+    if not (tracked := sorted(pid for pid in pool.tracked_provider_ids() if pid > 0)):
         return 0
     with system_cross_tenant_scope("sync_provider_pool_versions_from_db"):
         async with sessions() as db:
-            rows = (await db.execute(
-                select(
-                    ProviderConnection.id, ProviderConnection.version, ProviderConnection.status,
-                    ProviderConnection.is_deleted, ProviderConnection.auth_type, ProviderConnection.encrypted_credentials,
-                ).where(ProviderConnection.id.in_(tracked_ids))
-            )).all()
-    by_id = {int(row[0]): row[1:] for row in rows}
-    invalidated = 0
-    for pid in tracked_ids:
-        known = pool.highest_known_version(pid)
-        changed, _reason = await _reconcile_provider_row(
-            pid, by_id.get(pid), fallback_version=known if known is not None else 0,
-            reason_suffix="_db_sync", default_abort_reason="provider_version_db_sync",
-        )
-        if changed:
-            invalidated += 1
-    return invalidated
-
-
+            rows = (await db.execute(select(_PC.id, _PC.version, _PC.status, _PC.is_deleted).where(_PC.id.in_(tracked)))).all()
+    by_id, inv = {int(r[0]): (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)) for r in rows}, 0
+    for pid in tracked:
+        known, row = pool.highest_known_version(pid) or 0, by_id.get(pid)
+        if (bad := row is None or row[2] != 0 or row[1] != 1) or (row is not None and row[0] > known):
+            await pool.invalidate_async(pid, abort_active=bad, reason="provider_disabled_db_sync" if bad else "provider_version_db_sync",
+                                        revoked_version=None if bad or row is None else row[0] - 1)
+            inv += 1
+    return inv
 async def shutdown_provider_gateway() -> None:
-    await close_all_provider_clients()
+    await CP.close_all_provider_clients()

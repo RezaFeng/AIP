@@ -14,16 +14,10 @@ from app.core.enums.tool import ToolApprovalMode
 def _validate_mcp_url(value: str) -> str:
     raw = value.strip()
     try:
-        parts = urlsplit(raw)
-        port = parts.port
+        p = urlsplit(raw)
         valid = (
-            parts.scheme in ("http", "https")
-            and bool(parts.hostname)
-            and parts.username is None
-            and parts.password is None
-            and not parts.fragment
-            and (port is None or 1 <= port <= 65535)
-            and not any(char.isspace() or ord(char) < 32 for char in raw)
+            p.scheme in ("http", "https") and bool(p.hostname) and p.username is None and p.password is None and not p.fragment
+            and (p.port is None or 1 <= p.port <= 65535) and not any(c.isspace() or ord(c) < 32 for c in raw)
         )
     except ValueError:
         valid = False
@@ -32,129 +26,22 @@ def _validate_mcp_url(value: str) -> str:
     return raw
 
 
-class McpConnectionCreateIn(BaseModel):
+class _McpConnInputBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
-    transport: McpTransport = Field(default=McpTransport.STREAMABLE_HTTP, description="MCP 传输协议", examples=["streamable_http"])
-    url: str = Field(
-        min_length=1,
-        max_length=512,
-        description="远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）",
-        examples=["https://mcp.example.com"],
-    )
-    auth_type: McpAuthType = Field(default=McpAuthType.NONE, description="HTTP 鉴权类型", examples=["bearer"])
-    secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥（Bearer Token 或 API Key，仅写入）", examples=[None])
-    api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
-    headers: dict[str, str] = Field(default_factory=dict, description="自定义普通 HTTP 请求头", examples=[{}])
-    sensitive_headers: dict[str, str | None] = Field(default_factory=dict, description="加密存储的敏感请求头键值对", examples=[{}])
-    share_credentials: bool = Field(default=False, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
-    enabled: bool = Field(default=True, strict=True, description="是否启用该 MCP 连接", examples=[True])
-    stateful: bool = Field(default=False, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
-    approval_mode: ToolApprovalMode = Field(
-        default=ToolApprovalMode.CONTROLLED_WRITE,
-        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
-        examples=["controlled_write"],
-    )
-    scope: AssetOwnerScope = Field(
-        default=AssetOwnerScope.TENANT,
-        description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）",
-        examples=["tenant"],
-    )
-    propagate_user_identity: bool = Field(
-        default=False,
-        strict=True,
-        description="是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）",
-        examples=[False],
-    )
-    user_binding_mode: McpUserBindingMode = Field(
-        default=McpUserBindingMode.NONE,
-        description=(
-            "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，"
-            "oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
-        ),
-        examples=["none"],
-    )
-
-    @field_validator("approval_mode")
-    @classmethod
-    def validate_approval_mode(cls, value: ToolApprovalMode) -> ToolApprovalMode:
-        if value == ToolApprovalMode.INHERIT:
-            raise ValueError("连接审批方式不能为 inherit")
-        return value
-
-    @field_validator("url")
-    @classmethod
-    def validate_url(cls, value: str) -> str:
-        return _validate_mcp_url(value)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("连接名称不能为空白")
-        return cleaned
-
-
-class McpConnectionUpdateIn(BaseModel):
-    """局部更新 MCP 连接（JSON Merge Patch：省略保留，secret 传 null 清除凭据，与 Provider 对称）。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str | None = Field(default=None, min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
-    url: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=512,
-        description="远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）",
-        examples=["https://mcp.example.com"],
-    )
-    auth_type: McpAuthType | None = Field(default=None, description="HTTP 鉴权类型", examples=["bearer"])
-    secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥；省略保留，传 null 清除", examples=[None])
-    api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
-    headers: dict[str, str] | None = Field(default=None, description="替换普通 HTTP 请求头", examples=[{}])
-    sensitive_headers: dict[str, str | None] | None = Field(
-        default=None,
-        description="更新或按 null 删除敏感请求头；整个对象传 null 清空全部敏感头",
-        examples=[{}],
-    )
-    share_credentials: bool | None = Field(default=None, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
-    enabled: bool | None = Field(default=None, strict=True, description="是否启用该 MCP 连接", examples=[True])
-    stateful: bool | None = Field(default=None, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
-    approval_mode: ToolApprovalMode | None = Field(
-        default=None,
-        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
-        examples=["controlled_write"],
-    )
-    propagate_user_identity: bool | None = Field(
-        default=None,
-        strict=True,
-        description="是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）",
-        examples=[False],
-    )
-    user_binding_mode: McpUserBindingMode | None = Field(
-        default=None,
-        description=(
-            "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，"
-            "oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
-        ),
-        examples=["none"],
-    )
-
-    @field_validator("approval_mode")
+    @field_validator("approval_mode", check_fields=False)
     @classmethod
     def validate_approval_mode(cls, value: ToolApprovalMode | None) -> ToolApprovalMode | None:
         if value == ToolApprovalMode.INHERIT:
             raise ValueError("连接审批方式不能为 inherit")
         return value
 
-    @field_validator("url")
+    @field_validator("url", check_fields=False)
     @classmethod
     def validate_url(cls, value: str | None) -> str | None:
         return None if value is None else _validate_mcp_url(value)
 
-    @field_validator("name")
+    @field_validator("name", check_fields=False)
     @classmethod
     def validate_name(cls, value: str | None) -> str | None:
         if value is None:
@@ -163,6 +50,55 @@ class McpConnectionUpdateIn(BaseModel):
         if not cleaned:
             raise ValueError("连接名称不能为空白")
         return cleaned
+
+
+_APPROVAL_DESC = "连接允许的最高工具权限档位：read_only / controlled_write / auto_approve"
+_BINDING_DESC = (
+    "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，"
+    "user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
+)
+_PROPAGATE_DESC = "是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）"
+_URL_DESC = "远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）"
+
+
+class McpConnectionCreateIn(_McpConnInputBase):
+    name: str = Field(min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
+    transport: McpTransport = Field(default=McpTransport.STREAMABLE_HTTP, description="MCP 传输协议", examples=["streamable_http"])
+    url: str = Field(min_length=1, max_length=512, description=_URL_DESC, examples=["https://mcp.example.com"])
+    auth_type: McpAuthType = Field(default=McpAuthType.NONE, description="HTTP 鉴权类型", examples=["bearer"])
+    secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥（Bearer Token 或 API Key，仅写入）", examples=[None])
+    api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
+    headers: dict[str, str] = Field(default_factory=dict, description="自定义普通 HTTP 请求头", examples=[{}])
+    sensitive_headers: dict[str, str | None] = Field(default_factory=dict, description="加密存储的敏感请求头键值对", examples=[{}])
+    share_credentials: bool = Field(default=False, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
+    enabled: bool = Field(default=True, strict=True, description="是否启用该 MCP 连接", examples=[True])
+    stateful: bool = Field(default=False, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
+    approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.CONTROLLED_WRITE, description=_APPROVAL_DESC, examples=["controlled_write"])
+    scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT, description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）", examples=["tenant"]
+    )
+    propagate_user_identity: bool = Field(default=False, strict=True, description=_PROPAGATE_DESC, examples=[False])
+    user_binding_mode: McpUserBindingMode = Field(default=McpUserBindingMode.NONE, description=_BINDING_DESC, examples=["none"])
+
+
+class McpConnectionUpdateIn(_McpConnInputBase):
+    """局部更新 MCP 连接（JSON Merge Patch：省略保留，secret 传 null 清除凭据，与 Provider 对称）。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
+    url: str | None = Field(default=None, min_length=1, max_length=512, description=_URL_DESC, examples=["https://mcp.example.com"])
+    auth_type: McpAuthType | None = Field(default=None, description="HTTP 鉴权类型", examples=["bearer"])
+    secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥；省略保留，传 null 清除", examples=[None])
+    api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
+    headers: dict[str, str] | None = Field(default=None, description="替换普通 HTTP 请求头", examples=[{}])
+    sensitive_headers: dict[str, str | None] | None = Field(
+        default=None, description="更新或按 null 删除敏感请求头；整个对象传 null 清空全部敏感头", examples=[{}]
+    )
+    share_credentials: bool | None = Field(default=None, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
+    enabled: bool | None = Field(default=None, strict=True, description="是否启用该 MCP 连接", examples=[True])
+    stateful: bool | None = Field(default=None, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
+    approval_mode: ToolApprovalMode | None = Field(default=None, description=_APPROVAL_DESC, examples=["controlled_write"])
+    propagate_user_identity: bool | None = Field(default=None, strict=True, description=_PROPAGATE_DESC, examples=[False])
+    user_binding_mode: McpUserBindingMode | None = Field(default=None, description=_BINDING_DESC, examples=["none"])
 
 
 class McpConnectionSyncIn(BaseModel):
@@ -190,11 +126,7 @@ class McpConnectionOut(BaseModel):
     name: str = Field(description="连接名称", examples=["internal-docs"])
     version: int = Field(ge=1, description="并发乐观锁版本号", examples=[1])
     owner_id: int | None = Field(default=None, description="所有者用户 ID", examples=[1])
-    owner_scope: AssetOwnerScope = Field(
-        default=AssetOwnerScope.TENANT,
-        description="资产归属作用域：tenant 租户级，platform 平台级统发",
-        examples=["tenant"],
-    )
+    owner_scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="资产归属作用域：tenant 租户级，platform 平台级统发", examples=["tenant"])
     publish_status: AssetPublishStatus = Field(
         default=AssetPublishStatus.DRAFT,
         description="资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动",
@@ -217,11 +149,7 @@ class McpConnectionOut(BaseModel):
     share_credentials: bool = Field(default=False, description="是否允许共享凭据", examples=[False])
     enabled: bool = Field(description="是否启用", examples=[True])
     stateful: bool = Field(default=False, description="是否有状态会话", examples=[False])
-    approval_mode: str = Field(
-        default=ToolApprovalMode.CONTROLLED_WRITE.value,
-        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
-        examples=["controlled_write"],
-    )
+    approval_mode: str = Field(default=ToolApprovalMode.CONTROLLED_WRITE.value, description=_APPROVAL_DESC, examples=["controlled_write"])
     visibility: str = Field(default="private", description="连接可见范围（private 或 public）", examples=["private"])
     share_scope: str = Field(
         default="private",
@@ -269,10 +197,7 @@ class McpUserBindingStartIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     redirect_uri: str | None = Field(
-        default=None,
-        max_length=1024,
-        description="OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）",
-        examples=["https://app.example.com/settings/mcp"],
+        default=None, max_length=1024, description="OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）", examples=["https://app.example.com/settings/mcp"]
     )
 
     @field_validator("redirect_uri")
@@ -285,11 +210,7 @@ class McpUserBindingStartOut(BaseModel):
     connection_id: int = Field(description="MCP 连接 ID", examples=[1])
     mode: McpUserBindingMode = Field(description="调用者个人绑定模式", examples=["pairing_code"])
     pairing_code: str | None = Field(default=None, description="一次性配对码（pairing_code 模式返回）", examples=["PAIR-123456"])
-    authorize_url: str | None = Field(
-        default=None,
-        description="远端网页授权跳转地址（oauth_redirect 模式返回）",
-        examples=["https://auth.example.com/authorize?state=xyz"],
-    )
+    authorize_url: str | None = Field(default=None, description="远端网页授权跳转地址（oauth_redirect 模式返回）", examples=["https://auth.example.com/authorize?state=xyz"])
     ws_url: str | None = Field(default=None, description="远端本地桥接 WebSocket 地址", examples=[None])
     state: str | None = Field(default=None, description="远端绑定流程状态标识", examples=["state-abc"])
     expires_in: int | None = Field(default=None, description="配对码或授权会话有效秒数", examples=[300])
@@ -302,9 +223,7 @@ class McpUserSecretUpdateIn(BaseModel):
 
     secret: str | None = Field(default=None, max_length=8192, description="个人主鉴权密钥；省略保留，传 null 清空", examples=[None])
     sensitive_headers: dict[str, str | None] | None = Field(
-        default=None,
-        description="更新或按 null 删除个人敏感请求头；整个对象传 null 清空全部个人敏感头",
-        examples=[{}],
+        default=None, description="更新或按 null 删除个人敏感请求头；整个对象传 null 清空全部个人敏感头", examples=[{}]
     )
     clear_credentials: bool = Field(default=False, strict=True, description="是否一次性清空当前用户在该连接上的全部个人凭据", examples=[False])
 
