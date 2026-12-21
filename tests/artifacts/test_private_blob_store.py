@@ -354,13 +354,9 @@ async def test_quota_precheck_advisory_lock_and_enforcement(tmp_path: Path) -> N
             with pytest.raises(ArtifactQuotaExceededError):
                 await enforce_owner_quota(db, 1, add_count=2, add_bytes=0, settings=s3_settings)
 
-        second = await stage_generated_artifact(
-            sessions, run.id, 1, claimed.lease_token, "extra-a.txt", b"aaa", settings=s3_settings
-        )
+        second = await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "extra-a.txt", b"aaa", settings=s3_settings)
         with pytest.raises(ArtifactQuotaExceededError):
-            await stage_generated_artifact(
-                sessions, run.id, 1, claimed.lease_token, "extra-b.txt", b"bbb", settings=s3_settings
-            )
+            await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "extra-b.txt", b"bbb", settings=s3_settings)
         async with sessions.begin() as db:
             extra_row = await db.get(Artifact, second.id)
             assert extra_row is not None

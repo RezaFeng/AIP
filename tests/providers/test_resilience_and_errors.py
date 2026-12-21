@@ -680,6 +680,7 @@ async def test_gateway_stream_cancel_propagates_to_inner_and_never_trips_cooldow
     )
 
     async with model_request_stream(gateway1, [user_msg("cancel before first token")]) as stream:
+
         async def _cancel_once_started() -> None:
             await inner1.started.wait()
             await stream.cancel()

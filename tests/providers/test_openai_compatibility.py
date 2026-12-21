@@ -266,9 +266,7 @@ async def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monk
     followup_user = sent["messages"][5]
     assert followup_user["role"] == "user"
     assert any(
-        isinstance(part, dict)
-        and part.get("type") == "image_url"
-        and part["image_url"]["url"] == "data:image/png;base64,QUFB"
+        isinstance(part, dict) and part.get("type") == "image_url" and part["image_url"]["url"] == "data:image/png;base64,QUFB"
         for part in followup_user["content"]
     )
 
@@ -288,13 +286,13 @@ async def test_openai_responses_protocol_streaming_and_tool_calls(monkeypatch: p
         if body.get("stream"):
             sse = "\n".join(
                 [
-                    'event: response.reasoning_summary_text.delta',
+                    "event: response.reasoning_summary_text.delta",
                     'data: {"type":"response.reasoning_summary_text.delta","delta":"先检查步骤"}',
                     "",
-                    'event: response.output_text.delta',
+                    "event: response.output_text.delta",
                     'data: {"type":"response.output_text.delta","delta":"已完成"}',
                     "",
-                    'event: response.completed',
+                    "event: response.completed",
                     (
                         'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed",'
                         '"output":[],"usage":{"input_tokens":40,"output_tokens":12,"total_tokens":52,'
@@ -352,9 +350,7 @@ async def test_openai_responses_protocol_streaming_and_tool_calls(monkeypatch: p
     tool_msg = await model_request(
         chat,
         [user_msg("上海天气")],
-        model_request_parameters=ModelRequestParameters(
-            function_tools=[ToolDefinition(name="lookup_weather", parameters_json_schema={"type": "object"})]
-        ),
+        model_request_parameters=ModelRequestParameters(function_tools=[ToolDefinition(name="lookup_weather", parameters_json_schema={"type": "object"})]),
     )
     assert len(tool_msg.tool_calls) == 1
     tc = tool_msg.tool_calls[0]
@@ -474,12 +470,23 @@ async def test_gateway_delegates_native_openai_initial_in_think_and_no_stream_us
     monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
 
     provider = ProviderConnection(
-        id=21, name="vllm-prefill", name_key="vllm-prefill", kind=ProviderKind.OPENAI_CHAT,
-        base_url="http://10.0.0.21:8000/v1", auth_type="none", status=1, is_deleted=0,
+        id=21,
+        name="vllm-prefill",
+        name_key="vllm-prefill",
+        kind=ProviderKind.OPENAI_CHAT,
+        base_url="http://10.0.0.21:8000/v1",
+        auth_type="none",
+        status=1,
+        is_deleted=0,
     )
     model = ModelCatalog(
-        id=201, provider_id=21, external_id="DeepSeek-R1", display_name="DeepSeek R1",
-        dialect_config={"initial_in_think": True, "supports_stream_usage": False}, status=1, is_deleted=0,
+        id=201,
+        provider_id=21,
+        external_id="DeepSeek-R1",
+        display_name="DeepSeek R1",
+        dialect_config={"initial_in_think": True, "supports_stream_usage": False},
+        status=1,
+        is_deleted=0,
     )
     chat = build_chat_model(model, provider)
     async with model_request_stream(chat, [user_msg("思考测试")]) as stream:
@@ -553,12 +560,23 @@ async def test_prefill_think_split_open_tag_non_str_and_existing_reasoning_conte
     monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
 
     provider = ProviderConnection(
-        id=23, name="vllm-p0", name_key="vllm-p0", kind=ProviderKind.OPENAI_CHAT,
-        base_url="http://10.0.0.23:8000/v1", auth_type="none", status=1, is_deleted=0,
+        id=23,
+        name="vllm-p0",
+        name_key="vllm-p0",
+        kind=ProviderKind.OPENAI_CHAT,
+        base_url="http://10.0.0.23:8000/v1",
+        auth_type="none",
+        status=1,
+        is_deleted=0,
     )
     model = ModelCatalog(
-        id=203, provider_id=23, external_id="DeepSeek-R1", display_name="DeepSeek R1",
-        dialect_config={"initial_in_think": True}, status=1, is_deleted=0,
+        id=203,
+        provider_id=23,
+        external_id="DeepSeek-R1",
+        display_name="DeepSeek R1",
+        dialect_config={"initial_in_think": True},
+        status=1,
+        is_deleted=0,
     )
     chat = build_chat_model(model, provider)
 
@@ -694,9 +712,7 @@ def test_auto_inferred_thinking_payload_and_effort_support() -> None:
     assert infer_thinking_param_style(auto_profile, **ds_chat) == "deepseek"
     assert supports_reasoning_effort(auto_profile, **ds_chat) is True
     assert build_thinking_payload(auto_profile, ModelThinkingMode.AUTO, **ds_chat) == {}
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **ds_chat) == {
-        "thinking": {"type": "disabled"}
-    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **ds_chat) == {"thinking": {"type": "disabled"}}
     assert build_thinking_payload(auto_profile, ModelThinkingMode.LOW, **ds_chat) == {
         "thinking": {"type": "enabled"},
         "reasoning_effort": "low",
@@ -710,12 +726,8 @@ def test_auto_inferred_thinking_payload_and_effort_support() -> None:
     qwen_chat = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": "Qwen3_5", "has_reasoning": True}
     assert infer_thinking_param_style(auto_profile, **qwen_chat) == "chat_template_kwargs"
     assert supports_reasoning_effort(auto_profile, **qwen_chat) is False
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **qwen_chat) == {
-        "chat_template_kwargs": {"enable_thinking": False}
-    }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, **qwen_chat) == {
-        "chat_template_kwargs": {"enable_thinking": True}
-    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **qwen_chat) == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, **qwen_chat) == {"chat_template_kwargs": {"enable_thinking": True}}
 
     # 3) OpenAI Responses 推理模型：原生 reasoning_effort
     resp_ds = {
@@ -725,12 +737,8 @@ def test_auto_inferred_thinking_payload_and_effort_support() -> None:
     }
     assert infer_thinking_param_style(auto_profile, **resp_ds) == "reasoning_effort"
     assert supports_reasoning_effort(auto_profile, **resp_ds) is True
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **resp_ds) == {
-        "reasoning_effort": "none"
-    }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.MEDIUM, **resp_ds) == {
-        "reasoning_effort": "medium"
-    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **resp_ds) == {"reasoning_effort": "none"}
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.MEDIUM, **resp_ds) == {"reasoning_effort": "medium"}
 
     # 4) 非推理模型：无论传什么思考档位都绝不注入思考字段
     assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="gpt-4o", has_reasoning=False) is False
@@ -741,9 +749,7 @@ def test_auto_inferred_thinking_payload_and_effort_support() -> None:
         == {}
     )
     assert (
-        build_thinking_payload(
-            auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="gpt-5", has_reasoning=False
-        )
+        build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="gpt-5", has_reasoning=False)
         == {}
     )
 
@@ -787,12 +793,8 @@ def test_auto_thinking_unknown_family_does_not_inject_chat_template_kwargs() -> 
     for known_id in ("Qwen/Qwen3-32B", "glm-4.5"):
         kw = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": known_id, "has_reasoning": True}
         assert infer_thinking_param_style(auto_profile, **kw) == "chat_template_kwargs"
-        assert build_thinking_payload(auto_profile, ModelThinkingMode.ENABLED, **kw) == {
-            "chat_template_kwargs": {"enable_thinking": True}
-        }
-        assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **kw) == {
-            "chat_template_kwargs": {"enable_thinking": False}
-        }
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.ENABLED, **kw) == {"chat_template_kwargs": {"enable_thinking": True}}
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **kw) == {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def test_build_target_profile_capability_honest_structured_output_fallback() -> None:

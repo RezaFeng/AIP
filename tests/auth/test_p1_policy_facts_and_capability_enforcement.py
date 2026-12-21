@@ -330,8 +330,7 @@ async def test_p1_11_resolve_run_policy_facts_full_assembly_narrowing_revocation
             assert gc_facts.delegation_capabilities is not None
             assert BuiltinCapability.SUBAGENT_DELEGATION.value in gc_facts.delegation_capabilities
             assert any(
-                c.resource == CapabilityResource.AGENT and c.operation == CapabilityOperation.DELEGATE
-                for c in gc_facts.delegation_capability_constraints
+                c.resource == CapabilityResource.AGENT and c.operation == CapabilityOperation.DELEGATE for c in gc_facts.delegation_capability_constraints
             )
 
             # 2) 验证委派深度上限：根（depth=0）可见并允许调用 delegate_to_agent；孙（depth=2 >= 2）不可见且调用被拒
@@ -429,9 +428,7 @@ async def test_p1_11_resolve_run_policy_facts_full_assembly_narrowing_revocation
 
             # 4) 运行中撤权：停用租户成员 -> resolver 与 run_governed_tool_call 一致拒绝执行
             async with sessions.begin() as db:
-                member = await db.scalar(
-                    select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == 2)
-                )
+                member = await db.scalar(select(TenantMember).where(TenantMember.tenant_id == 1, TenantMember.user_id == 2))
                 assert member is not None
                 member.member_status = TenantMemberStatus.SUSPENDED.value
 
@@ -554,17 +551,13 @@ def test_tighten_authorization_decisions_merges_outcome_and_capabilities_indepen
         outcome=ToolAuthOutcome.ALLOW,
         reason=ToolAuthReason.ALLOWED,
         effective_tier=ToolApprovalMode.AUTO_APPROVE.value,
-        effective_capabilities=(
-            sandbox_capability(network_enabled=True, max_timeout_seconds=120),
-        ),
+        effective_capabilities=(sandbox_capability(network_enabled=True, max_timeout_seconds=120),),
     )
     tight_live = ToolAuthorizationDecision(
         outcome=ToolAuthOutcome.ALLOW,
         reason=ToolAuthReason.ALLOWED,
         effective_tier=ToolApprovalMode.CONTROLLED_WRITE.value,
-        effective_capabilities=(
-            sandbox_capability(network_enabled=False, max_timeout_seconds=30),
-        ),
+        effective_capabilities=(sandbox_capability(network_enabled=False, max_timeout_seconds=30),),
     )
     merged_tight = tighten_authorization_decisions(wide_base, tight_live)
     assert merged_tight.outcome == ToolAuthOutcome.ALLOW
@@ -819,9 +812,7 @@ async def test_p1_10_present_files_dynamic_tenant_relaxation_capped_and_tighteni
             assert len(ok_12["published"]) == 1 and ok_12["published"][0]["byte_size"] == 12
 
             async with sessions() as db:
-                published_names = sorted(
-                    a.filename for a in (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
-                )
+                published_names = sorted(a.filename for a in (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all())
                 assert published_names == ["mid24.txt", "small12.txt"]
     finally:
         await manager.aclose()

@@ -332,9 +332,7 @@ async def test_skill_max_approved_version_lock_all_five_sites_and_confused_deput
                 # 3) inspect_agent_skill_upgrades 与 upgrade_agent_skill_bindings 封顶于 v1，不暴露/不升级到未审 v2
                 upgrades = await inspect_agent_skill_upgrades(db, bob_agent_id, actor_id=2, principal_ctx=bob_ctx)
                 assert upgrades == []
-                upgraded = await upgrade_agent_skill_bindings(
-                    db, bob_agent_id, target_ids=[skill_id], actor_id=2, principal_ctx=bob_ctx
-                )
+                upgraded = await upgrade_agent_skill_bindings(db, bob_agent_id, target_ids=[skill_id], actor_id=2, principal_ctx=bob_ctx)
                 assert upgraded == 0
 
                 # 4) L3 沙箱水合拦截 RunSkill(skill_version=2)，且即使 AgentConfig.owner_id==1 也绝不放行 bob 的 confused-deputy 绕过
@@ -383,9 +381,7 @@ async def test_lca_approval_bubbling_hollow_org_escalation_and_sod(tmp_path: Pat
     async with v2_test_env(tmp_path, db_name="w2-lca-approval.db", users=users) as env:
         h = env.auth("padmin")
         dept_a = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "name": "A部"})).json()
-        team_a1 = (
-            await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": dept_a["id"], "name": "A1组"})
-        ).json()
+        team_a1 = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": dept_a["id"], "name": "A1组"})).json()
         dept_b = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "name": "B部"})).json()
 
         # requester 归属空心组织 team_a1（无审批员），dept_approver 管 dept_a，root_approver 管 root
@@ -949,4 +945,3 @@ async def test_privilege_escalation_blocked_platform_revoke_model_self_grant_and
             },
         )
         assert ticket_cross.status_code == 400
-

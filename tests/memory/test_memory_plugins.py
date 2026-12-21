@@ -136,10 +136,9 @@ class DictIndex:
             for (tenant_id, item_id), (scope_id, revision, search_text) in self.rows.items()
             if tenant_id == query.tenant_id and scope_id in query.scope_ids and any(t in search_text.lower() for t in terms)
         ]
-        return [
-            ScoredMemoryCandidate(scope_id, item_id, revision, 1.0, 0.0, 1.0 / (60 + i + 1))
-            for i, (item_id, scope_id, revision) in enumerate(hits)
-        ][: query.limit]
+        return [ScoredMemoryCandidate(scope_id, item_id, revision, 1.0, 0.0, 1.0 / (60 + i + 1)) for i, (item_id, scope_id, revision) in enumerate(hits)][
+            : query.limit
+        ]
 
 
 @pytest.mark.anyio

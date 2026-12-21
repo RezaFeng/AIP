@@ -139,16 +139,11 @@ def _build_encrypted_pdf(*, user_pw: str, owner_pw: str) -> bytes:
 
 def _build_high_expansion_xlsx_bytes(*, target_uncompressed_bytes: int = 62 * 1024 * 1024) -> bytes:
     """构造压缩后很小（~100KB）但解压后 >60 MiB 的合法 OOXML .xlsx，模拟真实大业务 Excel。"""
-    row_xml = (
-        '<row r="1"><c r="A1" t="inlineStr"><is><t>500kV超高压输电线路覆冰监测台账数据行</t></is></c>'
-        '<c r="B1"><v>0.6</v></c></row>\n'
-    ).encode("utf-8")
+    row_xml = ('<row r="1"><c r="A1" t="inlineStr"><is><t>500kV超高压输电线路覆冰监测台账数据行</t></is></c><c r="B1"><v>0.6</v></c></row>\n').encode("utf-8")
     repeat = (target_uncompressed_bytes // len(row_xml)) + 1
     sheet_xml = (
         b'<?xml version="1.0" encoding="UTF-8"?>'
-        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>\n'
-        + (row_xml * repeat)
-        + b"</sheetData></worksheet>"
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>\n' + (row_xml * repeat) + b"</sheetData></worksheet>"
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
@@ -497,9 +492,7 @@ def test_pptx_host_parser_ignores_large_media_and_bounds_single_slide_xml() -> N
     base_pptx = build_pptx_bytes([{"title": "封面", "bullets": ["核心结论"]}])
 
     media_buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as src, zipfile.ZipFile(
-        media_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
-    ) as dst:
+    with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as src, zipfile.ZipFile(media_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
         for item in src.infolist():
             dst.writestr(item, src.read(item.filename))
         dst.writestr("ppt/media/large_video.bin", b"\x00" * (36 * 1024 * 1024))
@@ -507,9 +500,7 @@ def test_pptx_host_parser_ignores_large_media_and_bounds_single_slide_xml() -> N
     assert "核心结论" in parsed.text
 
     bomb_buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as src, zipfile.ZipFile(
-        bomb_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
-    ) as dst:
+    with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as src, zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
         for item in src.infolist():
             if item.filename == "ppt/slides/slide1.xml":
                 dst.writestr(item.filename, b" " * (_HOST_XML_PART_MAX_BYTES + 1024))

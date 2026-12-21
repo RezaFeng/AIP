@@ -89,11 +89,14 @@ def test_build_caller_identity_headers_hmac_and_encoding() -> None:
     no_conn_identity = McpCallerIdentity(user_id=9, username="alice", connection_id=None)
     no_conn_headers = build_caller_identity_headers(no_conn_identity, signing_key, timestamp=ts)
     assert "x-y-point-connection-id" not in no_conn_headers
-    expected_no_conn_sig = "v1=" + hmac.new(
-        signing_key.encode("utf-8"),
-        f"v1:{ts}::9:alice".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    expected_no_conn_sig = (
+        "v1="
+        + hmac.new(
+            signing_key.encode("utf-8"),
+            f"v1:{ts}::9:alice".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    )
     assert no_conn_headers["x-y-point-signature"] == expected_no_conn_sig
 
 
@@ -143,7 +146,9 @@ def test_normalize_mcp_endpoint_url_and_derive_binding_base() -> None:
     # pairing_code / oauth_redirect 遵循统一 {base}/mcp 规范（支持反代子路径与幂等末尾 /mcp）
     assert normalize_mcp_endpoint_url("http://10.0.0.12:8080", user_binding_mode=McpUserBindingMode.PAIRING_CODE) == "http://10.0.0.12:8080/mcp"
     assert normalize_mcp_endpoint_url("https://gw.corp.com/browser", user_binding_mode=McpUserBindingMode.PAIRING_CODE) == "https://gw.corp.com/browser/mcp"
-    assert normalize_mcp_endpoint_url("https://gw.corp.com/browser/mcp/", user_binding_mode=McpUserBindingMode.OAUTH_REDIRECT) == "https://gw.corp.com/browser/mcp"
+    assert (
+        normalize_mcp_endpoint_url("https://gw.corp.com/browser/mcp/", user_binding_mode=McpUserBindingMode.OAUTH_REDIRECT) == "https://gw.corp.com/browser/mcp"
+    )
 
     # 自动派生 {base}/bindings
     assert derive_remote_binding_base_url("http://10.0.0.12:8080/mcp") == "http://10.0.0.12:8080/bindings"

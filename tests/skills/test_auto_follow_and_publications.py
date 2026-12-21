@@ -38,9 +38,7 @@ def _make_skill_zip(name: str, description: str, *, extra_files: dict[str, bytes
 
 
 async def _strip_builder_role(db, user_id: int) -> None:
-    builder_role = await db.scalar(
-        select(Role).where(Role.code == BuiltinRoleCode.BUILDER.value, Role.is_deleted == 0)
-    )
+    builder_role = await db.scalar(select(Role).where(Role.code == BuiltinRoleCode.BUILDER.value, Role.is_deleted == 0))
     assert builder_role is not None
     await db.execute(
         update(RoleBinding)
@@ -279,9 +277,7 @@ async def test_skill_rbac_platform_scope_draft_isolation_and_adapter(
         assert alice_versions.status_code == 200
         assert [v["version"] for v in alice_versions.json()["items"]] == [1]
 
-        assert (
-            await env.client.get(f"/api/v2/skills/{psid}/versions/2/files?path=references/v2.md", headers=h_alice)
-        ).status_code == 404
+        assert (await env.client.get(f"/api/v2/skills/{psid}/versions/2/files?path=references/v2.md", headers=h_alice)).status_code == 404
         assert (await env.client.get(f"/api/v2/skills/{psid}/versions/2/archive", headers=h_alice)).status_code == 404
 
         # 共享方 Agent 自动跟随绑定在 Run 中也只能固化 published_version=1

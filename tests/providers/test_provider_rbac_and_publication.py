@@ -198,14 +198,10 @@ async def test_rbac_dual_scope_two_layer_consumption_and_publication_adapter(tmp
                 from app.core.custom_exception import CustomException
 
                 with pytest.raises(CustomException) as exc_sha:
-                    await adapter.commit_publication(
-                        db, pm["id"], target_version=p_ver, snapshot=p_snap, snapshot_sha256="bad-digest"
-                    )
+                    await adapter.commit_publication(db, pm["id"], target_version=p_ver, snapshot=p_snap, snapshot_sha256="bad-digest")
                 assert exc_sha.value.error_code == "SNAPSHOT_MISMATCH"
 
-                committed_ver = await adapter.commit_publication(
-                    db, pm["id"], target_version=p_ver, snapshot=p_snap, snapshot_sha256=p_sha
-                )
+                committed_ver = await adapter.commit_publication(db, pm["id"], target_version=p_ver, snapshot=p_snap, snapshot_sha256=p_sha)
                 assert committed_ver == 1
 
                 # 平台层授权 pm 给租户 1
@@ -229,9 +225,7 @@ async def test_rbac_dual_scope_two_layer_consumption_and_publication_adapter(tmp
         assert tadmin_after_plat[pm["id"]]["share_scope"] == "tenant"
 
         # 平台模型未配置租户层二次白名单 -> 租户内所有成员（包括 member 与 secadmin）均可消费
-        assert [m["id"] for m in (await client.get("/api/v2/models?available_only=true", headers=member_h)).json()["items"]] == [
-            pm["id"]
-        ]
+        assert [m["id"] for m in (await client.get("/api/v2/models?available_only=true", headers=member_h)).json()["items"]] == [pm["id"]]
 
         # 配置租户层二次授权白名单（仅授权给 secadmin user_id=3）-> 收敛！secadmin 可消费，member 被拒绝！
         with tenant_scope(1):
@@ -250,9 +244,7 @@ async def test_rbac_dual_scope_two_layer_consumption_and_publication_adapter(tmp
                 # 绑定 chat_default = pm["id"] 验证 resolve_default_model 与 resolve_model_targets 两层收敛
                 db.add(ModelDefaultSlotBinding(tenant_id=1, slot=ModelDefaultSlot.CHAT.value, model_id=pm["id"], updated_by=2))
 
-        assert [m["id"] for m in (await client.get("/api/v2/models?available_only=true", headers=secadmin_h)).json()["items"]] == [
-            pm["id"]
-        ]
+        assert [m["id"] for m in (await client.get("/api/v2/models?available_only=true", headers=secadmin_h)).json()["items"]] == [pm["id"]]
         assert (await client.get("/api/v2/models?available_only=true", headers=member_h)).json()["items"] == []
 
         with tenant_scope(1):

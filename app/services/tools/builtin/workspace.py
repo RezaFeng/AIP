@@ -319,26 +319,21 @@ async def _try_publish_file(
                     return dict(by_src[source_path]), True, None, None
                 if prior_digests and (source_path, stat[1]) in prior_digests:
                     return None, False, stat[1], None
-            art = await _as.stage_generated_artifact_from_path(
-                sessions,
-                run.id,
-                run.owner_id,
-                lease_token,
-                delivery_name,
-                readable,
-                publish_ready=publish_ready,
-                replace_pending=replace_pending,
-                visibility=ArtifactVisibility.DELIVERABLE,
-                source_path=source_path,
-                action_id=action_id,
-                checkpoint_id=checkpoint_id,
-                expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0),
-                precomputed_stat=stat,
-                max_single_bytes=publish_limits.max_single_bytes,
-                max_total_bytes=publish_limits.max_total_bytes,
-                max_file_count=publish_limits.max_file_count,
-                settings=active.artifact,
-            )
+            skw: dict[str, Any] = {
+                "publish_ready": publish_ready,
+                "replace_pending": replace_pending,
+                "visibility": ArtifactVisibility.DELIVERABLE,
+                "source_path": source_path,
+                "action_id": action_id,
+                "checkpoint_id": checkpoint_id,
+                "expected_lease_epoch": int(getattr(run, "lease_epoch", 0) or 0),
+                "precomputed_stat": stat,
+                "max_single_bytes": publish_limits.max_single_bytes,
+                "max_total_bytes": publish_limits.max_total_bytes,
+                "max_file_count": publish_limits.max_file_count,
+                "settings": active.artifact,
+            }
+            art = await _as.stage_generated_artifact_from_path(sessions, run.id, run.owner_id, lease_token, delivery_name, readable, **skw)
         meta = {
             "artifact_id": art.id,
             "filename": art.filename,
@@ -375,17 +370,16 @@ async def commit_completed_isolated_workspace_outputs(
     expected_lease_epoch: int | None = None,
 ) -> _sm.IsolatedWorkspaceCommitResult | None:
     cap = _extract_ws_cap(workspace_or_caps)
-    return await _sw.commit_isolated_run_deliverables_to_parent(
-        sessions,
-        run_id,
-        manager=cap.manager if cap is not None else None,
-        expected_checkpoint_id=expected_checkpoint_id,
-        declared_output_paths=declared_output_paths,
-        attempt=attempt,
-        settings=settings,
-        conflict_policy=conflict_policy,
-        expected_lease_epoch=expected_lease_epoch,
-    )
+    ckw: dict[str, Any] = {
+        "manager": cap.manager if cap is not None else None,
+        "expected_checkpoint_id": expected_checkpoint_id,
+        "declared_output_paths": declared_output_paths,
+        "attempt": attempt,
+        "settings": settings,
+        "conflict_policy": conflict_policy,
+        "expected_lease_epoch": expected_lease_epoch,
+    }
+    return await _sw.commit_isolated_run_deliverables_to_parent(sessions, run_id, **ckw)
 
 
 async def publish_workspace_output_deliverables(
@@ -708,18 +702,19 @@ class WorkspaceToolSource:
                     )
                 )
 
-            backend = _sw.SandboxWorkspaceBackend(
-                manager=context.sandbox_manager,
-                sessions=context.sessions,
-                run=run,
-                settings=context.settings,
-                delegation_workspace_mode=dws,
-                mount_plan=plan,
-                scope=chain[-1],
-                ancestor_scopes=chain[:-1],
-                base_constraints=base_c,
-                runtime_constraints_provider=_live,
-            )
+            bkw: dict[str, Any] = {
+                "manager": context.sandbox_manager,
+                "sessions": context.sessions,
+                "run": run,
+                "settings": context.settings,
+                "delegation_workspace_mode": dws,
+                "mount_plan": plan,
+                "scope": chain[-1],
+                "ancestor_scopes": chain[:-1],
+                "base_constraints": base_c,
+                "runtime_constraints_provider": _live,
+            }
+            backend = _sw.SandboxWorkspaceBackend(**bkw)
             wrapped = _sw.wrap_run_workspace(
                 backend, readonly=plan.workspace_mount.read_only, skill_path_authority=await _sw.resolve_run_skill_path_authority(db, run)
             )
@@ -731,21 +726,21 @@ class WorkspaceToolSource:
         if not self._enabled(run, context) or context.sandbox_manager is None or (res := await self._resolve_ws(db, run, context=context))[1] is None:
             return ()
         media_b = _sm.MAX_WORKSPACE_IMAGE_BYTES if ModelCapability.VISION in effective_capabilities(context.model) else 1
-        fs_kw: dict[str, Any] = dict(
-            root_dir="/",
-            tools=_NATIVE_FS_TOOL_NAMES,
-            allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,
-            read_only_patterns=_WORKSPACE_READONLY_PATTERNS,
-            read_only=res[0].workspace_mount.read_only,
-            content_hashes=False,
-            max_read_lines=2000,
-            max_read_chars=32_000,
-            max_line_chars=2000,
-            max_retries=5,
-            max_media_bytes=media_b,
-            max_find_results=500,
-            max_search_results=200,
-        )
+        fs_kw: dict[str, Any] = {
+            "root_dir": "/",
+            "tools": _NATIVE_FS_TOOL_NAMES,
+            "allowed_patterns": _WORKSPACE_ALLOWED_PATTERNS,
+            "read_only_patterns": _WORKSPACE_READONLY_PATTERNS,
+            "read_only": res[0].workspace_mount.read_only,
+            "content_hashes": False,
+            "max_read_lines": 2000,
+            "max_read_chars": 32_000,
+            "max_line_chars": 2000,
+            "max_retries": 5,
+            "max_media_bytes": media_b,
+            "max_find_results": 500,
+            "max_search_results": 200,
+        }
         return (res[1], _WorkspaceFileSystem(**fs_kw))
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: _tb.ToolSourceContext) -> Sequence[_tb.ToolSpec]:
