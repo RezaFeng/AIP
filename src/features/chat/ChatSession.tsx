@@ -3,12 +3,12 @@ import { MessageSquareOff } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
+import { useShallow } from 'zustand/react/shallow';
 import {
   sessionApi,
   terminalStates,
   type FileRef,
   type Session,
-  type SessionFile,
   type SessionRewindResult,
   type ThinkingMode,
 } from '@/api/chat';
@@ -19,14 +19,19 @@ import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { Skeleton } from '@/components/ui/skeleton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
 import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
 import { useChatLayout } from './ChatPage';
-import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
+import {
+  ChatComposerContext,
+  ChatComposerTopContext,
+  THREAD_COMPONENTS,
+  type ChatComposerState,
+  type ChatComposerTopState,
+} from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
@@ -45,7 +50,7 @@ import {
   useSessionSubagents,
   useTurns,
 } from './queries';
-import { canRewindTurn, emptyReply, type Turn } from './reply';
+import { canRewindTurn, emptyReply, fileRefOf, uniqueFiles, type Turn } from './reply';
 import { modelThinkingCapabilities, normalizeThinkingMode, toRunThinkingMode } from './reasoning';
 import { useSubagentLiveRuns } from './subagentLiveRuns';
 import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
@@ -66,8 +71,6 @@ const SubagentTab = lazy(() => import('./SubagentTab').then((m) => ({ default: m
 
 const TITLE_LENGTH = 30;
 const NO_TURNS: Turn[] = [];
-const BOTTOM_THRESHOLD = 80;
-const CURRENT_OFFSET = 96;
 
 interface ViewState {
   lastSessionId: string | undefined;
@@ -133,28 +136,26 @@ export function ChatWorkspace() {
     setViewState((prev) => ({ ...prev, claimedSessionId: id }));
   }, []);
 
-  if (sessionId) {
-    if (sessionQuery.error) {
-      return (
-        <div className="grid h-full place-items-center p-4">
-          <EmptyState
-            icon={<MessageSquareOff className="size-6" />}
-            title="对话不存在或已被删除"
-            action={
-              <Button type="button" onClick={() => navigate('/chat')}>
-                新建对话
-              </Button>
-            }
-          />
-        </div>
-      );
-    }
-    if (!sessionQuery.data) return <SessionLoadingSkeleton />;
+  if (sessionId && sessionQuery.error) {
+    return (
+      <div className="grid h-full place-items-center p-4">
+        <EmptyState
+          icon={<MessageSquareOff className="size-6" />}
+          title="对话不存在或已被删除"
+          action={
+            <Button type="button" onClick={() => navigate('/chat')}>
+              新建对话
+            </Button>
+          }
+        />
+      </div>
+    );
   }
 
   return (
     <ChatConversation
       key={viewState.key}
+      routeSessionId={sessionId}
       session={sessionQuery.data}
       onClaimSession={claimSession}
     />
@@ -162,9 +163,11 @@ export function ChatWorkspace() {
 }
 
 function ChatConversation({
+  routeSessionId,
   session,
   onClaimSession,
 }: {
+  routeSessionId?: string;
   session?: Session;
   onClaimSession: (sessionId: string) => void;
 }) {
@@ -185,7 +188,7 @@ function ChatConversation({
   const sessionModels = useSessionModels();
   const menuFor = useConversationMenu();
 
-  const rawInitialMention = Number(searchParams.get('mention') || searchParams.get('agent'));
+  const rawInitialMention = Number(searchParams.get('mention'));
   const initialMentionId =
     Number.isInteger(rawInitialMention) && rawInitialMention > 0 ? rawInitialMention : undefined;
   const queryProjectId = searchParams.get('project') || null;
@@ -206,14 +209,12 @@ function ChatConversation({
   }
 
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
-  const effectiveSessionId = effectiveSession?.id;
+  const effectiveSessionId = routeSessionId ?? effectiveSession?.id;
   const turns = useTurns(effectiveSessionId);
   const sessionFilesQuery = useSessionFiles(effectiveSessionId);
   const subagentsQuery = useSessionSubagents(effectiveSessionId);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const [atBottom, setAtBottom] = useState(true);
-  const [current, setCurrent] = useState(0);
   const unmountedRef = useRef(false);
   const rewindingRef = useRef(false);
 
@@ -274,16 +275,26 @@ function ChatConversation({
   );
 
   const liveRunning = useRunning(effectiveSessionId);
-  const liveReply = useLiveRuns((s) =>
-    effectiveSessionId ? s.runs[effectiveSessionId] : undefined,
+  // 仅订阅粗粒度运行状态切片，避免回答正文流式增量触发整页重渲染
+  const liveSlice = useLiveRuns(
+    useShallow((s) => {
+      const reply = effectiveSessionId ? s.runs[effectiveSessionId] : undefined;
+      return {
+        runId: reply?.runId,
+        state: reply?.state,
+        interruptKind: reply?.interruptKind,
+        approval: reply?.approval,
+        taskList: reply?.taskList,
+        subagents: reply?.subagents,
+        submitting: Boolean(effectiveSessionId && effectiveSessionId in s.submitting),
+      };
+    }),
   );
-  const liveSubmitting = useLiveRuns((s) =>
-    Boolean(effectiveSessionId && effectiveSessionId in s.submitting),
-  );
-  const liveRunId = liveReply?.runId;
-  const pendingApproval = liveReply?.approval;
-  const liveTaskList = liveReply?.taskList;
-  const liveSubagents = liveReply?.subagents;
+  const liveRunId = liveSlice.runId;
+  const pendingApproval = liveSlice.approval;
+  const liveTaskList = liveSlice.taskList;
+  const liveSubagents = liveSlice.subagents;
+  const liveSubmitting = liveSlice.submitting;
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length
@@ -296,7 +307,9 @@ function ChatConversation({
     [subagentsQuery.data, liveSubagents],
   );
   const isWaitingDelegation = Boolean(
-    liveReply && !terminalStates.has(liveReply.state) && liveReply.interruptKind === 'delegation',
+    liveSlice.state &&
+    !terminalStates.has(liveSlice.state) &&
+    liveSlice.interruptKind === 'delegation',
   );
   const hasSharedActiveSubagent = mergedSubagents.some(
     (s) => !terminalStates.has(s.latest_state) && s.workspace_mode === 'shared',
@@ -324,63 +337,40 @@ function ChatConversation({
   });
   const effectiveBlackboard = blackboardQuery.data ?? null;
 
-  const prevBlackboardStateRef = useRef<{
-    sessionId?: string;
-    fingerprint?: string;
-    pendingInboxCount: number;
-  }>({ sessionId: effectiveSessionId, pendingInboxCount: 0 });
-  useEffect(() => {
-    const prev = prevBlackboardStateRef.current;
-    if (prev.sessionId !== effectiveSessionId) {
-      prevBlackboardStateRef.current = {
-        sessionId: effectiveSessionId,
-        fingerprint: effectiveBlackboard?.fingerprint,
-        pendingInboxCount: effectiveBlackboard?.pending_inbox_count ?? 0,
-      };
-      return;
+  const subagentRunIdKey = useSubagentLiveRuns((s) => {
+    if (!effectiveSessionId) return '';
+    let key = '';
+    for (const entry of Object.values(s.entries)) {
+      if (entry.sessionId === effectiveSessionId) {
+        key += key ? `,${entry.runId}` : entry.runId;
+      }
     }
-    if (!effectiveSessionId || !effectiveBlackboard) return;
-    const nextFp = effectiveBlackboard.fingerprint;
-    const nextPending = effectiveBlackboard.pending_inbox_count ?? 0;
-    const changed = Boolean(prev.fingerprint && prev.fingerprint !== nextFp);
-    const inboxConsumed = prev.pendingInboxCount > 0 && nextPending < prev.pendingInboxCount;
-    prevBlackboardStateRef.current = {
-      sessionId: effectiveSessionId,
-      fingerprint: nextFp,
-      pendingInboxCount: nextPending,
-    };
-    if (!running && (inboxConsumed || changed)) {
-      void cache.refreshSession(effectiveSessionId);
-    }
-  }, [cache, effectiveBlackboard, effectiveSessionId, running]);
-
-  const subagentLiveEntries = useSubagentLiveRuns((s) => s.entries);
+    return key;
+  });
   const activeTrackedRunIds = useMemo(() => {
     const ids = new Set<string>();
     if (liveRunning) {
       for (const s of liveSubagents ?? []) ids.add(s.id);
     }
-    if (effectiveSessionId) {
-      for (const entry of Object.values(subagentLiveEntries)) {
-        if (entry.sessionId === effectiveSessionId) ids.add(entry.runId);
-      }
+    if (subagentRunIdKey) {
+      for (const id of subagentRunIdKey.split(',')) ids.add(id);
     }
     return ids.size > 0 ? ids : EMPTY_RUN_IDS;
-  }, [effectiveSessionId, liveRunning, liveSubagents, subagentLiveEntries]);
+  }, [liveRunning, liveSubagents, subagentRunIdKey]);
   useBackgroundSubagents(effectiveSessionId, subagentsQuery.data, activeTrackedRunIds);
 
-  const isNewChat = !effectiveSession && !activeDraft;
+  const isNewChat = !effectiveSessionId && !activeDraft;
   const uploads = useMemo(
     () =>
       sessionFilesQuery.data !== undefined
-        ? sessionFilesQuery.data.filter((f) => f.source === 'upload').map(sessionFileToRef)
+        ? sessionFilesQuery.data.filter((f) => f.source === 'upload').map(fileRefOf)
         : uniqueFiles(history.flatMap((t) => t.question.attachments)),
     [history, sessionFilesQuery.data],
   );
   const generated = useMemo(
     () =>
       sessionFilesQuery.data !== undefined
-        ? sessionFilesQuery.data.filter((f) => f.source === 'generated').map(sessionFileToRef)
+        ? sessionFilesQuery.data.filter((f) => f.source === 'generated').map(fileRefOf)
         : uniqueFiles(history.flatMap((t) => t.reply.artifacts)),
     [history, sessionFilesQuery.data],
   );
@@ -448,19 +438,20 @@ function ChatConversation({
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
-        void trackRun(
-          created.id,
-          { ...emptyReply(stream.runId), ...directAgent },
-          stream,
-          () =>
+        void trackRun(created.id, { ...emptyReply(stream.runId), ...directAgent }, stream, {
+          onFinish: () =>
             Promise.all([
               cache.refreshSession(created.id),
               cache.refreshConversations(),
               projectCache.refreshAll(),
             ]),
-          () => void cache.refreshSubagents(created.id),
-          (snapshot) => cache.putBlackboard(created.id, snapshot),
-        );
+          onResource: () => {
+            void cache.refreshFiles(created.id);
+            void projectCache.refreshAll();
+          },
+          onSubagentChange: () => void cache.refreshSubagents(created.id),
+          onBlackboard: (snapshot) => cache.putBlackboard(created.id, snapshot),
+        });
         const submittedSession: Session = { ...created, version: created.version + 1 };
         cache.putSession(submittedSession);
         if (!unmountedRef.current) {
@@ -483,11 +474,7 @@ function ChatConversation({
           onClaimSession(created.id);
           void navigate(`/chat/${created.id}`);
         }
-        void Promise.all([
-          cache.refreshSession(created.id),
-          cache.refreshConversations(),
-          projectCache.refreshAll(),
-        ]);
+        void Promise.all([cache.refreshConversations(), projectCache.refreshAll()]);
       } catch (error) {
         if (!unmountedRef.current) setPendingDraft(null);
         throw error;
@@ -498,7 +485,7 @@ function ChatConversation({
 
   const handleNewMessage = useCallback(
     async (input: ChatInput, files: FileRef[]) => {
-      if (effectiveSession) {
+      if (effectiveSessionId) {
         await send(input);
         if (!unmountedRef.current) {
           setMentionedAgentIds([]);
@@ -508,7 +495,7 @@ function ChatConversation({
         await sendFirst(input, files);
       }
     },
-    [effectiveSession, send, sendFirst],
+    [effectiveSessionId, send, sendFirst],
   );
 
   const resend = useCallback(
@@ -571,9 +558,12 @@ function ChatConversation({
   const runtime = useYPointRuntime({
     sessionId: effectiveSessionId,
     turns: history,
-    isLoading: Boolean(effectiveSession) && turns.isPending && !activeDraft,
-    running: effectiveSession ? false : running,
-    sendDisabled: Boolean(effectiveSession?.archived) || liveSubmitting,
+    isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,
+    running: effectiveSessionId ? false : running,
+    sendDisabled:
+      Boolean(effectiveSession?.archived) ||
+      Boolean(routeSessionId && !effectiveSession) ||
+      liveSubmitting,
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
     mentionedAgentIds,
     skillIds: selectedSkillIds,
@@ -583,16 +573,6 @@ function ChatConversation({
     onReload: (turn) => resend(turn),
     onCancel: cancel,
   });
-
-  const trackCurrent = useCallback(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD);
-    const line = el.getBoundingClientRect().top + CURRENT_OFFSET;
-    const markers = el.querySelectorAll<HTMLElement>('[data-turn-index]');
-    const index = [...markers].findLastIndex((node) => node.getBoundingClientRect().top <= line);
-    setCurrent(Math.max(0, index));
-  }, []);
 
   const lastTurnId = history.at(-1)?.runId;
   const prevLastTurnRef = useRef<string | undefined>(lastTurnId);
@@ -662,6 +642,35 @@ function ChatConversation({
     [effectiveSessionId, navigate],
   );
 
+  const headerMenu = useMemo(
+    () => (effectiveSession ? menuFor(effectiveSession) : undefined),
+    [effectiveSession, menuFor],
+  );
+  const blackboardTone = useMemo(
+    () => (effectiveSessionId ? blackboardIndicatorTone(effectiveBlackboard) : undefined),
+    [effectiveBlackboard, effectiveSessionId],
+  );
+
+  const composerTopState = useMemo<ChatComposerTopState>(
+    () => ({
+      pendingApproval,
+      activeTaskList,
+      subagents: mergedSubagents,
+      activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
+      onOpenSubagent: tabs.openSubagent,
+      onOpenSubagentList: tabs.openSubagents,
+    }),
+    [
+      pendingApproval,
+      activeTaskList,
+      mergedSubagents,
+      tabs.open,
+      tabs.activeSubagentThreadId,
+      tabs.openSubagent,
+      tabs.openSubagents,
+    ],
+  );
+
   const composerState = useMemo<ChatComposerState>(
     () => ({
       defaultAgent,
@@ -686,12 +695,6 @@ function ChatConversation({
       projectId: draftProjectId,
       onProjectChange: setDraftProjectId,
       onCreateProject: openCreateProjectDrawer,
-      pendingApproval,
-      activeTaskList,
-      subagents: mergedSubagents,
-      activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
-      onOpenSubagent: tabs.openSubagent,
-      onOpenSubagentList: tabs.openSubagents,
     }),
     [
       defaultAgent,
@@ -712,13 +715,6 @@ function ChatConversation({
       projects,
       draftProjectId,
       openCreateProjectDrawer,
-      pendingApproval,
-      activeTaskList,
-      mergedSubagents,
-      tabs.open,
-      tabs.activeSubagentThreadId,
-      tabs.openSubagent,
-      tabs.openSubagents,
     ],
   );
 
@@ -729,19 +725,21 @@ function ChatConversation({
         title={isNewChat ? undefined : (effectiveSession?.title ?? activeDraft?.title)}
         projectName={!isNewChat ? effectiveSession?.project_name : null}
         onOpenProject={effectiveSession?.project_id ? openCurrentProjectDrawer : undefined}
-        menu={effectiveSession ? menuFor(effectiveSession) : undefined}
-        subagentSummary={effectiveSession ? subagentAggregate : undefined}
-        blackboardTone={effectiveSession ? blackboardIndicatorTone(effectiveBlackboard) : undefined}
+        menu={headerMenu}
+        subagentSummary={effectiveSessionId ? subagentAggregate : undefined}
+        blackboardTone={blackboardTone}
         activeSection={tabs.section}
         workspaceOpen={tabs.open}
-        onToggleSection={effectiveSession ? tabs.toggleSection : undefined}
+        onToggleSection={effectiveSessionId ? tabs.toggleSection : undefined}
         fileCount={uploads.length + generated.length}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <Thread
           turnAnchor="bottom"
           autoFocus={isNewChat}
-          cancelAction={effectiveSession && running ? { onCancel: () => void cancel() } : undefined}
+          cancelAction={
+            effectiveSessionId && running ? { onCancel: () => void cancel() } : undefined
+          }
           placeholder={
             effectiveSession?.archived
               ? '当前对话已归档，请取消归档后再发送消息'
@@ -755,14 +753,9 @@ function ChatConversation({
           }
           components={THREAD_COMPONENTS}
           viewportRef={viewportRef}
-          onViewportScroll={trackCurrent}
           overlay={
             isDesktop && !tabs.open && !isNewChat && !turns.isPending ? (
-              <TurnNav
-                turns={history}
-                current={atBottom ? history.length - 1 : current}
-                onJump={jumpTo}
-              />
+              <TurnNav turns={history} viewportRef={viewportRef} onJump={jumpTo} />
             ) : null
           }
         />
@@ -841,100 +834,67 @@ function ChatConversation({
     <AssistantRuntimeProvider runtime={runtime}>
       <ChatActionsContext.Provider value={actions}>
         <ChatComposerContext.Provider value={composerState}>
-          {isDesktop ? (
-            <ResizablePanelGroup
-              orientation="horizontal"
-              className="h-full min-h-0"
-              onLayoutChanged={() => {
-                if (tabs.open) resizeChatPanel('workspace', workspaceWidthRef.current);
-              }}
-            >
-              <ResizablePanel id="chat-main" minSize={480} style={{ overflow: 'hidden' }}>
+          <ChatComposerTopContext.Provider value={composerTopState}>
+            {isDesktop ? (
+              <ResizablePanelGroup
+                orientation="horizontal"
+                className="h-full min-h-0"
+                onLayoutChanged={() => {
+                  if (tabs.open) resizeChatPanel('workspace', workspaceWidthRef.current);
+                }}
+              >
+                <ResizablePanel id="chat-main" minSize={480} style={{ overflow: 'hidden' }}>
+                  {main}
+                </ResizablePanel>
+                {effectiveSession && tabs.open && (
+                  <>
+                    <ResizableHandle />
+                    <ResizablePanel
+                      id="workspace"
+                      defaultSize={workspaceWidth}
+                      minSize={360}
+                      style={{ overflow: 'hidden' }}
+                      onResize={(size) => {
+                        workspaceWidthRef.current = size.inPixels;
+                      }}
+                    >
+                      {renderWorkspace()}
+                    </ResizablePanel>
+                  </>
+                )}
+              </ResizablePanelGroup>
+            ) : (
+              <>
                 {main}
-              </ResizablePanel>
-              {effectiveSession && tabs.open && (
-                <>
-                  <ResizableHandle />
-                  <ResizablePanel
-                    id="workspace"
-                    defaultSize={workspaceWidth}
-                    minSize={360}
-                    style={{ overflow: 'hidden' }}
-                    onResize={(size) => {
-                      workspaceWidthRef.current = size.inPixels;
-                    }}
-                  >
-                    {renderWorkspace()}
-                  </ResizablePanel>
-                </>
-              )}
-            </ResizablePanelGroup>
-          ) : (
-            <>
-              {main}
-              {effectiveSession && (
-                <Sheet open={tabs.open} onOpenChange={(next) => !next && tabs.collapse()}>
-                  <SheetContent
-                    side="right"
-                    showCloseButton={false}
-                    className={
-                      isTablet
-                        ? 'w-full gap-0 p-0 sm:max-w-[min(720px,92vw)]'
-                        : 'w-full max-w-full gap-0 p-0 sm:max-w-full'
-                    }
-                  >
-                    <SheetTitle className="sr-only">对话工作区</SheetTitle>
-                    <SheetDescription className="sr-only">
-                      查看和预览当前对话的文件与交付物
-                    </SheetDescription>
-                    {renderWorkspace()}
-                  </SheetContent>
-                </Sheet>
-              )}
-            </>
-          )}
+                {effectiveSession && (
+                  <Sheet open={tabs.open} onOpenChange={(next) => !next && tabs.collapse()}>
+                    <SheetContent
+                      side="right"
+                      showCloseButton={false}
+                      className={
+                        isTablet
+                          ? 'w-full gap-0 p-0 sm:max-w-[min(720px,92vw)]'
+                          : 'w-full max-w-full gap-0 p-0 sm:max-w-full'
+                      }
+                    >
+                      <SheetTitle className="sr-only">对话工作区</SheetTitle>
+                      <SheetDescription className="sr-only">
+                        查看和预览当前对话的文件与交付物
+                      </SheetDescription>
+                      {renderWorkspace()}
+                    </SheetContent>
+                  </Sheet>
+                )}
+              </>
+            )}
+          </ChatComposerTopContext.Provider>
         </ChatComposerContext.Provider>
       </ChatActionsContext.Provider>
     </AssistantRuntimeProvider>
   );
 }
 
-function SessionLoadingSkeleton() {
-  return (
-    <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+32px)] flex-col gap-6 px-4 pt-6 pb-8">
-      <Skeleton className="ml-auto h-11 w-[min(340px,80%)] rounded-2xl" />
-      <div className="flex items-start gap-3">
-        <Skeleton className="size-7 shrink-0 rounded-lg" />
-        <div className="flex flex-1 flex-col gap-2">
-          <Skeleton className="h-4 w-1/3" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-5/6" />
-          <Skeleton className="h-4 w-2/3" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
 const EMPTY_RUN_IDS: ReadonlySet<string> = new Set();
-
-function sessionFileToRef(item: SessionFile): FileRef {
-  return {
-    artifact_id: item.artifact_id,
-    filename: item.filename,
-    media_type: item.media_type,
-    byte_size: item.byte_size,
-    available: item.available,
-    visibility: item.visibility,
-    producer_name: item.producer_name,
-    producer_thread_id: item.producer_thread_id,
-    version_count: item.version_count,
-  };
-}
-
-const uniqueFiles = (files: FileRef[]) => [
-  ...new Map(files.map((f) => [f.artifact_id, f])).values(),
-];
 
 function resendInput(
   { question }: Turn,

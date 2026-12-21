@@ -61,6 +61,7 @@ import {
   applyRunState,
   approvalFromInterrupt,
   emptyReply,
+  mergeTaskList,
   processSteps,
   type Reply,
 } from '../reply';
@@ -80,7 +81,6 @@ import {
   subscribeSpaceRunCallbacks,
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
-import { mergeTaskList } from './taskList';
 
 interface Props {
   spaceId: string;

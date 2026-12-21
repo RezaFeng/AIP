@@ -1,10 +1,19 @@
 import type { AGUIEvent } from '@ag-ui/core';
 import type { BlackboardSnapshot, RunStreamEvent, RunSummary } from './chat';
 
-export interface SseMessage {
+interface SseMessage {
   id?: string;
   event?: string;
   data: string;
+}
+
+/** 找到下一个 \r 或 \n 的下标；找不到返回 -1。 */
+function findLineBreak(str: string, from: number): number {
+  const lf = str.indexOf('\n', from);
+  const cr = str.indexOf('\r', from);
+  if (lf === -1) return cr;
+  if (cr === -1) return lf;
+  return cr < lf ? cr : lf;
 }
 
 /** 从原生 ReadableStream 解析标准 SSE 事件流（支持多字节跨块、CRLF/CR/LF、注释与多行 data）。 */
@@ -54,15 +63,17 @@ export async function* parseSseStream(
     for (;;) {
       const { done, value } = await reader.read();
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      let offset = 0;
       let lineEnd: number;
-      while ((lineEnd = buffer.search(/\r\n|\r|\n/)) !== -1) {
+      while ((lineEnd = findLineBreak(buffer, offset)) !== -1) {
         if (!done && buffer[lineEnd] === '\r' && lineEnd === buffer.length - 1) break;
         const eol = buffer[lineEnd] === '\r' && buffer[lineEnd + 1] === '\n' ? 2 : 1;
-        const line = buffer.slice(0, lineEnd);
-        buffer = buffer.slice(lineEnd + eol);
+        const line = buffer.slice(offset, lineEnd);
+        offset = lineEnd + eol;
         const msg = processLine(line);
         if (msg) yield msg;
       }
+      if (offset > 0) buffer = buffer.slice(offset);
       if (done) {
         if (buffer) {
           const msg = processLine(buffer);

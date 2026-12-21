@@ -1,11 +1,13 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState, type RefObject } from 'react';
 import { cn } from '@/lib/utils';
 import { answerOf, type Turn } from './reply';
 
+const BOTTOM_THRESHOLD = 80;
+const CURRENT_OFFSET = 96;
+
 interface Props {
   turns: Turn[];
-  /** 视口中当前所在的轮次。 */
-  current: number;
+  viewportRef: RefObject<HTMLDivElement | null>;
   onJump: (turn: Turn) => void;
 }
 
@@ -25,10 +27,45 @@ function Preview({ turn }: { turn: Turn }) {
   );
 }
 
-/** 对话右侧的提问锚点：每轮提问一条短线，悬停预览提问与回答摘要，点击跳转。 */
-export const TurnNav = memo(function TurnNav({ turns, current, onJump }: Props) {
+/** 对话右侧的提问锚点：内部自管理 rAF 节流滚动追踪，避免滚动触发主对话树重渲染。 */
+export const TurnNav = memo(function TurnNav({ turns, viewportRef, onJump }: Props) {
   const [hovered, setHovered] = useState<number>();
-  if (turns.length < 2) return null;
+  const [scrollState, setScrollState] = useState({ atBottom: true, current: 0 });
+  const hasNav = turns.length >= 2;
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || !hasNav) return;
+    let rafId = 0;
+
+    const measure = () => {
+      rafId = 0;
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD;
+      const line = el.getBoundingClientRect().top + CURRENT_OFFSET;
+      const markers = el.querySelectorAll<HTMLElement>('[data-turn-index]');
+      const current = Math.max(
+        0,
+        [...markers].findLastIndex((node) => node.getBoundingClientRect().top <= line),
+      );
+      setScrollState((prev) =>
+        prev.atBottom === atBottom && prev.current === current ? prev : { atBottom, current },
+      );
+    };
+
+    const onScroll = () => {
+      if (!rafId) rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, [hasNav, turns.length, viewportRef]);
+
+  if (!hasNav) return null;
+  const activeIndex = scrollState.atBottom ? turns.length - 1 : scrollState.current;
 
   return (
     <nav
@@ -55,7 +92,7 @@ export const TurnNav = memo(function TurnNav({ turns, current, onJump }: Props) 
             aria-label={`跳转到第 ${index + 1} 轮提问`}
             className={cn(
               'h-1 cursor-pointer rounded-full transition-[width,background-color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-colors',
-              index === current
+              index === activeIndex
                 ? 'w-5 bg-primary'
                 : 'w-3 bg-border hover:w-4 hover:bg-muted-foreground/60',
             )}

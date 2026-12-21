@@ -8,31 +8,28 @@ import {
   type RunStreamEvent,
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
+import { applyFrame, applyRunState, emptyReply, isTerminalFrame, type Reply } from './reply';
 import {
-  applyFrame,
-  applyRunState,
-  approvalFromInterrupt,
-  emptyReply,
-  isDelta,
-  isTerminalFrame,
-  type Reply,
-} from './reply';
-import { isSystemWaitInterrupt } from './subagentStatus';
+  createRafBatcher,
+  DENIED_STATUSES,
+  hydrateRunSnapshot,
+  MAX_STREAM_ERRORS,
+  RECONNECT_DELAY_MS,
+  registerLiveRunReset,
+  shouldBatchFrame,
+  sleepWithAbort,
+} from './runStreamEngine';
 
-const DENIED_STATUSES = new Set([401, 403, 404]);
-const RECONNECT_DELAY_MS = 1_500;
-const MAX_STREAM_ERRORS = 6;
-const DELTA_INTERVAL = 50;
 const MAX_CONCURRENT_SUBAGENT_STREAMS = 2;
 
-export interface SubagentOptimisticTurn {
+interface SubagentOptimisticTurn {
   runId: string;
   text: string;
   attachments: FileRef[];
   createdAt: string;
 }
 
-export interface SubagentLiveEntry {
+interface SubagentLiveEntry {
   sessionId: string;
   threadId: string;
   runId: string;
@@ -48,8 +45,7 @@ export interface SubagentLiveCallbacks {
 
 /**
  * 各协作成员正在进行的直聊/后台运行（按 threadId）。
- * 独立于 SubagentTab 组件生命周期：切去其他标签页或收起工作区后仍在后台持续接收流式帧，
- * 切回标签页时首帧即刻恢复全部已输出内容，彻底避免流式内容丢失。
+ * 独立于 SubagentTab 组件生命周期，切换标签页或收起工作区后持续接收流式帧。
  */
 export const useSubagentLiveRuns = create<{
   entries: Record<string, SubagentLiveEntry>;
@@ -57,49 +53,27 @@ export const useSubagentLiveRuns = create<{
 
 const controllers = new Map<string, AbortController>();
 const activeRunIds = new Map<string, string>();
-const pending = new Map<string, SubagentLiveEntry | undefined>();
-let nextFrame = 0;
-let timer: ReturnType<typeof setTimeout> | undefined;
 
-function flush() {
-  cancelAnimationFrame(nextFrame);
-  clearTimeout(timer);
-  nextFrame = 0;
-  timer = undefined;
+const batcher = createRafBatcher<SubagentLiveEntry>((batch) => {
   useSubagentLiveRuns.setState(({ entries }) => {
     const next = { ...entries };
-    for (const [threadId, entry] of pending) {
+    for (const [threadId, entry] of batch) {
       if (entry) next[threadId] = entry;
       else delete next[threadId];
     }
     return { entries: next };
   });
-  pending.clear();
-}
+});
 
-function put(threadId: string, entry?: SubagentLiveEntry, delta = false) {
-  pending.set(threadId, entry);
-  if (!delta) nextFrame ||= requestAnimationFrame(flush);
-  else timer ??= setTimeout(flush, DELTA_INTERVAL);
-}
+registerLiveRunReset(() => {
+  for (const abort of controllers.values()) abort.abort();
+  controllers.clear();
+  activeRunIds.clear();
+  batcher.clearPending();
+  useSubagentLiveRuns.setState({ entries: {} });
+});
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const id = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(id);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
+const put = (threadId: string, entry?: SubagentLiveEntry) => batcher.put(threadId, entry);
 
 function beginTracking(threadId: string, runId: string): AbortController {
   const existing = controllers.get(threadId);
@@ -133,14 +107,6 @@ function finishTracking(threadId: string, abort: AbortController) {
 export const isTrackingSubagentRun = (threadId: string, runId: string) =>
   activeRunIds.get(threadId) === runId && controllers.has(threadId);
 
-export function dropSubagentRun(threadId: string) {
-  const current = controllers.get(threadId);
-  current?.abort();
-  controllers.delete(threadId);
-  activeRunIds.delete(threadId);
-  put(threadId);
-}
-
 type StreamOutcome = 'terminal' | 'gap' | 'ended';
 
 async function consumeSubagentEvents(
@@ -163,9 +129,12 @@ async function consumeSubagentEvents(
         return { entry: current, outcome: 'gap' };
       }
       const nextReply = applyFrame(current.reply, event.frame);
+      const changed = nextReply.steps !== current.reply.steps;
       current = { ...current, reply: nextReply };
-      published = true;
-      put(current.threadId, current, isDelta(event.frame));
+      if (!shouldBatchFrame(event.frame) || changed) {
+        published = true;
+        put(current.threadId, current);
+      }
       if (
         event.frame.event.type === EventType.CUSTOM &&
         event.frame.event.name === 'y-point.artifact.available'
@@ -215,28 +184,14 @@ async function followSubagentLive(
     let hadError = false;
     const startedAt = Date.now();
     try {
-      const run = await runApi.get(entry.runId, abort.signal);
+      const hydrated = await hydrateRunSnapshot(entry.runId, entry.reply, abort.signal);
       if (abort.signal.aborted || controllers.get(entry.threadId) !== abort) return;
-      let nextReply = applyRunState(entry.reply, run);
-      if (
-        run.state === 'interrupted' &&
-        !isSystemWaitInterrupt(run.state, nextReply.interruptKind) &&
-        !nextReply.approval
-      ) {
-        const interrupts = await runApi
-          .interrupts(entry.runId, 'pending', abort.signal)
-          .catch(() => []);
-        if (!abort.signal.aborted && interrupts[0]) {
-          const approval = approvalFromInterrupt(interrupts[0]);
-          if (approval) nextReply = { ...nextReply, approval };
-        }
-      }
-      entry = { ...entry, reply: nextReply };
-      if (terminalStates.has(run.state)) {
+      entry = { ...entry, reply: hydrated.reply };
+      if (terminalStates.has(hydrated.run.state)) {
         await complete();
         return;
       }
-      if (published || run.state === 'interrupted') {
+      if (published || hydrated.run.state === 'interrupted') {
         published = true;
         put(entry.threadId, entry);
       }
@@ -264,13 +219,16 @@ async function followSubagentLive(
         await complete();
         return;
       }
-      hadError = true;
-      console.error('协作成员事件流中断，稍后重连', error);
+      if (error instanceof ApiError && error.status === 400) {
+        entry = { ...entry, reply: emptyReply(entry.runId) };
+      } else {
+        hadError = true;
+        console.error('协作成员事件流中断，稍后重连', error);
+      }
     }
 
     if (abort.signal.aborted || controllers.get(entry.threadId) !== abort) return;
-    const lastedMs = Date.now() - startedAt;
-    if (!hadError && lastedMs >= 5_000) {
+    if (!hadError && Date.now() - startedAt >= 5_000) {
       consecutiveErrors = 0;
     } else {
       consecutiveErrors += 1;
@@ -347,11 +305,10 @@ export async function observeSubagentRun(
   callbacks: SubagentLiveCallbacks,
 ) {
   const abort = beginTracking(threadId, runId);
-  const entry: SubagentLiveEntry = {
-    sessionId,
-    threadId,
-    runId,
-    reply: emptyReply(runId),
-  };
-  await followSubagentLive(entry, abort, callbacks, false);
+  await followSubagentLive(
+    { sessionId, threadId, runId, reply: emptyReply(runId) },
+    abort,
+    callbacks,
+    false,
+  );
 }

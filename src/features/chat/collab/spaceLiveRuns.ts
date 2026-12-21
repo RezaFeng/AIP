@@ -4,26 +4,32 @@ import { runApi, terminalStates, type RunStreamEvent, type RunSummary } from '@/
 import { ApiError } from '@/api/client';
 import {
   applyFrame,
-  applyRunState,
   applySubagentFrame,
   applySubagentState,
   approvalFromInterrupt,
   emptyReply,
-  isDelta,
   isSystemWaitInterruptEvent,
   isTerminalFrame,
   type Reply,
 } from '../reply';
+import {
+  createRafBatcher,
+  DENIED_STATUSES,
+  hydrateRunSnapshot,
+  MAX_STREAM_ERRORS,
+  mergeRunMeta,
+  RECONNECT_DELAY_MS,
+  registerLiveRunReset,
+  shouldBatchFrame,
+  sleepWithAbort,
+} from '../runStreamEngine';
 import { isSystemWaitInterrupt } from '../subagentStatus';
 
-const DENIED_STATUSES = new Set([401, 403, 404]);
-const RECONNECT_DELAY_MS = 1_500;
-const MAX_STREAM_ERRORS = 6;
-const DELTA_INTERVAL = 50;
-const MAX_AUTO_OBSERVED_RUNS = 4;
+const MAX_AUTO_OBSERVED_RUNS = 2;
+const MAX_TOTAL_OBSERVED_RUNS = 4;
 const MAX_SETTLED_CACHE = 40;
 
-export interface SpaceLiveRunEntry {
+interface SpaceLiveRunEntry {
   spaceId: string;
   runId: string;
   reply: Reply;
@@ -35,16 +41,16 @@ export interface SpaceLiveRunEntry {
   fullyDrained: boolean;
 }
 
-export interface SpaceLiveRunCallbacks {
+interface SpaceLiveRunCallbacks {
   onFinish: () => Promise<unknown>;
   onStateChange: () => void;
   onResource: () => void;
 }
 
-export interface EnsureSpaceRunOptions {
+interface EnsureSpaceRunOptions {
   /** 打开历史已结束任务页时允许单次回放历史 AG-UI 帧。 */
   allowTerminalReplay?: boolean;
-  /** 显式打开任务标签页时设为 true，不受自动观测数量上限约束。 */
+  /** 显式打开任务标签页时设为 true，不受自动观测数量上限约束（超出总上限时淘汰最老非优先流）。 */
   priority?: boolean;
   /** 服务端 Run 创建时间戳（ms），避免刷新后计时器从 0 秒重算。 */
   initialStartedAt?: number;
@@ -58,35 +64,24 @@ export const useSpaceLiveRuns = create<{
   entries: Record<string, SpaceLiveRunEntry>;
 }>(() => ({ entries: {} }));
 
-const controllers = new Map<string, AbortController>();
+const controllers = new Map<string, { abort: AbortController; priority: boolean }>();
 const runSpaceMap = new Map<string, string>();
 const listeners = new Map<string, Set<SpaceLiveRunCallbacks>>();
-const pending = new Map<string, SpaceLiveRunEntry | undefined>();
 const settledOrder: string[] = [];
-let nextFrame = 0;
-let timer: ReturnType<typeof setTimeout> | undefined;
 
 function evictOverflowSettled(next: Record<string, SpaceLiveRunEntry>) {
   while (settledOrder.length > MAX_SETTLED_CACHE) {
     const oldest = settledOrder.shift();
-    if (!oldest) break;
-    if (controllers.has(oldest)) continue;
+    if (!oldest || controllers.has(oldest)) continue;
     const item = next[oldest];
-    if (item?.settled && !item.settling) {
-      delete next[oldest];
-    }
+    if (item?.settled && !item.settling) delete next[oldest];
   }
 }
 
-function flushNow() {
-  cancelAnimationFrame(nextFrame);
-  clearTimeout(timer);
-  nextFrame = 0;
-  timer = undefined;
-  if (pending.size === 0) return;
+const batcher = createRafBatcher<SpaceLiveRunEntry>((batch) => {
   useSpaceLiveRuns.setState(({ entries }) => {
     const next = { ...entries };
-    for (const [runId, entry] of pending) {
+    for (const [runId, entry] of batch) {
       if (entry) {
         next[runId] = entry;
         if (entry.settled && !entry.settling) {
@@ -101,82 +96,35 @@ function flushNow() {
     evictOverflowSettled(next);
     return { entries: next };
   });
-  pending.clear();
-}
+});
 
-function put(runId: string, entry?: SpaceLiveRunEntry, delta = false) {
-  pending.set(runId, entry);
-  if (!delta) nextFrame ||= requestAnimationFrame(flushNow);
-  else timer ??= setTimeout(flushNow, DELTA_INTERVAL);
-}
+registerLiveRunReset(() => {
+  for (const { abort } of controllers.values()) abort.abort();
+  controllers.clear();
+  runSpaceMap.clear();
+  listeners.clear();
+  settledOrder.length = 0;
+  batcher.clearPending();
+  useSpaceLiveRuns.setState({ entries: {} });
+});
 
-function currentEntryOf(runId: string): SpaceLiveRunEntry | undefined {
-  return pending.has(runId) ? pending.get(runId) : useSpaceLiveRuns.getState().entries[runId];
-}
+const put = (runId: string, entry?: SpaceLiveRunEntry) => batcher.put(runId, entry);
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const id = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(id);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
+const currentEntryOf = (runId: string): SpaceLiveRunEntry | undefined =>
+  batcher.has(runId) ? batcher.get(runId) : useSpaceLiveRuns.getState().entries[runId];
 
 function activeCountForSpace(spaceId: string): number {
   let count = 0;
-  for (const [runId] of controllers) {
+  for (const runId of controllers.keys()) {
     if (runSpaceMap.get(runId) === spaceId) count += 1;
   }
   return count;
 }
 
-function parseIsoMs(iso?: string | null): number | undefined {
-  if (!iso) return undefined;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : undefined;
-}
-
-function mergeRunMeta(reply: Reply, run: RunSummary, fallbackStartedAt?: number): Reply {
-  const next = applyRunState(reply, run);
-  const createdMs = parseIsoMs(run.created_at);
-  const startedAt = next.startedAt ?? parseIsoMs(run.started_at) ?? createdMs ?? fallbackStartedAt;
-  const finishedMs = terminalStates.has(run.state)
-    ? (parseIsoMs(run.finished_at) ?? parseIsoMs(run.updated_at))
-    : undefined;
-  const originMs = startedAt ?? createdMs;
-  const elapsedMs =
-    next.elapsedMs ??
-    run.elapsed_ms ??
-    (originMs !== undefined && finishedMs !== undefined && finishedMs >= originMs
-      ? finishedMs - originMs
-      : undefined);
-  return {
-    ...next,
-    startedAt,
-    elapsedMs,
-  };
-}
-
-function invokeStateChange(runId: string) {
+function invokeListeners(runId: string, method: 'onStateChange' | 'onResource') {
   const set = listeners.get(runId);
   if (!set) return;
-  for (const cb of [...set]) cb.onStateChange();
-}
-
-function invokeResource(runId: string) {
-  const set = listeners.get(runId);
-  if (!set) return;
-  for (const cb of [...set]) cb.onResource();
+  for (const cb of [...set]) cb[method]();
 }
 
 async function invokeFinish(runId: string) {
@@ -204,38 +152,6 @@ export function subscribeSpaceRunCallbacks(
   };
 }
 
-async function hydrateSpaceRun(
-  runId: string,
-  initialReply: Reply,
-  signal: AbortSignal,
-  fallbackStartedAt?: number,
-): Promise<{ reply: Reply; run: RunSummary }> {
-  const run = await runApi.get(runId, signal);
-  let reply = mergeRunMeta(initialReply, run, fallbackStartedAt);
-  if (signal.aborted) return { reply, run };
-
-  if (
-    run.state === 'interrupted' &&
-    !isSystemWaitInterrupt(run.state, reply.interruptKind) &&
-    !reply.approval
-  ) {
-    const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
-    if (!signal.aborted && interrupts[0]) {
-      const approval = approvalFromInterrupt(interrupts[0]);
-      if (approval) reply = { ...reply, approval };
-    }
-  }
-
-  const children = await runApi.children(runId, signal).catch(() => []);
-  if (!signal.aborted) {
-    for (const child of children) {
-      reply = applySubagentState(reply, child);
-    }
-  }
-
-  return { reply, run };
-}
-
 type StreamOutcome = 'terminal' | 'gap' | 'ended';
 
 async function consumeRunEvents(
@@ -245,7 +161,6 @@ async function consumeRunEvents(
   events: AsyncGenerator<RunStreamEvent>,
   abort: AbortController,
   fallbackStartedAt?: number,
-  publishOnReceive = true,
   drainToEof = false,
 ): Promise<{ reply: Reply; outcome: StreamOutcome }> {
   let reply = initialReply;
@@ -253,7 +168,7 @@ async function consumeRunEvents(
   let terminalRunState: RunSummary | undefined;
 
   for await (const event of events) {
-    if (abort.signal.aborted || controllers.get(runId) !== abort) {
+    if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) {
       return { reply, outcome: 'terminal' };
     }
 
@@ -271,25 +186,20 @@ async function consumeRunEvents(
         const endTs = event.frame.event.timestamp ?? Date.now();
         next = { ...next, elapsedMs: Math.max(0, endTs - next.startedAt) };
       }
+      const changed = next.steps !== reply.steps;
       reply = next;
-      if (publishOnReceive) {
-        put(
-          runId,
-          { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false },
-          isDelta(event.frame),
-        );
+      if (!shouldBatchFrame(event.frame) || changed) {
+        put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
       }
       if (
         event.frame.event.type === EventType.CUSTOM &&
         event.frame.event.name === 'y-point.artifact.available'
       ) {
-        invokeResource(runId);
+        invokeListeners(runId, 'onResource');
       }
       if (terminal) {
         sawTerminalFrame = true;
-        if (!drainToEof) {
-          return { reply, outcome: 'terminal' };
-        }
+        if (!drainToEof) return { reply, outcome: 'terminal' };
         continue;
       }
       if (
@@ -297,7 +207,7 @@ async function consumeRunEvents(
         event.frame.event.outcome?.type === 'interrupt' &&
         !isSystemWaitInterruptEvent(event.frame.event)
       ) {
-        invokeStateChange(runId);
+        invokeListeners(runId, 'onStateChange');
       }
     } else if (event.kind === 'run-state') {
       let next = mergeRunMeta(reply, event.run, fallbackStartedAt);
@@ -306,18 +216,8 @@ async function consumeRunEvents(
         next = { ...next, elapsedMs: Math.max(0, Date.now() - next.startedAt) };
       }
       reply = next;
-      if (publishOnReceive) {
-        put(runId, {
-          spaceId,
-          runId,
-          reply,
-          settling: false,
-          settled: false,
-          fullyDrained: false,
-        });
-      }
-      // 服务端回放流总是先发 y-point.run-state（completed/failed），紧接着再发全部 AG-UI 帧与子代理帧，
-      // 因此此处绝不提前中断流，记录终态后继续排空直到收到终态帧或服务端关闭流。
+      put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
+      // 回放流先发 y-point.run-state 再发 AG-UI 帧与子代理帧，此处仅记录终态并继续排空直至 EOF
       if (terminal) {
         terminalRunState = event.run;
         continue;
@@ -326,50 +226,35 @@ async function consumeRunEvents(
         event.run.state === 'interrupted' &&
         !isSystemWaitInterrupt(event.run.state, reply.interruptKind);
       if (isNonSystemInterrupt || event.run.state === 'cancel_requested') {
-        invokeStateChange(runId);
+        invokeListeners(runId, 'onStateChange');
         if (isNonSystemInterrupt && !reply.approval) {
           void runApi
             .interrupts(runId, 'pending', abort.signal)
             .then((items) => {
-              if (abort.signal.aborted || controllers.get(runId) !== abort || !items[0]) return;
+              if (abort.signal.aborted || controllers.get(runId)?.abort !== abort || !items[0]) {
+                return;
+              }
               const approval = approvalFromInterrupt(items[0]);
               if (!approval) return;
               const latest = currentEntryOf(runId);
               if (!latest || latest.reply.approval?.id === approval.id) return;
-              put(runId, {
-                ...latest,
-                reply: { ...latest.reply, approval },
-              });
+              put(runId, { ...latest, reply: { ...latest.reply, approval } });
             })
             .catch(() => undefined);
         }
       }
     } else if (event.kind === 'subagent-state') {
       reply = applySubagentState(reply, event.run);
-      if (publishOnReceive) {
-        put(runId, {
-          spaceId,
-          runId,
-          reply,
-          settling: false,
-          settled: false,
-          fullyDrained: false,
-        });
-      }
-      if (terminalStates.has(event.run.state)) {
-        invokeResource(runId);
-      }
+      put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
+      if (terminalStates.has(event.run.state)) invokeListeners(runId, 'onResource');
     } else if (event.kind === 'subagent-frame') {
-      reply = applySubagentFrame(reply, event.runId, event.frame);
-      if (publishOnReceive) {
-        put(
-          runId,
-          { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false },
-          isDelta(event.frame),
-        );
+      const next = applySubagentFrame(reply, event.runId, event.frame);
+      if (next !== reply) {
+        reply = next;
+        put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
       }
     } else if (event.kind === 'resource' || event.kind === 'subagent-resource') {
-      invokeResource(runId);
+      invokeListeners(runId, 'onResource');
     }
   }
 
@@ -380,7 +265,7 @@ async function consumeRunEvents(
 }
 
 function releaseController(runId: string, abort: AbortController) {
-  if (controllers.get(runId) !== abort) return;
+  if (controllers.get(runId)?.abort !== abort) return;
   controllers.delete(runId);
   runSpaceMap.delete(runId);
   abort.abort();
@@ -397,7 +282,7 @@ async function runObserverLoop(
   let consecutiveErrors = 0;
 
   const finalizeActive = async (finalReply: Reply, fullyDrained = false) => {
-    if (controllers.get(runId) !== abort) return;
+    if (controllers.get(runId)?.abort !== abort) return;
     put(runId, {
       spaceId,
       runId,
@@ -406,10 +291,9 @@ async function runObserverLoop(
       settled: false,
       fullyDrained,
     });
-    flushNow();
+    batcher.flush();
     releaseController(runId, abort);
     await invokeFinish(runId);
-    // 若在刷新期间没有新控制器重新接管该 runId，落为已结算态
     if (!controllers.has(runId)) {
       put(runId, {
         spaceId,
@@ -419,22 +303,24 @@ async function runObserverLoop(
         settled: true,
         fullyDrained,
       });
-      flushNow();
+      batcher.flush();
     }
   };
 
-  while (!abort.signal.aborted && controllers.get(runId) === abort) {
+  while (!abort.signal.aborted && controllers.get(runId)?.abort === abort) {
     let hadError = false;
     const startedAt = Date.now();
     try {
-      const hydrated = await hydrateSpaceRun(runId, reply, abort.signal, options.initialStartedAt);
-      if (abort.signal.aborted || controllers.get(runId) !== abort) return;
+      const hydrated = await hydrateRunSnapshot(runId, reply, abort.signal, {
+        includeChildren: true,
+        fallbackStartedAt: options.initialStartedAt,
+      });
+      if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;
       reply = hydrated.reply;
 
       if (terminalStates.has(hydrated.run.state)) {
         const alreadyDrained = Boolean(currentEntryOf(runId)?.fullyDrained);
         if ((options.allowTerminalReplay || reply.cursor > 0) && !alreadyDrained) {
-          // 历史已完成或断线期间完成的任务：排空剩余 AG-UI 帧与子代理帧直至 EOF
           put(runId, {
             spaceId,
             runId,
@@ -451,11 +337,10 @@ async function runObserverLoop(
             abort,
             options.initialStartedAt,
             true,
-            true,
           );
           reply = mergeRunMeta(replayed.reply, hydrated.run, options.initialStartedAt);
           if (options.allowTerminalReplay && initialReply.cursor === 0) {
-            if (controllers.get(runId) === abort) {
+            if (controllers.get(runId)?.abort === abort) {
               releaseController(runId, abort);
               put(runId, {
                 spaceId,
@@ -465,7 +350,7 @@ async function runObserverLoop(
                 settled: true,
                 fullyDrained: true,
               });
-              flushNow();
+              batcher.flush();
             }
             return;
           }
@@ -484,7 +369,6 @@ async function runObserverLoop(
         runApi.observe(runId, reply.cursor, abort.signal, true),
         abort,
         options.initialStartedAt,
-        true,
         false,
       );
       reply = result.reply;
@@ -494,32 +378,25 @@ async function runObserverLoop(
         return;
       }
       if (result.outcome === 'gap') {
-        reply = {
-          ...emptyReply(runId),
-          startedAt: options.initialStartedAt,
-        };
+        reply = { ...emptyReply(runId), startedAt: options.initialStartedAt };
         continue;
       }
     } catch (error) {
-      if (abort.signal.aborted || controllers.get(runId) !== abort) return;
+      if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;
       if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
         await finalizeActive(reply);
         return;
       }
       if (error instanceof ApiError && error.status === 400) {
-        reply = {
-          ...emptyReply(runId),
-          startedAt: options.initialStartedAt,
-        };
+        reply = { ...emptyReply(runId), startedAt: options.initialStartedAt };
       } else {
         hadError = true;
         console.error('协作任务事件流中断，稍后重连', error);
       }
     }
 
-    if (abort.signal.aborted || controllers.get(runId) !== abort) return;
-    const lastedMs = Date.now() - startedAt;
-    if (!hadError && lastedMs >= 5_000) {
+    if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;
+    if (!hadError && Date.now() - startedAt >= 5_000) {
       consecutiveErrors = 0;
     } else {
       consecutiveErrors += 1;
@@ -545,49 +422,41 @@ export function ensureSpaceRunObserved(
   if (controllers.has(runId)) return;
 
   const existing = currentEntryOf(runId);
-  if (existing?.settled) {
-    if (!options.allowTerminalReplay || existing.fullyDrained) return;
+  if (existing?.settled && (!options.allowTerminalReplay || existing.fullyDrained)) {
+    return;
   }
 
   if (!options.priority && activeCountForSpace(spaceId) >= MAX_AUTO_OBSERVED_RUNS) {
     return;
   }
 
+  // 优先任务标签页打开时若总连接接近 HTTP/1.1 上限，淘汰最老的非优先自动观测流
+  if (options.priority && controllers.size >= MAX_TOTAL_OBSERVED_RUNS) {
+    for (const [id, entry] of controllers) {
+      if (!entry.priority) {
+        releaseController(id, entry.abort);
+        break;
+      }
+    }
+  }
+
   const abort = new AbortController();
-  controllers.set(runId, abort);
+  controllers.set(runId, { abort, priority: Boolean(options.priority) });
   runSpaceMap.set(runId, spaceId);
 
   const initialReply: Reply = existing
-    ? {
-        ...existing.reply,
-        startedAt: existing.reply.startedAt ?? options.initialStartedAt,
-      }
-    : {
-        ...emptyReply(runId),
-        startedAt: options.initialStartedAt,
-      };
+    ? { ...existing.reply, startedAt: existing.reply.startedAt ?? options.initialStartedAt }
+    : { ...emptyReply(runId), startedAt: options.initialStartedAt };
 
   void runObserverLoop(spaceId, runId, abort, initialReply, options);
 }
 
 /** 离开或切换协作群时中止该群全部活跃 SSE 连接（保留已收到的帧快照，切回时可从 cursor 续传）。 */
 export function stopSpaceLiveRuns(spaceId: string) {
-  for (const [runId, abort] of [...controllers]) {
+  for (const [runId, entry] of [...controllers]) {
     if (runSpaceMap.get(runId) !== spaceId) continue;
     controllers.delete(runId);
     runSpaceMap.delete(runId);
-    abort.abort();
+    entry.abort.abort();
   }
-}
-
-/** 显式丢弃单个任务的内存观测状态与连接。 */
-export function dropSpaceLiveRun(runId: string) {
-  const abort = controllers.get(runId);
-  if (abort) {
-    controllers.delete(runId);
-    runSpaceMap.delete(runId);
-    abort.abort();
-  }
-  put(runId);
-  flushNow();
 }

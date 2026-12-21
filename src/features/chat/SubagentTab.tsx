@@ -376,11 +376,6 @@ export function SubagentTab({
     summaryExecMode === 'background'
       ? 'background'
       : (detail?.execution_mode ?? liveSubagent?.executionMode ?? summaryExecMode ?? 'sync');
-  useEffect(() => {
-    if (summaryExecMode === 'background' && detail && detail.execution_mode !== 'background') {
-      void cache.refreshSubagentDetail(sessionId, threadId);
-    }
-  }, [cache, detail, sessionId, summaryExecMode, threadId]);
   const isSharedWorkspace = workspaceMode === 'shared';
   const effectiveMainActive = mainRunActive || Boolean(detail?.main_run_active);
   const blockedByMain = effectiveMainActive && isSharedWorkspace;
@@ -388,7 +383,7 @@ export function SubagentTab({
 
   const interruptQuery = useQuery({
     queryKey: ['subagent-pending-interrupt', activeRunId ?? ''],
-    enabled: needsHuman && Boolean(activeRunId),
+    enabled: needsHuman && !directActive?.approval && Boolean(activeRunId),
     queryFn: ({ signal }) =>
       runApi
         .interrupts(activeRunId!, 'pending', signal)
@@ -471,36 +466,47 @@ export function SubagentTab({
     }
   }, [activeRunId, cancelling, refreshAll]);
 
+  const historicalTurns = useMemo<Turn[]>(
+    () => (detail?.turns ?? []).map(turnFromSubagentTurn),
+    [detail?.turns],
+  );
+
   const turns = useMemo<Turn[]>(() => {
-    const base = (detail?.turns ?? []).map(turnFromSubagentTurn);
-    if (optimisticTurn && !base.some((t) => t.runId === optimisticTurn.runId)) {
-      base.push({
-        runId: optimisticTurn.runId,
-        question: {
-          id: `sub-q-${optimisticTurn.runId}`,
-          content: optimisticTurn.text,
-          attachments: optimisticTurn.attachments,
-          mentionedAgents: [],
-          createTime: optimisticTurn.createdAt,
+    if (optimisticTurn && !historicalTurns.some((t) => t.runId === optimisticTurn.runId)) {
+      return [
+        ...historicalTurns,
+        {
+          runId: optimisticTurn.runId,
+          question: {
+            id: `sub-q-${optimisticTurn.runId}`,
+            content: optimisticTurn.text,
+            attachments: optimisticTurn.attachments,
+            mentionedAgents: [],
+            createTime: optimisticTurn.createdAt,
+          },
+          reply: emptyReply(optimisticTurn.runId),
         },
-        reply: directReply ?? emptyReply(optimisticTurn.runId),
-      });
-    } else if (liveSubagent && !base.some((t) => t.runId === liveSubagent.id)) {
-      base.push({
-        runId: liveSubagent.id,
-        question: {
-          id: `sub-q-${liveSubagent.id}`,
-          content: liveSubagent.name || fallbackTitle,
-          attachments: [],
-          mentionedAgents: [],
-          createTime: '',
-          delegation: true,
-        },
-        reply: liveSubagentToReply(liveSubagent),
-      });
+      ];
     }
-    return base;
-  }, [detail?.turns, directReply, fallbackTitle, liveSubagent, optimisticTurn]);
+    if (liveSubagent && !historicalTurns.some((t) => t.runId === liveSubagent.id)) {
+      return [
+        ...historicalTurns,
+        {
+          runId: liveSubagent.id,
+          question: {
+            id: `sub-q-${liveSubagent.id}`,
+            content: liveSubagent.name || fallbackTitle,
+            attachments: [],
+            mentionedAgents: [],
+            createTime: '',
+            delegation: true,
+          },
+          reply: emptyReply(liveSubagent.id),
+        },
+      ];
+    }
+    return historicalTurns;
+  }, [fallbackTitle, historicalTurns, liveSubagent, optimisticTurn]);
 
   const liveOverlay = useMemo<Reply | undefined>(() => {
     if (directReply) return directReply;

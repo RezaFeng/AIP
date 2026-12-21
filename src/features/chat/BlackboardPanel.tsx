@@ -26,6 +26,7 @@ import { useCopyState } from '@/hooks/useCopyState';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 import { formatBytes, formatTime } from '@/utils/format';
+import { fileRefOf } from './reply';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
 
@@ -105,8 +106,8 @@ function toneFromBusyState(busyState: string): SubagentTone {
   return 'muted';
 }
 
-function sharedFileToFileRef(file: BlackboardSharedFile): FileRef {
-  return {
+const toSharedFileRef = (file: BlackboardSharedFile) =>
+  fileRefOf({
     artifact_id: file.artifact_id,
     filename: file.filename,
     media_type: file.media_type,
@@ -115,8 +116,7 @@ function sharedFileToFileRef(file: BlackboardSharedFile): FileRef {
     producer_name: file.producer_name,
     producer_thread_id: file.producer_thread_id ?? null,
     version_count: file.version_no,
-  };
-}
+  });
 
 function summarizeBlackboard(blackboard: BlackboardSnapshot): BlackboardSummary {
   const digest = blackboard.topic_digest;
@@ -184,20 +184,20 @@ function summarizeBlackboard(blackboard: BlackboardSnapshot): BlackboardSummary 
   };
 }
 
-export function isBlackboardEmpty(blackboard?: BlackboardSnapshot | null): boolean {
-  if (!blackboard) return true;
-  return summarizeBlackboard(blackboard).isEmpty;
-}
-
 /** 计算协作黑板状态指示语义色（待确认优先 warning，进行中或待汇入信号为 running）。 */
 export function blackboardIndicatorTone(
   blackboard?: BlackboardSnapshot | null,
 ): SubagentTone | undefined {
   if (!blackboard) return undefined;
-  const { waitingCount, runningCount, pendingSignalCount } = summarizeBlackboard(blackboard);
-  if (waitingCount > 0) return 'warning';
-  if (runningCount > 0 || pendingSignalCount > 0) return 'running';
-  return undefined;
+  let hasActive = (blackboard.pending_inbox_count ?? 0) > 0;
+  for (const task of blackboard.active_tasks ?? []) {
+    if (task.status_kind === 'waiting_human') return 'warning';
+    if (ACTIVE_STATUS_KINDS.has(task.status_kind)) hasActive = true;
+  }
+  if (!hasActive) {
+    hasActive = Boolean(blackboard.pending_signals?.some((item) => item.state === 'pending'));
+  }
+  return hasActive ? 'running' : undefined;
 }
 
 /** 计算协作黑板分项菜单状态指示灯样式类。 */
@@ -302,7 +302,7 @@ function BlackboardSections({
                       <button
                         key={name}
                         type="button"
-                        onClick={() => onOpenFile(sharedFileToFileRef(matched))}
+                        onClick={() => onOpenFile(toSharedFileRef(matched))}
                         className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0.5 text-xs text-[var(--nw-type-accent)] transition-colors hover:bg-[var(--nw-primary-subtle)]/80"
                       >
                         <FileText className="size-3 shrink-0" />
@@ -553,7 +553,7 @@ function BlackboardSections({
           </div>
           <ul className="flex flex-col gap-1.5">
             {sharedFiles.map((file) => {
-              const ref = sharedFileToFileRef(file);
+              const ref = toSharedFileRef(file);
               const sandboxPath = file.sandbox_path?.trim() ?? '';
               const changeSummary = file.change_summary?.trim() ?? '';
               const noteText = file.note?.trim() ?? '';

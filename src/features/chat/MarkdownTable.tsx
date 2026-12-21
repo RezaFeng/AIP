@@ -187,48 +187,50 @@ export function MarkdownTable({ className, children, ...rest }: TableProps) {
         </div>
       </div>
 
-      <Dialog open={fullscreen} onOpenChange={setFullscreen}>
-        <DialogContent
-          showCloseButton={false}
-          className="flex h-[90dvh] w-full max-w-[95vw] flex-col gap-2 p-4 sm:max-w-[95vw]"
-        >
-          <DialogTitle className="sr-only">全屏查看表格</DialogTitle>
-          <div data-streamdown="table-wrapper" className="flex min-h-0 flex-1 flex-col gap-2">
-            <div className="flex shrink-0 items-center justify-end gap-1">
-              {showCopy && (
-                <TableCopyMenu
-                  tableRef={fullscreenTableRef}
-                  csvSeparator={csvSeparator}
-                  disabled={false}
-                />
-              )}
-              {showDownload && <TableDownloadDropdown />}
-              <DialogClose
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="退出全屏"
-                    className="text-muted-foreground hover:text-foreground"
+      {fullscreen && (
+        <Dialog open={fullscreen} onOpenChange={setFullscreen}>
+          <DialogContent
+            showCloseButton={false}
+            className="flex h-[90dvh] w-full max-w-[95vw] flex-col gap-2 p-4 sm:max-w-[95vw]"
+          >
+            <DialogTitle className="sr-only">全屏查看表格</DialogTitle>
+            <div data-streamdown="table-wrapper" className="flex min-h-0 flex-1 flex-col gap-2">
+              <div className="flex shrink-0 items-center justify-end gap-1">
+                {showCopy && (
+                  <TableCopyMenu
+                    tableRef={fullscreenTableRef}
+                    csvSeparator={csvSeparator}
+                    disabled={false}
                   />
-                }
-              >
-                <X className="size-4" />
-              </DialogClose>
+                )}
+                {showDownload && <TableDownloadDropdown />}
+                <DialogClose
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="退出全屏"
+                      className="text-muted-foreground hover:text-foreground"
+                    />
+                  }
+                >
+                  <X className="size-4" />
+                </DialogClose>
+              </div>
+              <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-background [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+                <table
+                  ref={fullscreenTableRef}
+                  data-streamdown="table"
+                  className={cn('w-full border-collapse divide-y divide-border', className)}
+                >
+                  {children}
+                </table>
+              </div>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-background [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
-              <table
-                ref={fullscreenTableRef}
-                data-streamdown="table"
-                className={cn('w-full border-collapse divide-y divide-border', className)}
-              >
-                {children}
-              </table>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }

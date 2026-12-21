@@ -1,5 +1,5 @@
 import { Bot, Ellipsis, Folder, FolderOpen, Menu, Search } from 'lucide-react';
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, memo, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -43,7 +43,7 @@ interface Props {
 }
 
 /** 个人对话顶部栏：对齐协作群顶栏纯图标风格，统一提供协作成员与会话文件独立抽屉入口。 */
-export function ChatHeader({
+export const ChatHeader = memo(function ChatHeader({
   title,
   projectName,
   onOpenProject,
@@ -200,7 +200,7 @@ export function ChatHeader({
       )}
     </header>
   );
-}
+});
 
 function HeaderIconButton({
   icon,

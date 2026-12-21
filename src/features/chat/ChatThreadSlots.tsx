@@ -22,6 +22,15 @@ const ApprovalCard = lazy(() =>
   import('./ApprovalCard').then((m) => ({ default: m.ApprovalCard })),
 );
 
+export interface ChatComposerTopState {
+  pendingApproval?: Approval;
+  activeTaskList?: TaskListSnapshot;
+  subagents?: SubagentThreadView[];
+  activeSubagentThreadId?: string;
+  onOpenSubagent?: (target: SubagentTabTarget) => void;
+  onOpenSubagentList?: () => void;
+}
+
 export interface ChatComposerState {
   defaultAgent?: DefaultAgentSummary;
   employees: Agent[];
@@ -44,13 +53,9 @@ export interface ChatComposerState {
   projectId?: string | null;
   onProjectChange?: (projectId: string | null) => void;
   onCreateProject?: () => void;
-  pendingApproval?: Approval;
-  activeTaskList?: TaskListSnapshot;
-  subagents?: SubagentThreadView[];
-  activeSubagentThreadId?: string;
-  onOpenSubagent?: (target: SubagentTabTarget) => void;
-  onOpenSubagentList?: () => void;
 }
+
+export const ChatComposerTopContext = createContext<ChatComposerTopState>({});
 
 export const ChatComposerContext = createContext<ChatComposerState>({
   employees: [],
@@ -100,7 +105,7 @@ function SessionComposerTop() {
     activeSubagentThreadId,
     onOpenSubagent,
     onOpenSubagentList,
-  } = useContext(ChatComposerContext);
+  } = useContext(ChatComposerTopContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
 

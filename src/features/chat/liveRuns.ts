@@ -3,10 +3,8 @@ import {
   runApi,
   terminalStates,
   type BlackboardSnapshot,
-  type InterruptKind,
   type RunStream,
   type RunStreamEvent,
-  type RunSummary,
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import {
@@ -14,33 +12,27 @@ import {
   applyRunState,
   applySubagentFrame,
   applySubagentState,
-  approvalFromInterrupt,
   emptyReply,
-  isDelta,
   isTerminalFrame,
   type Reply,
 } from './reply';
-import { isHumanInterrupt } from './subagentStatus';
+import {
+  createRafBatcher,
+  DENIED_STATUSES,
+  hydrateRunSnapshot,
+  MAX_STREAM_ERRORS,
+  RECONNECT_DELAY_MS,
+  registerLiveRunReset,
+  shouldBatchFrame,
+  sleepWithAbort,
+} from './runStreamEngine';
 
-const RECONNECT_DELAY = 1500;
-const DENIED_STATUSES = new Set([401, 403, 404]);
-
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const id = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(id);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+interface StreamCallbacks {
+  onFinish: () => Promise<unknown>;
+  onResource?: () => void;
+  onSubagentChange?: () => void;
+  onBlackboard?: (blackboard: BlackboardSnapshot) => void;
+}
 
 /**
  * 各对话正在进行的运行（按对话 ID）。跟随不依赖页面：切换到其他对话后仍在后台读到结束，
@@ -55,35 +47,30 @@ export const useLiveRuns = create<{
 const controllers = new Map<string, AbortController>();
 const activeRunIds = new Map<string, string>();
 
-const DELTA_INTERVAL = 50;
-const pending = new Map<string, Reply | undefined>();
-let nextFrame = 0;
-let timer: ReturnType<typeof setTimeout> | undefined;
-
-function flush() {
-  cancelAnimationFrame(nextFrame);
-  clearTimeout(timer);
-  nextFrame = 0;
-  timer = undefined;
+const batcher = createRafBatcher<Reply>((batch) => {
   useLiveRuns.setState(({ runs }) => {
     const next = { ...runs };
-    for (const [sessionId, reply] of pending) {
+    for (const [sessionId, reply] of batch) {
       if (reply) next[sessionId] = reply;
       else delete next[sessionId];
     }
     return { runs: next };
   });
-  pending.clear();
-}
+});
 
-function put(sessionId: string, reply?: Reply, delta = false) {
-  pending.set(sessionId, reply);
-  if (!delta) nextFrame ||= requestAnimationFrame(flush);
-  else timer ??= setTimeout(flush, DELTA_INTERVAL);
-}
+registerLiveRunReset(() => {
+  for (const abort of controllers.values()) abort.abort();
+  controllers.clear();
+  activeRunIds.clear();
+  batcher.clearPending();
+  useLiveRuns.setState({ runs: {}, submitting: {}, hydrating: {} });
+});
+
+const put = (sessionId: string, reply?: Reply) => batcher.put(sessionId, reply);
 
 const setFlag = (key: 'submitting' | 'hydrating', sessionId: string, on: boolean) =>
   useLiveRuns.setState((state) => {
+    if (Boolean(state[key][sessionId]) === on) return state;
     const next = { ...state[key] };
     if (on) next[sessionId] = true;
     else delete next[sessionId];
@@ -91,7 +78,7 @@ const setFlag = (key: 'submitting' | 'hydrating', sessionId: string, on: boolean
   });
 
 export const liveRunOf = (sessionId: string) =>
-  pending.has(sessionId) ? pending.get(sessionId) : useLiveRuns.getState().runs[sessionId];
+  batcher.has(sessionId) ? batcher.get(sessionId) : useLiveRuns.getState().runs[sessionId];
 
 export const isTrackingRun = (sessionId: string, runId: string) =>
   activeRunIds.get(sessionId) === runId && controllers.has(sessionId);
@@ -125,44 +112,13 @@ function beginTracking(sessionId: string, runId: string): AbortController {
   return abort;
 }
 
-function finishTracking(sessionId: string, abort: AbortController, keepRun = false) {
+function finishTracking(sessionId: string, abort: AbortController) {
   if (controllers.get(sessionId) !== abort) return;
   abort.abort();
   controllers.delete(sessionId);
   activeRunIds.delete(sessionId);
   setFlag('hydrating', sessionId, false);
-  if (!keepRun) put(sessionId);
-}
-
-/** 拉取服务端权威运行状态并同步中断与子代理状态（用于刷新页面或断线恢复）。 */
-async function hydrateRun(
-  runId: string,
-  initialReply: Reply,
-  signal: AbortSignal,
-): Promise<{ reply: Reply; run: RunSummary }> {
-  let reply = initialReply;
-  const run = await runApi.get(runId, signal);
-  if (signal.aborted) return { reply, run };
-
-  reply = applyRunState(reply, run);
-  // 挂起于人工中断（审批/提问/停滞告警）且尚未加载详情时，主动拉取 pending interrupt 补齐
-  const effectiveInterruptKind =
-    run.interrupt_kind ?? (run.active_interrupt_kind as InterruptKind | null) ?? null;
-  if (isHumanInterrupt(run.state, effectiveInterruptKind) && !reply.approval) {
-    const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
-    if (!signal.aborted && interrupts[0]) {
-      const approval = approvalFromInterrupt(interrupts[0]);
-      if (approval) reply = { ...reply, approval };
-    }
-  }
-  // 同步已派生的子代理运行状态
-  const children = await runApi.children(runId, signal).catch(() => []);
-  if (!signal.aborted) {
-    for (const child of children) {
-      reply = applySubagentState(reply, child);
-    }
-  }
-  return { reply, run };
+  put(sessionId);
 }
 
 type StreamAction = 'continue' | 'terminal' | 'gap';
@@ -171,15 +127,15 @@ function handleStreamEvent(
   sessionId: string,
   reply: Reply,
   event: RunStreamEvent,
-  onResource: () => void,
-  onSubagentChange?: () => void,
-  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
+  callbacks: StreamCallbacks,
 ): { reply: Reply; action: StreamAction } {
   if (event.kind === 'frame') {
     if (event.frame.sequence <= reply.cursor) return { reply, action: 'continue' };
     if (event.frame.sequence > reply.cursor + 1) return { reply, action: 'gap' };
     const next = applyFrame(reply, event.frame);
-    put(sessionId, next, isDelta(event.frame));
+    if (!shouldBatchFrame(event.frame) || next.steps !== reply.steps) {
+      put(sessionId, next);
+    }
     return { reply: next, action: isTerminalFrame(event.frame) ? 'terminal' : 'continue' };
   }
   if (event.kind === 'run-state') {
@@ -188,55 +144,76 @@ function handleStreamEvent(
     return { reply: next, action: terminalStates.has(event.run.state) ? 'terminal' : 'continue' };
   }
   if (event.kind === 'blackboard') {
-    onBlackboard?.(event.blackboard);
+    callbacks.onBlackboard?.(event.blackboard);
     return { reply, action: 'continue' };
   }
   if (event.kind === 'subagent-state') {
     const next = applySubagentState(reply, event.run);
     put(sessionId, next);
-    onSubagentChange?.();
-    if (terminalStates.has(event.run.state)) {
-      onResource();
-    }
+    callbacks.onSubagentChange?.();
+    if (terminalStates.has(event.run.state)) callbacks.onResource?.();
     return { reply: next, action: 'continue' };
   }
   if (event.kind === 'subagent-frame') {
     const next = applySubagentFrame(reply, event.runId, event.frame);
-    put(sessionId, next, isDelta(event.frame));
+    if (next !== reply) put(sessionId, next);
     return { reply: next, action: 'continue' };
   }
   if (event.kind === 'resource') {
-    onResource();
+    callbacks.onResource?.();
   } else if (event.kind === 'subagent-resource') {
-    onResource();
-    onSubagentChange?.();
+    callbacks.onResource?.();
+    callbacks.onSubagentChange?.();
   }
   return { reply, action: 'continue' };
+}
+
+async function consumeEvents(
+  sessionId: string,
+  abort: AbortController,
+  initial: Reply,
+  events: AsyncGenerator<RunStreamEvent>,
+  callbacks: StreamCallbacks,
+): Promise<{ reply: Reply; outcome: StreamAction | 'ended' }> {
+  let reply = initial;
+  for await (const event of events) {
+    if (abort.signal.aborted || controllers.get(sessionId) !== abort) {
+      return { reply, outcome: 'terminal' };
+    }
+    const result = handleStreamEvent(sessionId, reply, event, callbacks);
+    reply = result.reply;
+    if (result.action !== 'continue') {
+      return { reply, outcome: result.action };
+    }
+  }
+  return { reply, outcome: 'ended' };
 }
 
 async function followLive(
   sessionId: string,
   abort: AbortController,
   initialReply: Reply,
-  onFinish: () => Promise<unknown>,
+  callbacks: StreamCallbacks,
   needsInitialHydrate: boolean,
-  onSubagentChange?: () => void,
-  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
 ) {
   let reply = initialReply;
   let shouldHydrate = needsInitialHydrate;
+  let consecutiveErrors = 0;
   const runId = reply.runId;
 
   while (!abort.signal.aborted && controllers.get(sessionId) === abort) {
+    let hadError = false;
+    const startedAt = Date.now();
     try {
       if (shouldHydrate) {
-        const hydrated = await hydrateRun(runId, reply, abort.signal);
+        const hydrated = await hydrateRunSnapshot(runId, reply, abort.signal, {
+          includeChildren: true,
+        });
         if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
         reply = hydrated.reply;
         setFlag('hydrating', sessionId, false);
-
         if (terminalStates.has(hydrated.run.state)) {
-          await onFinish();
+          await callbacks.onFinish();
           finishTracking(sessionId, abort);
           return;
         }
@@ -244,118 +221,89 @@ async function followLive(
         shouldHydrate = false;
       }
 
-      for await (const event of runApi.observe(runId, reply.cursor, abort.signal)) {
-        if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-        const result = handleStreamEvent(
-          sessionId,
-          reply,
-          event,
-          () => void onFinish(),
-          onSubagentChange,
-          onBlackboard,
-        );
-        reply = result.reply;
-        if (result.action === 'terminal') {
-          await onFinish();
-          finishTracking(sessionId, abort);
-          return;
-        }
-        if (result.action === 'gap') {
-          reply = emptyReply(runId);
-          shouldHydrate = true;
-          break;
-        }
+      const result = await consumeEvents(
+        sessionId,
+        abort,
+        reply,
+        runApi.observe(runId, reply.cursor, abort.signal),
+        callbacks,
+      );
+      reply = result.reply;
+      if (result.outcome === 'terminal') {
+        await callbacks.onFinish();
+        finishTracking(sessionId, abort);
+        return;
+      }
+      if (result.outcome === 'gap') {
+        reply = emptyReply(runId);
+        shouldHydrate = true;
+        continue;
       }
     } catch (error) {
       if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
       if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
-        await onFinish();
+        await callbacks.onFinish();
         finishTracking(sessionId, abort);
         return;
       }
       if (error instanceof ApiError && error.status === 400) {
         reply = emptyReply(runId);
       } else {
+        hadError = true;
         console.error('运行事件流中断，稍后重连', error);
       }
     }
 
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
+    if (!hadError && Date.now() - startedAt >= 5_000) {
+      consecutiveErrors = 0;
+    } else {
+      consecutiveErrors += 1;
+      if (consecutiveErrors > MAX_STREAM_ERRORS) {
+        await callbacks.onFinish();
+        finishTracking(sessionId, abort);
+        return;
+      }
+    }
     shouldHydrate = true;
-    await sleep(RECONNECT_DELAY, abort.signal);
+    await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
   }
 }
 
-export async function observeRun(
-  sessionId: string,
-  runId: string,
-  onFinish: () => Promise<unknown>,
-  onSubagentChange?: () => void,
-  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
-) {
+export async function observeRun(sessionId: string, runId: string, callbacks: StreamCallbacks) {
   const abort = beginTracking(sessionId, runId);
   setFlag('hydrating', sessionId, true);
-  await followLive(
-    sessionId,
-    abort,
-    emptyReply(runId),
-    onFinish,
-    true,
-    onSubagentChange,
-    onBlackboard,
-  );
+  await followLive(sessionId, abort, emptyReply(runId), callbacks, true);
 }
 
 export async function trackRun(
   sessionId: string,
   initial: Reply,
   stream: RunStream,
-  onFinish: () => Promise<unknown>,
-  onSubagentChange?: () => void,
-  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
+  callbacks: StreamCallbacks,
 ) {
   const abort = beginTracking(sessionId, stream.runId);
   setFlag('hydrating', sessionId, false);
   let reply = initial;
   put(sessionId, reply);
 
-  let streamError = false;
   if (stream.after > reply.cursor) {
-    // 幂等重放已有游标时直接从 after=0 完整观察，避免丢失前置事件
-    await followLive(
-      sessionId,
-      abort,
-      emptyReply(stream.runId),
-      onFinish,
-      true,
-      onSubagentChange,
-      onBlackboard,
-    );
+    await followLive(sessionId, abort, emptyReply(stream.runId), callbacks, true);
     return;
   }
 
+  let streamError = false;
   try {
-    for await (const event of stream.events) {
-      if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-      const result = handleStreamEvent(
-        sessionId,
-        reply,
-        event,
-        () => void onFinish(),
-        onSubagentChange,
-        onBlackboard,
-      );
-      reply = result.reply;
-      if (result.action === 'terminal') {
-        await onFinish();
-        finishTracking(sessionId, abort);
-        return;
-      }
-      if (result.action === 'gap') {
-        reply = emptyReply(stream.runId);
-        streamError = true;
-        break;
-      }
+    const result = await consumeEvents(sessionId, abort, reply, stream.events, callbacks);
+    reply = result.reply;
+    if (result.outcome === 'terminal') {
+      await callbacks.onFinish();
+      finishTracking(sessionId, abort);
+      return;
+    }
+    if (result.outcome === 'gap') {
+      reply = emptyReply(stream.runId);
+      streamError = true;
     }
   } catch (error) {
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
@@ -365,15 +313,14 @@ export async function trackRun(
 
   if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
   if (streamError) {
-    await sleep(RECONNECT_DELAY, abort.signal);
+    await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
   }
-  await followLive(sessionId, abort, reply, onFinish, streamError, onSubagentChange, onBlackboard);
+  await followLive(sessionId, abort, reply, callbacks, streamError);
 }
 
 export function dropRun(sessionId: string) {
-  const current = controllers.get(sessionId);
-  current?.abort();
+  controllers.get(sessionId)?.abort();
   controllers.delete(sessionId);
   activeRunIds.delete(sessionId);
   setFlag('hydrating', sessionId, false);

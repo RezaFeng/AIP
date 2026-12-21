@@ -70,18 +70,33 @@ export function useConversations(archived: boolean, scope: 'unassigned' | 'all' 
   return useQuery({
     queryKey: chatKeys.conversations(archived, scope),
     queryFn: () =>
-      sessionApi
-        .list({ archived, unassigned: scope === 'unassigned' })
-        .then((items) => [...items].sort((a, b) => b.updated_at.localeCompare(a.updated_at))),
+      sessionApi.list({ archived, unassigned: scope === 'unassigned' }).then((items) =>
+        [...items].sort((a, b) => {
+          if (a.updated_at === b.updated_at) return 0;
+          return b.updated_at > a.updated_at ? 1 : -1;
+        }),
+      ),
   });
 }
 
-export const useSession = (sessionId: string | undefined) =>
-  useQuery({
+export function useSession(sessionId: string | undefined) {
+  const client = useQueryClient();
+  return useQuery({
     queryKey: chatKeys.session(sessionId ?? ''),
     enabled: Boolean(sessionId),
     queryFn: () => sessionApi.get(sessionId!),
+    placeholderData: () => {
+      if (!sessionId) return undefined;
+      for (const [, list] of client.getQueriesData<Session[]>({
+        queryKey: chatKeys.allConversations,
+      })) {
+        const hit = list?.find((item) => item.id === sessionId);
+        if (hit) return hit;
+      }
+      return undefined;
+    },
   });
+}
 
 /**
  * 对话历史轮次（来自 V2 原生 /sessions/{id}/messages）。
@@ -245,6 +260,8 @@ export const useConnectionCatalog = (enabled = true) =>
     enabled,
   });
 
+const EMPTY_CALL_LABEL_RESOLVER = (name: string) => builtinCallLabel(name) ?? name;
+
 const MCP_TOOL_NAME_RE = /^mcp_(\d+)_(.+)$/i;
 const HASHED_SUFFIX_RE = /^(.+)_([0-9a-f]{8})$/;
 
@@ -338,8 +355,12 @@ export function createCallLabelResolver(
   };
 }
 
-/** 能力调用的显示名称：内置工具用中文名，连接器工具展示“连接名 · 工具名”。 */
-export function useCallLabel() {
-  const catalog = useConnectionCatalog();
-  return useMemo(() => createCallLabelResolver(catalog.data ?? []), [catalog.data]);
+/** 能力调用的显示名称：在查询层全局构建一次解析器，避免每轮 RunProcess 重复建立索引。 */
+export function useCallLabel(): (name: string) => string {
+  const { data } = useQuery({
+    queryKey: chatKeys.catalog,
+    queryFn: () => connectionApi.list('all'),
+    select: createCallLabelResolver,
+  });
+  return data ?? EMPTY_CALL_LABEL_RESOLVER;
 }

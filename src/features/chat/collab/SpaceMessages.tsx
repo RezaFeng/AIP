@@ -48,7 +48,13 @@ import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { ChatMarkdownText, Markdown } from '../Markdown';
 import { PinnedTaskList } from '../PinnedTaskList';
-import { answerOf, emptyReply, processSteps, type Reply as ChatReply } from '../reply';
+import {
+  answerOf,
+  emptyReply,
+  mergeTaskList,
+  processSteps,
+  type Reply as ChatReply,
+} from '../reply';
 import { RunProcess } from '../RunProcess';
 import {
   isHumanInterrupt,
@@ -62,7 +68,6 @@ import { ThinkingIndicator } from '../ThinkingIndicator';
 import { spaceFileToRef } from './SpaceFilesPanel';
 import { useSpaceLiveRuns } from './spaceLiveRuns';
 import { cleanTopicTitle, deriveRunTitle } from './SpaceTasksPanel';
-import { mergeTaskList } from './taskList';
 
 const ROLE_LABELS: Record<SpaceRole, string> = {
   owner: '群主',

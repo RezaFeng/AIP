@@ -3,8 +3,6 @@ import {
   type InterruptKind,
   type RunState,
   type SubagentThreadSummary,
-  type TriggerSource,
-  type WorkspaceMode,
 } from '@/api/chat';
 import type { SubagentReply } from './reply';
 
@@ -29,16 +27,25 @@ const STATE_LABELS: Record<RunState, string> = {
   timed_out: '已超时',
 };
 
+export const SYSTEM_WAIT_INTERRUPT_KINDS = new Set<string>([
+  'delegation',
+  'timer',
+  'external_event',
+]);
+
+export const HUMAN_INTERRUPT_KINDS = new Set<string>([
+  'tool_approval',
+  'tool_reconciliation',
+  'user_question',
+  'stagnation_alert',
+]);
+
 export function isHumanInterrupt(
   state?: RunState | null,
   interruptKind?: InterruptKind | null,
 ): boolean {
   return (
-    state === 'interrupted' &&
-    (interruptKind === 'tool_approval' ||
-      interruptKind === 'tool_reconciliation' ||
-      interruptKind === 'user_question' ||
-      interruptKind === 'stagnation_alert')
+    state === 'interrupted' && Boolean(interruptKind && HUMAN_INTERRUPT_KINDS.has(interruptKind))
   );
 }
 
@@ -48,9 +55,7 @@ export function isSystemWaitInterrupt(
 ): boolean {
   return (
     state === 'interrupted' &&
-    (interruptKind === 'delegation' ||
-      interruptKind === 'timer' ||
-      interruptKind === 'external_event')
+    Boolean(interruptKind && SYSTEM_WAIT_INTERRUPT_KINDS.has(interruptKind))
   );
 }
 
@@ -88,21 +93,6 @@ export function subagentStateTone(
   return 'muted';
 }
 
-export function workspaceModeLabel(mode?: WorkspaceMode | null): string {
-  if (mode === 'readonly') return '只读';
-  if (mode === 'isolated') return '独立工作区';
-  return '共享工作区';
-}
-
-export function triggerSourceLabel(source?: TriggerSource | null): string {
-  if (source === 'delegation') return '主控委派';
-  if (source === 'user_direct') return '我 · 补充上下文';
-  if (source === 'reactive_wakeup') return '进展自动唤醒';
-  if (source === 'handoff') return 'AI员工转交';
-  if (source === 'ambient') return '群聊自动响应';
-  return '我';
-}
-
 export interface SubagentThreadView extends SubagentThreadSummary {
   /** 实时执行中的调用次数（由主控多路复用流补充）。 */
   liveCallCount?: number;
@@ -114,14 +104,16 @@ export function mergeLiveSubagents(
   liveSubagents: SubagentReply[],
 ): SubagentThreadView[] {
   const byThreadId = new Map<string, SubagentThreadView>();
+  const threadIdByRunId = new Map<string, string>();
   for (const item of serverThreads) {
     byThreadId.set(item.thread_id, { ...item });
+    if (item.latest_run_id) threadIdByRunId.set(item.latest_run_id, item.thread_id);
   }
 
   for (const live of liveSubagents) {
-    const matched =
-      (live.threadId ? byThreadId.get(live.threadId) : undefined) ??
-      [...byThreadId.values()].find((item) => item.latest_run_id === live.id);
+    const matchedThreadId =
+      live.threadId && byThreadId.has(live.threadId) ? live.threadId : threadIdByRunId.get(live.id);
+    const matched = matchedThreadId ? byThreadId.get(matchedThreadId) : undefined;
 
     if (matched) {
       byThreadId.set(matched.thread_id, {
@@ -136,6 +128,7 @@ export function mergeLiveSubagents(
         latest_answer: live.answer || matched.latest_answer,
         liveCallCount: live.calls.length || matched.liveCallCount,
       });
+      threadIdByRunId.set(live.id, matched.thread_id);
     } else if (live.threadId) {
       const nowIso = new Date().toISOString();
       byThreadId.set(live.threadId, {
@@ -162,6 +155,7 @@ export function mergeLiveSubagents(
         finished_at: null,
         liveCallCount: live.calls.length,
       });
+      threadIdByRunId.set(live.id, live.threadId);
     }
   }
 
@@ -169,7 +163,8 @@ export function mergeLiveSubagents(
     const pa = TONE_PRIORITY[subagentStateTone(a.latest_state, a.interrupt_kind)];
     const pb = TONE_PRIORITY[subagentStateTone(b.latest_state, b.interrupt_kind)];
     if (pa !== pb) return pa - pb;
-    return b.updated_at.localeCompare(a.updated_at);
+    if (a.updated_at === b.updated_at) return 0;
+    return b.updated_at > a.updated_at ? 1 : -1;
   });
 }
 
@@ -243,14 +238,6 @@ export const TONE_DOT_CLASS: Record<SubagentTone, string> = {
   error: 'bg-[var(--nw-error)]',
   success: 'bg-[var(--nw-success)]',
   muted: 'bg-muted-foreground/60',
-};
-
-export const TONE_HALO_CLASS: Record<SubagentTone, string> = {
-  warning: 'bg-[var(--nw-warning)]/20',
-  running: 'bg-primary/15',
-  error: 'bg-[var(--nw-error)]/15',
-  success: 'bg-[var(--nw-success)]/15',
-  muted: 'bg-muted-foreground/15',
 };
 
 export const TONE_BADGE_CLASS: Record<SubagentTone, string> = {

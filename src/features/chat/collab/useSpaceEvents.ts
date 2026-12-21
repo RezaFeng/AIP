@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { ApiError } from '@/api/client';
 import { spaceApi, type SpaceStreamEvent } from '@/api/spaces';
+import { sleepWithAbort } from '../runStreamEngine';
 import { useSpaceCache } from './queries';
 
 const RECONNECT_DELAY_MS = 1_500;
@@ -9,24 +10,6 @@ const REFRESH_BATCH_DELAY_MS = 150;
 
 type SpaceRefreshKind =
   'messages' | 'runs' | 'sessions' | 'blackboard' | 'files' | 'members' | 'automations' | 'list';
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const id = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(id);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
 
 export interface UseSpaceEventsOptions {
   onMessageEvent?: (event: SpaceStreamEvent) => void;

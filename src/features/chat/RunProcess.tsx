@@ -15,7 +15,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { terminalStates, type CallKind } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
@@ -51,20 +51,21 @@ interface PhaseInfo {
 }
 
 function extractLiveSnippet(text: string): string {
-  const lines = text
-    .split(/[\r\n]+/)
-    .map((line) =>
-      line
-        .trim()
-        .replace(/^([#>*\-•]+|\d+[.)、])\s*/, '')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    )
-    .filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (lines[i].length >= 2) return lines[i];
+  let end = text.length;
+  let fallback = '';
+  while (end > 0) {
+    const nl = text.lastIndexOf('\n', end - 1);
+    const cleaned = text
+      .slice(nl + 1, end)
+      .trim()
+      .replace(/^([#>*\-•]+|\d+[.)、])\s*/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length >= 2) return cleaned;
+    if (cleaned && !fallback) fallback = cleaned;
+    end = nl;
   }
-  return lines.at(-1) ?? '';
+  return fallback;
 }
 
 function phaseInfo(
@@ -182,8 +183,6 @@ function liveStatusLine(
 
   const runningCall = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
   if (runningCall?.kind === 'call') {
-    const detail = runningCall.call.actionSummary?.trim() || runningCall.call.summary?.trim();
-    if (detail) return detail;
     return `正在调用${callKindLabels[runningCall.call.kind]}「${callLabel(runningCall.call.name)}」…`;
   }
 
@@ -213,7 +212,7 @@ const formatStepElapsed = (from: number, to: number) => {
 /**
  * 运行过程：默认折叠并在执行中展示动态单行状态小字，展开后按实际顺序列出思考、说明、能力调用及协作成员卡片。
  */
-export function RunProcess({
+export const RunProcess = memo(function RunProcess({
   reply,
   defaultOpen = false,
 }: {
@@ -224,7 +223,6 @@ export function RunProcess({
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
   const [userKeys, setUserKeys] = useState<string[]>();
-  const elapsed = useElapsedSeconds(reply.startedAt, !finished);
   const steps = processSteps(reply);
   const hasSubagents = reply.subagents.length > 0;
   const last = steps.at(-1);
@@ -271,7 +269,7 @@ export function RunProcess({
       key: 'elapsed',
       node: (
         <span className="inline-flex items-center gap-1.5 text-muted-foreground tabular-nums">
-          <LiveElapsed totalSeconds={elapsed} />
+          <LiveElapsed startedAt={reply.startedAt} />
           <LoadingDots />
         </span>
       ),
@@ -535,11 +533,6 @@ export function RunProcess({
                           )}
                         >
                           {callLabel(call.name)}
-                          {call.summary && (
-                            <span className="ml-1.5 text-[var(--nw-text-tertiary)]">
-                              {call.summary}
-                            </span>
-                          )}
                         </span>
                         {call.finishedAt && (
                           <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums whitespace-nowrap">
@@ -568,6 +561,36 @@ export function RunProcess({
       )}
     </Collapsible>
   );
+}, areRunProcessPropsEqual);
+
+function areRunProcessPropsEqual(
+  prev: { reply: Reply; defaultOpen?: boolean },
+  next: { reply: Reply; defaultOpen?: boolean },
+): boolean {
+  if (prev.defaultOpen !== next.defaultOpen) return false;
+  const a = prev.reply;
+  const b = next.reply;
+  if (a === b) return true;
+  if (
+    a.runId !== b.runId ||
+    a.state !== b.state ||
+    a.executionPhase !== b.executionPhase ||
+    a.interruptKind !== b.interruptKind ||
+    a.startedAt !== b.startedAt ||
+    a.elapsedMs !== b.elapsedMs ||
+    a.subagents !== b.subagents ||
+    a.taskList !== b.taskList
+  ) {
+    return false;
+  }
+  // 回答正文流式阶段仅 answer 文本增长，过程步骤未变时跳过重渲染
+  const aSteps = processSteps(a);
+  const bSteps = processSteps(b);
+  if (aSteps.length !== bSteps.length) return false;
+  for (let i = 0; i < aSteps.length; i += 1) {
+    if (aSteps[i] !== bSteps[i]) return false;
+  }
+  return Boolean(answerOf(a)) === Boolean(answerOf(b));
 }
 
 function SubagentCard({
@@ -710,7 +733,8 @@ function StepIcon({ icon: Icon, hint, failed = false, warning = false, className
   );
 }
 
-function LiveElapsed({ totalSeconds }: { totalSeconds: number }) {
+function LiveElapsed({ startedAt }: { startedAt: number | undefined }) {
+  const totalSeconds = useElapsedSeconds(startedAt, true);
   const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
   if (days > 0) {
     return (

@@ -8,7 +8,7 @@ import {
   ListTodo,
   LoaderCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { TaskListSnapshot } from '@/api/chat';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
@@ -54,7 +54,7 @@ interface Props {
 }
 
 /** 主控/协作任务清单：默认折叠，展开后展示步骤进度与状态，支持关联跳转协作 AI员工。 */
-export function PinnedTaskList({
+export const PinnedTaskList = memo(function PinnedTaskList({
   taskList,
   subagents = [],
   activeSubagentThreadId,
@@ -259,4 +259,4 @@ export function PinnedTaskList({
       </CollapsibleContent>
     </Collapsible>
   );
-}
+});

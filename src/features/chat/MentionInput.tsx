@@ -107,22 +107,71 @@ const EMPTY_FILES: MentionFile[] = [];
 const EMPTY_IDS: number[] = [];
 const EMPTY_STRING_IDS: string[] = [];
 
-function buildTokenRegex(
+interface TokenIndex {
+  regex: RegExp | null;
+  assistantToken: string | null;
+  agentByToken: Map<string, number>;
+  memberByToken: Map<string, number>;
+  skillByToken: Map<string, number>;
+}
+
+function buildTokenIndex(
   employees: Agent[],
   skills: SkillSummary[],
   members: MentionMember[],
   spaceAssistantName?: string | null,
-): RegExp | null {
+): TokenIndex {
+  const assistantToken = spaceAssistantName ? `@${spaceAssistantName}` : null;
+  const agentByToken = new Map(employees.map((e) => [`@${e.name}`, e.id]));
+  const memberByToken = new Map(members.map((m) => [`@${m.name}`, m.id]));
+  const skillByToken = new Map(skills.map((s) => [`/${s.name}`, s.id]));
   const tokens = [
-    ...(spaceAssistantName ? [`@${spaceAssistantName}`] : []),
-    ...employees.map((e) => `@${e.name}`),
-    ...members.map((m) => `@${m.name}`),
-    ...skills.map((s) => `/${s.name}`),
+    ...(assistantToken ? [assistantToken] : []),
+    ...agentByToken.keys(),
+    ...memberByToken.keys(),
+    ...skillByToken.keys(),
   ]
     .filter((t) => t.length > 1)
     .sort((a, b) => b.length - a.length);
-  if (tokens.length === 0) return null;
-  return new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g');
+  return {
+    regex: tokens.length > 0 ? new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g') : null,
+    assistantToken,
+    agentByToken,
+    memberByToken,
+    skillByToken,
+  };
+}
+
+function parseMentionReferencesWithIndex(text: string, index: TokenIndex) {
+  if (!index.regex || !text || (!text.includes('@') && !text.includes('/'))) {
+    return { mentionSpaceAssistant: false, mentionedIds: [], mentionedUserIds: [], skillIds: [] };
+  }
+  let mentionSpaceAssistant = false;
+  const mentionedIds: number[] = [];
+  const mentionedUserIds: number[] = [];
+  const skillIds: number[] = [];
+  for (const match of text.matchAll(index.regex)) {
+    const token = match[0];
+    if (index.assistantToken && token === index.assistantToken) {
+      mentionSpaceAssistant = true;
+      continue;
+    }
+    const agentId = index.agentByToken.get(token);
+    if (agentId !== undefined && !mentionedIds.includes(agentId) && mentionedIds.length < 8) {
+      mentionedIds.push(agentId);
+      continue;
+    }
+    const memberId = index.memberByToken.get(token);
+    if (memberId !== undefined && !mentionedUserIds.includes(memberId)) {
+      mentionedUserIds.push(memberId);
+      continue;
+    }
+    const skillId = index.skillByToken.get(token);
+    if (skillId !== undefined && !skillIds.includes(skillId)) {
+      skillIds.push(skillId);
+    }
+  }
+  return { mentionSpaceAssistant, mentionedIds, mentionedUserIds, skillIds };
 }
 
 export function parseMentionReferences(
@@ -144,40 +193,13 @@ export function parseMentionReferences(
   mentionedUserIds: number[];
   skillIds: number[];
 } {
-  const regex = buildTokenRegex(employees, skills, members, spaceAssistantName);
-  if (!regex || !text) {
+  if (!text || (!text.includes('@') && !text.includes('/'))) {
     return { mentionSpaceAssistant: false, mentionedIds: [], mentionedUserIds: [], skillIds: [] };
   }
-  const assistantToken = spaceAssistantName ? `@${spaceAssistantName}` : null;
-  const agentByToken = new Map(employees.map((e) => [`@${e.name}`, e.id]));
-  const memberByToken = new Map(members.map((m) => [`@${m.name}`, m.id]));
-  const skillByToken = new Map(skills.map((s) => [`/${s.name}`, s.id]));
-  let mentionSpaceAssistant = false;
-  const mentionedIds: number[] = [];
-  const mentionedUserIds: number[] = [];
-  const skillIds: number[] = [];
-  for (const match of text.matchAll(regex)) {
-    const token = match[0];
-    if (assistantToken && token === assistantToken) {
-      mentionSpaceAssistant = true;
-      continue;
-    }
-    const agentId = agentByToken.get(token);
-    if (agentId !== undefined && !mentionedIds.includes(agentId) && mentionedIds.length < 8) {
-      mentionedIds.push(agentId);
-      continue;
-    }
-    const memberId = memberByToken.get(token);
-    if (memberId !== undefined && !mentionedUserIds.includes(memberId)) {
-      mentionedUserIds.push(memberId);
-      continue;
-    }
-    const skillId = skillByToken.get(token);
-    if (skillId !== undefined && !skillIds.includes(skillId)) {
-      skillIds.push(skillId);
-    }
-  }
-  return { mentionSpaceAssistant, mentionedIds, mentionedUserIds, skillIds };
+  return parseMentionReferencesWithIndex(
+    text,
+    buildTokenIndex(employees, skills, members, spaceAssistantName),
+  );
 }
 
 function sameIds(a: number[], b: number[]): boolean {
@@ -249,6 +271,12 @@ export function ComposerMentionInput({
     if (next !== current) aui.composer().setText(next);
   }, [aui, employees, initialMentionId]);
 
+  const tokenIndex = useMemo(
+    () => buildTokenIndex(employees, skills, members, spaceAssistant?.name),
+    [employees, skills, members, spaceAssistant?.name],
+  );
+  const tokenRegex = tokenIndex.regex;
+
   // 文本内容变化时反向同步 mentionSpaceAssistant、mentionedAgentIds、mentionedUserIds 与 selectedSkillIds
   useEffect(() => {
     const {
@@ -256,12 +284,7 @@ export function ComposerMentionInput({
       mentionedIds,
       mentionedUserIds: nextUserIds,
       skillIds,
-    } = parseMentionReferences(composerText, {
-      employees,
-      skills,
-      members,
-      spaceAssistantName: spaceAssistant?.name,
-    });
+    } = parseMentionReferencesWithIndex(composerText, tokenIndex);
     if (onMentionSpaceAssistantChange && nextAssistant !== Boolean(mentionSpaceAssistant)) {
       onMentionSpaceAssistantChange(nextAssistant);
     }
@@ -272,11 +295,8 @@ export function ComposerMentionInput({
     if (!sameIds(skillIds, selectedSkillIds)) onSkillIdsChange(skillIds);
   }, [
     composerText,
-    employees,
-    members,
+    tokenIndex,
     mentionSpaceAssistant,
-    skills,
-    spaceAssistant?.name,
     mentionedAgentIds,
     mentionedUserIds,
     selectedSkillIds,
@@ -285,11 +305,6 @@ export function ComposerMentionInput({
     onMentionUserIdsChange,
     onSkillIdsChange,
   ]);
-
-  const tokenRegex = useMemo(
-    () => buildTokenRegex(employees, skills, members, spaceAssistant?.name),
-    [employees, skills, members, spaceAssistant?.name],
-  );
   const segments = useMemo(() => {
     if (!composerText) return [];
     if (!tokenRegex) return [{ text: composerText, highlighted: false }];
@@ -421,7 +436,20 @@ export function ComposerMentionInput({
     (el: HTMLTextAreaElement) => {
       const cursor = el.selectionStart ?? el.value.length;
       const next = detectInlineTrigger(el.value, cursor, allowFiles);
-      setTrigger(next);
+      setTrigger((prev) => {
+        if (prev === next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.kind === next.kind &&
+          prev.start === next.start &&
+          prev.end === next.end &&
+          prev.query === next.query
+        ) {
+          return prev;
+        }
+        return next;
+      });
       if (!next) setActiveIndex(0);
     },
     [allowFiles],

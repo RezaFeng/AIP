@@ -303,7 +303,7 @@ export function buildChatEntries(
         handoffFromRunId: liveReply.handoffFromRunId ?? turn.reply.handoffFromRunId,
         handoffFromAgentName: liveReply.handoffFromAgentName ?? turn.reply.handoffFromAgentName,
         handoffReason: liveReply.handoffReason ?? turn.reply.handoffReason,
-        artifacts: turn.reply.artifacts,
+        artifacts: liveReply.artifacts.length > 0 ? liveReply.artifacts : turn.reply.artifacts,
         startedAt: liveReply.startedAt ?? turn.reply.startedAt,
         elapsedMs: liveReply.elapsedMs ?? turn.reply.elapsedMs,
       };

@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { Fragment, useState } from 'react';
+import { Fragment, memo, useState } from 'react';
 import type { ThinkingMode } from '@/api/agents';
 import { Button } from '@/components/ui/button';
 import {
@@ -68,7 +68,7 @@ const EFFORT_MODES: readonly ThinkingMode[] = ['auto', 'disabled', 'low', 'mediu
 const BINARY_MODES: readonly ThinkingMode[] = ['auto', 'disabled', 'enabled'];
 
 /** 模型与推理等级两级菜单，按钮显示“模型名 + 推理等级”。 */
-export function ModelPicker({
+export const ModelPicker = memo(function ModelPicker({
   models,
   modelId,
   onModelChange,
@@ -241,4 +241,4 @@ export function ModelPicker({
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
+});

@@ -19,6 +19,7 @@ import type {
   TriggerSource,
   WorkspaceMode,
 } from '@/api/chat';
+import { HUMAN_INTERRUPT_KINDS, SYSTEM_WAIT_INTERRUPT_KINDS } from './subagentStatus';
 
 /** 标准 AG-UI 1.0 TOOL_CALL_* 投影出的能力调用状态。 */
 export interface CallActivity {
@@ -29,11 +30,6 @@ export interface CallActivity {
   startedAt: number;
   finishedAt?: number;
   failureReason?: string;
-  summary?: string;
-  actionSummary?: string;
-  inputPreview?: string;
-  outputPreview?: string;
-  resultArtifactId?: string;
 }
 
 /** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明、能力调用与中途引导。 */
@@ -206,11 +202,29 @@ export const answerOf = (reply: Reply) => {
 export const processSteps = (reply: Reply) =>
   reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
 
-function parseIsoMs(iso?: string | null): number | undefined {
+export function parseIsoMs(iso?: string | null): number | undefined {
   if (!iso) return undefined;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : undefined;
 }
+
+/** 按 revision 单调递增规则合并多来源任务清单快照；同版本或缺失 revision 时保留优先级靠前的非空快照。 */
+export function mergeTaskList(
+  ...candidates: Array<TaskListSnapshot | null | undefined>
+): TaskListSnapshot | undefined {
+  let best: TaskListSnapshot | undefined;
+  for (const candidate of candidates) {
+    if (!candidate?.items?.length) continue;
+    if (!best || (candidate.revision ?? 0) > (best.revision ?? 0)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export const uniqueFiles = (files: FileRef[]) => [
+  ...new Map(files.map((f) => [f.artifact_id, f])).values(),
+];
 
 function elapsedBetween(createdAt?: string | null, finishedAt?: string | null) {
   if (!createdAt || !finishedAt) return undefined;
@@ -251,6 +265,7 @@ export function fileRefOf(item: {
   visibility?: ArtifactVisibility;
   producer_name?: string | null;
   producer_thread_id?: string | null;
+  version_count?: number;
 }): FileRef {
   return {
     artifact_id: item.artifact_id,
@@ -262,6 +277,7 @@ export function fileRefOf(item: {
     visibility: item.visibility,
     producer_name: item.producer_name,
     producer_thread_id: item.producer_thread_id,
+    version_count: item.version_count,
   };
 }
 
@@ -355,14 +371,6 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
   }
   return turns;
 }
-
-const SYSTEM_WAIT_INTERRUPT_KINDS = new Set<string>(['delegation', 'timer', 'external_event']);
-const HUMAN_INTERRUPT_KINDS = new Set<string>([
-  'tool_approval',
-  'tool_reconciliation',
-  'user_question',
-  'stagnation_alert',
-]);
 
 const VALID_RECONCILIATION_OUTCOMES = new Set<ReconciliationOutcome>([
   'confirm_succeeded',
@@ -521,17 +529,22 @@ export function isSystemWaitInterruptEvent(event: AGUIEvent): boolean {
   );
 }
 
-/** 将后端 GET /runs/{id}/interrupts 的待处理中断转换为前端 Approval 结构。 */
-export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undefined {
-  if (SYSTEM_WAIT_INTERRUPT_KINDS.has(interrupt.kind)) return undefined;
-  const payload = (interrupt.payload ?? {}) as Record<string, unknown> & {
+function buildApproval(
+  id: string,
+  kind: string | undefined | null,
+  payload: Record<string, unknown>,
+  fallbackScopes?: ApprovalScope[],
+): Approval | undefined {
+  if (kind && SYSTEM_WAIT_INTERRUPT_KINDS.has(kind)) return undefined;
+  const typedPayload = payload as Record<string, unknown> & {
     actions?: ApprovalAction[];
+    allowed_scopes?: ApprovalScope[];
     question?: AskUserQuestion;
   };
-  if (interrupt.kind === 'tool_reconciliation') {
-    const { actions, options } = parseReconciliationActions(payload);
+  if (kind === 'tool_reconciliation') {
+    const { actions, options } = parseReconciliationActions(typedPayload);
     return {
-      id: interrupt.id,
+      id,
       kind: 'tool_reconciliation',
       actions: [],
       allowedScopes: ['once'],
@@ -539,36 +552,45 @@ export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undef
       reconciliationOptions: options,
     };
   }
-  if (interrupt.kind === 'stagnation_alert') {
+  if (kind === 'stagnation_alert') {
     return {
-      id: interrupt.id,
+      id,
       kind: 'stagnation_alert',
       actions: [],
       allowedScopes: ['once'],
-      stagnation: parseStagnationAlert(payload),
+      stagnation: parseStagnationAlert(typedPayload),
     };
   }
-  if (interrupt.kind === 'user_question' && payload.question) {
+  const isQuestion = kind === 'user_question' || Boolean(typedPayload.question);
+  if (isQuestion && typedPayload.question) {
     return {
-      id: interrupt.id,
+      id,
       kind: 'user_question',
       actions: [],
       allowedScopes: ['once'],
-      question: payload.question,
+      question: typedPayload.question,
     };
   }
+  const scopes = fallbackScopes?.length ? fallbackScopes : typedPayload.allowed_scopes;
   return {
-    id: interrupt.id,
+    id,
     kind: 'tool_approval',
-    actions: payload.actions ?? [],
-    allowedScopes: interrupt.allowed_scopes?.length ? interrupt.allowed_scopes : ['once'],
+    actions: typedPayload.actions ?? [],
+    allowedScopes: scopes?.length ? scopes : ['once'],
   };
 }
 
-const MAX_INPUT_PREVIEW = 2000;
-const MAX_OUTPUT_PREVIEW = 240;
+/** 将后端 GET /runs/{id}/interrupts 的待处理中断转换为前端 Approval 结构。 */
+export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undefined {
+  return buildApproval(
+    interrupt.id,
+    interrupt.kind,
+    (interrupt.payload ?? {}) as Record<string, unknown>,
+    interrupt.allowed_scopes,
+  );
+}
 
-export function inferCallKind(name: string): CallKind {
+function inferCallKind(name: string): CallKind {
   const lower = name.toLowerCase();
   if (/^mcp_\d+_/i.test(name) || lower.startsWith('mcp__') || lower.startsWith('user_tool_')) {
     return 'mcp';
@@ -609,10 +631,8 @@ function stringifyToolContent(content: unknown): string {
 function parseToolResult(content: unknown): {
   status: CallStatus;
   failureReason?: string;
-  outputPreview?: string;
 } {
   const raw = stringifyToolContent(content).trim();
-  const outputPreview = raw ? raw.slice(0, MAX_OUTPUT_PREVIEW) : undefined;
   if (raw.startsWith('{')) {
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -628,7 +648,7 @@ function parseToolResult(content: unknown): {
             : typeof parsed.error === 'string'
               ? parsed.error
               : undefined;
-        return { status: explicitStatus, failureReason: reason, outputPreview };
+        return { status: explicitStatus, failureReason: reason };
       }
       if (parsed.blocked === true) {
         const reason =
@@ -637,7 +657,7 @@ function parseToolResult(content: unknown): {
             : typeof parsed.reason === 'string' && parsed.reason.trim()
               ? parsed.reason.trim()
               : undefined;
-        return { status: 'failed', failureReason: reason, outputPreview };
+        return { status: 'failed', failureReason: reason };
       }
       if (parsed.is_error === true || (typeof parsed.error === 'string' && parsed.error.trim())) {
         const reason =
@@ -646,13 +666,13 @@ function parseToolResult(content: unknown): {
             : typeof parsed.message === 'string' && parsed.message.trim()
               ? parsed.message.trim()
               : undefined;
-        return { status: 'failed', failureReason: reason, outputPreview };
+        return { status: 'failed', failureReason: reason };
       }
     } catch {
       // 非 JSON 文本结果按成功处理
     }
   }
-  return { status: 'succeeded', outputPreview };
+  return { status: 'succeeded' };
 }
 
 function applyToolCallListEvent(calls: CallActivity[], event: AGUIEvent): CallActivity[] | null {
@@ -664,25 +684,12 @@ function applyToolCallListEvent(calls: CallActivity[], event: AGUIEvent): CallAc
         kind: inferCallKind(event.toolCallName),
         status: 'running',
         startedAt: event.timestamp ?? Date.now(),
-        inputPreview: '',
       };
       const exists = calls.some((c) => c.toolCallId === event.toolCallId);
       return exists
         ? calls.map((c) => (c.toolCallId === event.toolCallId ? { ...c, ...nextCall } : c))
         : [...calls, nextCall];
     }
-    case EventType.TOOL_CALL_ARGS:
-      return calls.map((c) => {
-        if (c.toolCallId !== event.toolCallId) return c;
-        const combined = (c.inputPreview ?? '') + event.delta;
-        return {
-          ...c,
-          inputPreview:
-            combined.length > MAX_INPUT_PREVIEW ? combined.slice(0, MAX_INPUT_PREVIEW) : combined,
-        };
-      });
-    case EventType.TOOL_CALL_END:
-      return calls;
     case EventType.TOOL_CALL_RESULT: {
       const parsed = parseToolResult(event.content);
       const finishedAt = event.timestamp ?? Date.now();
@@ -698,7 +705,6 @@ function applyToolCallListEvent(calls: CallActivity[], event: AGUIEvent): CallAc
             startedAt: finishedAt,
             finishedAt,
             failureReason: parsed.failureReason,
-            outputPreview: parsed.outputPreview,
           },
         ];
       }
@@ -709,7 +715,6 @@ function applyToolCallListEvent(calls: CallActivity[], event: AGUIEvent): CallAc
               status: parsed.status,
               finishedAt,
               failureReason: parsed.failureReason ?? c.failureReason,
-              outputPreview: parsed.outputPreview ?? c.outputPreview,
             }
           : c,
       );
@@ -880,8 +885,6 @@ export function applySubagentFrame(
     updated = { ...updated, taskList: event.content as unknown as TaskListSnapshot };
   } else if (
     event.type === EventType.TOOL_CALL_START ||
-    event.type === EventType.TOOL_CALL_ARGS ||
-    event.type === EventType.TOOL_CALL_END ||
     event.type === EventType.TOOL_CALL_RESULT
   ) {
     const nextCalls = applyToolCallListEvent(updated.calls, event);
@@ -1022,10 +1025,11 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.TEXT_MESSAGE_CONTENT:
       return appendText(next, event.messageId, event.delta);
     case EventType.TOOL_CALL_START:
-    case EventType.TOOL_CALL_ARGS:
-    case EventType.TOOL_CALL_END:
     case EventType.TOOL_CALL_RESULT:
       return applyToolCallStepEvent(next, event);
+    case EventType.TOOL_CALL_ARGS:
+    case EventType.TOOL_CALL_END:
+      return next;
     case EventType.CUSTOM:
       if (event.name === 'y-point.answer') {
         return { ...next, answerId: (event.value as { messageId: string }).messageId };
@@ -1043,66 +1047,18 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         const settledSteps = settleRunningCalls(next.steps, 'interrupted', event.timestamp);
         const [interrupt] = outcome.interrupts;
         const reason = interrupt?.reason;
-        if (reason && SYSTEM_WAIT_INTERRUPT_KINDS.has(reason)) {
-          // 系统等待中断（delegation/timer/external_event）由后端自动唤醒，绝不弹审批卡片
-          return {
-            ...next,
-            steps: settledSteps,
-            state: 'interrupted',
-            interruptKind: reason as InterruptKind,
-            approval: undefined,
-          };
-        }
-        const meta = (interrupt?.metadata ?? {}) as Record<string, unknown> & {
-          actions?: ApprovalAction[];
-          allowed_scopes?: ApprovalScope[];
-          question?: AskUserQuestion;
-        };
-        if (reason === 'tool_reconciliation') {
-          const { actions, options } = parseReconciliationActions(meta);
-          return {
-            ...next,
-            steps: settledSteps,
-            state: 'interrupted',
-            interruptKind: 'tool_reconciliation',
-            approval: {
-              id: interrupt.id,
-              kind: 'tool_reconciliation',
-              actions: [],
-              allowedScopes: ['once'],
-              reconciliationActions: actions,
-              reconciliationOptions: options,
-            },
-          };
-        }
-        if (reason === 'stagnation_alert') {
-          return {
-            ...next,
-            steps: settledSteps,
-            state: 'interrupted',
-            interruptKind: 'stagnation_alert',
-            approval: {
-              id: interrupt.id,
-              kind: 'stagnation_alert',
-              actions: [],
-              allowedScopes: ['once'],
-              stagnation: parseStagnationAlert(meta),
-            },
-          };
-        }
-        const isQuestion = reason === 'user_question' || Boolean(meta.question);
+        const meta = (interrupt?.metadata ?? {}) as Record<string, unknown>;
+        const approval = interrupt ? buildApproval(interrupt.id, reason, meta) : undefined;
+        const nextKind: InterruptKind =
+          reason && SYSTEM_WAIT_INTERRUPT_KINDS.has(reason)
+            ? (reason as InterruptKind)
+            : (approval?.kind ?? 'tool_approval');
         return {
           ...next,
           steps: settledSteps,
           state: 'interrupted',
-          interruptKind: isQuestion ? 'user_question' : 'tool_approval',
-          approval: {
-            id: interrupt.id,
-            kind: isQuestion ? 'user_question' : 'tool_approval',
-            actions: meta.actions ?? [],
-            allowedScopes: meta.allowed_scopes?.length ? meta.allowed_scopes : ['once'],
-            question: meta.question,
-          },
+          interruptKind: nextKind,
+          approval,
         };
       }
       const cancelled = outcome?.type === 'cancelled';

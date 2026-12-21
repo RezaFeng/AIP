@@ -1,7 +1,6 @@
-import { code } from '@streamdown/code';
 import { AlertTriangle, Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Streamdown } from 'streamdown';
+import { CodeBlock } from 'streamdown';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Alert, AlertTitle } from '@/components/ui/alert';
@@ -16,9 +15,6 @@ type View = 'diagram' | 'source';
 const ZOOM_STEP = 0.2;
 const ZOOM_MIN = 0.4;
 const ZOOM_MAX = 2.4;
-
-const codePlugins = { code };
-const shikiTheme: [string, string] = ['github-light', 'github-light'];
 
 /** Mermaid 图表：按原始尺寸展示，可缩放、切换源码、下载 SVG；语法错误时退回源码。 */
 export function MermaidBlock({ source }: { source: string }) {
@@ -48,9 +44,7 @@ export function MermaidBlock({ source }: { source: string }) {
           <AlertTitle>流程图语法有误，已显示源码</AlertTitle>
         </Alert>
         <div className="p-3">
-          <Streamdown plugins={codePlugins} shikiTheme={shikiTheme} controls={{ code: false }}>
-            {`\`\`\`mermaid\n${source}\n\`\`\``}
-          </Streamdown>
+          <CodeBlock code={source} language="mermaid" />
         </div>
       </div>
     );
@@ -160,9 +154,7 @@ export function MermaidBlock({ source }: { source: string }) {
         </div>
       ) : (
         <div className="p-3">
-          <Streamdown plugins={codePlugins} shikiTheme={shikiTheme} controls={{ code: false }}>
-            {`\`\`\`mermaid\n${source}\n\`\`\``}
-          </Streamdown>
+          <CodeBlock code={source} language="mermaid" />
         </div>
       )}
     </div>
