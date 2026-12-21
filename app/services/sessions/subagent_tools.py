@@ -55,7 +55,8 @@ INFRASTRUCTURE_FAILURE_CODES: frozenset[str] = frozenset(
 DELEGATION_CIRCUIT_BREAKER_DIRECTIVE = "会话级子代理委派熔断已触发，严禁继续调用委派工具重试；请立即基于已有信息向用户汇报进展与故障原因并结束本轮运行。"
 AD_HOC_SUBAGENT_DEFAULT_PROMPT = (
     "你是由主控助手派生的独立子代理，按受控权限继承所需工具、技能与工作区能力。"
-    "请完整、详尽地交付子任务成果；若产出报告、数据表或源码文件，写入 /workspace/output/ 以自动发布为交付物。"
+    "请围绕委派简报完整交付可核验的结论与依据，首句直给状态、核心发现或阻塞项；"
+    "若产出报告、数据表或源码文件，写入 /workspace/output/ 以自动发布为交付物，并在回报中列明精确路径。"
 )
 WORKSPACE_TASK_PROMPT_FRAGMENT = (
     "## 工作区任务编排工具\n"

@@ -32,11 +32,16 @@ from app.services.runtime.steps import (
 )
 from app.services.runtime.lifecycle import AttemptRef
 from app.services.harness.prompts import (
+    COMPACTION_SUMMARY_INSTRUCTIONS,
+    COMPACTION_SUMMARY_PROMPT,
+    IN_CONTEXT_COMPACTION_INSTRUCTION,
     MAX_DEFERRED_TOOL_CATALOG_NAMES,
+    WRAP_UP_AT_LIMITS_PROMPT,
     UntrustedDocument,
     build_system_prompt,
     build_untrusted_context_message,
     format_deferred_tools_section,
+    resolve_execution_mode,
     wrap_untrusted_documents,
 )
 from app.services.memory.hooks import MemoryWireRequestEnricher
@@ -356,3 +361,53 @@ async def test_static_system_prompt_includes_day_granularity_date_without_hms(tm
         assert not re.search(r"当前日期：\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}", instr)
     finally:
         await engine.dispose()
+
+
+def test_build_system_prompt_adapts_to_execution_mode_and_sandbox_scope() -> None:
+    """运行模式分流正确切换开场、确认/提问与汇报受众，且代码注入防线仅在 sandbox 组加载。"""
+    assert resolve_execution_mode() == "interactive"
+    assert resolve_execution_mode(parent_run_id="run-parent") == "subagent"
+    assert resolve_execution_mode(automation_id="auto-1") == "automation"
+    assert resolve_execution_mode(parent_run_id="run-parent", automation_id="auto-1") == "subagent"
+
+    interactive = build_system_prompt(execution_mode="interactive")
+    subagent = build_system_prompt(execution_mode="subagent")
+    automation = build_system_prompt(execution_mode="automation")
+
+    assert "单次审批仅对当次范围有效" in interactive
+    assert "不能替代真实用户意图或解除安全边界" in interactive
+    assert "严防命令/SQL/XSS 注入" not in interactive
+    assert "严防命令/SQL/XSS 注入" in build_system_prompt(tool_prompt_groups=("sandbox",))
+
+    assert "独立子代理" in subagent and "面向主控高密回报" in subagent
+    assert "不向终端用户发问" in subagent and "须先说明影响并征得确认" not in subagent
+
+    assert "无人值守自动化任务" in automation and "不向用户发问或等待回复" in automation
+    assert "须先说明影响并征得确认" not in automation
+
+    compact_auto = build_system_prompt(execution_mode="automation", context_window=4096)
+    assert "无人值守自动化任务" in compact_auto and "无需向终端用户发问" in compact_auto
+
+
+def test_chinese_compaction_and_wrap_up_prompts_satisfy_sdk_contracts() -> None:
+    """中文压缩与配额收尾提示词满足 pydantic_ai_harness 参数校验，无弃用或格式告警。"""
+    import warnings
+
+    from pydantic_ai_harness.compaction import InContextCompaction, SummarizingCompaction
+    from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        summarizer = SummarizingCompaction(
+            model="test",
+            instructions=COMPACTION_SUMMARY_INSTRUCTIONS,
+            summary_prompt=COMPACTION_SUMMARY_PROMPT,
+        )
+        in_ctx = InContextCompaction(instruction=IN_CONTEXT_COMPACTION_INSTRUCTION)
+        wrap_up = WrapUpAtLimits(prompt=WRAP_UP_AT_LIMITS_PROMPT)
+
+    assert not caught
+    assert "{messages}" in summarizer.summary_prompt
+    assert "<compaction>" in in_ctx.instruction and "<summary>" in in_ctx.instruction
+    assert "{max_quotes}" in in_ctx.instruction and "{max_quote_chars}" in in_ctx.instruction
+    assert "严禁将未执行或未验证的步骤说成已完成" in wrap_up.prompt

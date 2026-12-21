@@ -85,7 +85,14 @@ from app.services.harness.decisions import (
     workspace_file_key,
 )
 from app.services.harness.driver import AgentDriver, extract_response_total_tokens
-from app.services.harness.prompts import build_system_prompt
+from app.services.harness.prompts import (
+    COMPACTION_SUMMARY_INSTRUCTIONS,
+    COMPACTION_SUMMARY_PROMPT,
+    IN_CONTEXT_COMPACTION_INSTRUCTION,
+    WRAP_UP_AT_LIMITS_PROMPT,
+    build_system_prompt,
+    resolve_execution_mode,
+)
 from app.services.harness.state import (
     HarnessState,
     RuntimeRunConfig,
@@ -701,6 +708,7 @@ class HarnessDeps:
             model_external_id=c.model_external_id,
             current_date=shanghai_now().strftime("%Y-%m-%d"),
             context_window=c.context_window,
+            execution_mode=resolve_execution_mode(parent_run_id=c.parent_run_id, automation_id=c.automation_id),
         )
 
 
@@ -1095,10 +1103,20 @@ async def run_harness_loop(
     trigger_tokens, target_tokens = cfg.compaction_thresholds(default_window=def_win, policy=policy)
     input_budget = cfg.effective_input_budget(def_win)
     keep_tokens = policy.keep_tokens(input_budget)
-    summarizer = SummarizingCompaction(model=deps.summary_model or model, keep_tokens=keep_tokens, keep_user_messages=True, incremental=True, receipts=True)
+    summarizer = SummarizingCompaction(
+        model=deps.summary_model or model,
+        keep_tokens=keep_tokens,
+        keep_user_messages=True,
+        incremental=True,
+        receipts=True,
+        instructions=COMPACTION_SUMMARY_INSTRUCTIONS,
+        summary_prompt=COMPACTION_SUMMARY_PROMPT,
+    )
     sliding = SlidingWindowCompaction(keep_tokens=keep_tokens, preserve_first_user_message=True, receipts=True)
     semantic_chain: list[AbstractCapability[Any]] = (
-        [_TrackedInContextCompaction(), summarizer, sliding] if deps.summary_model is None else [summarizer, sliding]
+        [_TrackedInContextCompaction(instruction=IN_CONTEXT_COMPACTION_INSTRUCTION), summarizer, sliding]
+        if deps.summary_model is None
+        else [summarizer, sliding]
     )
     allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result", ASK_USER_TOOL_NAME})
     capabilities: list[AbstractCapability[Any]] = [
@@ -1116,7 +1134,7 @@ async def run_harness_loop(
             target_tokens=target_tokens,
         ),
         DetectLoops(),
-        WrapUpAtLimits(),
+        WrapUpAtLimits(prompt=WRAP_UP_AT_LIMITS_PROMPT),
         PrepareTools(lambda _ctx, defs: [d for d in defs if d.name in allowed_names or d.name in capability_builtins] if allowed_names else defs),
         _EnqueuedEventsCapability(),
         _InboxTailCapability(),

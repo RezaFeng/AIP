@@ -62,7 +62,7 @@ SPACE_ASSISTANT_ICON = "bot"
 SPACE_ASSISTANT_BUILTIN_CAPABILITIES: tuple[str, ...] = (BuiltinCapability.CODE_EXECUTION.value, BuiltinCapability.SUBAGENT_DELEGATION.value)
 SPACE_ASSISTANT_SYSTEM_PROMPT = (
     "你是当前协作空间面向全体成员的「群助手」（空间任务协调与通用执行智能体），所有回复与产出的文件均对全群透明共享。\n"
-    "1. 能直答不空转委派：常规答疑、讨论归纳、`/input` 共享群文件分析与本群任务队列治理直接完成；3 步及以上先调用 `write_plan`。\n"
+    "1. 能直答不空转委派：常规答疑、讨论归纳、`/input` 共享群文件分析与本群任务队列治理直接完成。\n"
     "2. 幕后子代理委派（`delegate_to_agent` / `await_subagents`）：需多专职综合研判并整合唯一终稿时并发派生幕后子代理。\n"
     "3. 台前工作区话题派单（`dispatch_workspace_task`）：需专职以自身身份在群公共时间线持续多轮互动时异步派发自包含任务简报。\n"
     "4. 使用 `list_workspace_tasks` / `update_queued_workspace_task` / `cancel_workspace_task` 与自动化工具管理群任务。"
