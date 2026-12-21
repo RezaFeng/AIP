@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.settings import ModelSettings
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -19,9 +25,11 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import RunStepSnapshot, RunToolAction
+from app.services.providers.dialects import ProviderTimeoutError
 from app.services.runtime.attempts import load_root_budget_tracker, reserve_root_budget_action
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.lifecycle import create_run
+from app.services.runtime.steps import _is_retryable_pre_emit_timeout
 import app.services.worker.maintenance as maint_mod
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
 from tests.support.v2 import create_test_sqlite_engine, initialize_root_budget
@@ -178,5 +186,114 @@ async def test_worker_maintenance_isolates_per_candidate_failures(tmp_path: Path
             remaining_bad = list((await db.scalars(select(RunStepSnapshot.id).where(RunStepSnapshot.run_id == gc_bad_id))).all())
             assert len(remaining_bad) == 2 or len(remaining_good) == 2
             assert sorted([len(remaining_bad), len(remaining_good)]) == [1, 2]
+    finally:
+        await engine.dispose()
+
+
+@dataclass
+class _ScriptedStreamResponse(StreamedResponse):
+    _chunks: list[str]
+    _error: Exception | None = None
+    _timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def model_name(self) -> str:
+        return "timeout-probe"
+
+    @property
+    def provider_name(self) -> str:
+        return "openai"
+
+    @property
+    def provider_url(self) -> str:
+        return "http://probe.local/v1"
+
+    @property
+    def timestamp(self) -> datetime:
+        return self._timestamp
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        for chunk in self._chunks:
+            for ev in self._parts_manager.handle_text_delta(vendor_part_id="content", content=chunk):
+                yield ev
+        if self._error is not None:
+            raise self._error
+
+
+class _TimeoutSequenceModel(Model):
+    def __init__(self, plans: list[tuple[list[str], Exception | None]]) -> None:
+        self._plans = plans
+        self.attempts = 0
+
+    @property
+    def model_name(self) -> str:
+        return "timeout-probe"
+
+    @property
+    def system(self) -> str:
+        return "openai"
+
+    async def request(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
+    ) -> ModelResponse:
+        del messages, model_settings, model_request_parameters
+        raise AssertionError("expected streaming request")
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
+    ) -> AsyncIterator[StreamedResponse]:
+        del messages, model_settings, run_context
+        chunks, err = self._plans[self.attempts]
+        self.attempts += 1
+        yield _ScriptedStreamResponse(model_request_parameters=model_request_parameters, _chunks=chunks, _error=err)
+
+
+def test_is_retryable_pre_emit_timeout_predicate() -> None:
+    emitted_err = ProviderTimeoutError("idle timeout", phase="stream_idle")
+    emitted_err._gateway_emitted_data = True  # type: ignore[attr-defined]
+    assert _is_retryable_pre_emit_timeout(ProviderTimeoutError("ttft", phase="first_token")) is True
+    assert _is_retryable_pre_emit_timeout(ModelTimeoutError("probe", "timeout")) is True
+    assert _is_retryable_pre_emit_timeout(ModelRequestTimeout("probe", 30.0)) is True
+    assert _is_retryable_pre_emit_timeout(emitted_err) is False
+    assert _is_retryable_pre_emit_timeout(RuntimeError("boom")) is False
+
+
+@pytest.mark.anyio
+async def test_retry_on_model_errors_retries_pre_emit_timeout_and_skips_post_emit(tmp_path: Path) -> None:
+    engine = create_test_sqlite_engine(tmp_path / "retry-timeout.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="rt-u", password="x", role=UserRole.ADMIN))
+            run_pre = await create_run(db, 1, input_text="首包超时后自动重试")
+            run_post = await create_run(db, 1, input_text="输出后超时不得重试")
+            pre_id, post_id = run_pre.id, run_post.id
+
+        pre_emit_model = _TimeoutSequenceModel(
+            [
+                ([], ProviderTimeoutError("模型上游响应超时", phase="first_token")),
+                (["重连成功"], None),
+            ]
+        )
+        done_pre = await execute_text_run(sessions, pre_id, pre_emit_model)
+        assert done_pre.state == RunState.COMPLETED
+        assert pre_emit_model.attempts == 2
+
+        post_emit_err = ProviderTimeoutError("模型上游响应超时", phase="stream_idle")
+        post_emit_err._gateway_emitted_data = True  # type: ignore[attr-defined]
+        post_emit_model = _TimeoutSequenceModel(
+            [
+                (["部分输出"], post_emit_err),
+                (["不应发生拼接"], None),
+            ]
+        )
+        done_post = await execute_text_run(sessions, post_id, post_emit_model)
+        assert done_post.state == RunState.TIMED_OUT
+        assert post_emit_model.attempts == 1
     finally:
         await engine.dispose()

@@ -16,6 +16,7 @@ from uuid import uuid4
 from loguru import logger
 from pydantic_ai import Agent, AgentRetries, DeferredToolRequests, DeferredToolResults, RunContext as AgentRunContext, ToolApproved, ToolDenied
 from pydantic_ai.capabilities import (
+    TRANSIENT_MODEL_ERRORS,
     AbstractCapability,
     CompactionThreshold,
     OutputContext,
@@ -26,7 +27,15 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     on_event,
 )
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    ModelRequestTimeout,
+    ModelRetry,
+    ModelTimeoutError,
+    ToolFailed,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
@@ -86,7 +95,7 @@ from app.services.harness.state import (
     serialize_single_message,
     strip_unclosed_trailing_tool_calls,
 )
-from app.services.providers.dialects import classify_model_failure
+from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure
 from app.services.runtime.attempts import (
     AttemptRef,
     attempt_where_clauses,
@@ -129,6 +138,10 @@ _IN_CONTEXT_COMPACTION_ACTIVE: ContextVar[bool] = ContextVar("in_context_compact
 _CHUNK_QUERY_BATCH_SIZE = 200
 _MSG_SERIALIZATION_CACHE_LIMIT = 512
 _MSG_SERIALIZATION_CACHE: OrderedDict[int, tuple[ModelMessage, str, str]] = OrderedDict()
+
+
+def _is_retryable_pre_emit_timeout(error: Exception) -> bool:
+    return isinstance(error, (ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout)) and not bool(getattr(error, "_gateway_emitted_data", False))
 
 
 @dataclass(slots=True)
@@ -1090,7 +1103,7 @@ async def run_harness_loop(
     allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result", ASK_USER_TOOL_NAME})
     capabilities: list[AbstractCapability[Any]] = [
         *tuple(getattr(tb, "capabilities", ()) or ()),
-        RetryOnModelErrors(),
+        RetryOnModelErrors(retry_on=(*TRANSIENT_MODEL_ERRORS, _is_retryable_pre_emit_timeout)),
         ClampOversizedMessages(max_part_tokens=policy.clamp_max_part_tokens(input_budget)),
         CompactionThreshold(tokens=trigger_tokens),
         CompactOnRequest(min_tokens=policy.compact_on_request_min_tokens(input_budget), max_per_run=None),

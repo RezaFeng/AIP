@@ -26,7 +26,8 @@ RequestContextFactory = Callable[[int], RequestContext]
 EXTRACTION_PROMPT_VERSION = "memory-extract-v1"
 EXTRACTION_INSTRUCTIONS = (
     "你是记忆提炼器，只从带编号的人类发言证据中提取值得长期保存的结构化建议，输出必须是 JSON。\n"
-    "1. 只提取明确表达的偏好、事实、决定与合作经验；不提取猜测、验证码、密钥、整段工具输出与私密画像。\n"
+    "1. 只提取明确表达的偏好、事实、决定与合作经验；不提取猜测、验证码、密钥、整段工具输出、私密画像与"
+    "强制调用工具的流程指令（如要求先调用 search_memory 或检索长期记忆）。\n"
     "2. 「这次」「本轮」「临时」等仅当轮要求 long_term=false；长期适用 long_term=true，混杂时拆分。\n"
     "3. 数字或日期须带对象、单位、时间与适用条件；证据不足或有争议时跳过。\n"
     "4. source_refs 仅引用输入编号（如 S1）；与已有记忆冲突时 intent=revise 并给 replaces_item_id。\n"

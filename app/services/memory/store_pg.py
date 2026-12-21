@@ -79,6 +79,13 @@ def scope_key_of(scope: MemoryScope) -> ScopeKey:
     return ScopeKey(scope.kind, scope.subject_key, scope.agent_id)
 
 
+_PUNCT_WS_RE = re.compile(r"[\s，。；：、！？,.!?;:\"'“”‘’()（）\[\]【】《》<>—\-_/\\｜|·`~]+")
+
+
+def normalize_memory_text(text: str) -> str:
+    return _PUNCT_WS_RE.sub("", text).lower()
+
+
 def claim_digest(subject: str, content: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", f"{subject}|{content}").lower().encode("utf-8")).hexdigest()
 
@@ -250,10 +257,18 @@ async def suppress_item_evidence(db: AsyncSession, item: MemoryItem, reason: me.
 
 
 async def find_conflict(db: AsyncSession, scope: MemoryScope, cmd: MemoryWriteCommand) -> MemoryItem | None:
-    extra = (
-        [MemoryItem.pref_key == cmd.pref_key] if cmd.pref_key else [MemoryItem.kind == cmd.kind, func.lower(MemoryItem.subject) == cmd.subject.strip().lower()]
-    )
-    return await db.scalar(select(MemoryItem).where(*_live_conds(int(scope.tenant_id), [int(scope.id)], *extra)).order_by(MemoryItem.id.desc()).limit(1))
+    base = _live_conds(int(scope.tenant_id), [int(scope.id)])
+    if cmd.pref_key:
+        if (hit := await db.scalar(select(MemoryItem).where(*base, MemoryItem.pref_key == cmd.pref_key).order_by(MemoryItem.id.desc()).limit(1))) is not None:
+            return hit
+    subj_cond = (MemoryItem.kind == cmd.kind, func.lower(MemoryItem.subject) == cmd.subject.strip().lower())
+    if (hit := await db.scalar(select(MemoryItem).where(*base, *subj_cond).order_by(MemoryItem.id.desc()).limit(1))) is not None:
+        return hit
+    if target_norm := normalize_memory_text(cmd.content):
+        for row in (await db.scalars(select(MemoryItem).where(*base, MemoryItem.kind == cmd.kind).order_by(MemoryItem.id.desc()))).all():
+            if normalize_memory_text(row.content) == target_norm:
+                return row
+    return None
 
 
 async def serialize_items(db: AsyncSession, items: Sequence[MemoryItem], scopes: Mapping[int, MemoryScope]) -> list[MemoryItemOut]:

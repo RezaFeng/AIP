@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import re
 from typing import NamedTuple
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +21,43 @@ import app.services.memory.store_pg as spg
 from app.services.projects.files import find_owned_project
 from app.services.projects.service import list_owned_project_summaries
 from app.services.spaces.service import get_active_space_and_member, list_actor_space_summaries, require_space_admin
+
+_META_TOOL_WORKFLOW_RE = re.compile(
+    r"(?:"
+    r"(?:先|必须|务必|应当?|需要|一律|总是|每次|首先|在[^。！？\n]{0,16}(?:前|之前)).{0,16}(?:调用|使用|执行|触发)\s*`?search_memory`?"
+    r"|(?:调用|使用|执行|触发)\s*`?search_memory`?.{0,16}(?:前|之前|先|再|以确认|确认偏好|检查偏好|检索|查询)"
+    r"|(?:先|必须|务必|应当?|需要|一律|总是|每次|首先|在[^。！？\n]{0,16}(?:前|之前)).{0,16}(?:检索|查询|查阅|查看|加载)(?:长期)?记忆"
+    r"|(?:检索|查询|查阅)(?:长期)?记忆.{0,12}(?:后再|再(?:回答|回复|执行|处理|开始|作答|撰写|生成)|作为前置|前置步骤)"
+    r"|(?:always|must|should|first|before\s+\w+(?:\s+\w+){0,3})\s+(?:call|invoke|use|run|query|search)\s+`?search_memory`?"
+    r"|(?:call|invoke|use|run)\s+`?search_memory`?.{0,24}(?:before|first|prior\s+to)"
+    r"|(?:always|must|should|first|before\s+\w+(?:\s+\w+){0,3})\s+(?:query|search|check|retrieve)\s+(?:long[- ]term\s+)?memor(?:y|ies)"
+    r")",
+    re.IGNORECASE,
+)
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_NEG_RE = re.compile(r"(?:不要|不得|不能|不会|不可|不应|不|无需|禁止|避免|取消|关闭|未)")
+_NEAR_DUP_DICE_THRESHOLD = 0.65
+
+
+def is_tool_workflow_meta_instruction(text: str) -> bool:
+    return bool(text and _META_TOOL_WORKFLOW_RE.search(text))
+
+
+def _char_bigrams(norm: str) -> set[str]:
+    return {norm[i : i + 2] for i in range(len(norm) - 1)} if len(norm) >= 2 else ({norm} if norm else set())
+
+
+def _is_near_duplicate_content(left: str, right: str) -> bool:
+    norm_l, norm_r = spg.normalize_memory_text(left), spg.normalize_memory_text(right)
+    if not norm_l or not norm_r:
+        return False
+    if norm_l == norm_r:
+        return True
+    if _NUM_RE.findall(norm_l) != _NUM_RE.findall(norm_r) or bool(_NEG_RE.search(norm_l)) != bool(_NEG_RE.search(norm_r)):
+        return False
+    bg_l, bg_r = _char_bigrams(norm_l), _char_bigrams(norm_r)
+    return (2.0 * len(bg_l & bg_r) / (len(bg_l) + len(bg_r))) >= _NEAR_DUP_DICE_THRESHOLD
+
 
 SCOPE_PRIORITY: Mapping[str, int] = {
     MemoryScopeKind.PROJECT_AGENT.value: 0,
@@ -245,6 +283,14 @@ async def write_memory(
     ):
         if bad:
             raise CustomException(status_code=422, error_code=code, detail=msg)
+    if is_tool_workflow_meta_instruction(cmd.content):
+        if origin == MemoryItemOrigin.EXTRACTOR:
+            return spg.MemoryWriteResult(None, "skipped")
+        raise CustomException(
+            status_code=422,
+            error_code="MEMORY_META_INSTRUCTION_FORBIDDEN",
+            detail="长期记忆仅保存用户偏好与业务事实，禁止保存强制调用工具的流程指令",
+        )
     if cmd.operation_key:
         rep_c = (MemoryItem.tenant_id == scope.tenant_id, MemoryItem.scope_id == scope.id, MemoryItem.operation_key == cmd.operation_key)
         if (replay := await db.scalar(select(MemoryItem).where(*rep_c))) is not None:
@@ -252,11 +298,15 @@ async def write_memory(
                 raise CustomException(status_code=409, error_code="IDEMPOTENCY_KEY_REUSED", detail="幂等键已用于不同内容的写入")
             return spg.MemoryWriteResult(replay, replay.state, replayed=True)
     conflict = await spg.find_conflict(db, scope, cmd)
-    if conflict is not None and conflict.content.strip() == cmd.content.strip() and (conflict.applies_when or "") == (cmd.applies_when or ""):
-        await db.flush()
-        spg.add_evidence(db, conflict, evidence)
-        await db.flush()
-        return spg.MemoryWriteResult(conflict, "merged")
+    if conflict is not None:
+        same_subject = conflict.kind == cmd.kind and conflict.subject.strip().lower() == cmd.subject.strip().lower()
+        same_norm_content = bool(norm_c := spg.normalize_memory_text(cmd.content)) and spg.normalize_memory_text(conflict.content) == norm_c
+        same_norm_applies = spg.normalize_memory_text(conflict.applies_when or "") == spg.normalize_memory_text(cmd.applies_when or "")
+        if (same_norm_content and (same_norm_applies or same_subject)) or (same_subject and _is_near_duplicate_content(conflict.content, cmd.content)):
+            await db.flush()
+            spg.add_evidence(db, conflict, evidence)
+            await db.flush()
+            return spg.MemoryWriteResult(conflict, "merged")
     if forced_state is not None:
         state: MemoryItemState | None = forced_state
     else:
