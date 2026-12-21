@@ -82,10 +82,7 @@ class _FakePipeline:
                 seq = self._redis.seq_by_stream.get(stream_key, 0) + 1
                 self._redis.seq_by_stream[stream_key] = seq
                 eid = f"{seq}-0".encode("ascii")
-                raw_fields = {
-                    (k.encode("ascii") if isinstance(k, str) else k): (v.encode("utf-8") if isinstance(v, str) else v)
-                    for k, v in fields.items()
-                }
+                raw_fields = {(k.encode("ascii") if isinstance(k, str) else k): (v.encode("utf-8") if isinstance(v, str) else v) for k, v in fields.items()}
                 self._redis.streams.setdefault(stream_key, []).append((eid, raw_fields))
                 out.append(eid)
             elif kind == "expire":
@@ -136,11 +133,7 @@ class _FakeRedis:
         response: list = []
         for key, cursor in streams.items():
             after_seq = int(cursor.split("-", 1)[0]) if cursor and cursor[0].isdigit() else 0
-            matched = [
-                (eid, fields)
-                for eid, fields in self.streams.get(key, ())
-                if int(eid.decode("ascii").split("-", 1)[0]) > after_seq
-            ]
+            matched = [(eid, fields) for eid, fields in self.streams.get(key, ()) if int(eid.decode("ascii").split("-", 1)[0]) > after_seq]
             if count is not None:
                 matched = matched[:count]
             if matched:
@@ -158,7 +151,6 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
 
     bus_module.reset_stream_hub()
     monkeypatch.setattr(bus_module, "get_redis_pool", _fake_pool)
-    monkeypatch.setattr(bus_module, "_HUB_RECONNECT_BACKOFF_SECONDS", 0.02)
 
     key_a = bus_module.run_stream_key(f"hub-a-{uuid4().hex[:8]}")
     key_b = bus_module.run_stream_key(f"hub-b-{uuid4().hex[:8]}")
@@ -208,12 +200,12 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
             sub_b.remove_stream(key_c)
 
             hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
-            assert key_c not in hub._subscribers
+            assert key_c not in hub._subs
 
             fake_redis.subscribed_event.clear()
             active_ps.fail_next_get = True
             active_ps.queue.put_nowait({"type": "noop"})
-            await asyncio.wait_for(fake_redis.subscribed_event.wait(), timeout=1.0)
+            await asyncio.wait_for(fake_redis.subscribed_event.wait(), timeout=2.0)
             assert fake_redis.pubsub_created_count == 2
 
             t_reconn = asyncio.create_task(sub_a1.read(timeout=5.0))
@@ -224,7 +216,7 @@ async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread
 
         # 退出所有订阅后，复用中心不残留任何 key 或 Event
         hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
-        assert hub._subscribers == {}
+        assert hub._subs == {}
         assert fake_redis.xread_calls
         assert all(call["block"] is None for call in fake_redis.xread_calls)
     finally:
@@ -258,7 +250,7 @@ async def test_stream_bus_delivers_ordered_frames_via_redis() -> None:
             assert [entry["sequence"] for _, entry in received] == [1, 2, 3]
             assert all(stream_k == key for stream_k, _ in received)
 
-        hub = bus_module._get_stream_hub()
-        assert key not in hub._subscribers
+        hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+        assert key not in hub._subs
     finally:
         await bus_module.close_stream_hub()

@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""统一故障恢复与检查点对账（零重复工具执行引擎、零 TOOL_RECONCILIATION 死锁）。"""
+"""统一故障恢复与检查点对账。"""
+
 from __future__ import annotations
+
 from collections.abc import Mapping
-from typing import Any
+
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.enums.run import RunState, ToolActionState, ToolFailureDisposition
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import WorkerSettings
@@ -23,12 +26,7 @@ from app.services.runtime.attempts import (
     transition_run_state,
     verify_orphan_takeover_authority,
 )
-from app.services.runtime.contracts import (
-    CursorPhase,
-    RunConflictError,
-    StepCursor,
-    UnsupportedCursorVersionError,
-)
+from app.services.runtime.contracts import CursorPhase, RunConflictError, StepCursor, UnsupportedCursorVersionError
 from app.services.runtime.finalization import finish_interrupted
 from app.services.runtime.interrupts import get_interrupt_handler
 from app.services.runtime.steps import (
@@ -41,16 +39,15 @@ from app.services.runtime.steps import (
     load_step_snapshot,
     save_step_snapshot,
 )
+
 _DISCONNECTED_WRITE_NOTE = (
     "[工具执行中断] 前一执行节点在调用该非幂等写操作时断开连接，系统无法确认该操作是否已在外部生效。"
     "为防止重复副作用，系统未自动重试。请先核实当前状态，或向用户确认后再决定是否重新调用。"
 )
+
+
 def decide_orphan_recovery(
-    run: AgentRun,
-    snapshot: RunStepSnapshot | None,
-    *,
-    max_recovery_attempts: int,
-    interrupt: RunInterrupt | None = None,
+    run: AgentRun, snapshot: RunStepSnapshot | None, *, max_recovery_attempts: int, interrupt: RunInterrupt | None = None
 ) -> tuple[str, str | None]:
     if run.state == RunState.CANCEL_REQUESTED:
         return "cancel", "cancel_timeout"
@@ -66,9 +63,9 @@ def decide_orphan_recovery(
     if int(run.recovery_attempt or 0) >= max(0, int(max_recovery_attempts)):
         return "fail", "lease_expired"
     return "requeue", snapshot.id if snapshot is not None else run.checkpoint_id
-async def recover_orphaned_run(
-    db: AsyncSession, run_id: str, *, stale_seconds: int | None = None, max_recovery_attempts: int | None = None,
-) -> bool:
+
+
+async def recover_orphaned_run(db: AsyncSession, run_id: str, *, stale_seconds: int | None = None, max_recovery_attempts: int | None = None) -> bool:
     eff_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
     eff_max = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
     initial = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.is_deleted == 0).execution_options(populate_existing=True))
@@ -76,104 +73,165 @@ async def recover_orphaned_run(
         return False
     now = await db_shanghai_now(db)
     try:
-        run, req_exp, req_cancel_dl = await verify_orphan_takeover_authority(db, initial, now=now, stale_seconds=eff_stale,
-            allow_cancel_deadline_override=True)
+        run, req_exp, req_cancel_dl = await verify_orphan_takeover_authority(db, initial, now=now, stale_seconds=eff_stale, allow_cancel_deadline_override=True)
         exp_w, exp_ep = run.worker_id, int(run.lease_epoch or 0)
         if run.state == RunState.CANCEL_REQUESTED:
-            await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="cancel_timeout", require_cancel_deadline_expired=req_cancel_dl,
-                expected_worker_id=exp_w, expected_lease_epoch=exp_ep, bump_lease_epoch=True)
+            await transition_run_state(
+                db,
+                run,
+                RunState.CANCELLED,
+                now=now,
+                failure_code="cancel_timeout",
+                require_cancel_deadline_expired=req_cancel_dl,
+                expected_worker_id=exp_w,
+                expected_lease_epoch=exp_ep,
+                bump_lease_epoch=True,
+            )
             queue_run_notification(db, run.id, terminal=True)
             return True
-        snap = await db.scalar(select(RunStepSnapshot).where(RunStepSnapshot.id == run.checkpoint_id, RunStepSnapshot.run_id == run.id,
-            RunStepSnapshot.is_deleted == 0).limit(1)) if run.checkpoint_id else None
-        intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id,
-            RunInterrupt.checkpoint_id == snap.id).limit(1)) if (snap is not None and snap.pending_interrupt_json is not None) else None
+        snap = (
+            await db.scalar(
+                select(RunStepSnapshot)
+                .where(RunStepSnapshot.id == run.checkpoint_id, RunStepSnapshot.run_id == run.id, RunStepSnapshot.is_deleted == 0)
+                .limit(1)
+            )
+            if run.checkpoint_id
+            else None
+        )
+        intr = (
+            await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id, RunInterrupt.checkpoint_id == snap.id).limit(1))
+            if (snap is not None and snap.pending_interrupt_json is not None)
+            else None
+        )
         action, detail = decide_orphan_recovery(run, snap, max_recovery_attempts=eff_max, interrupt=intr)
         if action == "restore_interrupt" and intr is not None and detail is not None:
             await transition_run_state(
-                db, run, RunState.INTERRUPTED, now=now, checkpoint_id=detail, expected_checkpoint_id=run.checkpoint_id,
-                failure_code=None, require_expired_lease=req_exp, expected_worker_id=exp_w, expected_lease_epoch=exp_ep,
-                bump_lease_epoch=True, increment_recovery_attempt=True, active_interrupt_kind=intr.kind,
-                event_details={"requeue_reason": FAILOVER_REQUEUE_REASON, "recovery_attempt": int(run.recovery_attempt or 0) + 1,
-                    "lease_epoch": exp_ep + 1, "restored_interrupt_id": intr.id},
+                db,
+                run,
+                RunState.INTERRUPTED,
+                now=now,
+                checkpoint_id=detail,
+                expected_checkpoint_id=run.checkpoint_id,
+                failure_code=None,
+                require_expired_lease=req_exp,
+                expected_worker_id=exp_w,
+                expected_lease_epoch=exp_ep,
+                bump_lease_epoch=True,
+                increment_recovery_attempt=True,
+                active_interrupt_kind=intr.kind,
+                event_details={
+                    "requeue_reason": FAILOVER_REQUEUE_REASON,
+                    "recovery_attempt": int(run.recovery_attempt or 0) + 1,
+                    "lease_epoch": exp_ep + 1,
+                    "restored_interrupt_id": intr.id,
+                },
             )
             queue_worker_wakeup(db, "worker_failover_restore_interrupt")
             queue_run_notification(db, run.id)
             return True
-        if action == "requeue" and await requeue_orphaned_run_for_failover(db, run, checkpoint_id=detail, max_recovery_attempts=eff_max,
-            stale_seconds=eff_stale, now=now) is not None:
+        if (
+            action == "requeue"
+            and await requeue_orphaned_run_for_failover(db, run, checkpoint_id=detail, max_recovery_attempts=eff_max, stale_seconds=eff_stale, now=now)
+            is not None
+        ):
             return True
-        await transition_run_state(db, run, RunState.FAILED, now=now, failure_code=detail or "lease_expired", require_expired_lease=req_exp,
-            expected_worker_id=exp_w, expected_lease_epoch=exp_ep, bump_lease_epoch=True)
+        await transition_run_state(
+            db,
+            run,
+            RunState.FAILED,
+            now=now,
+            failure_code=detail or "lease_expired",
+            require_expired_lease=req_exp,
+            expected_worker_id=exp_w,
+            expected_lease_epoch=exp_ep,
+            bump_lease_epoch=True,
+        )
         queue_run_notification(db, run.id, terminal=True)
         return True
     except RunConflictError:
         return False
+
+
 async def recover_expired_runs(db: AsyncSession, *, limit: int = 100, stale_seconds: int | None = None, max_recovery_attempts: int | None = None) -> int:
     if not 1 <= limit <= 1000:
         raise ValueError("无效的回收数量")
     eff_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
     eff_max = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
-    now = await db_shanghai_now(db)
-    cands = [r.id for r in (await db.scalars(build_orphaned_run_candidates_query(now=now, stale_seconds=eff_stale, limit=limit))).all()]
+    cands = [r.id for r in (await db.scalars(build_orphaned_run_candidates_query(now=await db_shanghai_now(db), stale_seconds=eff_stale, limit=limit))).all()]
     count = 0
     for cid in cands:
         async with db.begin_nested():
-            if await recover_orphaned_run(db, cid, stale_seconds=eff_stale, max_recovery_attempts=eff_max):
-                count += 1
+            count += int(await recover_orphaned_run(db, cid, stale_seconds=eff_stale, max_recovery_attempts=eff_max))
     return count
+
+
 async def _recover_planned_tool_step(
-    ctx: RunExecutionContext, state: HarnessState, snap: RunStepSnapshot, cursor: StepCursor,
+    ctx: RunExecutionContext, state: HarnessState, snap: RunStepSnapshot, cursor: StepCursor
 ) -> tuple[HarnessState, RunStepSnapshot]:
-    """简洁 TOOL_PLANNED 崩溃恢复：复用已结算 ToolReturnPart，对中断中的非幂等写操作注入明确提示让模型核实，其余交回主循环。"""
     last_resp = next((m for m in reversed(state.messages) if isinstance(m, ModelResponse) and m.tool_calls), None)
     if last_resp is None:
         state.cursor = StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=state.completion_guard_retries).to_dict()
         return state, snap
     async with ctx.sessions() as db:
-        actions = list((await db.scalars(
-            select(RunToolAction).where(RunToolAction.tenant_id == ctx.attempt.tenant_id, RunToolAction.run_id == ctx.run_id,
-                RunToolAction.committed_step_id == snap.id, RunToolAction.is_deleted == 0)
-            .order_by(RunToolAction.step_seq.asc())
-        )).all())
+        actions = list(
+            (
+                await db.scalars(
+                    select(RunToolAction)
+                    .where(
+                        RunToolAction.tenant_id == ctx.attempt.tenant_id,
+                        RunToolAction.run_id == ctx.run_id,
+                        RunToolAction.committed_step_id == snap.id,
+                        RunToolAction.is_deleted == 0,
+                    )
+                    .order_by(RunToolAction.step_seq.asc())
+                )
+            ).all()
+        )
     by_call_id = {a.tool_call_id: a for a in actions}
     planned_by_id = {str(c["call_id"]): c for c in cursor.pending_tool_calls if isinstance(c, Mapping) and c.get("call_id")}
-    return_parts: list[ToolReturnPart] = []
-    uncertain_to_fail: list[str] = []
-    has_pending_safe = False
+    return_parts, uncertain_to_fail, has_pending_safe = [], [], False
     for tc in last_resp.tool_calls:
-        act = by_call_id.get(tc.tool_call_id)
-        planned = planned_by_id.get(tc.tool_call_id) or {}
+        act, planned = by_call_id.get(tc.tool_call_id), planned_by_id.get(tc.tool_call_id) or {}
         if act is not None and act.state in (ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value):
             content = (act.result_ref or {}).get("content", "") if isinstance(act.result_ref, Mapping) else str(act.result_ref or "")
-            return_parts.append(ToolReturnPart(
-                tool_name=tc.tool_name, content=content, tool_call_id=tc.tool_call_id,
-                outcome="failed" if act.state != ToolActionState.SUCCEEDED.value else "success",
-            ))
+            return_parts.append(
+                ToolReturnPart(
+                    tool_name=tc.tool_name,
+                    content=content,
+                    tool_call_id=tc.tool_call_id,
+                    outcome="failed" if act.state != ToolActionState.SUCCEEDED.value else "success",
+                )
+            )
         elif (
-            (act is not None and act.state in (ToolActionState.DISPATCHING.value,
-                ToolActionState.UNKNOWN.value) and act.effect == ToolEffect.WRITE.value and act.recovery != RecoveryPolicy.IDEMPOTENT.value)
-            or (act is None and bool(planned.get("unsafe_write")))
-        ):
+            act is not None
+            and act.state in (ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value)
+            and act.effect == ToolEffect.WRITE.value
+            and act.recovery != RecoveryPolicy.IDEMPOTENT.value
+        ) or (act is None and bool(planned.get("unsafe_write"))):
             if act is not None:
                 uncertain_to_fail.append(act.id)
-            return_parts.append(ToolReturnPart(
-                tool_name=tc.tool_name, content=_DISCONNECTED_WRITE_NOTE, tool_call_id=tc.tool_call_id,
-                outcome="failed", metadata={"is_error": True, "disconnected_mid_write": True, "failover_recovery": True},
-            ))
+            return_parts.append(
+                ToolReturnPart(
+                    tool_name=tc.tool_name,
+                    content=_DISCONNECTED_WRITE_NOTE,
+                    tool_call_id=tc.tool_call_id,
+                    outcome="failed",
+                    metadata={"is_error": True, "disconnected_mid_write": True, "failover_recovery": True},
+                )
+            )
         else:
             has_pending_safe = True
     if uncertain_to_fail:
         async with ctx.sessions.begin() as db:
             for aid in uncertain_to_fail:
-                act_row = await db.get(RunToolAction, aid)
-                if act_row is not None and act_row.state in (ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value):
-                    act_row.state = ToolActionState.UNKNOWN.value
-                    act_row.failure_disposition = ToolFailureDisposition.UNCERTAIN.value
+                if (act_row := await db.get(RunToolAction, aid)) is not None and act_row.state in (
+                    ToolActionState.DISPATCHING.value,
+                    ToolActionState.UNKNOWN.value,
+                ):
+                    act_row.state, act_row.failure_disposition = ToolActionState.UNKNOWN.value, ToolFailureDisposition.UNCERTAIN.value
                     act_row.result_ref = {"content": _DISCONNECTED_WRITE_NOTE, "disconnected_mid_write": True}
             await db.flush()
     if has_pending_safe and len(return_parts) < len(last_resp.tool_calls):
-        # 安全/幂等或尚未启动的工具：裁剪未闭合尾调用，让主循环干净重跑本步
         state.messages = strip_unclosed_trailing_tool_calls(state.messages)
     elif return_parts:
         state.messages.append(ModelRequest(parts=return_parts))
@@ -186,21 +244,26 @@ async def _recover_planned_tool_step(
     ).to_dict()
     async with ctx.sessions.begin() as db:
         new_snap = await save_step_snapshot(
-            db, thread_id=ctx.thread_id, run_id=ctx.run_id, owner_id=ctx.run.owner_id,
-            node_name="action", step_index=snap.step_index + 1, state=state,
-            lease_token=ctx.lease_token, parent_checkpoint_id=snap.id,
-            metadata=ctx.runtime_config.snapshot_metadata(), tenant_id=ctx.attempt.tenant_id,
+            db,
+            thread_id=ctx.thread_id,
+            run_id=ctx.run_id,
+            owner_id=ctx.run.owner_id,
+            node_name="action",
+            step_index=snap.step_index + 1,
+            state=state,
+            lease_token=ctx.lease_token,
+            parent_checkpoint_id=snap.id,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+            tenant_id=ctx.attempt.tenant_id,
         )
         await commit_run_step(db, ctx.attempt, snapshot_id=new_snap.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
     ctx.run.checkpoint_id = new_snap.id
     return state, new_snap
+
+
 async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | AgentRun:
-    state = HarnessState()
-    parent_cp_id: str | None = None
-    step_index = 0
-    resume_intr: tuple[RunInterrupt, Mapping[str, Any]] | None = None
-    resumed_from_drain = False
-    resumed_cursor: StepCursor | None = None
+    state, parent_cp_id, step_index = HarnessState(), None, 0
+    resume_intr, resumed_from_drain, resumed_cursor = None, False, None
     if ctx.resume:
         assert ctx.interrupt is not None
         async with ctx.sessions() as db:
@@ -215,16 +278,19 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             try:
                 handler = get_interrupt_handler(str(pending.get("kind") or ""))
                 verified = await handler.verify_checkpoint(
-                    db, ctx.run, ctx.interrupt, snap.id, handler.kind, dict(pending.get("raw_payload") or {}),
+                    db,
+                    ctx.run,
+                    ctx.interrupt,
+                    snap.id,
+                    handler.kind,
+                    dict(pending.get("raw_payload") or {}),
                     interrupt_allowed_names=set(ctx.resolved_toolset.tool_specs) | set(ctx.resolved_toolset.interrupt_on),
                 )
             except Exception:
                 verified = False
             if not verified:
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
-            state = await load_harness_state(db, snap)
-            parent_cp_id, step_index = snap.id, int(snap.step_index)
-            resume_intr = (ctx.interrupt, pending)
+            state, parent_cp_id, step_index, resume_intr = await load_harness_state(db, snap), snap.id, int(snap.step_index), (ctx.interrupt, pending)
     elif ctx.drain_snapshot is not None:
         snap = ctx.drain_snapshot
         try:
@@ -239,11 +305,11 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         parent_cp_id, step_index, resumed_from_drain, resumed_cursor = snap.id, int(snap.step_index), True, cursor
     else:
         async with ctx.sessions() as db:
-            latest = await load_latest_thread_snapshot(db, ctx.thread_id)
-            if latest is not None:
+            if (latest := await load_latest_thread_snapshot(db, ctx.thread_id)) is not None:
                 prior_msgs = strip_unclosed_trailing_tool_calls(await load_snapshot_messages(db, latest))
-                state = HarnessState(messages=sanitize_messages_for_model(prior_msgs),
-                    active_skill_state=dict((latest.state_json or {}).get("active_skill_state") or {}))
+                state = HarnessState(
+                    messages=sanitize_messages_for_model(prior_msgs), active_skill_state=dict((latest.state_json or {}).get("active_skill_state") or {})
+                )
                 parent_cp_id = latest.id
         state.messages.extend(ctx.context_messages)
         state.messages.append(
@@ -254,14 +320,19 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         state.cursor = StepCursor(phase=CursorPhase.BEFORE_MODEL).to_dict()
         async with ctx.sessions.begin() as db:
             init_snap = await save_step_snapshot(
-                db, thread_id=ctx.thread_id, run_id=ctx.run_id, owner_id=ctx.run.owner_id,
-                node_name="input", step_index=step_index, state=state,
-                lease_token=ctx.lease_token, parent_checkpoint_id=parent_cp_id,
-                metadata=ctx.runtime_config.snapshot_metadata(), tenant_id=ctx.attempt.tenant_id,
+                db,
+                thread_id=ctx.thread_id,
+                run_id=ctx.run_id,
+                owner_id=ctx.run.owner_id,
+                node_name="input",
+                step_index=step_index,
+                state=state,
+                lease_token=ctx.lease_token,
+                parent_checkpoint_id=parent_cp_id,
+                metadata=ctx.runtime_config.snapshot_metadata(),
+                tenant_id=ctx.attempt.tenant_id,
             )
             await commit_run_step(db, ctx.attempt, snapshot_id=init_snap.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
-        ctx.run.checkpoint_id = init_snap.id
-        parent_cp_id = init_snap.id
+        ctx.run.checkpoint_id = parent_cp_id = init_snap.id
     ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = state, parent_cp_id, step_index
-    return PreparedExecution(state=state, parent_checkpoint_id=parent_cp_id, step_index=step_index, resume_interrupt=resume_intr,
-        resumed_from_drain=resumed_from_drain, resumed_cursor=resumed_cursor)
+    return PreparedExecution(state, parent_cp_id, step_index, resume_intr, resumed_from_drain, resumed_cursor)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Harness 纯推理状态编解码（StateCodec）与运行窗口配置（零 DB / 零外部副作用）。"""
+"""Harness 纯推理状态编解码与运行窗口配置（零 DB / 零外部副作用）。"""
 
 from __future__ import annotations
 
@@ -8,12 +8,10 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Any
 
-from pydantic_ai.messages import (
-    ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart,
-)
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.tools import Tool
 
-from app.core.context_budget import CompactionPolicy, DEFAULT_COMPACTION_POLICY, DEFAULT_CONTEXT_WINDOW
+from app.core.context_budget import DEFAULT_COMPACTION_POLICY, DEFAULT_CONTEXT_WINDOW, CompactionPolicy
 from app.core.enums.run import RunState
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 
@@ -26,23 +24,30 @@ CANCELLED_CONTEXT_NOTE = (
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
 _STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state", "unconfirmed_writes")
 
+
 class ModelExecutionTimeout(TimeoutError):
     pass
+
 
 class ModelProviderTimeout(TimeoutError):
     pass
 
+
 def serialize_messages(messages: Sequence[ModelMessage]) -> str:
     return ModelMessagesTypeAdapter.dump_json(list(messages)).decode("utf-8")
+
 
 def deserialize_messages(raw: str | None) -> list[ModelMessage]:
     return list(ModelMessagesTypeAdapter.validate_json(raw)) if raw else []
 
+
 def serialize_single_message(message: ModelMessage) -> str:
     return ModelMessagesTypeAdapter.dump_json([message]).decode("utf-8")
 
+
 def chunk_sha256(serialized: str) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
 
 def resolve_snapshot_messages(snapshot: Any, chunks_by_seq: Mapping[int, str] | None = None) -> list[ModelMessage]:
     if not (refs := snapshot.message_refs_json):
@@ -56,6 +61,7 @@ def resolve_snapshot_messages(snapshot: Any, chunks_by_seq: Mapping[int, str] | 
         restored.extend(deserialize_messages(raw))
     return restored
 
+
 @dataclass(slots=True)
 class HarnessState:
     messages: list[ModelMessage] = field(default_factory=list)
@@ -66,10 +72,11 @@ class HarnessState:
     cursor: dict[str, Any] | None = None
 
     def to_state_json(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {}
-        for k in _STATE_KEYS:
-            v = getattr(self, k)
-            payload[k] = dict(v) if isinstance(v, dict) else ([dict(i) if isinstance(i, dict) else i for i in v] if isinstance(v, list) else v)
+        payload: dict[str, Any] = {
+            k: dict(v) if isinstance(v, dict) else ([dict(i) if isinstance(i, dict) else i for i in v] if isinstance(v, list) else v)
+            for k in _STATE_KEYS
+            for v in (getattr(self, k),)
+        }
         if self.cursor is not None:
             payload["cursor"] = dict(self.cursor)
         return payload
@@ -82,19 +89,18 @@ class HarnessState:
             self.active_skill_state = dict(updates["active_skill_state"])
 
     @classmethod
-    def from_snapshot(
-        cls, snapshot: Any, *, messages: Sequence[ModelMessage] | None = None, chunks_by_seq: Mapping[int, str] | None = None,
-    ) -> "HarnessState":
+    def from_snapshot(cls, snapshot: Any, *, messages: Sequence[ModelMessage] | None = None, chunks_by_seq: Mapping[int, str] | None = None) -> "HarnessState":
         raw = snapshot.state_json if isinstance(snapshot.state_json, dict) else {}
-        resolved = list(messages) if messages is not None else resolve_snapshot_messages(snapshot, chunks_by_seq)
         raw_unc = raw.get("unconfirmed_writes")
         return cls(
-            messages=resolved, active_skill_state=dict(raw.get("active_skill_state") or {}),
+            messages=list(messages) if messages is not None else resolve_snapshot_messages(snapshot, chunks_by_seq),
+            active_skill_state=dict(raw.get("active_skill_state") or {}),
             completion_guard_retries=int(raw.get("completion_guard_retries") or 0),
             liveness_state=dict(raw.get("liveness_state") or {}),
             unconfirmed_writes=[dict(i) for i in raw_unc if isinstance(i, Mapping)] if isinstance(raw_unc, list) else [],
             cursor=dict(raw["cursor"]) if isinstance(raw.get("cursor"), dict) else None,
         )
+
 
 @dataclass(frozen=True)
 class RuntimeRunConfig:
@@ -123,30 +129,50 @@ class RuntimeRunConfig:
 
     @classmethod
     def from_run(
-        cls, run: Any, tools: Sequence[Tool[Any]], *, tool_specs: Mapping[str, Any] | None = None,
-        extra_tool_names: Sequence[str] = (), context_window: int | None = None,
-        context_window_source: str | None = None, model_name: str | None = None,
-        model_external_id: str | None = None, recursion_limit: int | None = None, request_limit: int | None = None,
+        cls,
+        run: Any,
+        tools: Sequence[Tool[Any]],
+        *,
+        tool_specs: Mapping[str, Any] | None = None,
+        extra_tool_names: Sequence[str] = (),
+        context_window: int | None = None,
+        context_window_source: str | None = None,
+        model_name: str | None = None,
+        model_external_id: str | None = None,
+        recursion_limit: int | None = None,
+        request_limit: int | None = None,
     ) -> "RuntimeRunConfig":
         names = tuple(dict.fromkeys([*(t.name for t in tools), *extra_tool_names]))
         specs = [s for n in names if tool_specs is not None and (s := tool_specs.get(n)) is not None]
         return cls(
-            run_id=run.id, owner_id=run.owner_id, thread_id=run.thread_id, model_id=run.model_id, tool_names=names,
-            lease_token=run.lease_token, system_prompt=run.agent_system_prompt, context_window=context_window,
-            context_window_source=context_window_source, max_output_tokens=run.agent_max_output_tokens,
-            model_name=model_name, model_external_id=model_external_id,
-            tool_prompt_groups=tuple(dict.fromkeys(s.prompt_group for s in specs if s.prompt_group)),
-            tool_prompt_fragments=tuple(dict.fromkeys(s.prompt_fragment for s in specs if s.prompt_fragment)),
-            recursion_limit=recursion_limit, request_limit=request_limit, trace_id=run.trace_id,
-            parent_run_id=run.parent_run_id, session_id=run.session_id, agent_id=run.agent_id,
-            automation_id=run.automation_id, project_instructions=run.project_instructions,
+            run.id,
+            run.owner_id,
+            run.thread_id,
+            run.model_id,
+            names,
+            run.lease_token,
+            run.agent_system_prompt,
+            context_window,
+            context_window_source,
+            run.agent_max_output_tokens,
+            model_name,
+            model_external_id,
+            tuple(dict.fromkeys(s.prompt_group for s in specs if s.prompt_group)),
+            tuple(dict.fromkeys(s.prompt_fragment for s in specs if s.prompt_fragment)),
+            recursion_limit,
+            request_limit,
+            run.trace_id,
+            run.parent_run_id,
+            run.session_id,
+            run.agent_id,
+            run.automation_id,
+            run.project_instructions,
         )
 
     def input_budget(self) -> int | None:
         if self.context_window is None:
             return None
-        reserve = self.max_output_tokens if self.max_output_tokens is not None else self.context_window // 4
-        budget = self.context_window - reserve - CONTEXT_OVERHEAD_TOKENS
+        budget = self.context_window - (self.max_output_tokens if self.max_output_tokens is not None else self.context_window // 4) - CONTEXT_OVERHEAD_TOKENS
         if budget < MIN_CONTEXT_INPUT_TOKENS:
             raise ValueError("模型上下文窗口无法容纳输出上限和最低输入空间")
         return budget
@@ -166,16 +192,16 @@ class RuntimeRunConfig:
         reserve = min(int(self.max_output_tokens), win // 2) if (self.max_output_tokens and self.max_output_tokens > 0) else min(4096, win // 4)
         return max(MIN_CONTEXT_INPUT_TOKENS, win - reserve - CONTEXT_OVERHEAD_TOKENS)
 
-    def compaction_thresholds(
-        self, *, default_window: int = DEFAULT_CONTEXT_WINDOW, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
-    ) -> tuple[int, int]:
+    def compaction_thresholds(self, *, default_window: int = DEFAULT_CONTEXT_WINDOW, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> tuple[int, int]:
         return policy.thresholds(self.effective_input_budget(default_window), min_input_tokens=MIN_CONTEXT_INPUT_TOKENS)
 
     def snapshot_metadata(self) -> dict[str, Any]:
         return {"run_id": self.run_id, "owner_id": self.owner_id, "model_id": self.model_id, "tool_count": len(self.tool_names)}
 
+
 def _has_tool_returns(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in message.parts)
+
 
 def strip_unclosed_trailing_tool_calls(messages: list[ModelMessage]) -> list[ModelMessage]:
     items = list(messages)
@@ -197,13 +223,13 @@ def strip_unclosed_trailing_tool_calls(messages: list[ModelMessage]) -> list[Mod
         break
     return items
 
+
 def close_interrupted_messages(
-    messages: Sequence[ModelMessage], *, state: RunState, failure_code: str | None = None, partial_text: str = "",
+    messages: Sequence[ModelMessage], *, state: RunState, failure_code: str | None = None, partial_text: str = ""
 ) -> list[ModelMessage]:
     items = list(messages)
     last_h = next(
-        (i for i in range(len(items) - 1, -1, -1) if isinstance(items[i], ModelRequest) and any(isinstance(p, UserPromptPart) for p in items[i].parts)),
-        0,
+        (i for i in range(len(items) - 1, -1, -1) if isinstance(items[i], ModelRequest) and any(isinstance(p, UserPromptPart) for p in items[i].parts)), 0
     )
     last_tc = next((i for i in range(len(items) - 1, last_h - 1, -1) if isinstance((m := items[i]), ModelResponse) and m.tool_calls), None)
     closing: list[ToolReturnPart] = []
@@ -213,17 +239,20 @@ def close_interrupted_messages(
         closed_ids = {p.tool_call_id for m in items[last_tc + 1 :] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)}
         closing = [
             ToolReturnPart(
-                tool_name=tc.tool_name or "unknown", content=_INTERRUPTED_TOOL_NOTE,
-                tool_call_id=tc.tool_call_id, outcome="failed", metadata={"is_error": True},
+                tool_name=tc.tool_name or "unknown", content=_INTERRUPTED_TOOL_NOTE, tool_call_id=tc.tool_call_id, outcome="failed", metadata={"is_error": True}
             )
-            for tc in ai_msg.tool_calls if tc.tool_call_id not in closed_ids
+            for tc in ai_msg.tool_calls
+            if tc.tool_call_id not in closed_ids
         ]
     if closing:
         items.append(ModelRequest(parts=closing))
-    label = state.value if isinstance(state, RunState) else str(state)
-    note = CANCELLED_CONTEXT_NOTE if state == RunState.CANCELLED else (
-        f"[上一轮运行未正常结束（状态={label}，原因={failure_code or 'interrupted'}）。"
-        "此前已执行的工具结果与工作区现场已保留；请先核实当前状态并直接衔接继续，勿盲目重复已完成的写入。]"
+    note = (
+        CANCELLED_CONTEXT_NOTE
+        if state == RunState.CANCELLED
+        else (
+            f"[上一轮运行未正常结束（状态={state.value if isinstance(state, RunState) else state}，原因={failure_code or 'interrupted'}）。"
+            "此前已执行的工具结果与工作区现场已保留；请先核实当前状态并直接衔接继续，勿盲目重复已完成的写入。]"
+        )
     )
     streamed = partial_text.strip()
     if not closing and items and isinstance(items[-1], ModelResponse) and not items[-1].tool_calls:

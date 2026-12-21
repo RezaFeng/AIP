@@ -175,9 +175,7 @@ def test_pure_replay_dedup_overlap_gap_and_no_duplicate_terminal() -> None:
                     {"sequence": 5, "event": _ev_finished("r-1")},
                     {"sequence": 6, "event": _ev_finished("r-1")},
                 ),
-                live_frames=(
-                    {"sequence": 5, "prev_seq": 4, "event": _ev_finished("r-1")},
-                ),
+                live_frames=({"sequence": 5, "prev_seq": 4, "event": _ev_finished("r-1")},),
                 latest_ag_ui_seq=6,
                 latest_resource_seq=0,
                 catchup_performed=True,
@@ -405,9 +403,7 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
     async with v2_test_env(tmp_path, db_name="stage5a_dropped_notify.db", seed_default_model=True, seed_default_agent=True) as env:
         admin_session = await env.sessions().__aenter__()
         try:
-            auth_sess = await admin_session.scalar(
-                update(AuthSession).where(AuthSession.admin_id == 1).values(revoked_at=None).returning(AuthSession)
-            )
+            auth_sess = await admin_session.scalar(update(AuthSession).where(AuthSession.admin_id == 1).values(revoked_at=None).returning(AuthSession))
             if auth_sess is None:
                 # 使用登录夹具触发 AuthSession
                 await env.client.get("/api/v2/agents", headers=env.auth("admin"))
@@ -416,9 +412,7 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
             await admin_session.close()
 
         async with env.sessions() as db:
-            sid_row = await db.scalar(
-                update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id)
-            )
+            sid_row = await db.scalar(update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id))
             await db.commit()
             assert sid_row is not None
 
@@ -475,8 +469,8 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
         assert types.count("RUN_FINISHED") == 1
         assert types[-1] == "RUN_FINISHED"
         # 确认流订阅已清理
-        hub = bus_module._get_stream_hub()
-        assert bus_module.run_stream_key(run_id) not in hub._subscribers
+        hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+        assert bus_module.run_stream_key(run_id) not in hub._subs
 
 
 @pytest.mark.anyio
@@ -485,9 +479,7 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
     async with v2_test_env(tmp_path, db_name="stage5a_resume.db", seed_default_model=True, seed_default_agent=True) as env:
         await env.client.get("/api/v2/agents", headers=env.auth("admin"))
         async with env.sessions() as db:
-            auth_sid = await db.scalar(
-                update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id)
-            )
+            auth_sid = await db.scalar(update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id))
             await db.commit()
             assert auth_sid is not None
 
@@ -545,8 +537,8 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
         assert [seq for _, seq, _ in part1_proto] == [1, 2, 3, 4]
         last_event_id = f"{run_id}:{part1_proto[-1][1]}"
         # 断开后必须清理 waiter
-        hub = bus_module._get_stream_hub()
-        assert bus_module.run_stream_key(run_id) not in hub._subscribers
+        hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+        assert bus_module.run_stream_key(run_id) not in hub._subs
 
         # 完成运行并再写一条重复广播
         async with env.sessions.begin() as db:
@@ -587,9 +579,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
     async with v2_test_env(tmp_path, db_name="stage5a_parent_auth.db", seed_default_model=True, seed_default_agent=True) as env:
         await env.client.get("/api/v2/agents", headers=env.auth("admin"))
         async with env.sessions() as db:
-            auth_sid = await db.scalar(
-                update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id)
-            )
+            auth_sid = await db.scalar(update(AuthSession).where(AuthSession.admin_id == 1).values(active_tenant_id=1).returning(AuthSession.id))
             await db.commit()
             assert auth_sid is not None
 
@@ -659,17 +649,13 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
         finally:
             await driver
 
-        sub_frames = [
-            json.loads(c.split("data: ", 1)[1].strip())
-            for c in chunks
-            if c.startswith("event: y-point.subagent-frame\n")
-        ]
+        sub_frames = [json.loads(c.split("data: ", 1)[1].strip()) for c in chunks if c.startswith("event: y-point.subagent-frame\n")]
         sub_types = [f["event"]["type"] for f in sub_frames if f["runId"] == child_id]
         assert "RUN_STARTED" in sub_types
         assert sub_types.count("RUN_FINISHED") == 1
         for key in (bus_module.run_stream_key(parent_id), bus_module.run_stream_key(child_id)):
-            hub = bus_module._get_stream_hub()
-            assert key not in hub._subscribers
+            hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+            assert key not in hub._subs
 
         # B. 租户/会话撤权 -> 立即断流并清理订阅
         monkeypatch.setattr(sse_module, "SSE_AUTH_RECHECK_SECONDS", 0.05)
@@ -693,9 +679,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
         async def _revoke_session() -> None:
             await asyncio.sleep(0.08)
             async with env.sessions.begin() as db:
-                await db.execute(
-                    update(AuthSession).where(AuthSession.id == auth_sid).values(revoked_at=utc_now())
-                )
+                await db.execute(update(AuthSession).where(AuthSession.id == auth_sid).values(revoked_at=utc_now()))
             await bus_module.notify_run_event(run2_id, 0)
 
         revoker = asyncio.create_task(_revoke_session())
@@ -717,4 +701,4 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
             await revoker
 
         assert any("event: y-point.run-state" in c for c in revoked_chunks)
-        assert bus_module.run_stream_key(run2_id) not in bus_module._get_stream_hub()._subscribers
+        assert bus_module.run_stream_key(run2_id) not in bus_module._STREAM_HUBS[asyncio.get_running_loop()]._subs

@@ -21,12 +21,11 @@ from app.core.concurrency import QoSLane
 from app.core.context_budget import ContextFragment, ContextLayer
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.model import ModelCapability, ModelKind, ProviderAuthType, ProviderKind
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunExecutionPhase, RunState
-from app.core.settings import AppSettings, RunRuntimeSettings
+from app.core.enums.run import InterruptDecision, InterruptKind, RunExecutionPhase, RunState
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage
 from app.services.runtime.steps import (
     HarnessState,
     RuntimeRunConfig,
@@ -81,127 +80,6 @@ async def _make_sessions(tmp_path: Path, name: str):
     async with sessions.begin() as db:
         db.add(Admin(id=1, username="liveness-tester", password="unused", role=UserRole.ADMIN))
     return engine, sessions
-
-
-@pytest.mark.anyio
-async def test_semantic_stagnation_strike1_nudges_strike2_pauses_stagnation_alert_and_resumes(tmp_path: Path) -> None:
-    """语义停滞：首次注入结构化自省换路提示，二次受控挂起为 STAGNATION_ALERT，用户确认指导后无损恢复完成。"""
-    engine, sessions = await _make_sessions(tmp_path, "stagnation.db")
-    try:
-
-        async def flaky_checker(attempt: int) -> dict[str, Any]:
-            if attempt < 100:
-                return {"ok": False, "error": "ConnectionRefusedError: target port 5432 closed"}
-            return {"ok": True, "result": "switched-to-backup-endpoint"}
-
-        async def write_file(path: str, content: str) -> str:
-            return f"wrote {path} ({len(content)} bytes)"
-
-        async def resolve_tools(_db, _run):
-            return resolved_toolset(
-                [
-                    make_test_tool("flaky_checker", flaky_checker, args_model=_FailArgs),
-                    make_test_tool("write_file", write_file, args_model=_WriteFileArgs),
-                ]
-            )
-
-        async with sessions.begin() as db:
-            run = await create_run(db, 1, input_text="排查数据库连接问题")
-
-        stagnant_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": "e1", "name": "flaky_checker", "args": {"attempt": 1}}]),
-                ai_tool_calls([{"id": "e2", "name": "flaky_checker", "args": {"attempt": 2}}]),
-                ai_tool_calls([{"id": "e3", "name": "flaky_checker", "args": {"attempt": 3}}]),
-                ai_tool_calls([{"id": "e4", "name": "flaky_checker", "args": {"attempt": 4}}]),
-                ai_tool_calls([{"id": "e5", "name": "flaky_checker", "args": {"attempt": 5}}]),
-                ai_text("不该走到这里"),
-            ]
-        )
-        paused = await execute_text_run(sessions, run.id, stagnant_model, resolve_tools=resolve_tools)
-        assert paused.state == RunState.INTERRUPTED, paused.failure_code
-        assert paused.active_interrupt_kind == InterruptKind.STAGNATION_ALERT.value
-        assert paused.execution_phase == RunExecutionPhase.WAITING_HUMAN.value
-        assert any("[系统停滞自省与换路提示]" in extract_all_text(step) for step in stagnant_model.seen_messages)
-
-        async with sessions() as db:
-            intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id))
-            assert intr is not None
-            assert intr.kind == InterruptKind.STAGNATION_ALERT
-            assert intr.payload["code"] == "repeated_error_collision"
-            assert "碰撞" in intr.payload["reason"]
-            assert isinstance(intr.payload["suggested_prompts"], list) and len(intr.payload["suggested_prompts"]) >= 2
-            assert not (set(intr.payload["suggested_prompts"]) & {"continue", "redirect", "stop"})
-            assert intr.payload["diagnostics"]["strikes"] == 2
-
-        async with sessions.begin() as db:
-            resolved = await resolve_interrupt(
-                db,
-                run.id,
-                1,
-                InterruptDecision.ANSWER.value,
-                answer={"guidance": "请改用 attempt=100 的备用端口"},
-            )
-            assert resolved.state == InterruptState.RESOLVED
-            assert resolved.resolution is not None
-            assert resolved.resolution["guidance"] == "请改用 attempt=100 的备用端口"
-
-        resume_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": "e-ok", "name": "flaky_checker", "args": {"attempt": 100}}]),
-                ai_text("已根据指导切换备用端口并恢复成功。"),
-            ]
-        )
-        done = await execute_text_run(sessions, run.id, resume_model, resolve_tools=resolve_tools, resume=True)
-        assert done.state == RunState.COMPLETED, done.failure_code
-        assert "请改用 attempt=100 的备用端口" in extract_all_text(resume_model.seen_messages[0])
-
-        async with sessions.begin() as db:
-            osc_run = await create_run(db, 1, input_text="修复 app.py 语法")
-
-        osc_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": "w1", "name": "write_file", "args": {"path": "app.py", "content": "v1"}}]),
-                ai_tool_calls([{"id": "w2", "name": "write_file", "args": {"path": "app.py", "content": "v2"}}]),
-                ai_tool_calls([{"id": "w3", "name": "write_file", "args": {"path": "app.py", "content": "v1"}}]),
-                ai_tool_calls([{"id": "w4", "name": "write_file", "args": {"path": "app.py", "content": "v2"}}]),
-                ai_tool_calls([{"id": "w5", "name": "write_file", "args": {"path": "app.py", "content": "v1"}}]),
-                ai_text("unreachable"),
-            ]
-        )
-        osc_paused = await execute_text_run(sessions, osc_run.id, osc_model, resolve_tools=resolve_tools)
-        assert osc_paused.state == RunState.INTERRUPTED, osc_paused.failure_code
-        assert osc_paused.active_interrupt_kind == InterruptKind.STAGNATION_ALERT.value
-        assert any("[系统停滞自省与换路提示]" in extract_all_text(step) for step in osc_model.seen_messages)
-        async with sessions() as db:
-            osc_intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == osc_run.id))
-            assert osc_intr is not None
-            assert osc_intr.payload["code"] == "oscillating_edits"
-            assert "振荡" in osc_intr.payload["reason"]
-
-        async with sessions.begin() as db:
-            cfg_run = await create_run(db, 1, input_text="验证配置化停滞阈值")
-        cfg_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": "c1", "name": "flaky_checker", "args": {"attempt": 1}}]),
-                ai_tool_calls([{"id": "c2", "name": "flaky_checker", "args": {"attempt": 2}}]),
-                ai_tool_calls([{"id": "c3", "name": "flaky_checker", "args": {"attempt": 3}}]),
-                ai_tool_calls([{"id": "c4", "name": "flaky_checker", "args": {"attempt": 4}}]),
-                ai_text("unreachable"),
-            ]
-        )
-        custom_settings = AppSettings(run=RunRuntimeSettings(stagnation_error_collision_threshold=2))
-        cfg_paused = await execute_text_run(
-            sessions,
-            cfg_run.id,
-            cfg_model,
-            resolve_tools=resolve_tools,
-            settings=custom_settings,
-        )
-        assert cfg_paused.state == RunState.INTERRUPTED
-        assert cfg_paused.active_interrupt_kind == InterruptKind.STAGNATION_ALERT.value
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.anyio
@@ -442,9 +320,7 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
         assert "user_steering" in kinds
         assert "ask_user_answer" in kinds
         async with sessions() as db:
-            user_msg_id = await db.scalar(
-                select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
-            )
+            user_msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             assert user_msg_id is not None
         prompt_sources = [item for item in extracted_sources if item["source_kind"] == "user_prompt"]
         assert prompt_sources and prompt_sources[0]["source_id"] == str(user_msg_id)

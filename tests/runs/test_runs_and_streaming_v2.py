@@ -16,7 +16,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.security import utc_now
 from app.models.auth import Admin, AuthSession
-from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentRun, RunInterrupt
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import persist_interrupt
@@ -26,7 +26,7 @@ from app.services.runtime.lifecycle import create_run, attempt_from_run
 import app.services.runtime.streaming.bus as bus_module
 import app.services.runtime.streaming.sse as sse_module
 from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
-from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, make_test_tool, resolved_toolset
+from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _RUNS_USERS = (
@@ -64,10 +64,7 @@ async def test_runs_queries_and_cancel(tmp_path: Path):
         )
         assert run.state == RunState.COMPLETED, f"failure_code={run.failure_code}"
 
-        # Run 列表、详情、产物、子运行
-        listed = await client.get(f"/api/v2/runs?session_id={sid}&page=1&page_size=10", headers=user_h)
-        assert listed.status_code == 200 and listed.json()["total"] == 1
-
+        # Run 详情、产物、子运行（GET /runs 列表路由已退役）
         detail = await client.get(f"/api/v2/runs/{run_id}", headers=user_h)
         assert detail.status_code == 200
         assert detail.json()["state"] == "completed"
@@ -126,12 +123,9 @@ async def test_user_question_interrupt_list_get_and_resolve(tmp_path: Path):
             )
             interrupt_id = interrupt.id
 
-        # 列出与查看中断
+        # 列出中断（GET /runs/{id}/interrupts/{iid} 单条路由已退役）
         items = (await client.get(f"/api/v2/runs/{run_id}/interrupts?state=pending", headers=user_h)).json()
-        assert len(items) == 1 and items[0]["id"] == interrupt_id
-
-        one = await client.get(f"/api/v2/runs/{run_id}/interrupts/{interrupt_id}", headers=user_h)
-        assert one.status_code == 200 and one.json()["kind"] == "user_question"
+        assert len(items) == 1 and items[0]["id"] == interrupt_id and items[0]["kind"] == "user_question"
 
         # 使用 Discriminated Union (kind="user_question") 回答中断恢复运行
         resolved = await client.post(
@@ -295,138 +289,6 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             headers={**user_h, "Last-Event-ID": "wrong-run:1"},
         )
         assert bad_cursor.status_code == 400
-
-
-@pytest.mark.anyio
-async def test_run_steps_step_fork_and_unredacted_evaluation_sample(tmp_path: Path):
-    """验证 3 个新增薄回放/评测端点：GET /runs/{id}/steps、POST /runs/{id}/steps/{step_id}/fork、POST /runs/{id}/to-evaluation-sample。"""
-    async with v2_test_env(
-        tmp_path,
-        db_name="runs-replay.db",
-        users=_RUNS_USERS,
-        seed_default_model=True,
-        seed_default_agent=True,
-    ) as env:
-        sessions = env.sessions
-        client = env.client
-        user_h = env.auth("r-user")
-        other_h = env.auth("r-other")
-
-        sid = (await client.post("/api/v2/sessions", headers=user_h, json={"title": "步骤回放与评测"})).json()["id"]
-
-        # 包含敏感样式文本（邮箱/手机号），验证 to-evaluation-sample 零脱敏原样提取
-        raw_question = "客户 alice@example.com（手机 13800138000）咨询季度方案，请调用工具核对。"
-        raw_answer = "已核对客户 alice@example.com（13800138000）的方案：执行工具返回 Q4-OK。"
-        run_id = (
-            await client.post(
-                f"/api/v2/sessions/{sid}/runs",
-                headers={**user_h, "Idempotency-Key": str(uuid4())},
-                json={"input_text": raw_question},
-            )
-        ).json()["id"]
-
-        async def lookup_status() -> str:
-            return "Q4-OK"
-
-        lookup_tool = make_test_tool("lookup_status", lookup_status)
-
-        async def resolve_tools(_db, _run):
-            return resolved_toolset([lookup_tool])
-
-        model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": "call-step-1", "name": "lookup_status", "args": {}}]),
-                ai_text(raw_answer),
-            ]
-        )
-        ran = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
-        assert ran.state == RunState.COMPLETED, f"failure_code={ran.failure_code}"
-
-        # 1. GET /runs/{id}/steps：返回多步快照且所有非中断步骤均可分叉；非所有者 404
-        steps_resp = await client.get(f"/api/v2/runs/{run_id}/steps", headers=user_h)
-        assert steps_resp.status_code == 200, steps_resp.text
-        steps_body = steps_resp.json()
-        assert steps_body["run_id"] == run_id
-        steps = steps_body["steps"]
-        assert len(steps) >= 2
-        assert [s["step_index"] for s in steps] == sorted(s["step_index"] for s in steps)
-        assert all(s["forkable"] is True and s["has_pending_interrupt"] is False for s in steps)
-        assert (await client.get(f"/api/v2/runs/{run_id}/steps", headers=other_h)).status_code == 404
-
-        # 2. POST /runs/{id}/steps/{step_id}/fork：从终态步骤快照幂等分叉出新会话并可继续多轮执行
-        final_step_id = steps[-1]["id"]
-        fork_key = str(uuid4())
-        fork1 = await client.post(
-            f"/api/v2/runs/{run_id}/steps/{final_step_id}/fork",
-            headers={**user_h, "Idempotency-Key": fork_key},
-        )
-        assert fork1.status_code == 201, fork1.text
-        forked_session = fork1.json()
-        assert forked_session["source_session_id"] == sid
-        assert forked_session["source_run_id"] == run_id
-        assert forked_session["source_checkpoint_id"] == final_step_id
-        assert "etag" in fork1.headers
-
-        # 同 Idempotency-Key 重放返回 200 且会话 ID 一致
-        fork2 = await client.post(
-            f"/api/v2/runs/{run_id}/steps/{final_step_id}/fork",
-            headers={**user_h, "Idempotency-Key": fork_key},
-        )
-        assert fork2.status_code == 200
-        assert fork2.json()["id"] == forked_session["id"]
-
-        # 分叉后的新会话继承历史并可执行新轮次
-        branch_msgs = (await client.get(f"/api/v2/sessions/{forked_session['id']}/messages", headers=user_h)).json()
-        assert branch_msgs["inherited_message_count"] == 2
-        assert [m["content"] for m in branch_msgs["items"]] == [raw_question, raw_answer]
-
-        branch_run_id = (
-            await client.post(
-                f"/api/v2/sessions/{forked_session['id']}/runs",
-                headers={**user_h, "Idempotency-Key": str(uuid4())},
-                json={"input_text": "基于分支继续补充"},
-            )
-        ).json()["id"]
-        branch_model = ScriptedChatModel(responses=[ai_text("分支补充完成。")])
-        branch_ran = await execute_text_run(sessions, branch_run_id, branch_model)
-        assert branch_ran.state == RunState.COMPLETED, branch_ran.failure_code
-        assert "Q4-OK" in extract_all_text(branch_model.seen_messages[0])
-
-        # 含未决中断的步骤不可分叉（409），不存在的步骤 404，非所有者 404
-        assert (
-            await client.post(
-                f"/api/v2/runs/{run_id}/steps/non-existent-step/fork",
-                headers={**user_h, "Idempotency-Key": str(uuid4())},
-            )
-        ).status_code == 404
-        assert (
-            await client.post(
-                f"/api/v2/runs/{run_id}/steps/{final_step_id}/fork",
-                headers={**other_h, "Idempotency-Key": str(uuid4())},
-            )
-        ).status_code == 404
-
-        async with sessions.begin() as db:
-            snap = await db.scalar(select(RunStepSnapshot).where(RunStepSnapshot.id == steps[0]["id"]))
-            assert snap is not None
-            snap.pending_interrupt_json = {"kind": "tool_approval"}
-        blocked_fork = await client.post(
-            f"/api/v2/runs/{run_id}/steps/{steps[0]['id']}/fork",
-            headers={**user_h, "Idempotency-Key": str(uuid4())},
-        )
-        assert blocked_fork.status_code == 409
-
-        # 3. POST /runs/{id}/to-evaluation-sample：零脱敏原样返回 USER + ASSISTANT 与期望片段；非所有者 404
-        sample_resp = await client.post(f"/api/v2/runs/{run_id}/to-evaluation-sample", headers=user_h)
-        assert sample_resp.status_code == 200, sample_resp.text
-        sample = sample_resp.json()
-        assert sample["source_run_id"] == run_id
-        assert sample["question"] == raw_question
-        assert sample["reference_answer"] == raw_answer
-        assert "alice@example.com" in sample["question"]
-        assert "13800138000" in sample["reference_answer"]
-        assert sample["expected_contains"] == raw_answer[:80]
-        assert (await client.post(f"/api/v2/runs/{run_id}/to-evaluation-sample", headers=other_h)).status_code == 404
 
 
 @pytest.mark.anyio

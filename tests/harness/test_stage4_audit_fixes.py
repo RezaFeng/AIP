@@ -30,20 +30,9 @@ from app.services.runtime.attempts import (
     load_root_budget_tracker,
     reserve_root_budget_action,
     settle_root_budget_action,
-    settle_root_step_budget,
 )
 
 
-async def initialize_root_budget(
-    db, root_run_id: str, *, max_total_actions: int | None = None,
-    max_model_calls: int | None = None, max_total_tokens: int | None = None,
-) -> None:
-    row = await db.get(AgentRun, root_run_id)
-    if row is not None:
-        row.root_max_total_actions = max_total_actions
-        row.root_max_model_calls = max_model_calls
-        row.root_max_total_tokens = max_total_tokens
-        await db.flush()
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     RootBudgetExceededError,
@@ -62,6 +51,22 @@ from app.services.sessions.inbox import INBOX_SOURCE_SUBAGENT_TERMINAL
 from app.services.sessions.service import cancel_session_supervision_tree
 from tests.support.models import ScriptedChatModel
 from tests.support.v2 import create_test_sqlite_engine
+
+
+async def initialize_root_budget(
+    db,
+    root_run_id: str,
+    *,
+    max_total_actions: int | None = None,
+    max_model_calls: int | None = None,
+    max_total_tokens: int | None = None,
+) -> None:
+    row = await db.get(AgentRun, root_run_id)
+    if row is not None:
+        row.root_max_total_actions = max_total_actions
+        row.root_max_model_calls = max_model_calls
+        row.root_max_total_tokens = max_total_tokens
+        await db.flush()
 
 
 def test_r9_root_budget_snapshot_model_calls_tokens_and_rejection() -> None:
@@ -412,8 +417,6 @@ async def test_r9_child_subagents_rollup_model_calls_and_tokens_into_root_budget
             assert tracker is not None
             assert tracker.settled_model_calls == 2
             assert tracker.settled_total_tokens == 1200
-            # 同操作重复结算必须严格幂等
-            await settle_root_model_usage(db, run_id=c1_id, op_id="idem-check", model_calls=0, total_tokens=0)
 
         # 子任务 3 尝试第 3 次模型调用 -> 必须在发包前被根任务 max_model_calls=2 阻断，底层模型 0 次收到请求
         calls_seen.clear()

@@ -30,11 +30,7 @@ from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 def _seed_model_and_agent(db) -> None:
-    db.add(
-        ProviderConnection(
-            id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0
-        )
-    )
+    db.add(ProviderConnection(id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0))
     db.add(
         ModelCatalog(
             id=1,
@@ -65,55 +61,46 @@ async def test_steering_priority_update_promote_withdraw_and_queued_send_now(tmp
             _seed_model_and_agent(db)
             db.add(AgentSession(id="s-ctrl", owner_id=1, agent_id=1, thread_id="t-ctrl", title="ctrl", cancel_epoch=0))
             active_run = await create_run(
-                db, 1, input_text="main task", agent_id=1, model_id=1, session_id="s-ctrl", thread_id="t-ctrl",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="main task",
+                agent_id=1,
+                model_id=1,
+                session_id="s-ctrl",
+                thread_id="t-ctrl",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             queued_run = await create_run(
-                db, 1, input_text="请优先核查风控指标", agent_id=1, model_id=1, session_id="s-ctrl", thread_id="t-ctrl",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="请优先核查风控指标",
+                agent_id=1,
+                model_id=1,
+                session_id="s-ctrl",
+                thread_id="t-ctrl",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
                 allow_thread_queue=True,
             )
             await claim_run(db, active_run.id, worker_id="w-1", lease_seconds=60)
 
-        # 1) 入队 when_idle -> update -> send-now -> withdraw
+        # 1) 入队 when_idle -> withdraw（update/send-now 路由已随简化退役）
         r1 = await env.client.post(f"/api/v2/runs/{active_run.id}/steer", json={"content": "稍后补充", "priority": "when_idle"}, headers=headers)
         assert r1.status_code == 200
         d1 = r1.json()
         assert d1["priority"] == "when_idle" and d1["pending_count"] == 1
         sid = d1["id"]
 
-        r2 = await env.client.post(
-            f"/api/v2/runs/{active_run.id}/steer/{sid}/update",
-            json={"content": "更新后的补充", "priority": "when_idle"},
-            headers=headers,
-        )
-        assert r2.status_code == 200 and r2.json()["content"] == "更新后的补充" and r2.json()["priority"] == "when_idle"
-
-        r3 = await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/send-now", headers=headers)
-        assert r3.status_code == 200 and r3.json()["priority"] == "asap"
-
         r4 = await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/withdraw", headers=headers)
         assert r4.status_code == 200 and r4.json()["withdrawn"] is True and r4.json()["pending_count"] == 0
         assert (await env.client.post(f"/api/v2/runs/{active_run.id}/steer/{sid}/withdraw", headers=headers)).status_code == 404
 
-        # 2) queued 主运行 /send-now 同事务撤回并转 asap 引导，不触发会话 cancel_epoch 递增
-        r5 = await env.client.post(f"/api/v2/runs/{queued_run.id}/send-now", headers=headers)
-        assert r5.status_code == 200, r5.text
-        d5 = r5.json()
-        assert d5["queued_run_id"] == queued_run.id
-        assert d5["target_run_id"] == active_run.id
-        assert d5["cancelled_queued_run"] is True
-        assert d5["steering"]["priority"] == "asap"
-        assert d5["steering"]["content"] == "请优先核查风控指标"
-
-        async with env.sessions() as db:
-            q_row = await db.get(AgentRun, queued_run.id)
-            a_row = await db.get(AgentRun, active_run.id)
-            sess_row = await db.get(AgentSession, "s-ctrl")
-            assert q_row is not None and q_row.state == RunState.CANCELLED and q_row.failure_code == "promoted_to_steering"
-            assert a_row is not None and len(a_row.pending_steering_messages or []) == 1
-            assert a_row.pending_steering_messages[0]["priority"] == "asap"
-            assert sess_row is not None and int(sess_row.cancel_epoch or 0) == 0
+        assert queued_run.state == RunState.QUEUED
 
 
 @pytest.mark.anyio
@@ -128,8 +115,17 @@ async def test_native_when_idle_and_promote_delivery(tmp_path: Path) -> None:
             _seed_model_and_agent(db)
             db.add(AgentSession(id="s-idle", owner_id=1, agent_id=1, thread_id="t-idle", title="idle"))
             run_row = await create_run(
-                db, 1, input_text="start task", agent_id=1, model_id=1, session_id="s-idle", thread_id="t-idle",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="start task",
+                agent_id=1,
+                model_id=1,
+                session_id="s-idle",
+                thread_id="t-idle",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             await enqueue_run_steering(db, run_row.id, 1, "空闲后再补充收尾总结", priority="when_idle")
 
@@ -154,8 +150,15 @@ async def test_native_when_idle_and_promote_delivery(tmp_path: Path) -> None:
         # 验证 asap 优先级引导消息在首轮进入且仅落盘一次
         async with env.sessions.begin() as db:
             run_2 = await create_run(
-                db, 1, input_text="task 2", agent_id=1, model_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="task 2",
+                agent_id=1,
+                model_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             await enqueue_run_steering(db, run_2.id, 1, "升优立即生效", priority="asap")
 

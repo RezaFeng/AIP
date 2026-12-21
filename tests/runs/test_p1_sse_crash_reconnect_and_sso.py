@@ -2,6 +2,7 @@
 """P1-16（Run SSE Last-Event-ID 崩溃越界回退 PG 重放）与 P1-17（SSO state 跨副本 Redis 原子防重放）回归测试。"""
 
 import asyncio
+import json
 from pathlib import Path
 import time
 from typing import Any
@@ -15,6 +16,7 @@ import httpx
 import pytest
 from redis.exceptions import RedisError
 
+from app.core.credentials import encrypt_credentials
 from app.core.custom_exception import CustomException
 from app.core.tenant import tenant_scope
 from app.schemas.auth import SetupAdminIn, SsoAuthorizeIn, SsoCallbackIn, SsoIdpConfigIn
@@ -455,7 +457,8 @@ async def test_sso_state_concurrent_redis_race(
     monkeypatch.setattr(sso_module, "get_redis_pool", _get_fake_redis, raising=False)
 
     now_ts = time.time()
-    sealed = sso_module._seal_sso_state({"jti": "race-jti-001", "exp": now_ts + 300})
+    sealed = encrypt_credentials(json.dumps({"jti": "race-jti-001", "exp": now_ts + 300}), {})
+    assert sealed
 
     async def _attempt() -> str:
         try:

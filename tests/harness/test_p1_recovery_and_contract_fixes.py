@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ag_ui.core import EventType
 import pytest
 from pydantic_ai import Tool
 from pydantic_ai.capabilities import AbstractCapability
@@ -34,7 +33,6 @@ from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
 from app.core.enums.mcp import McpTransport
 from app.core.enums.run import (
-    InterruptDecision,
     InterruptKind,
     InterruptState,
     RunState,
@@ -77,7 +75,6 @@ from app.services.runtime.attempts import (
     attempt_from_run,
     claim_run,
     load_root_budget_tracker,
-    replay_ag_ui_frames,
     reserve_root_budget_action,
 )
 from app.services.runtime.contracts import (
@@ -96,19 +93,6 @@ from app.services.runtime.interrupts import (
 )
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.steps import RunExecutionContext, commit_run_step, save_step_snapshot
-from app.services.runtime.streaming.ag_ui import build_ag_ui_interrupt
-
-
-async def initialize_root_budget(
-    db, root_run_id: str, *, max_total_actions: int | None = None,
-    max_model_calls: int | None = None, max_total_tokens: int | None = None,
-) -> None:
-    row = await db.get(AgentRun, root_run_id)
-    if row is not None:
-        row.root_max_total_actions = max_total_actions
-        row.root_max_model_calls = max_model_calls
-        row.root_max_total_tokens = max_total_tokens
-        await db.flush()
 from app.services.sessions.delegation import (
     DELIVERY_INLINE_MAX_CHARS,
     build_child_deliveries,
@@ -121,11 +105,9 @@ from app.services.tools.builtin import workspace as workspace_tools
 from app.services.tools.invocation import (
     PlannedToolActionInput,
     acquire_action_dispatch,
-    build_reconciliation_action_item,
     complete_action_dispatch,
     list_run_non_settled_actions,
     mark_action_waiting_approval,
-    mark_dispatching_action_unknown,
     prepare_planned_tool_actions,
     run_governed_tool_call,
     settle_unstarted_action,
@@ -133,6 +115,22 @@ from app.services.tools.invocation import (
 from tests.support.artifacts import seed_ready_generated_artifact
 from tests.support.models import ScriptedChatModel, ai_text, resolved_toolset
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, v2_test_env
+
+
+async def initialize_root_budget(
+    db,
+    root_run_id: str,
+    *,
+    max_total_actions: int | None = None,
+    max_model_calls: int | None = None,
+    max_total_tokens: int | None = None,
+) -> None:
+    row = await db.get(AgentRun, root_run_id)
+    if row is not None:
+        row.root_max_total_actions = max_total_actions
+        row.root_max_model_calls = max_model_calls
+        row.root_max_total_tokens = max_total_tokens
+        await db.flush()
 
 
 class _TestWorkspaceCapability(AbstractCapability[Any]):
@@ -163,69 +161,6 @@ def _pg_urls(db_name: str) -> tuple[str, str] | None:
 # ---------------------------------------------------------------------------
 
 
-def test_build_ag_ui_interrupt_tool_reconciliation_and_stagnation_frames() -> None:
-    """快速契约单测：build_ag_ui_interrupt 必须为 tool_reconciliation 发出明确 reason 与安全 actions（绝不误标为 tool_approval）。"""
-    act = RunToolAction(
-        id="act-rec-1",
-        tenant_id=1,
-        run_id="run-rec-1",
-        committed_step_id="step-1",
-        step_seq=0,
-        tool_call_id="call-pay-1",
-        tool_name="mcp_7_charge_card",
-        tool_version="v2",
-        args_digest="a" * 64,
-        effect=ToolEffect.WRITE.value,
-        recovery=RecoveryPolicy.MANUAL.value,
-        state=ToolActionState.UNKNOWN.value,
-        dispatch_epoch=1,
-    )
-    item = build_reconciliation_action_item(act)
-    assert item["name"] == "mcp_7_charge_card"
-    assert item["tool_name"] == "mcp_7_charge_card"
-    assert item["call_id"] == "call-pay-1"
-    assert item["allowed_outcomes"] == ["confirm_succeeded", "confirm_not_executed", "close_unresolved"]
-
-    intr = RunInterrupt(
-        id="intr-rec-1",
-        run_id="run-rec-1",
-        owner_id=1,
-        checkpoint_id="cp-rec-1",
-        kind=InterruptKind.TOOL_RECONCILIATION,
-        payload={
-            "committed_step_id": "step-1",
-            "actions": [item],
-            "reconciliation_options": ["confirm_succeeded", "confirm_not_executed", "close_unresolved"],
-        },
-        state=InterruptState.PENDING,
-    )
-    ag_intr = build_ag_ui_interrupt(intr)
-    assert ag_intr.reason == InterruptKind.TOOL_RECONCILIATION.value
-    assert ag_intr.tool_call_id == "call-pay-1"
-    assert isinstance(ag_intr.metadata, dict)
-    assert ag_intr.metadata["kind"] == InterruptKind.TOOL_RECONCILIATION.value
-    assert ag_intr.metadata["allowed_outcomes"] == ["confirm_succeeded", "confirm_not_executed", "close_unresolved"]
-    rendered_actions = ag_intr.metadata["actions"]
-    assert len(rendered_actions) == 1
-    assert rendered_actions[0]["name"] == "mcp_7_charge_card"
-    assert rendered_actions[0]["call_id"] == "call-pay-1"
-    assert rendered_actions[0]["args"]["summary"].startswith("args_sha256:")
-    assert rendered_actions[0]["allowed_outcomes"] == ["confirm_succeeded", "confirm_not_executed", "close_unresolved"]
-
-    stag_intr = RunInterrupt(
-        id="intr-stag-1",
-        run_id="run-stag-1",
-        owner_id=1,
-        checkpoint_id="cp-stag-1",
-        kind=InterruptKind.STAGNATION_ALERT,
-        payload={"code": "zero_progress_window", "reason": "连续 4 步无进展", "suggested_prompts": ["换条思路"]},
-        state=InterruptState.PENDING,
-    )
-    ag_stag = build_ag_ui_interrupt(stag_intr)
-    assert ag_stag.reason == InterruptKind.STAGNATION_ALERT.value
-    assert isinstance(ag_stag.metadata, dict) and ag_stag.metadata["kind"] == InterruptKind.STAGNATION_ALERT.value
-
-
 def test_validate_action_binding_expiry_rejects_missing_and_expired() -> None:
     """快速单测：validate_action_binding_expiry 对缺字段、空字符串、非法格式与已过期时间一律返回 False。"""
     now = shanghai_now()
@@ -236,58 +171,6 @@ def test_validate_action_binding_expiry_rejects_missing_and_expired() -> None:
     assert validate_action_binding_expiry({"expires_at": (now - timedelta(seconds=1)).isoformat()}, now=now) is False
     assert validate_action_binding_expiry({"expires_at": now.isoformat()}, now=now) is False
     assert validate_action_binding_expiry({"expires_at": (now + timedelta(seconds=60)).isoformat()}, now=now) is True
-
-
-@pytest.mark.anyio
-async def test_tool_reconciliation_handler_rejects_tool_approval_fallback_payloads() -> None:
-    """快速单测：ToolReconciliationInterruptHandler 严格拒绝普通 tool_approval 回退载荷。"""
-    handler = ToolReconciliationInterruptHandler()
-    intr = RunInterrupt(
-        id="intr-r-1",
-        run_id="run-r-1",
-        owner_id=1,
-        checkpoint_id="cp-r-1",
-        kind=InterruptKind.TOOL_RECONCILIATION,
-        payload={"actions": [{"action_id": "act-1", "call_id": "c-1", "name": "pay", "tool_name": "pay"}]},
-        state=InterruptState.PENDING,
-    )
-    run = AgentRun(id="run-r-1", tenant_id=1, owner_id=1, thread_id="th-1", state=RunState.INTERRUPTED)
-
-    with pytest.raises(ValueError, match="禁止使用普通批准"):
-        await handler.validate_and_resolve(
-            None,  # type: ignore[arg-type]
-            run,
-            intr,
-            InterruptDecision.APPROVE.value,
-            decisions=None,
-            answer=None,
-            scope=SessionApprovalScope.ONCE,
-            run_settings=AppSettings().run,
-        )
-
-    with pytest.raises(ValueError, match="结构化核对"):
-        await handler.validate_and_resolve(
-            None,  # type: ignore[arg-type]
-            run,
-            intr,
-            InterruptDecision.RESOLVE.value,
-            decisions=[{"approved": True}],
-            answer=None,
-            scope=SessionApprovalScope.ONCE,
-            run_settings=AppSettings().run,
-        )
-
-    with pytest.raises(ValueError, match="完整核对结论"):
-        await handler.validate_and_resolve(
-            None,  # type: ignore[arg-type]
-            run,
-            intr,
-            InterruptDecision.RESOLVE.value,
-            decisions=None,
-            answer={"decisions": [{"approved": True}]},
-            scope=SessionApprovalScope.ONCE,
-            run_settings=AppSettings().run,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +387,7 @@ async def test_p1_05_pg16_dual_connection_handoff_and_dispatch_rechecks_root_bot
     admin_url, test_url = urls
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     async with admin_engine.connect() as conn:
-        await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+        await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     test_engine = create_async_engine(test_url)
     sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
     try:
@@ -571,6 +454,7 @@ async def test_p1_05_pg16_dual_connection_handoff_and_dispatch_rechecks_root_bot
 
             monkeypatch.setattr(invocation_mod, "_resolve_lineage_ids", _paused_lineage)
             try:
+
                 async def _conn_a_dispatch() -> Exception | None:
                     with tenant_scope(1):
                         async with sessions.begin() as db_a:
@@ -632,10 +516,7 @@ async def test_p1_05_pg16_dual_connection_handoff_and_dispatch_rechecks_root_bot
         await test_engine.dispose()
         async with admin_engine.connect() as conn:
             await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
+                text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
                 {"db_name": db_name},
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
@@ -832,9 +713,7 @@ async def test_p1_08_sync_delegation_crash_before_wait_interrupt_recovers_withou
             async with sessions() as db:
                 all_children = list((await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == parent.id))).all())
                 assert len(all_children) == 1 and all_children[0].id == child.id
-                intr = await db.scalar(
-                    select(RunInterrupt).where(RunInterrupt.run_id == parent.id, RunInterrupt.kind == InterruptKind.DELEGATION)
-                )
+                intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == parent.id, RunInterrupt.kind == InterruptKind.DELEGATION))
                 assert intr is not None and intr.state == InterruptState.PENDING
                 assert (intr.payload or {}).get("child_run_ids") == [child.id]
 
@@ -844,9 +723,7 @@ async def test_p1_08_sync_delegation_crash_before_wait_interrupt_recovers_withou
                 await complete_run(db, claimed_child.id, attempt_from_run(claimed_child), final_text="真实子任务交付结论-42")
 
             async with sessions() as db:
-                resolved_intr = await db.scalar(
-                    select(RunInterrupt).where(RunInterrupt.run_id == parent.id, RunInterrupt.kind == InterruptKind.DELEGATION)
-                )
+                resolved_intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == parent.id, RunInterrupt.kind == InterruptKind.DELEGATION))
                 assert resolved_intr is not None and resolved_intr.state == InterruptState.RESOLVED
 
             resume_model = ScriptedChatModel(responses=[ai_text("已汇总子任务结论-42")])
@@ -860,11 +737,7 @@ async def test_p1_08_sync_delegation_crash_before_wait_interrupt_recovers_withou
             )
             assert completed_parent.state == RunState.COMPLETED, f"failure_code={completed_parent.failure_code}"
             seen_tool_returns = [
-                part.content
-                for req in resume_model.seen_messages[0]
-                if isinstance(req, ModelRequest)
-                for part in req.parts
-                if isinstance(part, ToolReturnPart)
+                part.content for req in resume_model.seen_messages[0] if isinstance(req, ModelRequest) for part in req.parts if isinstance(part, ToolReturnPart)
             ]
             assert any("真实子任务交付结论-42" in str(c) for c in seen_tool_returns)
 
@@ -924,11 +797,7 @@ async def test_p1_08_sync_delegation_crash_before_wait_interrupt_recovers_withou
             )
             assert done2.state == RunState.COMPLETED
             seen_returns_2 = [
-                part.content
-                for req in model2.seen_messages[0]
-                if isinstance(req, ModelRequest)
-                for part in req.parts
-                if isinstance(part, ToolReturnPart)
+                part.content for req in model2.seen_messages[0] if isinstance(req, ModelRequest) for part in req.parts if isinstance(part, ToolReturnPart)
             ]
             assert any("预先完成的子任务结果-99" in str(c) for c in seen_returns_2)
     finally:
@@ -1247,179 +1116,9 @@ async def test_finalization_calls_isolated_workspace_commit_only_after_completed
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
-@pytest.mark.anyio
-async def test_ag_ui_tool_reconciliation_frame_refresh_and_reject_approval_fallback(tmp_path: Path) -> None:
-    """南枢前端联动契约测试：
-    1) tool_reconciliation 挂起时持久化标准 AG-UI RUN_FINISHED(outcome=interrupt, reason='tool_reconciliation') 帧；
-    2) GET /api/v2/runs/{id} 刷新恢复准确返回 state='interrupted', interrupt_kind='tool_reconciliation'；
-    3) 前端若回退按普通 tool_approval 发 approve / decisions=[{approved:true}]，HTTP 严格以 422 拒绝，台账保持 UNKNOWN；
-    4) 提交合法结构化对账（confirm_succeeded + 非空 evidence）返回 200，台账收敛为 SUCCEEDED 且中断变为 RESOLVED。
-    """
-    async with v2_test_env(
-        tmp_path,
-        db_name="p1-tool-reconciliation-contract.db",
-        users=(TestUserSpec(id=1, username="rec-owner", role=UserRole.ADMIN),),
-        seed_default_model=True,
-        seed_default_agent=True,
-    ) as env:
-        headers = env.auth("rec-owner")
-        with tenant_scope(1):
-            async with env.sessions.begin() as db:
-                run = await create_run(db, 1, input_text="需要人工核对的写操作")
-                claimed = await claim_run(db, run.id, worker_id="w-rec")
-                att = attempt_from_run(claimed)
-                acts = await prepare_planned_tool_actions(
-                    db,
-                    tenant_id=att.tenant_id,
-                    run_id=claimed.id,
-                    committed_step_id="cp-rec-step",
-                    items=[
-                        PlannedToolActionInput(
-                            step_seq=0,
-                            tool_call_id="call-transfer-1",
-                            tool_name="mcp_9_transfer_funds",
-                            tool_version="v1",
-                            args_digest="9" * 64,
-                            effect=ToolEffect.WRITE.value,
-                            recovery=RecoveryPolicy.MANUAL.value,
-                        )
-                    ],
-                )
-                act_id = acts[0].id
-                await acquire_action_dispatch(db, act_id, attempt=att, auth_ref="policy:allow")
-                await mark_dispatching_action_unknown(db, act_id, tenant_id=att.tenant_id, reason="worker_failover_uncertain")
-                refreshed_act = await db.get(RunToolAction, act_id)
-                assert refreshed_act is not None
-                intr = await persist_interrupt(
-                    db,
-                    claimed.id,
-                    att,
-                    "cp-rec-pause",
-                    InterruptKind.TOOL_RECONCILIATION,
-                    {
-                        "committed_step_id": "cp-rec-step",
-                        "actions": [build_reconciliation_action_item(refreshed_act)],
-                    },
-                    run_settings=AppSettings().run,
-                )
-                run_id, intr_id = claimed.id, intr.id
-
-            # 1) 验证持久化 AG-UI 帧：RUN_FINISHED(outcome=interrupt) 携带 reason='tool_reconciliation' 与前端安全 actions
-            async with env.sessions() as db:
-                frames = await replay_ag_ui_frames(db, run_id)
-            finished_frames = [f["event"] for f in frames if f["event"].get("type") == EventType.RUN_FINISHED.value]
-            assert len(finished_frames) == 1
-            outcome = finished_frames[0]["outcome"]
-            assert outcome["type"] == "interrupt"
-            ag_intr = outcome["interrupts"][0]
-            assert ag_intr["id"] == intr_id
-            assert ag_intr["reason"] == InterruptKind.TOOL_RECONCILIATION.value
-            assert ag_intr["metadata"]["kind"] == InterruptKind.TOOL_RECONCILIATION.value
-            action_meta = ag_intr["metadata"]["actions"][0]
-            assert action_meta["name"] == "mcp_9_transfer_funds"
-            assert action_meta["call_id"] == "call-transfer-1"
-            assert action_meta["args"]["summary"] == f"args_sha256:{'9' * 12}"
-            assert action_meta["allowed_outcomes"] == ["confirm_succeeded", "confirm_not_executed", "close_unresolved"]
-
-        # 2) GET /api/v2/runs/{id} 刷新恢复
-        detail_resp = await env.client.get(f"/api/v2/runs/{run_id}", headers=headers)
-        assert detail_resp.status_code == 200, detail_resp.text
-        detail = detail_resp.json()
-        assert detail["state"] == RunState.INTERRUPTED
-        assert detail["interrupt_kind"] == InterruptKind.TOOL_RECONCILIATION.value
-        assert detail["pending_interrupt_id"] == intr_id
-
-        list_resp = await env.client.get(f"/api/v2/runs/{run_id}/interrupts?state=pending", headers=headers)
-        assert list_resp.status_code == 200, list_resp.text
-        listed = list_resp.json()
-        assert len(listed) == 1 and listed[0]["kind"] == InterruptKind.TOOL_RECONCILIATION.value
-        assert listed[0]["payload"]["actions"][0]["name"] == "mcp_9_transfer_funds"
-
-        # 3) 拒绝前端回退发送的普通 tool_approval / approve / decisions=[{approved:true}] 载荷
-        bad_payloads = [
-            {"kind": "tool_approval", "decision": "approve", "scope": "once"},
-            {"kind": "tool_reconciliation", "decision": "approve"},
-            {"kind": "tool_reconciliation", "decision": "resolve", "decisions": [{"approved": True}]},
-            {"kind": "tool_reconciliation", "decision": "resolve", "answer": {"decisions": [{"approved": True}]}},
-        ]
-        for bad_body in bad_payloads:
-            bad_resp = await env.client.post(
-                f"/api/v2/runs/{run_id}/interrupts/{intr_id}/resolve",
-                headers=headers,
-                json=bad_body,
-            )
-            assert bad_resp.status_code in (409, 422), f"载荷 {bad_body} 应被拒绝，实际 {bad_resp.status_code}: {bad_resp.text}"
-
-        with tenant_scope(1):
-            async with env.sessions() as db:
-                still_unknown = await db.get(RunToolAction, act_id)
-                still_pending = await db.get(RunInterrupt, intr_id)
-                assert still_unknown is not None and still_unknown.state == ToolActionState.UNKNOWN.value
-                assert still_pending is not None and still_pending.state == InterruptState.PENDING
-
-        # 4) 提交合法结构化对账（confirm_succeeded + 非空 evidence） -> 200，台账收敛为 SUCCEEDED，中断 RESOLVED
-        ok_resp = await env.client.post(
-            f"/api/v2/runs/{run_id}/interrupts/{intr_id}/resolve",
-            headers=headers,
-            json={
-                "kind": "tool_reconciliation",
-                "decision": "resolve",
-                "reconciliations": [
-                    {
-                        "action_id": act_id,
-                        "outcome": "confirm_succeeded",
-                        "evidence": {"receipt_id": "BANK-TX-888"},
-                        "result_summary": "已核对银行流水确认转账成功",
-                    }
-                ],
-            },
-        )
-        assert ok_resp.status_code == 200, ok_resp.text
-        assert ok_resp.json()["state"] == InterruptState.RESOLVED.value
-
-        with tenant_scope(1):
-            async with env.sessions() as db:
-                settled = await db.get(RunToolAction, act_id)
-                assert settled is not None and settled.state == ToolActionState.SUCCEEDED.value
-                assert json.dumps(settled.external_receipt or {}, ensure_ascii=False).find("BANK-TX-888") >= 0
-                assert await list_run_non_settled_actions(db, tenant_id=1, run_id=run_id) == []
-
-
 # ---------------------------------------------------------------------------
 # 新增深度回归：P1-09 无条件 binding 校验 + guidance 不截断 + P1-03 PG16 接管围栏 + P1-08 统一构建器
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyio
-async def test_stagnation_alert_guidance_not_truncated_at_4000_chars() -> None:
-    """P1-09 伴随修复：停滞告警人工 guidance 不再静默截断 [:4000]，完整保留用户指导。"""
-    handler = StagnationAlertInterruptHandler()
-    intr = RunInterrupt(
-        id="intr-stag-long",
-        run_id="run-stag-long",
-        owner_id=1,
-        checkpoint_id="cp-stag-long",
-        kind=InterruptKind.STAGNATION_ALERT,
-        payload={"code": "zero_progress_window", "reason": "停滞"},
-        state=InterruptState.PENDING,
-    )
-    run = AgentRun(id="run-stag-long", tenant_id=1, owner_id=1, thread_id="th-stag", state=RunState.INTERRUPTED)
-    long_guidance = "请按以下完整清单排查：" + ("A" * 5200)
-    next_state, resolution, _grant, cancel_run = await handler.validate_and_resolve(
-        None,  # type: ignore[arg-type]
-        run,
-        intr,
-        InterruptDecision.APPROVE.value,
-        decisions=None,
-        answer={"guidance": f"  {long_guidance}  "},
-        scope=SessionApprovalScope.ONCE,
-        run_settings=AppSettings().run,
-    )
-    assert next_state == InterruptState.RESOLVED
-    assert cancel_run is False
-    assert resolution["guidance"] == long_guidance
-    assert len(resolution["guidance"]) > 5200
 
 
 @pytest.mark.slow
@@ -1606,7 +1305,7 @@ async def test_p1_03_pg16_dual_connection_stale_worker_settle_unstarted_fenced_a
     admin_url, test_url = urls
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     async with admin_engine.connect() as conn:
-        await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+        await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     test_engine = create_async_engine(test_url)
     sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
     try:
@@ -1776,7 +1475,7 @@ async def test_p1_03_pg16_dual_connection_child_settle_unstarted_and_dispatch_no
     admin_url, test_url = urls
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     async with admin_engine.connect() as conn:
-        await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+        await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     test_engine = create_async_engine(test_url)
     sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
     try:
@@ -1854,12 +1553,7 @@ async def test_p1_03_pg16_dual_connection_child_settle_unstarted_and_dispatch_no
 
             async def _conn_b_lock_root_then_dispatch() -> RunToolAction:
                 async with sessions.begin() as db_b:
-                    locked_root = await db_b.scalar(
-                        select(AgentRun)
-                        .where(AgentRun.id == root_id)
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
+                    locked_root = await db_b.scalar(select(AgentRun).where(AgentRun.id == root_id).with_for_update().execution_options(populate_existing=True))
                     assert locked_root is not None
                     b_locked_root.set()
                     await a_started.wait()
@@ -1978,10 +1672,7 @@ async def test_p1_03_pg16_dual_connection_child_settle_unstarted_and_dispatch_no
         await test_engine.dispose()
         async with admin_engine.connect() as conn:
             await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
+                text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
                 {"db_name": db_name},
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
@@ -2050,9 +1741,7 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
                     tenant_id=int(claimed_parent.tenant_id),
                     run_id=claimed_parent.id,
                     committed_step_id=snap.id,
-                    items=[
-                        PlannedToolActionInput(0, "call-p108-b", "delegate_to_agent", "v1", "1" * 64, ToolEffect.WRITE.value, RecoveryPolicy.MANUAL.value)
-                    ],
+                    items=[PlannedToolActionInput(0, "call-p108-b", "delegate_to_agent", "v1", "1" * 64, ToolEffect.WRITE.value, RecoveryPolicy.MANUAL.value)],
                 )
                 await acquire_action_dispatch(db, acts[0].id, attempt=att, auth_ref="policy:allow")
                 await complete_action_dispatch(
@@ -2106,11 +1795,7 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
             )
             assert done.state == RunState.COMPLETED
             seen_returns = [
-                part.content
-                for req in model.seen_messages[0]
-                if isinstance(req, ModelRequest)
-                for part in req.parts
-                if isinstance(part, ToolReturnPart)
+                part.content for req in model.seen_messages[0] if isinstance(req, ModelRequest) for part in req.parts if isinstance(part, ToolReturnPart)
             ]
             assert len(seen_returns) == 1
             payload = json.loads(str(seen_returns[0]))

@@ -343,59 +343,6 @@ async def test_prepare_run_context_rollback_emits_zero_dirty_broadcasts_and_rele
         await engine.dispose()
 
 
-def test_decision_policy_pure_stagnation_and_budget_rules() -> None:
-    """零 DB / 零模型验证 DecisionPolicy 预算、完成守卫与停滞判据。"""
-    policy = DecisionPolicy(
-        max_completion_guard_retries=1,
-        window_steps=4,
-        strike2_window_steps=3,
-        error_collision_threshold=3,
-        strike2_error_threshold=2,
-        oscillation_threshold=2,
-        strike2_oscillation_threshold=1,
-        min_window_tokens=200,
-    )
-    state = HarnessState(completion_guard_retries=0)
-    assert policy.can_retry_completion_guard(state) is True
-    state.completion_guard_retries = 1
-    assert policy.can_retry_completion_guard(state) is False
-    assert policy.remaining_request_budget(request_limit=10, model_calls_used=7) == 3
-    assert policy.remaining_request_budget(request_limit=None, model_calls_used=7) is None
-
-    reason, _ = policy.evaluate_stagnation_trigger(
-        strikes=0,
-        consecutive_error_count=3,
-        consecutive_error_sig="shell:abc",
-        oscillating_target=None,
-        oscillation_hits=0,
-        no_progress_steps=3,
-        window_tokens=100,
-    )
-    assert reason == "repeated_error_collision"
-
-    reason, _ = policy.evaluate_stagnation_trigger(
-        strikes=1,
-        consecutive_error_count=0,
-        consecutive_error_sig=None,
-        oscillating_target="/workspace/app.py",
-        oscillation_hits=1,
-        no_progress_steps=1,
-        window_tokens=50,
-    )
-    assert reason == "oscillating_edits"
-
-    reason, _ = policy.evaluate_stagnation_trigger(
-        strikes=0,
-        consecutive_error_count=0,
-        consecutive_error_sig=None,
-        oscillating_target=None,
-        oscillation_hits=0,
-        no_progress_steps=4,
-        window_tokens=300,
-    )
-    assert reason == "zero_progress_window"
-
-
 def test_single_pass_l0_l5_budget_trims_l4_l5_fragments_and_explicit_listener_registration() -> None:
     """验证 L0-L5 单次预算装配器对大批量 L4/L5 片段执行单遍裁剪，且 harness_closed_snapshot 必须显式注册。"""
     base_messages = [ModelRequest(parts=[UserPromptPart(content="请汇总当前工作区进度")])]
@@ -433,11 +380,7 @@ def test_single_pass_l0_l5_budget_trims_l4_l5_fragments_and_explicit_listener_re
     assert len(assembled.report.dropped) > 0
     assert assembled.report.layers["L1"].kept_count >= 1
 
-    # 验证 harness_closed_snapshot 显式注册/注销对称生效
-    unregister_harness_run_state_listeners()
-    before_names = {getattr(fn, "__name__", "") for fn in iter_run_state_listeners()}
-    assert "_on_terminal_run_close_snapshot" not in before_names
+    # 验证 harness_terminal_snapshot 显式注册生效
     register_harness_run_state_listeners()
     after_names = {getattr(fn, "__name__", "") for fn in iter_run_state_listeners()}
     assert "_on_terminal_run_close_snapshot" in after_names
-    assert HARNESS_CLOSED_SNAPSHOT_LISTENER_NAME == "harness_closed_snapshot"

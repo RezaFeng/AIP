@@ -106,8 +106,15 @@ async def test_run_plan_store_crud_and_db_persistence(tmp_path: Path) -> None:
     async with environment(tmp_path) as (sessions, _, _):
         async with sessions.begin() as db:
             run = await create_run(
-                db, 1, input_text="规划任务", session_id=None, agent_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=0.1, model_id=1,
+                db,
+                1,
+                input_text="规划任务",
+                session_id=None,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=0.1,
+                model_id=1,
             )
             claimed = await claim_run(db, run.id)
 
@@ -175,8 +182,15 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
         # 1) 正常完成：write_plan -> update_task_status -> 完成时剩余 in_progress 自动收敛为 completed
         async with sessions.begin() as db:
             run_ok = await create_run(
-                db, 1, input_text="执行三步计划", session_id=None, agent_id=1,
-                agent_config_version=1, agent_system_prompt="你是执行助手。", agent_temperature=0.1, model_id=1,
+                db,
+                1,
+                input_text="执行三步计划",
+                session_id=None,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="你是执行助手。",
+                agent_temperature=0.1,
+                model_id=1,
             )
             resolved = await resolver(db, run_ok)
             assert any(isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore) for cap in resolved.capabilities)
@@ -224,9 +238,17 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
         # 2) 跨轮继承：run1 写入计划后失败 -> 收敛为 [completed, failed, pending] -> run2 自动继承水合至 RunPlanStore
         async with sessions.begin() as db:
             run1 = await create_run(
-                db, 1, input_text="执行三步任务", session_id="session", agent_id=1,
-                agent_config_version=1, thread_id="checkpoint-thread", agent_system_prompt="你是执行助手。",
-                agent_temperature=0.1, agent_max_output_tokens=512, model_id=1,
+                db,
+                1,
+                input_text="执行三步任务",
+                session_id="session",
+                agent_id=1,
+                agent_config_version=1,
+                thread_id="checkpoint-thread",
+                agent_system_prompt="你是执行助手。",
+                agent_temperature=0.1,
+                agent_max_output_tokens=512,
+                model_id=1,
             )
 
         model1 = ScriptedChatModel(
@@ -256,9 +278,17 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
 
         async with sessions.begin() as db:
             run2 = await create_run(
-                db, 1, input_text="继续完成剩余步骤", session_id="session", agent_id=1,
-                agent_config_version=1, thread_id="checkpoint-thread", agent_system_prompt="你是执行助手。",
-                agent_temperature=0.1, agent_max_output_tokens=512, model_id=1,
+                db,
+                1,
+                input_text="继续完成剩余步骤",
+                session_id="session",
+                agent_id=1,
+                agent_config_version=1,
+                thread_id="checkpoint-thread",
+                agent_system_prompt="你是执行助手。",
+                agent_temperature=0.1,
+                agent_max_output_tokens=512,
+                model_id=1,
             )
 
         model2 = ScriptedChatModel(
@@ -283,8 +313,15 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
         # 3) fail_run / timeout_run 直接终态收敛校验
         async with sessions.begin() as db:
             r_to = await create_run(
-                db, 1, input_text="超时收敛", session_id=None, agent_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=0.1, model_id=1,
+                db,
+                1,
+                input_text="超时收敛",
+                session_id=None,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=0.1,
+                model_id=1,
             )
             c_to = await claim_run(db, r_to.id)
         store_to = RunPlanStore(sessions, c_to.id, attempt_from_run(c_to))
@@ -297,8 +334,15 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
 
         async with sessions.begin() as db:
             r_fl = await create_run(
-                db, 1, input_text="失败收敛", session_id=None, agent_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=0.1, model_id=1,
+                db,
+                1,
+                input_text="失败收敛",
+                session_id=None,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=0.1,
+                model_id=1,
             )
             c_fl = await claim_run(db, r_fl.id)
         store_fl = RunPlanStore(sessions, c_fl.id, attempt_from_run(c_fl))

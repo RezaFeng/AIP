@@ -117,12 +117,7 @@ async def test_worker_drain_phase1_cooperative_yield_and_seamless_resume(tmp_pat
         def worker2_handler(messages, _settings, _params):
             returns = extract_tool_returns(messages)
             assert len(returns) == 1 and "step-1-ok" in str(returns[0].content)
-            user_prompt_count = sum(
-                1
-                for msg in messages
-                for part in getattr(msg, "parts", ())
-                if getattr(part, "part_kind", None) == "user-prompt"
-            )
+            user_prompt_count = sum(1 for msg in messages for part in getattr(msg, "parts", ()) if getattr(part, "part_kind", None) == "user-prompt")
             worker2_seen_user_prompts.append(user_prompt_count)
             return ai_text("续跑完成全部审核")
 

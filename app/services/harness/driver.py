@@ -8,38 +8,51 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 import time
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic_ai import Agent, CallToolsNode, DeferredToolRequests, DeferredToolResults, ModelRequestNode, UsageLimits
-from pydantic_ai.messages import (
-    EnqueuedMessagesEvent, ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart,
-)
+from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.run import AgentRun as PydanticAIAgentRun
 
 from app.core.enums.run import CursorPhase
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.telemetry import run_trace_context
 from app.services.harness.decisions import (
-    DriverStepInput, SDKAdapterContractError, StepBudget, StepDecision, StepDecisionKind,
-    cause_types, is_tracked_side_effect_tool,
+    DriverStepInput,
+    SDKAdapterContractError,
+    StepBudget,
+    StepDecision,
+    StepDecisionKind,
+    cause_types,
+    is_tracked_side_effect_tool,
 )
 from app.services.harness.state import ModelExecutionTimeout, ModelProviderTimeout
 
+
 def verify_pydantic_ai_driver_contract() -> None:
     required = (
-        (Agent, "iter"), (Agent, "is_model_request_node"), (Agent, "is_call_tools_node"), (Agent, "is_end_node"),
-        (PydanticAIAgentRun, "next"), (PydanticAIAgentRun, "next_node"),
-        (PydanticAIAgentRun, "enqueue"), (PydanticAIAgentRun, "dequeue"), (PydanticAIAgentRun, "set_enqueue_priority"),
-        (ModelRequestNode, "stream"), (CallToolsNode, "stream"),
+        (Agent, "iter"),
+        (Agent, "is_model_request_node"),
+        (Agent, "is_call_tools_node"),
+        (Agent, "is_end_node"),
+        (PydanticAIAgentRun, "next"),
+        (PydanticAIAgentRun, "next_node"),
+        (PydanticAIAgentRun, "enqueue"),
+        (PydanticAIAgentRun, "dequeue"),
+        (PydanticAIAgentRun, "set_enqueue_priority"),
+        (ModelRequestNode, "stream"),
+        (CallToolsNode, "stream"),
     )
     if missing := [f"{o.__name__}.{a}" for o, a in required if not hasattr(o, a)]:
         raise SDKAdapterContractError(f"pydantic_ai SDK 驱动契约缺失必要公开成员: {', '.join(missing)}")
+
 
 async def resolve_sdk_next_node(agent_run: Any, node: Any) -> Any:
     if callable(next_fn := getattr(agent_run, "next", None)):
         return await next_fn(node)
     raise SDKAdapterContractError(f"pydantic_ai 缺少公开推进接口 AgentRun.next ({type(agent_run).__name__})")
+
 
 def order_tool_return_parts(request: ModelRequest, planned_calls: Sequence[ToolCallPart]) -> ModelRequest:
     if len(planned_calls) <= 1:
@@ -51,18 +64,8 @@ def order_tool_return_parts(request: ModelRequest, planned_calls: Sequence[ToolC
     sorted_rets = [p for _, p in sorted(slots, key=lambda x: x[0])]
     if [p for _, p in slots] == sorted_rets:
         return request
-    other = [p for p in request.parts if not (isinstance(p, ToolReturnPart) and p.tool_call_id in order)]
-    return replace(request, parts=[*sorted_rets, *other])
+    return replace(request, parts=[*sorted_rets, *(p for p in request.parts if not (isinstance(p, ToolReturnPart) and p.tool_call_id in order))])
 
-def coalesce_request_metadata(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    merged: list[ModelMessage] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest) and merged and isinstance(prev := merged[-1], ModelRequest):
-            combined = {**(prev.metadata if isinstance(prev.metadata, dict) else {}), **(msg.metadata if isinstance(msg.metadata, dict) else {})}
-            merged[-1] = replace(prev, parts=[*prev.parts, *msg.parts], metadata=combined or None)
-        else:
-            merged.append(msg)
-    return merged
 
 def extract_response_total_tokens(usage_obj: Any) -> int:
     if usage_obj is None:
@@ -70,22 +73,34 @@ def extract_response_total_tokens(usage_obj: Any) -> int:
     total = int(getattr(usage_obj, "total_tokens", 0) or 0)
     return total if total > 0 else int(getattr(usage_obj, "input_tokens", 0) or 0) + int(getattr(usage_obj, "output_tokens", 0) or 0)
 
+
 class AgentDriver:
     """将 pydantic_ai 图节点迭代收口于单一纯适配器，仅产出强类型 StepDecision。"""
 
     def __init__(
-        self, *, agent: Agent[Any, Any], deps: Any, bridge: Any, step_input: DriverStepInput,
-        deferred_results: DeferredToolResults | None, run_timeout_seconds: float | None,
-        trace_metadata: dict[str, Any], on_model_step: Callable[[], int] | None,
-        drain_event: asyncio.Event | None, can_yield_for_drain: Callable[[], bool] | None,
-        has_committed_checkpoint: Callable[[], bool], current_step_index: Callable[[], int],
+        self,
+        *,
+        agent: Agent[Any, Any],
+        deps: Any,
+        bridge: Any,
+        step_input: DriverStepInput,
+        deferred_results: DeferredToolResults | None,
+        run_timeout_seconds: float | None,
+        trace_metadata: dict[str, Any],
+        on_model_step: Callable[[], int] | None,
+        drain_event: asyncio.Event | None,
+        can_yield_for_drain: Callable[[], bool] | None,
+        has_committed_checkpoint: Callable[[], bool],
+        current_step_index: Callable[[], int],
         canonicalize_args: Callable[[Mapping[str, Any]], tuple[dict[str, Any], str, Any]],
         build_paused_interrupt: Callable[[DeferredToolRequests], dict[str, Any]],
-        make_planned_action: Callable[..., Any], on_tool_executing: Callable[[], Awaitable[None]] | None = None,
+        make_planned_action: Callable[..., Any],
+        on_tool_executing: Callable[[], Awaitable[None]] | None = None,
         poll_steering: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         make_fenced_error: Callable[[str], Exception] | None = None,
         classify_failure: Callable[[BaseException], tuple[str, int | None]] | None = None,
-        workspace: Any = None, token_limit: int | None = None,
+        workspace: Any = None,
+        token_limit: int | None = None,
     ) -> None:
         verify_pydantic_ai_driver_contract()
         self._agent, self._deps, self._bridge, self._step_input = agent, deps, bridge, step_input
@@ -94,12 +109,11 @@ class AgentDriver:
         self._has_committed_checkpoint, self._current_step_index = has_committed_checkpoint, current_step_index
         self._canonicalize_args, self._build_paused_interrupt, self._make_planned_action = canonicalize_args, build_paused_interrupt, make_planned_action
         self._on_tool_executing, self._poll_steering = on_tool_executing, poll_steering
-        self._make_fenced_error = make_fenced_error or RuntimeError
-        self._classify_failure, self._workspace, self._token_limit = classify_failure, workspace, token_limit
-        self._stack = AsyncExitStack()
+        self._make_fenced_error, self._classify_failure = make_fenced_error or RuntimeError, classify_failure
+        self._workspace, self._token_limit = workspace, token_limit
+        self._stack, self._agent_run, self._node, self._done = AsyncExitStack(), None, None, False
         self._agent_run: Any = None
         self._node: Any = None
-        self._done = False
         self._deadline = (time.monotonic() + float(run_timeout_seconds)) if (run_timeout_seconds and float(run_timeout_seconds) > 0) else None
         self._enqueued_steers: dict[str, tuple[str, str, str]] = {}
         self._pai_to_steer_id: dict[str, str] = {}
@@ -119,11 +133,13 @@ class AgentDriver:
         self._stack.enter_context(run_trace_context(cfg.trace_id, cfg.parent_run_id))
         if hasattr(self._deps, "on_enqueued_event"):
             self._deps.on_enqueued_event = self.record_enqueued_event
-        limits = UsageLimits(request_limit=self._step_input.budget.remaining_requests, total_tokens_limit=self._token_limit)
         kw: dict[str, Any] = {
-            "deps": self._deps, "message_history": list(self._step_input.messages),
-            "deferred_tool_results": self._deferred_results, "usage_limits": limits,
-            "timeout": self._run_timeout_seconds, "metadata": self._trace_metadata,
+            "deps": self._deps,
+            "message_history": list(self._step_input.messages),
+            "deferred_tool_results": self._deferred_results,
+            "usage_limits": UsageLimits(request_limit=self._step_input.budget.remaining_requests, total_tokens_limit=self._token_limit),
+            "timeout": self._run_timeout_seconds,
+            "metadata": self._trace_metadata,
         }
         if self._workspace is not None:
             kw["workspace"] = self._workspace
@@ -135,27 +151,21 @@ class AgentDriver:
         self._done = True
         await self._stack.aclose()
 
-    @staticmethod
-    def _prio(raw: Any) -> str:
-        return "when_idle" if raw == "when_idle" else "asap"
-
-    def _enqueue_steer(self, sid: str, item: Mapping[str, Any], content: str, prio: str) -> None:
+    def _enqueue_steer(self, sid: str, item: Mapping[str, Any], content: str, prio: Literal["asap", "when_idle"]) -> None:
         sender = item.get("sender_name")
         prefix = f"[用户中途补充引导（来自 {sender}）]\n" if isinstance(sender, str) and sender else "[用户中途补充引导]\n"
         req = ModelRequest(
-            parts=[UserPromptPart(content=f"{prefix}{content}")],
-            metadata={"is_steering": True, "msg_id": f"steer:{sid}", "context_layer": "L1"},
+            parts=[UserPromptPart(content=f"{prefix}{content}")], metadata={"is_steering": True, "msg_id": f"steer:{sid}", "context_layer": "L1"}
         )
         if isinstance(pai_id := self._agent_run.enqueue(req, priority=prio), str) and pai_id:
-            self._enqueued_steers[sid] = (pai_id, content, prio)
-            self._pai_to_steer_id[pai_id] = sid
-            self._steer_items[sid] = dict(item)
+            self._enqueued_steers[sid], self._pai_to_steer_id[pai_id], self._steer_items[sid] = (pai_id, content, prio), sid, dict(item)
 
     async def _sync_steering(self) -> None:
         if self._poll_steering is None or self._agent_run is None:
             return
         latest = {
-            r["id"]: dict(r) for r in await self._poll_steering()
+            r["id"]: dict(r)
+            for r in await self._poll_steering()
             if isinstance(r.get("id"), str) and r["id"] and isinstance(r.get("content"), str) and r["content"]
         }
         for sid in list(self._enqueued_steers):
@@ -168,15 +178,14 @@ class AgentDriver:
                     self._enqueued_steers.pop(sid, None)
                     self._pai_to_steer_id.pop(pai_id, None)
                     if inc is not None:
-                        self._enqueue_steer(sid, inc, str(inc["content"]), self._prio(inc.get("priority")))
+                        self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
                     else:
                         self._steer_items.pop(sid, None)
-            elif (np := self._prio(inc.get("priority"))) != old_p and self._agent_run.set_enqueue_priority(pai_id, np):
-                self._enqueued_steers[sid] = (pai_id, old_c, np)
-                self._steer_items[sid] = inc
+            elif (np := "when_idle" if inc.get("priority") == "when_idle" else "asap") != old_p and self._agent_run.set_enqueue_priority(pai_id, np):
+                self._enqueued_steers[sid], self._steer_items[sid] = (pai_id, old_c, np), inc
         for sid, inc in latest.items():
             if sid not in self._enqueued_steers and sid not in self._delivered_steers:
-                self._enqueue_steer(sid, inc, str(inc["content"]), self._prio(inc.get("priority")))
+                self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
 
     def _pop_acks(self) -> tuple[list[str], list[dict[str, Any]]]:
         ids, self._pending_acks = list(self._pending_acks), []
@@ -192,8 +201,7 @@ class AgentDriver:
         deps.pending_resume_context_messages, deps.pending_inbox_messages = [], []
         if injected and history:
             history[-1:-1] = injected
-        msgs = list(history)
-        steer_ids, steer_items = self._pop_acks()
+        msgs, (steer_ids, steer_items) = list(history), self._pop_acks()
         inbox_ids, deps.pending_inbox_ids = list(deps.pending_inbox_ids), []
         last = msgs[-1] if msgs and isinstance(msgs[-1], ModelResponse) else None
         if last is not None and (last.tool_calls or (last.provider_details or {}).get("invalid_tool_calls")):
@@ -201,33 +209,60 @@ class AgentDriver:
             planned_calls, planned_actions = [], []
             for idx, tc in enumerate(last.tool_calls):
                 name = aliases.get(tc.tool_name, tc.tool_name)
-                spec = specs.get(name) or specs.get(tc.tool_name)
-                is_ctrl = deps.is_control_tool(name)
+                spec, is_ctrl = specs.get(name) or specs.get(tc.tool_name), deps.is_control_tool(name)
                 norm_args, digest, _ = self._canonicalize_args(tc.args_as_dict())
-                eff = spec.effect.value if spec is not None else ToolEffect.WRITE.value
-                rec = spec.recovery.value if spec is not None else RecoveryPolicy.MANUAL.value
-                planned_calls.append({
-                    "step_seq": idx, "call_id": tc.tool_call_id, "name": name, "args": norm_args, "args_digest": digest,
-                    "effect": eff, "recovery": rec,
-                    "unsafe_write": not is_ctrl and (spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL),
-                })
+                eff, rec = spec.effect.value if spec else ToolEffect.WRITE.value, spec.recovery.value if spec else RecoveryPolicy.MANUAL.value
+                planned_calls.append(
+                    {
+                        "step_seq": idx,
+                        "call_id": tc.tool_call_id,
+                        "name": name,
+                        "args": norm_args,
+                        "args_digest": digest,
+                        "effect": eff,
+                        "recovery": rec,
+                        "unsafe_write": not is_ctrl and (spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL),
+                    }
+                )
                 if is_tracked_side_effect_tool(name, spec, is_control=is_ctrl):
-                    planned_actions.append(self._make_planned_action(
-                        step_seq=idx, tool_call_id=tc.tool_call_id, tool_name=name,
-                        tool_version=spec.binding.binding_version if spec is not None else None,
-                        args_digest=digest, effect=eff, recovery=rec,
-                    ))
+                    planned_actions.append(
+                        self._make_planned_action(
+                            step_seq=idx,
+                            tool_call_id=tc.tool_call_id,
+                            tool_name=name,
+                            tool_version=spec.binding.binding_version if spec else None,
+                            args_digest=digest,
+                            effect=eff,
+                            recovery=rec,
+                        )
+                    )
             return StepDecision(
-                kind=StepDecisionKind.TOOL_REQUEST, messages=msgs, cursor_phase=CursorPhase.TOOL_PLANNED,
-                commit_node_name="model", model_response=last, tool_call_ids=tuple(tc.tool_call_id for tc in last.tool_calls),
-                planned_calls=planned_calls, planned_actions=planned_actions, acked_steer_ids=steer_ids,
-                acked_steer_items=steer_items, acked_inbox_ids=inbox_ids, usage=self.active_usage, reset_stream_preview=True,
+                StepDecisionKind.TOOL_REQUEST,
+                msgs,
+                CursorPhase.TOOL_PLANNED,
+                "model",
+                last,
+                tool_call_ids=tuple(tc.tool_call_id for tc in last.tool_calls),
+                planned_calls=planned_calls,
+                planned_actions=planned_actions,
+                acked_steer_ids=steer_ids,
+                acked_steer_items=steer_items,
+                acked_inbox_ids=inbox_ids,
+                usage=self.active_usage,
+                reset_stream_preview=True,
             )
         return StepDecision(
-            kind=StepDecisionKind.PROPOSE_COMPLETE, messages=msgs, cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
-            commit_node_name="model", model_response=last, final_text=(last.text if last is not None else "") or "",
-            acked_steer_ids=steer_ids, acked_steer_items=steer_items, acked_inbox_ids=inbox_ids,
-            usage=self.active_usage, reset_stream_preview=True,
+            StepDecisionKind.PROPOSE_COMPLETE,
+            msgs,
+            CursorPhase.CANDIDATE_OUTPUT,
+            "model",
+            last,
+            final_text=(last.text if last else "") or "",
+            acked_steer_ids=steer_ids,
+            acked_steer_items=steer_items,
+            acked_inbox_ids=inbox_ids,
+            usage=self.active_usage,
+            reset_stream_preview=True,
         )
 
     def _build_end_decision(self, end_node: Any) -> StepDecision:
@@ -237,23 +272,29 @@ class AgentDriver:
         msgs, out = list(self._agent_run.all_messages()), end_node.data.output
         if isinstance(out, DeferredToolRequests):
             return StepDecision(
-                kind=StepDecisionKind.WAIT, messages=msgs, cursor_phase=CursorPhase.WAITING,
+                StepDecisionKind.WAIT,
+                msgs,
+                CursorPhase.WAITING,
                 paused_interrupt=self._build_paused_interrupt(out),
-                acked_steer_ids=steer_ids, acked_steer_items=steer_items, usage=self.active_usage,
+                acked_steer_ids=steer_ids,
+                acked_steer_items=steer_items,
+                usage=self.active_usage,
             )
         return StepDecision(
-            kind=StepDecisionKind.PROPOSE_COMPLETE, messages=msgs, cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
-            guard_checked=True, final_text=out if isinstance(out, str) else "",
-            acked_steer_ids=steer_ids, acked_steer_items=steer_items, usage=self.active_usage,
+            StepDecisionKind.PROPOSE_COMPLETE,
+            msgs,
+            CursorPhase.CANDIDATE_OUTPUT,
+            guard_checked=True,
+            final_text=out if isinstance(out, str) else "",
+            acked_steer_ids=steer_ids,
+            acked_steer_items=steer_items,
+            usage=self.active_usage,
         )
 
     async def _pump_stream(self, node: Any) -> None:
         async with node.stream(self._agent_run.ctx) as stream:
             async for ev in stream:
-                if isinstance(ev, EnqueuedMessagesEvent):
-                    self.record_enqueued_event(ev)
-                else:
-                    await self._bridge.push(ev)
+                self.record_enqueued_event(ev) if isinstance(ev, EnqueuedMessagesEvent) else await self._bridge.push(ev)
 
     async def step(self) -> StepDecision | None:
         if self._done or self._agent_run is None or self._node is None:
@@ -266,10 +307,14 @@ class AgentDriver:
             if Agent.is_end_node(node):
                 return self._build_end_decision(node)
             if Agent.is_model_request_node(node):
-                if (self._drain_event is not None and self._drain_event.is_set() and self._has_committed_checkpoint()
-                        and (self._can_yield_for_drain is None or self._can_yield_for_drain())):
+                if (
+                    self._drain_event is not None
+                    and self._drain_event.is_set()
+                    and self._has_committed_checkpoint()
+                    and (self._can_yield_for_drain is None or self._can_yield_for_drain())
+                ):
                     self._done = True
-                    return StepDecision(kind=StepDecisionKind.TERMINAL, messages=list(deps.state.messages), yielded_for_drain=True, usage=self.active_usage)
+                    return StepDecision(StepDecisionKind.TERMINAL, list(deps.state.messages), yielded_for_drain=True, usage=self.active_usage)
                 deps.current_model_step = self._on_model_step() if self._on_model_step else (self._current_step_index() + 1)
                 rem_s = max(0.001, self._deadline - time.monotonic()) if self._deadline is not None else None
                 timeout_s = StepBudget(self._step_input.budget.remaining_requests, rem_s, deps.model_timeout_seconds).effective_model_timeout()
@@ -286,7 +331,7 @@ class AgentDriver:
                 except Exception as exc:
                     reason, _ = self._classify_failure(exc) if self._classify_failure else ("unknown", None)
                     (logger.opt(exception=exc).error if reason == "runtime_error" else logger.warning)(
-                        "模型调用失败 run_id={} err={} causes={}", cfg.run_id, type(exc).__name__, cause_types(exc),
+                        "模型调用失败 run_id={} err={} causes={}", cfg.run_id, type(exc).__name__, cause_types(exc)
                     )
                     raise
                 finally:
@@ -310,8 +355,7 @@ class AgentDriver:
                     raise SDKAdapterContractError("pydantic_ai ModelRequestNode 缺少公开 request 属性")
                 if not node.model_response.tool_calls:
                     return StepDecision(
-                        kind=StepDecisionKind.MODEL_REQUEST, messages=[*ar.ctx.state.message_history, next_req],
-                        cursor_phase=CursorPhase.BEFORE_MODEL, commit_node_name="guard", usage=self.active_usage,
+                        StepDecisionKind.MODEL_REQUEST, [*ar.ctx.state.message_history, next_req], CursorPhase.BEFORE_MODEL, "guard", usage=self.active_usage
                     )
                 ordered = order_tool_return_parts(next_req, node.model_response.tool_calls)
                 if ordered is not next_req:
@@ -319,9 +363,12 @@ class AgentDriver:
                         next_node.request = ordered
                 has_action = any(isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name) for p in ordered.parts)
                 return StepDecision(
-                    kind=StepDecisionKind.MODEL_REQUEST, messages=[*ar.ctx.state.message_history, ordered],
-                    cursor_phase=CursorPhase.BEFORE_MODEL, commit_node_name="action" if has_action else "control",
-                    tool_call_ids=tuple(tc.tool_call_id for tc in node.model_response.tool_calls), usage=self.active_usage,
+                    StepDecisionKind.MODEL_REQUEST,
+                    [*ar.ctx.state.message_history, ordered],
+                    CursorPhase.BEFORE_MODEL,
+                    "action" if has_action else "control",
+                    tool_call_ids=tuple(tc.tool_call_id for tc in node.model_response.tool_calls),
+                    usage=self.active_usage,
                 )
             self._node = await resolve_sdk_next_node(ar, node)
         return None

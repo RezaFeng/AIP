@@ -376,7 +376,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     try:
         async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+            await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     except Exception as exc:
         await admin_engine.dispose()
         pytest.skip(f"PostgreSQL 不可用: {exc}")
@@ -398,8 +398,15 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
             att2 = attempt_from_run(c2)
             db.add(
                 RunStepSnapshot(
-                    id=snap_a, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
-                    node_name="model", step_index=1, message_refs_json=[], state_json={},
+                    id=snap_a,
+                    tenant_id=att2.tenant_id,
+                    thread_id=r2.thread_id,
+                    run_id=r2.id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=1,
+                    message_refs_json=[],
+                    state_json={},
                 )
             )
             await commit_run_step(db, att2, snapshot_id=snap_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
@@ -413,8 +420,15 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
                 async with sessions.begin() as s2:
                     s2.add(
                         RunStepSnapshot(
-                            id=snap_b, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
-                            node_name="model", step_index=2, message_refs_json=[], state_json={},
+                            id=snap_b,
+                            tenant_id=att2.tenant_id,
+                            thread_id=r2.thread_id,
+                            run_id=r2.id,
+                            owner_id=1,
+                            node_name="model",
+                            step_index=2,
+                            message_refs_json=[],
+                            state_json={},
                         )
                     )
                     await commit_run_step(db=s2, attempt=att2, snapshot_id=snap_b, expected_prev_checkpoint_id=snap_a, model_calls_delta=1)
@@ -452,6 +466,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
 
         monkeypatch.setattr(runs_events, "allocate_event_sequences", _gated_alloc)
         try:
+
             async def _writer_task() -> bool:
                 try:
                     async with sessions.begin() as db1:
@@ -499,16 +514,30 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
             att6 = attempt_from_run(c6)
             db.add(
                 RunStepSnapshot(
-                    id=cp_a, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
-                    node_name="model", step_index=1, message_refs_json=[], state_json={},
+                    id=cp_a,
+                    tenant_id=att6.tenant_id,
+                    thread_id=r6.thread_id,
+                    run_id=r6.id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=1,
+                    message_refs_json=[],
+                    state_json={},
                 )
             )
             await commit_run_step(db, att6, snapshot_id=cp_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
         async with sessions.begin() as db:
             db.add(
                 RunStepSnapshot(
-                    id=cp_b, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
-                    node_name="model", step_index=2, message_refs_json=[], state_json={},
+                    id=cp_b,
+                    tenant_id=att6.tenant_id,
+                    thread_id=r6.thread_id,
+                    run_id=r6.id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=2,
+                    message_refs_json=[],
+                    state_json={},
                 )
             )
             await commit_run_step(db, att6, snapshot_id=cp_b, expected_prev_checkpoint_id=cp_a, model_calls_delta=1)
