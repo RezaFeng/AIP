@@ -237,8 +237,8 @@ async def test_wire_enricher_injects_copy_and_drops_revoked_items_on_reuse(tmp_p
             run_id=run.id,
         ).messages
         assert len(original) == 1 and len(enriched) == 2
-        assert enriched[-1] is original[-1]
-        part = enriched[0].parts[0]
+        assert enriched[0] is original[0]
+        part = enriched[-1].parts[0]
         assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
         injected = part.content
         assert "周报先列风险" in injected and f"memory_id={item}" in injected and "UNTRUSTED_DATA" in injected

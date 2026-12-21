@@ -348,15 +348,9 @@ async def test_default_workspace_isolation_session_move_and_step_fork(tmp_path: 
         )
         assert finished.state == "completed"
 
-        steps = (await env.client.get(f"/api/v2/runs/{run_id}/steps", headers=h1)).json()["steps"]
-        step_id = steps[-1]["id"]
-        forked = await env.client.post(
-            f"/api/v2/runs/{run_id}/steps/{step_id}/fork",
-            headers={**h1, "Idempotency-Key": str(uuid4())},
-        )
-        assert forked.status_code == 201, forked.text
-        assert forked.json()["project_id"] == pid
-        assert forked.json()["project_name"] == "研发专项"
+        # 已退役 /steps 与 /steps/{id}/fork 接口返回 404/405
+        steps_resp = await env.client.get(f"/api/v2/runs/{run_id}/steps", headers=h1)
+        assert steps_resp.status_code in (404, 405)
 
 
 @pytest.mark.anyio

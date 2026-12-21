@@ -19,7 +19,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxS
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEventSequence
+from app.models.run import AgentRun
 from app.services.artifacts.blob import (
     DEFAULT_BLOB_NAMESPACE,
     STAGING_BLOB_NAMESPACE,
@@ -319,14 +319,7 @@ async def test_explicit_and_auto_publish_idempotency_intentional_republish_and_c
         worker_id="w-1",
     )
     async with sessions.begin() as db:
-        db.add_all(
-            [
-                run1,
-                run2,
-                AgentRunEventSequence(run_id=run1.id),
-                AgentRunEventSequence(run_id=run2.id),
-            ]
-        )
+        db.add_all([run1, run2])
 
     # 1. 显式发布：同一 action_id 重入幂等返回同一 artifact；不同 action_id 有意再次发布新版本不冲突
     exp1 = await stage_generated_artifact(
@@ -500,7 +493,6 @@ async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
     )
     async with sessions.begin() as db:
         db.add(run)
-        db.add(AgentRunEventSequence(run_id=run.id))
 
     async def _boom_notify(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("simulated redis notify failure")

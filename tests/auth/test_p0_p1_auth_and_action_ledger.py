@@ -73,10 +73,10 @@ from app.services.runtime.attempts import (
     AttemptRef,
     attempt_from_run,
     claim_run,
-    initialize_root_budget,
     load_root_budget_tracker,
     transition_run_state,
 )
+from tests.support.v2 import initialize_root_budget
 from app.services.runtime.contracts import CursorPhase, RunConflictError, StepCursor
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt

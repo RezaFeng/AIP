@@ -460,7 +460,6 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
             # 累计真实工具调用次数为 3
             await record_run_usage(
                 db,
-                run.id,
                 attempt_from_run(claimed),
                 model_calls_delta=2,
                 tool_calls_delta=3,

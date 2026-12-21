@@ -16,7 +16,7 @@ from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import attempt_from_run
-from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
+from app.services.runtime.attempts import replay_ag_ui_frames
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import VALIDATOR, _submission_stream, environment, validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, make_test_tool, resolved_toolset
@@ -65,7 +65,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         async with sessions() as db:
             run = await db.get(AgentRun, run_id)
             assert run is not None and run.state == RunState.COMPLETED
-            frames = await load_ag_ui_frames(db, run_id)
+            frames = await replay_ag_ui_frames(db, run_id)
             events = validate_frames(frames)
 
         types = [ev["type"] for ev in events]
@@ -132,7 +132,7 @@ async def test_ag_ui_1_0_interrupt_resume_and_cancel_frames_validate_against_sch
         assert executed == []
 
         async with sessions() as db:
-            mid_events = validate_frames(await load_ag_ui_frames(db, run1_id))
+            mid_events = validate_frames(await replay_ag_ui_frames(db, run1_id))
         assert mid_events[-1]["type"] == "RUN_FINISHED"
         assert mid_events[-1]["outcome"]["type"] == "interrupt"
         intr = mid_events[-1]["outcome"]["interrupts"][0]
@@ -163,7 +163,7 @@ async def test_ag_ui_1_0_interrupt_resume_and_cancel_frames_validate_against_sch
         assert executed == ["prod"]
 
         async with sessions() as db:
-            final_events = validate_frames(await load_ag_ui_frames(db, run1_id))
+            final_events = validate_frames(await replay_ag_ui_frames(db, run1_id))
         assert final_events[-1]["type"] == "RUN_FINISHED"
         assert final_events[-1]["outcome"] == {"type": "success"}
 
@@ -196,7 +196,7 @@ async def test_ag_ui_1_0_interrupt_resume_and_cancel_frames_validate_against_sch
         assert stop_resp.status_code == 200, stop_resp.text
 
         async with sessions() as db:
-            cancel_events = validate_frames(await load_ag_ui_frames(db, run2_id))
+            cancel_events = validate_frames(await replay_ag_ui_frames(db, run2_id))
         assert cancel_events[-1]["type"] == "RUN_FINISHED"
         assert cancel_events[-1]["outcome"] == {"type": "cancelled"}
 
@@ -322,7 +322,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
 
         # 1) 持久化 AG-UI 帧包含全部 allowed_scopes，并与 /interrupts 返回一致
         async with sessions() as db:
-            persisted_events = validate_frames(await load_ag_ui_frames(db, run_id))
+            persisted_events = validate_frames(await replay_ag_ui_frames(db, run_id))
         assert persisted_events[-1]["type"] == "RUN_FINISHED"
         assert persisted_events[-1]["outcome"]["interrupts"][0]["metadata"]["allowed_scopes"] == ["once", "tool", "all"]
 

@@ -69,10 +69,10 @@ from app.services.sessions.subagent_tools import (
     DelegateToAgentIn,
 )
 from app.services.tools.bindings import ToolContext
+from app.core.concurrency import subagent_slot_scope_key as subagent_slot_container_key
 from app.services.worker.admission import (
     DatabaseRunQueue,
     claim_next_run,
-    subagent_slot_container_key,
 )
 from tests.sessions._helpers import session_test_env
 from tests.support.models import invoke_tool

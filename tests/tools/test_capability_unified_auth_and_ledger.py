@@ -49,7 +49,8 @@ from app.services.auth.identity import audit_execution_principal, resolve_run_ex
 from app.services.mcp.bindings import _catalog_schema_hash, mcp_model_tool_name
 from app.services.mcp.policy import StoredMcpPolicy, mcp_approval_policy
 from app.services.mcp.tool_source import McpToolSource
-from app.services.runtime.attempts import claim_run, initialize_root_budget, load_root_budget_tracker
+from app.services.runtime.attempts import claim_run, load_root_budget_tracker
+from tests.support.v2 import initialize_root_budget
 from app.services.runtime.lifecycle import (
     AttemptRef,
     RunConflictError,

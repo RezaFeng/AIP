@@ -752,7 +752,7 @@ async def post_space_message(
     signals = pop_post_commit_signals(db)
     queue_space_event(db, space_id, "message.created", seq=msg_seq)
     await db.commit()
-    for reason in ({*(["space_run_created"] if spawned else []), *([SPACE_ROUTING_WAKEUP_REASON] if routing_enqueued else []), *signals.wakeups}):
+    for reason in ({*(["space_run_created"] if spawned else []), *([SPACE_ROUTING_WAKEUP_REASON] if routing_enqueued else []), *signals.wakeup_reasons}):
         await notify_worker_wakeup(reason)
     await drain_space_events(db)
     return SpaceMessageCreateOut(message=(await serialize_space_messages(db, [user_msg]))[0], runs=await _serialize_space_runs(db, space, member, spawned))
@@ -798,7 +798,7 @@ async def withdraw_space_message(db: AsyncSession, space_id: str, message_id: st
         signals = pop_post_commit_signals(db)
         queue_space_event(db, space_id, "message.withdrawn", seq=int(msg.seq), payload={"message_id": msg.id})
         await db.commit()
-        for reason in signals.wakeups:
+        for reason in signals.wakeup_reasons:
             await notify_worker_wakeup(reason)
         await drain_space_events(db)
     return (await serialize_space_messages(db, [msg]))[0]

@@ -314,9 +314,11 @@ def resolve_delegation_limits(
                 if k != "max_children_per_run":
                     per_win = min(per_win, max(0, v_raw))
         if isinstance(rb := cm.get("allowed_builtin_capabilities"), (list, tuple, set, frozenset)):
-            builtins = (bs := frozenset(str(x) for x in rb if str(x).strip())) if builtins is None else (builtins & bs)
+            bs = frozenset(str(x) for x in rb if str(x).strip())
+            builtins = bs if builtins is None else (builtins & bs)
         if isinstance(rt := cm.get("allowed_target_agent_ids"), (list, tuple, set, frozenset)):
-            targets = (ts := frozenset(int(x) for x in rt if _is_int(x))) if targets is None else (targets & ts)
+            ts = frozenset(int(x) for x in rt if _is_int(x))
+            targets = ts if targets is None else (targets & ts)
     return DelegationLimits(depth, per_run, per_win, builtins, targets, zero)
 
 def infer_tool_capability(

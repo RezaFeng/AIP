@@ -326,3 +326,27 @@ async def v2_test_env(
         finally:
             fastapi_app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()
+
+
+async def initialize_root_budget(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    max_total_actions: int | None = None,
+    max_model_calls: int | None = None,
+    max_total_tokens: int | None = None,
+) -> None:
+    """Test helper: set root budget limit columns directly on AgentRun."""
+    from sqlalchemy import update
+    from app.models.run import AgentRun
+
+    values: dict[str, Any] = {}
+    if max_total_actions is not None:
+        values["root_max_total_actions"] = max_total_actions
+    if max_model_calls is not None:
+        values["root_max_model_calls"] = max_model_calls
+    if max_total_tokens is not None:
+        values["root_max_total_tokens"] = max_total_tokens
+    if values:
+        await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(**values))
+        await db.flush()

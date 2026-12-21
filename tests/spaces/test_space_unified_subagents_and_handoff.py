@@ -17,7 +17,7 @@ from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
-from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabFile, CollabMessage, CollabSpace
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.attempts import claim_run
@@ -573,15 +573,15 @@ async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_
         ).json()["id"]
 
         captured_tiers: list[str | None] = []
-        import app.services.spaces.timeline as timeline_mod
+        import app.services.sessions.service as session_service_mod
 
-        orig_snapshot_tools = timeline_mod.snapshot_run_tools
+        orig_snapshot_tools = session_service_mod.snapshot_run_tools
 
         async def _spy_snapshot_tools(*args, **kwargs):
             captured_tiers.append(kwargs.get("access_tier"))
             return await orig_snapshot_tools(*args, **kwargs)
 
-        monkeypatch.setattr(timeline_mod, "snapshot_run_tools", _spy_snapshot_tools)
+        monkeypatch.setattr(session_service_mod, "snapshot_run_tools", _spy_snapshot_tools)
 
         # AMBIENT 专职运行在 ambient_access_tier=read_only 时生效 read_only，显式触发则为 controlled_write
         async with env.sessions.begin() as db:
@@ -748,7 +748,6 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
                 status=1,
             )
             db.add(child)
-            db.add(AgentRunEventSequence(run_id=child_run_id, latest_seq=0))
             db.add(
                 RunInterrupt(
                     id=str(uuid4()),

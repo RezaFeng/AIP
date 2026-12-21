@@ -139,9 +139,6 @@ async def test_space_agent_owner_policy_uses_true_owner_and_falls_back_when_abse
             assert list_int.status_code == 200
             assert list_int.json() == []
 
-            get_int = await client.get(f"/api/v2/runs/{run1_id}/interrupts/{int1_id}", headers=non_approver_h)
-            assert get_int.status_code == 403
-
             deny_res = await client.post(
                 f"/api/v2/runs/{run1_id}/interrupts/{int1_id}/resolve",
                 headers=non_approver_h,

@@ -281,16 +281,9 @@ async def test_rewind_guards_busy_and_archived_and_restores_fork_seed_checkpoint
             claimed_run=claimed_queued,
         )
 
-        # 步骤分叉已退役，返回 410 Gone
+        # 步骤分叉与 /steps 接口已退役，返回 404/405
         steps = await client.get(f"/api/v2/runs/{run1_id}/steps", headers=h1)
-        assert steps.status_code == 200
-        forkable = [s for s in steps.json()["steps"] if s["forkable"]]
-        assert forkable
-        fork_resp = await client.post(
-            f"/api/v2/runs/{run1_id}/steps/{forkable[-1]['id']}/fork",
-            headers={**h1, "Idempotency-Key": str(uuid4())},
-        )
-        assert fork_resp.status_code == 410, fork_resp.text
+        assert steps.status_code in (404, 405)
 
         # 归档会话禁止回退 -> 409
         sess_detail = await client.get(f"/api/v2/sessions/{sid}", headers=h1)

@@ -493,14 +493,15 @@ async def test_workspace_output_single_file_fault_isolation(
             await ws2.write_bytes("/workspace/output/c.md", b"# File C")
             await ws2.write_bytes("/workspace/output/d.md", b"# File D")
 
-            orig_stage = workspace_tools_mod.stage_generated_artifact_from_path
+            import app.services.artifacts.store as _artifact_store_mod
+            orig_stage = _artifact_store_mod.stage_generated_artifact_from_path
 
             async def _faulty_stage(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("source_path") == "output/c.md":
                     raise RuntimeError("模拟对象存储持久化异常")
                 return await orig_stage(*args, **kwargs)
 
-            monkeypatch.setattr(workspace_tools_mod, "stage_generated_artifact_from_path", _faulty_stage)
+            monkeypatch.setattr(_artifact_store_mod, "stage_generated_artifact_from_path", _faulty_stage)
             skipped_persist: list[dict[str, Any]] = []
             pub2 = await publish_workspace_output_deliverables(env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped_persist)
             published_names = {item["filename"] for item in pub2}
@@ -558,6 +559,8 @@ async def test_handle_execution_exception_logs_runtime_error_with_traceback(tmp_
             resume=False,
             resolve_tools=None,
             settings=AppSettings(),
+            cancel_poll_seconds=0.1,
+            timeout_seconds=15,
         )
 
         captured: list[tuple[str, str, Any]] = []

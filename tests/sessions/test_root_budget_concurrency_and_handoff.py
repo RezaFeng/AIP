@@ -22,12 +22,10 @@ from app.models.base import Base
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.runtime.attempts import (
-    initialize_root_budget,
     load_root_budget_tracker,
     reserve_root_budget_action,
-    reserve_root_model_call,
-    settle_root_model_usage,
 )
+from tests.support.v2 import initialize_root_budget
 from app.services.runtime.lifecycle import RootBudgetExceededError, create_run
 from app.services.sessions.delegation import register_delegation_plugins, transfer_pending_delivery_targets
 from tests.support.v2 import create_test_sqlite_engine

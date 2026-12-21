@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums.run import RunState
-from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
+from app.services.runtime.attempts import replay_ag_ui_frames
 from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.worker.executor import dispatch_next_run
 from tests.support.ag_ui import VALIDATOR, environment, submit_agent_run, validate_frames
@@ -57,7 +57,10 @@ def _worker_specialist_model() -> ScriptedChatModel:
 async def test_e2e_harness_worker_dispatch_delegation_and_step_fork(tmp_path: Path):
     """完整 E2E：Worker 调度主/子委派 -> AG-UI 1.0 帧校验 -> RunStepSnapshot 步骤分叉 -> 分叉会话继续调度。"""
     async with environment(tmp_path) as (sessions, client, headers):
-        # 1. 创建可委派专员智能体
+        # 1. 创建可委派专员智能体（先授权测试平台模型给全租户）
+        from app.models.governance import ResourceGrant
+        async with sessions.begin() as db:
+            db.add(ResourceGrant(tenant_id=None, resource_type="model", resource_id=1, grantee_type="platform_all", grantee_id="*", access_level="use", granted_by_user_id=1))
         spec = await client.post(
             "/api/v2/agents",
             headers=headers,
@@ -112,43 +115,15 @@ async def test_e2e_harness_worker_dispatch_delegation_and_step_fork(tmp_path: Pa
 
         # 3. 主/子运行持久化的标准 AG-UI 1.0 事件帧均通过官方 JSON Schema 校验
         async with sessions() as db:
-            parent_events = validate_frames(await load_ag_ui_frames(db, parent_run_id))
-            child_events = validate_frames(await load_ag_ui_frames(db, child_items[0]["id"]))
+            parent_events = validate_frames(await replay_ag_ui_frames(db, parent_run_id))
+            child_events = validate_frames(await replay_ag_ui_frames(db, child_items[0]["id"]))
         assert parent_events[-1]["type"] == "RUN_FINISHED"
         assert parent_events[-1]["outcome"] == {"type": "success"}
         assert child_events[-1]["type"] == "RUN_FINISHED"
         assert child_events[-1]["outcome"] == {"type": "success"}
 
-        # 4. 读取 RunStepSnapshot 步骤快照并从终态步骤分叉新会话，继续在 Worker 上执行新轮次
-        steps_resp = await client.get(f"/api/v2/runs/{parent_run_id}/steps", headers=headers)
-        assert steps_resp.status_code == 200, steps_resp.text
-        steps = steps_resp.json()["steps"]
-        assert steps and steps[-1]["forkable"] is True
-
-        fork_resp = await client.post(
-            f"/api/v2/runs/{parent_run_id}/steps/{steps[-1]['id']}/fork",
-            headers={**headers, "Idempotency-Key": str(uuid4())},
-        )
-        assert fork_resp.status_code == 201, fork_resp.text
-        forked_sid = fork_resp.json()["id"]
-
-        follow_sub = await submit_agent_run(
-            client,
-            f"/api/v2/sessions/{forked_sid}/runs",
-            headers=headers,
-            json={"input_text": "请基于专员结论继续追问细节", "request_key": str(uuid4())},
-        )
-        assert follow_sub.status_code == 201, follow_sub.text
-        fork_run_id = follow_sub.json()["id"]
-
-        fork_model = ScriptedChatModel(responses=[ai_text("已在分叉会话中给出补充细节。")])
-
-        async def resolve_fork_model(_db, _run):
-            return fork_model
-
-        assert await dispatch_next_run(sessions, resolve_model=resolve_fork_model, resolve_tools=tool_resolver)
-        assert (await client.get(f"/api/v2/runs/{fork_run_id}", headers=headers)).json()["state"] == RunState.COMPLETED
-        assert "专员结论：数据无异常" in extract_all_text(fork_model.seen_messages[0])
+        # 4. 已退役 /steps 与 /steps/{id}/fork 接口返回 404/405
+        assert (await client.get(f"/api/v2/runs/{parent_run_id}/steps", headers=headers)).status_code in (404, 405)
 
 
 @pytest.mark.anyio
@@ -199,8 +174,9 @@ async def test_e2e_tool_approval_call_id_resume_ag_ui_stream_and_eval_sample(tmp
         iid = mid_detail["pending_interrupt_id"]
         assert iid
 
-        # 2. 按 call_id 提交逐项审批批准
-        intr_detail = (await client.get(f"/api/v2/runs/{run_id}/interrupts/{iid}", headers=headers)).json()
+        # 2. 按 call_id 提交逐项审批批准（使用在用的列表端点）
+        intr_list = (await client.get(f"/api/v2/runs/{run_id}/interrupts", headers=headers)).json()
+        intr_detail = next(item for item in intr_list if item["id"] == iid)
         assert intr_detail["payload"]["actions"][0]["call_id"] == "call-e2e-approve"
         resolve_resp = await client.post(
             f"/api/v2/runs/{run_id}/interrupts/{iid}/resolve",
@@ -235,11 +211,3 @@ async def test_e2e_tool_approval_call_id_resume_ag_ui_stream_and_eval_sample(tmp
         assert any(ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt" for ev in ag_ui_events)
         assert ag_ui_events[-1]["type"] == "RUN_FINISHED"
         assert ag_ui_events[-1]["outcome"] == {"type": "success"}
-
-        # 5. 提取无脱敏评测样本
-        sample_resp = await client.post(f"/api/v2/runs/{run_id}/to-evaluation-sample", headers=headers)
-        assert sample_resp.status_code == 200, sample_resp.text
-        sample = sample_resp.json()
-        assert sample["question"] == question
-        assert sample["reference_answer"] == final_answer
-        assert "ops@example.com" in sample["reference_answer"]

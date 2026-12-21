@@ -551,7 +551,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
         async def _dummy_tools(_db, _run, _lease, _ctx):
             return []
 
-        settings = AppSettings(worker=WorkerSettings(run_concurrency=2, drain_seconds=5, lease_seconds=30, lease_renew_seconds=10.0))
+        settings = AppSettings(worker=WorkerSettings(run_concurrency=2, drain_seconds=5, heartbeat_seconds=1.0, stale_seconds=30))
         runtime = WorkerRuntime(
             sessions,
             settings=settings,

@@ -1125,20 +1125,6 @@ async def rewind_agent_session(
     )
 
 
-async def fork_run_step_from_snapshot(
-    db: AsyncSession,
-    run_id: str,
-    step_id: str,
-    idempotency_key: str,
-    actor_id: int,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-) -> tuple[SessionOut, bool]:
-    """Deprecated stub kept solely until Wave 3 removes /steps/{step_id}/fork from app/api/v2/runs.py."""
-    del db, run_id, step_id, idempotency_key, actor_id, run_settings
-    raise CustomException(status_code=410, error_code="GONE", detail="步骤分叉接口已退役，请改用会话回退 /sessions/{session_id}/rewind")
-
-
 def format_agent_frozen_prompt(agent: AgentConfig, *, user_name: str | None = None, system_prompt_override: str | None = None) -> str:
     raw = agent.system_prompt or "" if system_prompt_override is None else system_prompt_override
     return (

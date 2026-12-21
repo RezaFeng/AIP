@@ -8,7 +8,7 @@ from types import EllipsisType
 from typing import Any
 from uuid import uuid4
 from ag_ui.core import EventType
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, event, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 from app.core.concurrency import RootBudgetSnapshot
@@ -133,7 +133,37 @@ class PostCommitSignals:
     blackboard_scopes: list[tuple[str | None, str | None]] = field(default_factory=list)
     def __bool__(self) -> bool:
         return bool(self.notifications or self.wakeup_reasons or self.cancel_run_ids or self.blackboard_scopes)
+def _snapshot_signals(bag: PostCommitSignals | None) -> PostCommitSignals | None:
+    if bag is None:
+        return None
+    return PostCommitSignals(dict(bag.notifications), list(bag.wakeup_reasons), list(bag.cancel_run_ids), list(bag.blackboard_scopes))
+def _hook_signal_tx_events(db: AsyncSession) -> None:
+    if db.info.get("_pcs_hooked"):
+        return
+    db.info["_pcs_hooked"] = True
+    sync = db.sync_session
+    snaps: dict[int, PostCommitSignals | None] = {}
+    @event.listens_for(sync, "after_transaction_create")
+    def _on_tx_create(_session: Any, tx: Any) -> None:
+        if getattr(tx, "nested", False):
+            snaps[id(tx)] = _snapshot_signals(db.info.get("_post_commit_signals"))
+    @event.listens_for(sync, "after_commit")
+    def _on_commit(_session: Any) -> None:
+        snaps.clear()
+    @event.listens_for(sync, "after_soft_rollback")
+    def _on_rollback(_session: Any, prev_tx: Any) -> None:
+        if getattr(prev_tx, "nested", False):
+            if id(prev_tx) in snaps:
+                snap = snaps.pop(id(prev_tx))
+                if snap is None:
+                    db.info.pop("_post_commit_signals", None)
+                else:
+                    db.info["_post_commit_signals"] = snap
+            return
+        snaps.clear()
+        db.info.pop("_post_commit_signals", None)
 def _signal_bag(db: AsyncSession) -> PostCommitSignals:
+    _hook_signal_tx_events(db)
     bag = db.info.get("_post_commit_signals")
     if not isinstance(bag, PostCommitSignals):
         bag = PostCommitSignals()

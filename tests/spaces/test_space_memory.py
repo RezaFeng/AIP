@@ -157,9 +157,9 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
             ).messages
 
             assert len(original_msgs) == 1  # 原消息列表绝不被污染
-            assert len(enriched_space) == 2 and enriched_space[-1] is original_msgs[-1]
-            assert len(enriched_child) == 2 and enriched_child[-1] is original_msgs[-1]
-            injected_part = enriched_space[0].parts[0]
+            assert len(enriched_space) == 2 and enriched_space[0] is original_msgs[0]
+            assert len(enriched_child) == 2 and enriched_child[0] is original_msgs[0]
+            injected_part = enriched_space[-1].parts[0]
             assert isinstance(injected_part, UserPromptPart) and isinstance(injected_part.content, str)
             assert "含税金额口径结算" in injected_part.content
 

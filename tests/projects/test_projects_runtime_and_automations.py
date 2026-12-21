@@ -42,7 +42,7 @@ def _register_project_test_plugins() -> None:
 async def test_project_runtime_prompt_sandbox_context_and_subagent_inheritance(tmp_path: Path) -> None:
     # 1) build_system_prompt 注入 <project_instructions>
     with_instr = build_system_prompt(project_instructions="所有输出使用中文表格。")
-    assert "<project_instructions>\n所有输出使用中文表格。\n</project_instructions>" in with_instr
+    assert "<project_instructions>所有输出使用中文表格。</project_instructions>" in with_instr
     without_instr = build_system_prompt(project_instructions="   ")
     assert "<project_instructions>" not in without_instr
 

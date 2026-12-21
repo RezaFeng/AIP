@@ -45,12 +45,12 @@ from app.schemas.blackboard import (
     render_blackboard_topics_markdown,
     safe_interrupt_kind,
 )
-from app.services.runtime.attempts import append_ag_ui_events
+from tests.support.ag_ui import append_ag_ui_events
 from app.services.runtime.contracts import (
+    _RUN_BLACKBOARD_PROVIDERS,
     iter_run_blackboard_providers,
     iter_run_context_providers,
     register_run_blackboard_provider,
-    unregister_run_blackboard_provider,
 )
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
@@ -136,7 +136,6 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                 claimed = await claim_run(db, main_run.id)
                 await record_run_usage(
                     db,
-                    claimed.id,
                     attempt_from_run(claimed),
                     total_tokens_delta=1500,
                     input_tokens_delta=1000,
@@ -640,7 +639,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
 
         call_counter = {"count": 0}
         orig_providers = list(iter_run_blackboard_providers())
-        unregister_run_blackboard_provider("sessions")
+        _RUN_BLACKBOARD_PROVIDERS.unregister("sessions")
 
         async def _counting_provider(db, run_obj, actor_id: int) -> dict[str, object] | None:
             del db, actor_id
@@ -684,7 +683,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
             bb_events = [b for b in blocks if b["event"] == "y-point.blackboard"]
             assert len(bb_events) >= 2
         finally:
-            unregister_run_blackboard_provider("sessions")
+            _RUN_BLACKBOARD_PROVIDERS.unregister("sessions")
             for idx, prov in enumerate(orig_providers):
                 register_run_blackboard_provider("sessions" if idx == 0 else f"restored_{idx}", prov)
 

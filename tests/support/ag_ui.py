@@ -28,7 +28,8 @@ from app.models.session import AgentSession
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 from app.services.runtime.lifecycle import get_owned_run
-from app.services.runtime.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
+from app.services.runtime.attempts import replay_ag_ui_frames
+from app.services.runtime.streaming.ag_ui import EVENT_ADAPTER
 from tests.support.paths import FIXTURES_DIR
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
 
@@ -214,7 +215,7 @@ async def _submission_stream(run_id, request, actor, db, **kwargs):
     """只截短观察连接，不替换授权、输入校验、数据库事务或 Worker。"""
     run = await get_owned_run(db, run_id, actor.id)
     after = kwargs.get("after", 0)
-    frames = await load_ag_ui_frames(db, run.id, after=after)
+    frames = await replay_ag_ui_frames(db, run.id, after=after, limit=500)
     encoder = EventEncoder()
     content = "".join(f"id: {run_id}:{frame['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(frame["event"])) for frame in frames)
     return StreamingResponse(iter([content]), media_type="text/event-stream")
@@ -260,3 +261,19 @@ async def resume_agent_run(client, run_id, *, decision="approve", expected_appro
         json={"kind": "tool_approval", "decision": decision},
         **kwargs,
     )
+
+
+async def append_ag_ui_events(
+    db,
+    run_id: str,
+    attempt,
+    events: Sequence[dict[str, Any]],
+    *,
+    allow_cancel_requested: bool = False,
+):
+    """Test helper replacing retired attempts.append_ag_ui_events using append_running_events."""
+    from app.services.runtime.attempts import append_running_events, build_ag_ui_draft, max_ag_ui_seq
+
+    seq = await max_ag_ui_seq(db, run_id)
+    drafts = [build_ag_ui_draft(ev, ag_ui_seq=seq + i) for i, ev in enumerate(events, 1)]
+    return await append_running_events(db, run_id, attempt, drafts, allow_cancel_requested=allow_cancel_requested)

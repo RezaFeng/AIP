@@ -37,7 +37,8 @@ from app.services.runtime.steps import (
 from app.services.runtime.steps import save_step_snapshot
 from app.services.mcp.tool_source import build_mcp_credential_ref, mcp_session_grant_token
 from app.services.runtime.interrupts import resolve_interrupt
-from app.services.runtime.attempts import claim_run, initialize_root_budget, load_root_budget_tracker
+from app.services.runtime.attempts import claim_run, load_root_budget_tracker
+from tests.support.v2 import initialize_root_budget
 from app.services.runtime.lifecycle import (
     RunConflictError,
     attempt_from_run,

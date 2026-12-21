@@ -27,7 +27,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
-from app.services.runtime.attempts import append_ag_ui_events
+from tests.support.ag_ui import append_ag_ui_events
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (

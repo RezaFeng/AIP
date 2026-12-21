@@ -382,8 +382,8 @@ async def test_post_commit_signals_clear_on_rollback_and_savepoint_rollback(tmp_
                     pass
             signals = pop_post_commit_signals(db)
             assert list(signals.notifications.keys()) == ["run-outer"]
-            assert signals.wakeups == ()
-            assert signals.blackboard_scopes == ((scope_sid, None),)
+            assert signals.wakeup_reasons == []
+            assert signals.blackboard_scopes == [(scope_sid, None)]
 
         # 3. 完整提交 + drain_run_notifications：黑板修订号提交后才递增
         async with env.sessions() as db:

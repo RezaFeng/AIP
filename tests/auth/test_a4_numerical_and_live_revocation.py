@@ -1144,10 +1144,11 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert sandbox_cfg.platform_max_cpus == 4.0
     assert sandbox_cfg.platform_max_memory_mib == 4096
 
-    # FairSchedulingPolicy 老化与保底份额
+    # FairSchedulingPolicy 精简扫描窗口默认参数
     sched = FairSchedulingPolicy()
-    assert sched.aging_step_seconds == 180.0
-    assert sched.background_min_share_interval == 8
+    assert sched.scan_multiplier == 4
+    assert sched.min_scan_window == 32
+    assert sched.max_scan_window == 256
 
 
 @pytest.mark.anyio

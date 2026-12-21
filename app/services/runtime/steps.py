@@ -438,9 +438,9 @@ class HarnessDeps:
     def is_control_tool(self, name: str) -> bool:
         spec = self.resolved_toolset.tool_specs.get(self.resolved_toolset.aliases.get(name, name))
         return bool(spec is not None and spec.control_plane)
-    def active_skill_allowed(self) -> frozenset[str]:
+    def active_skill_allowed(self) -> frozenset[str] | None:
         raw = self.state.active_skill_state.get("allowed_tools") if isinstance(self.state.active_skill_state, Mapping) else None
-        return frozenset(str(x) for x in raw if x) if isinstance(raw, list) else frozenset()
+        return frozenset(str(x) for x in raw if x) if isinstance(raw, list) else None
     @property
     def static_system_prompt(self) -> str:
         cfg = self.run_config
@@ -558,7 +558,7 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         return await run_governed_tool_call(
             sessions=deps.sessions, run_id=deps.run_config.run_id, owner_id=deps.run_config.owner_id,
             lease_token=deps.lease_token, settings=deps.settings, call=call, args=args, handler=handler,
-            spec=spec, active_skill_allowed=set(deps.active_skill_allowed()), managed_tool_names=deps.managed_tool_names,
+            spec=spec, active_skill_allowed=(set(sa) if (sa := deps.active_skill_allowed()) is not None else None), managed_tool_names=deps.managed_tool_names,
             session_allowed_names=deps.session_allowed_names, approved_call_ids=deps.approved_call_ids,
             approved_evidence=deps.approved_evidence, action_id=deps.current_step_action_ids.get(call.tool_call_id),
             tool_call_semaphore=deps.tool_call_semaphore or asyncio.Semaphore(8),

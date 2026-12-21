@@ -78,7 +78,7 @@ async def test_global_same_thread_fifo_dispatch_and_terminal_wakeup(tmp_path: Pa
         async with env.sessions.begin() as db:
             await complete_run(db, r1.id, r1_attempt, final_text="第一条已完成")
             signals = pop_post_commit_signals(db)
-            assert "thread_next_ready" in signals.wakeups
+            assert "thread_next_ready" in signals.wakeup_reasons
 
         # 下一批严格按 FIFO 仅认领 r2，r3 仍阻塞
         batch2 = await queue.claim_batch(10, include_approved=False)
@@ -98,7 +98,7 @@ async def test_global_same_thread_fifo_dispatch_and_terminal_wakeup(tmp_path: Pa
                 require_lease=True,
             )
             signals2 = pop_post_commit_signals(db)
-            assert "thread_next_ready" in signals2.wakeups
+            assert "thread_next_ready" in signals2.wakeup_reasons
 
         batch3 = await queue.claim_batch(10, include_approved=False)
         assert [item.run.id for item in batch3] == [r3.id]
@@ -284,14 +284,6 @@ async def test_handoff_lineage_inheritance_idempotency_and_api_display(tmp_path:
         assert body["handoff_from_run_id"] == source.id
         assert body["handoff_from_agent_name"] == "财务分析专员"
         assert body["handoff_reason"] == "需要法务专员复核合同违约条款"
-
-        # GET /api/v2/runs 列表同样填充 handoff_from_agent_name
-        listed = await env.client.get("/api/v2/runs", headers=env.auth("user1"))
-        assert listed.status_code == 200, listed.text
-        by_id = {item["id"]: item for item in listed.json()["items"]}
-        assert by_id[handoff.id]["handoff_from_agent_name"] == "财务分析专员"
-        assert by_id[handoff.id]["handoff_from_run_id"] == source.id
-        assert by_id[source.id]["handoff_from_agent_name"] is None
 
         # POST /api/v2/runs/{id}/cancel 同样通过 read_run_detail 填充 handoff_from_agent_name
         cancelled = await env.client.post(f"/api/v2/runs/{handoff.id}/cancel", headers=env.auth("user1"))

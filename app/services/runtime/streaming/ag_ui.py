@@ -135,6 +135,7 @@ class AGUIEventBridge:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._consumer_task: asyncio.Task[None] | None = None
         self._pending_live: dict[str, Any] | None = None
+        self._pending_pg: dict[str, Any] | None = None
         self._pending_chars = 0
         self._last_flush = time.monotonic()
         self._prev_seq = 0
@@ -211,6 +212,10 @@ class AGUIEventBridge:
             key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
             raw_delta = payload.get("delta")
             delta = raw_delta if isinstance(raw_delta, str) else ""
+            if self._pending_pg is not None and self._pending_pg.get("type") == ev_type and self._pending_pg.get(key_field) == payload.get(key_field):
+                self._pending_pg["delta"] = f"{self._pending_pg.get('delta', '')}{delta}"
+            else:
+                self._pending_pg = dict(payload)
             if self._pending_live is not None and self._pending_live.get("type") == ev_type and self._pending_live.get(key_field) == payload.get(key_field):
                 self._pending_live["delta"] = f"{self._pending_live.get('delta', '')}{delta}"
                 self._pending_chars += len(delta)
@@ -223,10 +228,18 @@ class AGUIEventBridge:
             return
         if self._pending_live is not None:
             await self._flush_live()
+        drafts: list[RunningEventDraft] = []
+        if self._pending_pg is not None:
+            pg_ev, self._pending_pg = self._pending_pg, None
+            if pg_ev.get("delta"):
+                pg_seq = self._prev_seq + 1
+                self._prev_seq = pg_seq
+                drafts.append(build_ag_ui_draft(pg_ev, ag_ui_seq=pg_seq))
         prev_seq = self._prev_seq
         seq = prev_seq + 1
         self._prev_seq = seq
-        if await self._persist_drafts([build_ag_ui_draft(payload, ag_ui_seq=seq)]):
+        drafts.append(build_ag_ui_draft(payload, ag_ui_seq=seq))
+        if await self._persist_drafts(drafts):
             await publish_ag_ui_frame(self._run_id, seq, prev_seq, payload)
     async def _consume(self) -> None:
         try:
@@ -235,6 +248,12 @@ class AGUIEventBridge:
         finally:
             if self._pending_live is not None:
                 await self._flush_live()
+            if self._pending_pg is not None:
+                pg_ev, self._pending_pg = self._pending_pg, None
+                if pg_ev.get("delta"):
+                    pg_seq = self._prev_seq + 1
+                    self._prev_seq = pg_seq
+                    await self._persist_drafts([build_ag_ui_draft(pg_ev, ag_ui_seq=pg_seq)])
     async def close(self, *, error: Exception | None = None, cancelled: bool = False) -> None:
         if self._closed:
             return

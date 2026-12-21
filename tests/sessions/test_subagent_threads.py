@@ -19,7 +19,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.services.artifacts.blob import read_blob
 from app.services.runtime.execution import execute_text_run
-from app.services.runtime.attempts import append_ag_ui_events
+from tests.support.ag_ui import append_ag_ui_events
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
