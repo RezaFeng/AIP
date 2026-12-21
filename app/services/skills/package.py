@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Skill 不可变能力包的纯领域解析、校验、规范化打包与内容寻址只读缓存（零数据库、零跨服务依赖）。"""
 
 from collections.abc import Mapping, Sequence
@@ -32,25 +31,25 @@ _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)",
 _MD_LINK_RE = re.compile(r"\]\(([^\s)]+)\)")
 SCRIPT_SUFFIXES = frozenset({".py", ".sh"})
 _IGNORED_DIRS, _IGNORED_LEAVES = frozenset({"__MACOSX", "__pycache__"}), frozenset({"thumbs.db", "desktop.ini"})
-TEXT_MEDIA_TYPES: dict[str, str] = {
-    **dict.fromkeys(".txt .ini .cfg .conf .rst .j2 .jinja .jinja2 .ps1 .bat .rb .go .rs .java .c .h .cpp .graphql .proto .tex".split(), "text/plain"),
-    **dict.fromkeys((".sh", ".bash", ".zsh"), "text/x-shellscript"), **dict.fromkeys((".yaml", ".yml"), "application/yaml"),
-    **dict.fromkeys((".xml", ".xsd", ".xsl", ".xslt", ".rng", ".dtd"), "application/xml"), **dict.fromkeys((".js", ".mjs", ".cjs"), "text/javascript"),
-    ".md": "text/markdown", ".py": "text/x-python", ".json": "application/json", ".toml": "application/toml", ".csv": "text/csv", ".sql": "application/sql",
-    ".tsv": "text/tab-separated-values", ".html": "text/html", ".css": "text/css", ".jsx": "text/jsx", ".ts": "text/typescript", ".tsx": "text/tsx",
-    ".svg": "image/svg+xml",
-}
-_ASSET_OVERRIDES: dict[str, str] = {
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ".ico": "image/x-icon", ".webp": "image/webp", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2",
-    ".gz": "application/gzip", ".sqlite": "application/vnd.sqlite3", ".parquet": "application/vnd.apache.parquet",
-}
+_T = "text/plain"
+_OO = "application/vnd.openxmlformats-officedocument."
+TEXT_MEDIA_TYPES: dict[str, str] = dict.fromkeys(
+    ".txt .ini .cfg .conf .rst .j2 .jinja .jinja2 .ps1 .bat .rb .go .rs .java .c .h .cpp .graphql .proto .tex".split(), _T
+)
+TEXT_MEDIA_TYPES |= dict.fromkeys((".sh", ".bash", ".zsh"), "text/x-shellscript") | dict.fromkeys((".yaml", ".yml"), "application/yaml")
+TEXT_MEDIA_TYPES |= dict.fromkeys(".xml .xsd .xsl .xslt .rng .dtd".split(), "application/xml") | dict.fromkeys((".js", ".mjs", ".cjs"), "text/javascript")
+TEXT_MEDIA_TYPES |= {".md": "text/markdown", ".py": "text/x-python", ".json": "application/json", ".toml": "application/toml", ".csv": "text/csv"}
+TEXT_MEDIA_TYPES |= {".sql": "application/sql", ".tsv": "text/tab-separated-values", ".html": "text/html", ".css": "text/css"}
+TEXT_MEDIA_TYPES |= {".jsx": "text/jsx", ".ts": "text/typescript", ".tsx": "text/tsx", ".svg": "image/svg+xml"}
+_ASSET_OVERRIDES: dict[str, str] = {".docx": f"{_OO}wordprocessingml.document", ".xlsx": f"{_OO}spreadsheetml.sheet"}
+_ASSET_OVERRIDES |= {".pptx": f"{_OO}presentationml.presentation", ".ico": "image/x-icon", ".webp": "image/webp"}
+_ASSET_OVERRIDES |= {".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2"}
+_ASSET_OVERRIDES |= {".gz": "application/gzip", ".sqlite": "application/vnd.sqlite3", ".parquet": "application/vnd.apache.parquet"}
 TEMPLATE_SKILL_MD = (
     "---\nname: example-skill\ndescription: 简要说明何时以及如何触发该技能\n---\n\n# 执行指南\n\n写明工作流步骤、关键约束与预期输出。\n\n"
     "- 详细规范见 [参考手册](references/guide.md)\n- 可在沙箱中通过 `run_command` 或 `execute_python` 执行 `scripts/validate.py`\n"
 )
+
 
 @dataclass(frozen=True, slots=True)
 class SkillFrontmatter:
@@ -59,6 +58,7 @@ class SkillFrontmatter:
     allowed_tools: tuple[str, ...]
     extra_metadata: dict[str, Any]
     body: str
+
 
 @dataclass(frozen=True, slots=True)
 class ParsedSkillPackage:
@@ -71,12 +71,14 @@ class ParsedSkillPackage:
     total_bytes: int
     warnings: tuple[str, ...]
 
+
 def normalize_package_path(path: str, *, allow_hidden: bool = False) -> str:
     v = unicodedata.normalize("NFC", path)
     bad = any(not p or (p in {".", ".."} if allow_hidden else p.startswith(".")) or ":" in p or len(p) > 128 for p in v.split("/"))
     if not v or len(v) > 255 or PurePosixPath(v).as_posix() != v or "\\" in v or v.startswith("/") or bad or any(ord(c) < 32 or ord(c) == 127 for c in v):
         raise ValueError("文件路径必须是无隐藏项、无目录跳转的相对路径")
     return v
+
 
 def _json_safe(v: Any) -> Any:
     if isinstance(v, (datetime, date)):
@@ -86,6 +88,7 @@ def _json_safe(v: Any) -> Any:
     if isinstance(v, dict):
         return {str(k): _json_safe(x) for k, x in v.items()}
     return v if (v is None or isinstance(v, (bool, int, float, str))) else str(v)
+
 
 def _parse_frontmatter(markdown: str) -> SkillFrontmatter:
     if (match := _FRONTMATTER_RE.match(markdown)) is None:
@@ -115,6 +118,7 @@ def _parse_frontmatter(markdown: str) -> SkillFrontmatter:
     extra = {str(k): _json_safe(v) for k, v in meta.items() if k not in {"name", "description", "allowed-tools"}}
     return SkillFrontmatter(name, desc.strip(), tuple(dict.fromkeys(allowed)), extra, markdown[match.end() :].lstrip("\r\n"))
 
+
 def pack_package_zip(files: Mapping[str, str | bytes], *, root_prefix: str = "") -> bytes:
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -124,12 +128,13 @@ def pack_package_zip(files: Mapping[str, str | bytes], *, root_prefix: str = "")
             zf.writestr(info, content.encode("utf-8") if isinstance(content, str) else content)
     return out.getvalue()
 
+
 def build_starter_template_zip() -> bytes:
-    return pack_package_zip({
-        "SKILL.md": TEMPLATE_SKILL_MD, "references/guide.md": "# 参考资料\n\n在此记录任务按需查阅的业务规范、口径说明或模板示例。\n",
-        "scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n',
-        "assets/README.md": "# 静态资产\n\n在此存放模板、Schema 或二进制素材，通过 load_skill 激活后将在沙箱 `/skills/<skill>/assets/` 只读可用。\n",
-    }, root_prefix="example-skill/")
+    files = {"SKILL.md": TEMPLATE_SKILL_MD, "references/guide.md": "# 参考资料\n\n在此记录任务按需查阅的业务规范、口径说明或模板示例。\n"}
+    files |= {"scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n'}
+    files |= {"assets/README.md": "# 静态资产\n\n在此存放模板、Schema 或二进制素材，通过 load_skill 激活后将在沙箱 `/skills/<skill>/assets/` 只读可用。\n"}
+    return pack_package_zip(files, root_prefix="example-skill/")
+
 
 def unpack_package_zip(data: bytes) -> dict[str, bytes]:
     if not data or len(data) > MAX_PACKAGE_BYTES:
@@ -178,9 +183,9 @@ def unpack_package_zip(data: bytes) -> dict[str, bytes]:
         raise ValueError("文件与目录路径冲突")
     return result
 
+
 def parse_skill_zip(raw_zip: bytes) -> ParsedSkillPackage:
-    files = unpack_package_zip(raw_zip)
-    text_bodies, manifest, has_scripts, total_bytes = {}, [], False, 0
+    files, text_bodies, manifest, has_scripts, total_bytes = unpack_package_zip(raw_zip), {}, [], False, 0
     for path in sorted(files):
         data, suffix = files[path], PurePosixPath(path).suffix.lower()
         total_bytes, is_script, decoded = total_bytes + len(data), path.startswith("scripts/") and suffix in SCRIPT_SUFFIXES, None
@@ -194,30 +199,46 @@ def parse_skill_zip(raw_zip: bytes) -> ParsedSkillPackage:
         elif (suffix in TEXT_MEDIA_TYPES or not suffix) and len(data) <= MAX_TEXT_BYTES and b"\x00" not in data:
             with suppress(UnicodeDecodeError):
                 decoded = data.decode("utf-8")
-        is_text = decoded is not None
-        kind = (SkillFileKind.INSTRUCTION if path == "SKILL.md" else SkillFileKind.REFERENCE if path.startswith("references/")
-                else SkillFileKind.SCRIPT if path.startswith("scripts/") else SkillFileKind.TEXT if is_text else SkillFileKind.ASSET)
-        guess = _ASSET_OVERRIDES.get(suffix) or mimetypes.guess_type(path)[0] or "application/octet-stream"
-        media = TEXT_MEDIA_TYPES.get(suffix, "text/plain") if is_text else guess
-        sha = hashlib.sha256(data).hexdigest()
-        entry: dict[str, Any] = {"path": path, "bytes": len(data), "sha256": sha, "is_text": is_text, "kind": kind.value, "media_type": media}
+        is_text, pfx = decoded is not None, path.split("/", 1)[0]
+        kind = (
+            SkillFileKind.INSTRUCTION
+            if path == "SKILL.md"
+            else {"references": SkillFileKind.REFERENCE, "scripts": SkillFileKind.SCRIPT}.get(pfx, SkillFileKind.TEXT if is_text else SkillFileKind.ASSET)
+        )
+        media = (
+            TEXT_MEDIA_TYPES.get(suffix, "text/plain")
+            if is_text
+            else (_ASSET_OVERRIDES.get(suffix) or mimetypes.guess_type(path)[0] or "application/octet-stream")
+        )
+        entry: dict[str, Any] = {
+            "path": path,
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "is_text": is_text,
+            "kind": kind.value,
+            "media_type": media,
+        }
         if decoded is not None:
             text_bodies[path], entry["lines"] = decoded, len(decoded.splitlines())
         has_scripts |= is_script
         manifest.append(entry)
     fm = _parse_frontmatter(text_bodies["SKILL.md"])
-    digest_raw = json.dumps([(r["path"], r["sha256"], r["bytes"]) for r in manifest], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    dig = hashlib.sha256(json.dumps([(r["path"], r["sha256"], r["bytes"]) for r in manifest], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     warnings = tuple(
-        f"{p}: 引用文件 {ref} 不在包内" for p, txt in text_bodies.items() if p.endswith(".md") for ref in _MD_LINK_RE.findall(txt)
+        f"{p}: 引用文件 {ref} 不在包内"
+        for p, txt in text_bodies.items()
+        if p.endswith(".md")
+        for ref in _MD_LINK_RE.findall(txt)
         if ":" not in ref and not ref.startswith("#") and (part := ref.split("#", 1)[0].strip()) and str(PurePosixPath(p).parent / part) not in files
     )
-    return ParsedSkillPackage(fm, manifest, hashlib.sha256(digest_raw).hexdigest(), pack_package_zip(files, root_prefix=f"{fm.name}/"), has_scripts,
-                              len(files), total_bytes, warnings)
+    return ParsedSkillPackage(fm, manifest, dig, pack_package_zip(files, root_prefix=f"{fm.name}/"), has_scripts, len(files), total_bytes, warnings)
+
 
 def package_cache_dir(content_hash: str, *, storage_dir: str = ".run-private/tool-sandbox") -> Path:
     if re.fullmatch(r"[a-f0-9]{64}", content_hash or "") is None:
         raise ValueError("Skill 包摘要无效")
     return resolve_sandbox_root(storage_dir) / SKILL_PACKAGE_CACHE_SUBDIR / content_hash
+
 
 def has_cached_package(target: Path, content_hash: str, *, expected_paths: Sequence[str] = ("SKILL.md",)) -> bool:
     if target.name != content_hash or target.is_symlink() or not target.is_dir():
@@ -227,6 +248,7 @@ def has_cached_package(target: Path, content_hash: str, *, expected_paths: Seque
     with suppress(OSError):
         os.utime(target, None)
     return True
+
 
 def materialize_package_cache(content_hash: str, canonical_zip: bytes, *, storage_dir: str = ".run-private/tool-sandbox") -> Path:
     target = package_cache_dir(content_hash, storage_dir=storage_dir)
@@ -260,12 +282,14 @@ def materialize_package_cache(content_hash: str, canonical_zip: bytes, *, storag
         return target
     finally:
         if staging.exists():
-            def _chmod(fn: Any, p: str, _exc: Any) -> None:
-                for path, m in ((Path(p).parent, 0o700), (Path(p), 0o700 if Path(p).is_dir() else 0o600)):
-                    if path.exists():
-                        os.chmod(path, m)
-                fn(p)
-            shutil.rmtree(staging, onexc=_chmod)
+            shutil.rmtree(
+                staging,
+                onexc=lambda fn, p, _e: (
+                    [os.chmod(x, m) for x, m in ((Path(p).parent, 0o700), (Path(p), 0o700 if Path(p).is_dir() else 0o600)) if x.exists()],
+                    fn(p),
+                ),
+            )
+
 
 def read_cached_file_bytes(package_dir: Path, rel_path: str) -> bytes:
     clean = normalize_package_path(rel_path)

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """记忆域策略引擎、五维授权适配器、写入门禁插件链与唯一写入入口。"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -14,22 +15,21 @@ from app.models.base import shanghai_now
 from app.models.memory import MemoryItem, MemoryScope
 from app.models.run import AgentRun
 from app.schemas.memory import MemoryScopeTargetIn
-from app.services.memory.protocols import (
-    MemoryActor, MemoryRuntimeSettings, ScopeKey, VisibleScopeContainer, WritePolicyContext,
-    get_scope_container_adapter, iter_write_policy_plugins, register_scope_container_adapter,
-)
-from app.services.memory.store_pg import (
-    EvidenceRef, MemoryWriteCommand, MemoryWriteResult, add_evidence, build_search_text,
-    enqueue_index_upsert, find_conflict, load_scopes, request_digest, scope_setting,
-)
+import app.services.memory.protocols as mp
+import app.services.memory.store_pg as spg
 from app.services.projects.files import find_owned_project
 from app.services.projects.service import list_owned_project_summaries
 from app.services.spaces.service import get_active_space_and_member, list_actor_space_summaries, require_space_admin
 
 SCOPE_PRIORITY: Mapping[str, int] = {
-    MemoryScopeKind.PROJECT_AGENT.value: 0, MemoryScopeKind.PROJECT.value: 1,
-    MemoryScopeKind.SPACE.value: 1, MemoryScopeKind.AGENT.value: 2, MemoryScopeKind.PERSONAL.value: 3,
+    MemoryScopeKind.PROJECT_AGENT.value: 0,
+    MemoryScopeKind.PROJECT.value: 1,
+    MemoryScopeKind.SPACE.value: 1,
+    MemoryScopeKind.AGENT.value: 2,
+    MemoryScopeKind.PERSONAL.value: 3,
 }
+
+
 class MemoryRunContext(NamedTuple):
     tenant_id: int
     user_id: int
@@ -38,48 +38,71 @@ class MemoryRunContext(NamedTuple):
     space_id: str | None
     session_id: str | None
     automation_id: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryAccessPlan:
     tenant_id: int
-    readable: tuple[ScopeKey, ...] = ()
-    general_target: ScopeKey | None = None
-    agent_target: ScopeKey | None = None
+    readable: tuple[mp.ScopeKey, ...] = ()
+    general_target: mp.ScopeKey | None = None
+    agent_target: mp.ScopeKey | None = None
     can_write: bool = False
     can_extract: bool = False
     review_required: bool = False
     owner_user_id: int | None = None
     disabled_reason: str | None = None
+
     @property
-    def enabled(self) -> bool: return self.disabled_reason is None and bool(self.readable)
+    def enabled(self) -> bool:
+        return self.disabled_reason is None and bool(self.readable)
+
+
 def plan_root_access(ctx: MemoryRunContext, *, project_mode: ProjectMemoryMode = ProjectMemoryMode.DEFAULT) -> MemoryAccessPlan:
     if ctx.space_id and ctx.project_id:
         return MemoryAccessPlan(ctx.tenant_id, disabled_reason="space_and_project_conflict")
     if ctx.space_id:
-        sk = ScopeKey.space(ctx.space_id)
+        sk = mp.ScopeKey.space(ctx.space_id)
         return MemoryAccessPlan(ctx.tenant_id, (sk,), sk, None, True, False, True)
     if not ctx.session_id:
         return MemoryAccessPlan(ctx.tenant_id, disabled_reason="ephemeral_run")
-    personal = (ScopeKey.personal(ctx.user_id),) + ((ScopeKey.agent(ctx.user_id, ctx.agent_id),) if ctx.agent_id else ())
+    personal = (mp.ScopeKey.personal(ctx.user_id),) + ((mp.ScopeKey.agent(ctx.user_id, ctx.agent_id),) if ctx.agent_id else ())
     if ctx.project_id:
-        pkeys = (ScopeKey.project(ctx.project_id),) + ((ScopeKey.project_agent(ctx.project_id, ctx.agent_id),) if ctx.agent_id else ())
+        pkeys = (mp.ScopeKey.project(ctx.project_id),) + ((mp.ScopeKey.project_agent(ctx.project_id, ctx.agent_id),) if ctx.agent_id else ())
         readable = pkeys if project_mode == ProjectMemoryMode.PROJECT_ISOLATED else pkeys + personal
         return MemoryAccessPlan(ctx.tenant_id, readable, pkeys[0], pkeys[1] if len(pkeys) > 1 else None, True, True, False, ctx.user_id)
     return MemoryAccessPlan(ctx.tenant_id, personal, personal[0], personal[1] if len(personal) > 1 else None, True, True, False, ctx.user_id)
+
+
 def derive_delegated_access(parent: MemoryAccessPlan, *, child_agent_id: int | None) -> MemoryAccessPlan:
     if not parent.enabled:
         return MemoryAccessPlan(parent.tenant_id, disabled_reason=parent.disabled_reason or "parent_memory_disabled")
-    deduped = tuple(dict.fromkeys(
-        x for k in parent.readable for x in (
-            (k,) if k.kind == MemoryScopeKind.SPACE.value
-            else ((k, ScopeKey.project_agent(k.subject_key, child_agent_id)) if child_agent_id else (k,)) if k.kind == MemoryScopeKind.PROJECT.value
-            else ((k, ScopeKey.agent(int(k.subject_key), child_agent_id)) if child_agent_id else (k,)) if k.kind == MemoryScopeKind.PERSONAL.value else ()
+    deduped = tuple(
+        dict.fromkeys(
+            x
+            for k in parent.readable
+            for x in (
+                (k,)
+                if k.kind == MemoryScopeKind.SPACE.value
+                else ((k, mp.ScopeKey.project_agent(k.subject_key, child_agent_id)) if child_agent_id else (k,))
+                if k.kind == MemoryScopeKind.PROJECT.value
+                else ((k, mp.ScopeKey.agent(int(k.subject_key), child_agent_id)) if child_agent_id else (k,))
+                if k.kind == MemoryScopeKind.PERSONAL.value
+                else ()
+            )
         )
-    ))
-    return (MemoryAccessPlan(parent.tenant_id, deduped, owner_user_id=parent.owner_user_id) if deduped
-            else MemoryAccessPlan(parent.tenant_id, disabled_reason="no_inheritable_container"))
+    )
+    return (
+        MemoryAccessPlan(parent.tenant_id, deduped, owner_user_id=parent.owner_user_id)
+        if deduped
+        else MemoryAccessPlan(parent.tenant_id, disabled_reason="no_inheritable_container")
+    )
+
+
 class _ScopeAdapter:
-    def __init__(self, scope_kind: str) -> None: self.scope_kind = scope_kind
-    async def verify_access(self, db: AsyncSession, actor: MemoryActor, subject_key: str, *, manage: bool, lock: bool = False) -> None:
+    def __init__(self, scope_kind: str) -> None:
+        self.scope_kind = scope_kind
+
+    async def verify_access(self, db: AsyncSession, actor: mp.MemoryActor, subject_key: str, *, manage: bool, lock: bool = False) -> None:
         if self.scope_kind in (MemoryScopeKind.PERSONAL.value, MemoryScopeKind.AGENT.value):
             if subject_key != str(actor.user_id):
                 raise CustomException(status_code=404, error_code="NOT_FOUND", detail="记忆不存在")
@@ -90,22 +113,33 @@ class _ScopeAdapter:
             _, member = await get_active_space_and_member(db, subject_key, actor.user_id, for_update=lock)
             if manage:
                 require_space_admin(member)
-    async def list_visible_containers(self, db: AsyncSession, actor: MemoryActor) -> Sequence[VisibleScopeContainer]:
+
+    async def list_visible_containers(self, db: AsyncSession, actor: mp.MemoryActor) -> Sequence[mp.VisibleScopeContainer]:
         if self.scope_kind == MemoryScopeKind.PERSONAL.value:
-            return (VisibleScopeContainer(self.scope_kind, str(int(actor.user_id)), "个人通用记忆", True, False),)
+            return (mp.VisibleScopeContainer(self.scope_kind, str(int(actor.user_id)), "个人通用记忆", True, False),)
         if self.scope_kind in (MemoryScopeKind.PROJECT.value, MemoryScopeKind.PROJECT_AGENT.value):
-            return tuple(VisibleScopeContainer(MemoryScopeKind.PROJECT.value, pid, name, True, bool(arch))
-                         for pid, name, arch in await list_owned_project_summaries(db, actor.user_id) if not arch)
+            return tuple(
+                mp.VisibleScopeContainer(MemoryScopeKind.PROJECT.value, pid, name, True, bool(arch))
+                for pid, name, arch in await list_owned_project_summaries(db, actor.user_id)
+                if not arch
+            )
         if self.scope_kind == MemoryScopeKind.SPACE.value:
-            return tuple(VisibleScopeContainer(MemoryScopeKind.SPACE.value, sid, title, role in ("owner", "admin"), bool(arch))
-                         for sid, title, role, arch in await list_actor_space_summaries(db, actor.user_id) if not arch)
+            return tuple(
+                mp.VisibleScopeContainer(MemoryScopeKind.SPACE.value, sid, title, role in ("owner", "admin"), bool(arch))
+                for sid, title, role, arch in await list_actor_space_summaries(db, actor.user_id)
+                if not arch
+            )
         return ()
+
+
 def register_builtin_scope_adapters() -> None:
     for kind in MemoryScopeKind:
-        register_scope_container_adapter(_ScopeAdapter(kind.value))
+        mp.register_scope_container_adapter(_ScopeAdapter(kind.value))
+
+
 async def authorize_scope_target(
-    db: AsyncSession, actor: MemoryActor, target: MemoryScopeTargetIn, *, manage: bool, lock: bool = False,
-) -> tuple[ScopeKey, int | None]:
+    db: AsyncSession, actor: mp.MemoryActor, target: MemoryScopeTargetIn, *, manage: bool, lock: bool = False
+) -> tuple[mp.ScopeKey, int | None]:
     kind = MemoryScopeKind(target.kind)
     for bad, msg in (
         (kind in (MemoryScopeKind.AGENT, MemoryScopeKind.PROJECT_AGENT) and not target.agent_id, "Agent 专属范围必须提供 agent_id"),
@@ -116,35 +150,42 @@ async def authorize_scope_target(
             raise CustomException(status_code=422, error_code="MEMORY_SCOPE_INVALID", detail=msg)
     if kind in (MemoryScopeKind.PROJECT, MemoryScopeKind.PROJECT_AGENT):
         sub, owner = str(target.project_id), actor.user_id
-        key = ScopeKey.project(sub) if kind == MemoryScopeKind.PROJECT else ScopeKey.project_agent(sub, int(target.agent_id or 0))
+        key = mp.ScopeKey.project(sub) if kind == MemoryScopeKind.PROJECT else mp.ScopeKey.project_agent(sub, int(target.agent_id or 0))
     elif kind == MemoryScopeKind.SPACE:
-        sub, owner, key = str(target.space_id), None, ScopeKey.space(str(target.space_id))
+        sub, owner, key = str(target.space_id), None, mp.ScopeKey.space(str(target.space_id))
     else:
         sub, owner = str(actor.user_id), actor.user_id
-        key = ScopeKey.agent(actor.user_id, int(target.agent_id or 0)) if kind == MemoryScopeKind.AGENT else ScopeKey.personal(actor.user_id)
-    if (adapter := get_scope_container_adapter(kind.value)) is not None:
+        key = mp.ScopeKey.agent(actor.user_id, int(target.agent_id or 0)) if kind == MemoryScopeKind.AGENT else mp.ScopeKey.personal(actor.user_id)
+    if (adapter := mp.get_scope_container_adapter(kind.value)) is not None:
         await adapter.verify_access(db, actor, sub, manage=manage, lock=lock)
     return key, owner
-async def authorize_scope_row(db: AsyncSession, actor: MemoryActor, scope: MemoryScope, *, manage: bool, lock_member: bool = False) -> None:
+
+
+async def authorize_scope_row(db: AsyncSession, actor: mp.MemoryActor, scope: MemoryScope, *, manage: bool, lock_member: bool = False) -> None:
     if MemoryScopeKind(scope.kind) in (MemoryScopeKind.PERSONAL, MemoryScopeKind.AGENT):
         if scope.owner_user_id != actor.user_id or scope.subject_key != str(actor.user_id):
             raise CustomException(status_code=404, error_code="NOT_FOUND", detail="记忆不存在")
         return
-    if (adapter := get_scope_container_adapter(scope.kind)) is None:
+    if (adapter := mp.get_scope_container_adapter(scope.kind)) is None:
         raise CustomException(status_code=404, error_code="NOT_FOUND", detail="记忆不存在")
     await adapter.verify_access(db, actor, scope.subject_key, manage=manage, lock=lock_member)
-async def resolve_run_access_plan(db: AsyncSession, run: AgentRun, *, settings: MemoryRuntimeSettings) -> MemoryAccessPlan:
+
+
+async def resolve_run_access_plan(db: AsyncSession, run: AgentRun, *, settings: mp.MemoryRuntimeSettings) -> MemoryAccessPlan:
     tid = int(run.tenant_id)
     if run.parent_run_id:
         parent = await db.get(AgentRun, run.parent_run_id)
-        return (MemoryAccessPlan(tid, disabled_reason="parent_run_unavailable") if (parent is None or int(parent.tenant_id) != tid)
-                else derive_delegated_access(await resolve_run_access_plan(db, parent, settings=settings), child_agent_id=run.agent_id))
+        return (
+            MemoryAccessPlan(tid, disabled_reason="parent_run_unavailable")
+            if (parent is None or int(parent.tenant_id) != tid)
+            else derive_delegated_access(await resolve_run_access_plan(db, parent, settings=settings), child_agent_id=run.agent_id)
+        )
     if run.automation_id and not settings.automation_recall_enabled:
         return MemoryAccessPlan(tid, disabled_reason="automation_recall_disabled")
     ctx = MemoryRunContext(tid, int(run.owner_id), run.agent_id, run.project_id, run.space_id, run.session_id, run.automation_id)
-    pk = ScopeKey.project(ctx.project_id) if (ctx.project_id and not ctx.space_id) else None
-    p_scope = (await load_scopes(db, tid, [pk])).get(pk) if pk is not None else None
-    if not (plan := plan_root_access(ctx, project_mode=ProjectMemoryMode(scope_setting(p_scope, "project_mode")))).enabled:
+    pk = mp.ScopeKey.project(ctx.project_id) if (ctx.project_id and not ctx.space_id) else None
+    p_scope = (await spg.load_scopes(db, tid, [pk])).get(pk) if pk is not None else None
+    if not (plan := plan_root_access(ctx, project_mode=ProjectMemoryMode(spg.scope_setting(p_scope, "project_mode")))).enabled:
         return plan
     if run.project_id and ((proj := await find_owned_project(db, run.project_id, run.owner_id)) is None or proj.archived):
         return MemoryAccessPlan(tid, disabled_reason="project_unavailable" if proj is None else "project_archived")
@@ -154,11 +195,18 @@ async def resolve_run_access_plan(db: AsyncSession, run: AgentRun, *, settings: 
         except CustomException:
             return MemoryAccessPlan(tid, disabled_reason="space_membership_revoked")
     return derive_delegated_access(plan, child_agent_id=run.agent_id) if run.automation_id else plan
+
+
 async def readable_scope_map(db: AsyncSession, plan: MemoryAccessPlan) -> dict[int, MemoryScope]:
-    return ({int(s.id): s for s in (await load_scopes(db, plan.tenant_id, plan.readable)).values() if not s.archived and bool(scope_setting(s, "enabled"))}
-            if plan.enabled else {})
+    return (
+        {int(s.id): s for s in (await spg.load_scopes(db, plan.tenant_id, plan.readable)).values() if not s.archived and bool(spg.scope_setting(s, "enabled"))}
+        if plan.enabled
+        else {}
+    )
+
+
 def decide_write_state(
-    scope_kind: str, learning_mode: str, *, kind: str, origin: str, long_term: bool, pref_key: str | None, has_conflict: bool,
+    scope_kind: str, learning_mode: str, *, kind: str, origin: str, long_term: bool, pref_key: str | None, has_conflict: bool
 ) -> MemoryItemState | None:
     if not long_term:
         return None
@@ -173,11 +221,23 @@ def decide_write_state(
         ok = origin == MemoryItemOrigin.TOOL.value or bool(pref_key) or mode == MemoryLearningMode.AUTO
         return MemoryItemState.ACTIVE if ok else MemoryItemState.PENDING_REVIEW
     return MemoryItemState.ACTIVE if (mode == MemoryLearningMode.AUTO and kind == MemoryKind.EXPERIENCE.value) else MemoryItemState.PENDING_REVIEW
+
+
 async def write_memory(
-    db: AsyncSession, scope: MemoryScope, cmd: MemoryWriteCommand, *, origin: MemoryItemOrigin, long_term: bool,
-    actor_user_id: int | None, agent_id: int | None, evidence: Sequence[EvidenceRef], generation: str,
-    forced_state: MemoryItemState | None = None, extractor_version: str | None = None, review_note: str | None = None,
-) -> MemoryWriteResult:
+    db: AsyncSession,
+    scope: MemoryScope,
+    cmd: spg.MemoryWriteCommand,
+    *,
+    origin: MemoryItemOrigin,
+    long_term: bool,
+    actor_user_id: int | None,
+    agent_id: int | None,
+    evidence: Sequence[spg.EvidenceRef],
+    generation: str,
+    forced_state: MemoryItemState | None = None,
+    extractor_version: str | None = None,
+    review_note: str | None = None,
+) -> spg.MemoryWriteResult:
     for bad, code, msg in (
         (cmd.kind not in {k.value for k in MemoryKind}, "MEMORY_KIND_INVALID", "不支持的记忆类别"),
         (not cmd.subject.strip() or not cmd.content.strip(), "MEMORY_CONTENT_REQUIRED", "记忆主题与正文不能为空"),
@@ -185,47 +245,78 @@ async def write_memory(
     ):
         if bad:
             raise CustomException(status_code=422, error_code=code, detail=msg)
-    if cmd.operation_key and (replay := await db.scalar(select(MemoryItem).where(
-        MemoryItem.tenant_id == scope.tenant_id, MemoryItem.scope_id == scope.id, MemoryItem.operation_key == cmd.operation_key,
-    ))) is not None:
-        if replay.request_digest != request_digest(cmd, target_item_id=replay.target_item_id):
-            raise CustomException(status_code=409, error_code="IDEMPOTENCY_KEY_REUSED", detail="幂等键已用于不同内容的写入")
-        return MemoryWriteResult(replay, replay.state, replayed=True)
-    conflict = await find_conflict(db, scope, cmd)
+    if cmd.operation_key:
+        rep_c = (MemoryItem.tenant_id == scope.tenant_id, MemoryItem.scope_id == scope.id, MemoryItem.operation_key == cmd.operation_key)
+        if (replay := await db.scalar(select(MemoryItem).where(*rep_c))) is not None:
+            if replay.request_digest != spg.request_digest(cmd, target_item_id=replay.target_item_id):
+                raise CustomException(status_code=409, error_code="IDEMPOTENCY_KEY_REUSED", detail="幂等键已用于不同内容的写入")
+            return spg.MemoryWriteResult(replay, replay.state, replayed=True)
+    conflict = await spg.find_conflict(db, scope, cmd)
     if conflict is not None and conflict.content.strip() == cmd.content.strip() and (conflict.applies_when or "") == (cmd.applies_when or ""):
         await db.flush()
-        add_evidence(db, conflict, evidence)
+        spg.add_evidence(db, conflict, evidence)
         await db.flush()
-        return MemoryWriteResult(conflict, "merged")
+        return spg.MemoryWriteResult(conflict, "merged")
     if forced_state is not None:
         state: MemoryItemState | None = forced_state
     else:
-        ctx = WritePolicyContext(
-            scope.kind, str(scope_setting(scope, "learning_mode")), cmd.kind, origin.value, long_term, cmd.pref_key,
-            conflict is not None, cmd.subject.strip(), cmd.content.strip(), (cmd.applies_when or "").strip() or None,
+        ctx = mp.WritePolicyContext(
+            scope.kind,
+            str(spg.scope_setting(scope, "learning_mode")),
+            cmd.kind,
+            origin.value,
+            long_term,
+            cmd.pref_key,
+            conflict is not None,
+            cmd.subject.strip(),
+            cmd.content.strip(),
+            (cmd.applies_when or "").strip() or None,
         )
-        ov = next((o for p in iter_write_policy_plugins() if (o := p.decide_state(ctx)) is not None), None)
+        ov = next((o for p in mp.iter_write_policy_plugins() if (o := p.decide_state(ctx)) is not None), None)
         state = (
-            (ov if ov in (MemoryItemState.ACTIVE, MemoryItemState.PENDING_REVIEW) else None) if ov is not None
-            else decide_write_state(ctx.scope_kind, ctx.learning_mode, kind=ctx.kind, origin=ctx.origin,
-                                    long_term=ctx.long_term, pref_key=ctx.pref_key, has_conflict=ctx.has_conflict)
+            (ov if ov in (MemoryItemState.ACTIVE, MemoryItemState.PENDING_REVIEW) else None)
+            if ov is not None
+            else decide_write_state(
+                ctx.scope_kind,
+                ctx.learning_mode,
+                kind=ctx.kind,
+                origin=ctx.origin,
+                long_term=ctx.long_term,
+                pref_key=ctx.pref_key,
+                has_conflict=ctx.has_conflict,
+            )
         )
     if state is None:
-        return MemoryWriteResult(None, "skipped")
+        return spg.MemoryWriteResult(None, "skipped")
     if forced_state is None and state == MemoryItemState.ACTIVE and conflict is not None:
         state = MemoryItemState.PENDING_REVIEW
     target = conflict if forced_state is None and state == MemoryItemState.PENDING_REVIEW and conflict is not None else None
-    tid_ref, now = (int(target.id) if target is not None else None), shanghai_now(naive=True)
+    tid_ref, now, active = (int(target.id) if target is not None else None), shanghai_now(naive=True), state == MemoryItemState.ACTIVE
     item = MemoryItem(
-        tenant_id=int(scope.tenant_id), scope_id=int(scope.id), kind=cmd.kind, subject=cmd.subject.strip()[:255],
-        content=cmd.content.strip(), applies_when=(cmd.applies_when or "").strip()[:512] or None, pref_key=cmd.pref_key,
-        valid_from=cmd.valid_from, valid_to=cmd.valid_to, revision=1, state=state.value, pinned=bool(cmd.pinned),
-        target_item_id=tid_ref, expected_revision=int(target.revision) if target is not None else None,
-        operation_key=cmd.operation_key, request_digest=request_digest(cmd, target_item_id=tid_ref) if cmd.operation_key else None,
-        origin=origin.value, proposed_by_agent_id=agent_id, created_by_user_id=actor_user_id,
-        confirmed_by_user_id=actor_user_id if state == MemoryItemState.ACTIVE else None,
-        confirmed_at=now if state == MemoryItemState.ACTIVE else None, extractor_version=extractor_version, review_note=review_note,
-        search_text=build_search_text(cmd.subject, cmd.content, cmd.applies_when) if state == MemoryItemState.ACTIVE else "",
+        tenant_id=int(scope.tenant_id),
+        scope_id=int(scope.id),
+        kind=cmd.kind,
+        subject=cmd.subject.strip()[:255],
+        content=cmd.content.strip(),
+        applies_when=(cmd.applies_when or "").strip()[:512] or None,
+        pref_key=cmd.pref_key,
+        valid_from=cmd.valid_from,
+        valid_to=cmd.valid_to,
+        revision=1,
+        state=state.value,
+        pinned=bool(cmd.pinned),
+        target_item_id=tid_ref,
+        expected_revision=int(target.revision) if target is not None else None,
+        operation_key=cmd.operation_key,
+        request_digest=spg.request_digest(cmd, target_item_id=tid_ref) if cmd.operation_key else None,
+        origin=origin.value,
+        proposed_by_agent_id=agent_id,
+        created_by_user_id=actor_user_id,
+        confirmed_by_user_id=actor_user_id if active else None,
+        confirmed_at=now if active else None,
+        extractor_version=extractor_version,
+        review_note=review_note,
+        search_text=spg.build_search_text(cmd.subject, cmd.content, cmd.applies_when) if active else "",
     )
     try:
         async with db.begin_nested():
@@ -233,8 +324,8 @@ async def write_memory(
             await db.flush()
     except IntegrityError:
         raise CustomException(status_code=409, error_code="MEMORY_WRITE_CONFLICT", detail="同一范围的偏好或幂等键并发写入冲突，请重试") from None
-    add_evidence(db, item, evidence)
+    spg.add_evidence(db, item, evidence)
     if state == MemoryItemState.ACTIVE:
-        await enqueue_index_upsert(db, item, generation=generation)
+        await spg.enqueue_index_upsert(db, item, generation=generation)
     await db.flush()
-    return MemoryWriteResult(item, state.value)
+    return spg.MemoryWriteResult(item, state.value)

@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """纯零数据库内容编解码引擎：格式注册表、魔数/ZIP 炸弹校验、文档纯文本提取与视觉缩放。"""
+
 from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 import io
 import mimetypes
@@ -26,27 +27,45 @@ import pymupdf
 from app.core.custom_exception import CustomException
 from app.core.registry import PluginSlot
 from app.core.settings import MAX_UPLOAD_FILES, ArtifactStorageSettings as _Cfg
+
+
 class ArtifactError(CustomException):
     status_code, custom_code, error_code = 400, 10006, "BAD_REQUEST"
+
     def __init__(self, detail: str = "文件处理异常", *, status_code: int | None = None, custom_code: int | None = None, error_code: str | None = None) -> None:
         st = self.__class__.status_code if status_code is None else status_code
         code = error_code if error_code is not None else (None if st != self.__class__.status_code else self.__class__.error_code)
         super().__init__(status_code=st, detail=detail, custom_code=self.__class__.custom_code if custom_code is None else custom_code, error_code=code)
         Exception.__init__(self, detail)
+
     def __str__(self) -> str:
         return str(self.detail)
+
+
 class ArtifactValidationError(ArtifactError, ValueError):
     status_code, custom_code, error_code = 422, 10006, "VALIDATION_ERROR"
+
+
 class ArtifactNotFoundError(ArtifactError):
     status_code, custom_code, error_code = 404, 10002, "NOT_FOUND"
+
+
 class ArtifactConflictError(ArtifactError):
     status_code, custom_code, error_code = 409, 10005, "CONFLICT"
+
+
 class ArtifactQuotaExceededError(ArtifactValidationError): ...
+
+
 class ArtifactTooLargeError(ArtifactValidationError):
     status_code, custom_code, error_code = 413, 10005, "PAYLOAD_TOO_LARGE"
+
+
 def _req(cond: bool, msg: str, err: type[Exception] = ArtifactValidationError) -> None:
     if not cond:
         raise err(msg)
+
+
 CODEC_VERSION, VISION_CODEC_VERSION, MAX_FILES = 5, 1, MAX_UPLOAD_FILES
 MAX_IMAGE_BYTES, MAX_UPLOAD_IMAGE_BYTES = 2 * 1024 * 1024, 20 * 1024 * 1024
 MAX_VISION_IMAGE_DIMENSION, MAX_UPLOAD_IMAGE_DIMENSION = 2048, 8192
@@ -58,6 +77,8 @@ MAX_PROGRESSIVE_PDF_PAGES, MAX_PROGRESSIVE_PPTX_SLIDES = 500, 200
 MAX_PROGRESSIVE_XLSX_SHEETS, MAX_PROGRESSIVE_XLSX_ROWS_PER_SHEET, MAX_PROGRESSIVE_XLSX_COLS = 20, 10_000, 128
 ZIP_MAX_ENTRIES, ZIP_MAX_UNCOMPRESSED_BYTES = 5000, 1024 * 1024 * 1024
 _ZIP_ERRORS = (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error, NotImplementedError)
+
+
 @dataclass(frozen=True, slots=True)
 class MediaFormatSpec:
     extension: str
@@ -66,70 +87,106 @@ class MediaFormatSpec:
     context_mode: str
     office_required_entry: str | None = None
     pillow_format: str | None = None
+
+
+_TEXT_SPECS = (
+    ".txt:text/plain .md:text/markdown .csv:text/csv .tsv:text/tab-separated-values .json:application/json .yaml:application/yaml .yml:application/yaml "
+    ".xml:application/xml .html:text/html .svg:image/svg+xml .sql:application/sql .py:text/x-python .js:text/javascript .ts:text/typescript"
+)
+_IMG_SPECS = ((".png", "image/png", "PNG"), (".jpg", "image/jpeg", "JPEG"), (".jpeg", "image/jpeg", "JPEG"), (".webp", "image/webp", "WEBP"))
+_OFFICE_SPECS = (
+    (".docx", DOCX_MEDIA_TYPE, "word/document.xml"),
+    (".xlsx", XLSX_MEDIA_TYPE, "xl/workbook.xml"),
+    (".pptx", PPTX_MEDIA_TYPE, "ppt/presentation.xml"),
+)
 _FORMAT_SPECS: tuple[MediaFormatSpec, ...] = (
-    *(MediaFormatSpec(ext, mt, "utf8_text", "text") for ext, mt in (
-        (".txt", "text/plain"), (".md", "text/markdown"), (".csv", "text/csv"), (".tsv", "text/tab-separated-values"), (".json", "application/json"),
-        (".yaml", "application/yaml"), (".yml", "application/yaml"), (".xml", "application/xml"), (".html", "text/html"), (".svg", "image/svg+xml"),
-        (".sql", "application/sql"), (".py", "text/x-python"), (".js", "text/javascript"), (".ts", "text/typescript"))),
+    *(MediaFormatSpec(ext, mt, "utf8_text", "text") for ext, _, mt in (s.partition(":") for s in _TEXT_SPECS.split())),
     MediaFormatSpec(".pdf", "application/pdf", "pdf", "text"),
-    MediaFormatSpec(".docx", DOCX_MEDIA_TYPE, "office_zip", "text", office_required_entry="word/document.xml"),
-    MediaFormatSpec(".xlsx", XLSX_MEDIA_TYPE, "office_zip", "text", office_required_entry="xl/workbook.xml"),
-    MediaFormatSpec(".pptx", PPTX_MEDIA_TYPE, "office_zip", "text", office_required_entry="ppt/presentation.xml"),
+    *(MediaFormatSpec(e, m, "office_zip", "text", office_required_entry=r) for e, m, r in _OFFICE_SPECS),
     MediaFormatSpec(".zip", "application/zip", "zip", "none"),
-    *(MediaFormatSpec(ext, mt, "image", "image", pillow_format=pf) for ext, mt, pf in (
-        (".png", "image/png", "PNG"), (".jpg", "image/jpeg", "JPEG"), (".jpeg", "image/jpeg", "JPEG"), (".webp", "image/webp", "WEBP"))))
+    *(MediaFormatSpec(ext, mt, "image", "image", pillow_format=pf) for ext, mt, pf in _IMG_SPECS),
+)
 BLOCKED_FILE_EXTENSIONS: frozenset[str] = frozenset(
     ".exe .dll .msi .msp .com .scr .cpl .pif .bat .cmd .vbs .vbe .jse .wsf .wsh .hta .lnk .ps1 .psm1 .psd1 .reg .inf .app .dmg "
-    ".pkg .iso .img .so .dylib .sys .drv .elf .deb .rpm .apk .ipa".split())
+    ".pkg .iso .img .so .dylib .sys .drv .elf .deb .rpm .apk .ipa".split()
+)
 GENERATED_SKIP_EXTENSIONS: frozenset[str] = BLOCKED_FILE_EXTENSIONS | frozenset(".tmp .temp .bak .swp .swo .pyc .pyo .lock .part .crdownload".split())
 SAFE_INLINE_MEDIA_TYPES: frozenset[str] = frozenset(
-    ("application/pdf image/png image/jpeg image/webp image/gif text/plain text/markdown text/csv "
-     "text/tab-separated-values application/json application/yaml").split())
+    (
+        "application/pdf image/png image/jpeg image/webp image/gif text/plain text/markdown text/csv "
+        "text/tab-separated-values application/json application/yaml"
+    ).split()
+)
 MEDIA_FORMAT_REGISTRY: dict[str, MediaFormatSpec] = {s.extension: s for s in _FORMAT_SPECS}
 MEDIA_TYPES = GENERATED_MEDIA_TYPES = {s.extension: s.media_type for s in _FORMAT_SPECS}
 UTF8_TEXT_MEDIA_TYPES = frozenset(s.media_type for s in _FORMAT_SPECS if s.validator_kind == "utf8_text" and s.media_type != "text/html")
 CONTEXT_MEDIA_TYPES = GENERATED_CONTEXT_MEDIA_TYPES = frozenset(s.media_type for s in _FORMAT_SPECS if s.context_mode == "text")
 IMAGE_CONTEXT_MEDIA_TYPES = frozenset(s.media_type for s in _FORMAT_SPECS if s.context_mode == "image")
+
+
 def _cfg(settings: _Cfg | None) -> _Cfg:
     return settings if settings is not None else _Cfg()
+
+
 def upload_max_bytes(settings: _Cfg | None = None) -> int:
     return _cfg(settings).upload_max_bytes
+
+
 def image_upload_max_bytes(settings: _Cfg | None = None) -> int:
     return min((a := _cfg(settings)).image_upload_max_bytes, a.upload_max_bytes)
+
+
 def upload_limit_for_filename(filename: str, settings: _Cfg | None = None) -> int:
     return image_upload_max_bytes(settings) if MEDIA_TYPES.get(Path(filename).suffix.lower()) in IMAGE_CONTEXT_MEDIA_TYPES else upload_max_bytes(settings)
+
+
 def generated_max_bytes(settings: _Cfg | None = None) -> int:
     return max((a := _cfg(settings)).generated_max_bytes, a.upload_max_bytes)
+
+
 def artifact_read_max_bytes(settings: _Cfg | None = None) -> int:
     return max(upload_max_bytes(settings), generated_max_bytes(settings))
+
+
 def context_max_bytes(settings: _Cfg | None = None) -> int:
     return _cfg(settings).attachment_context_max_bytes
+
+
 def _guess_media_type(filename: str) -> str:
     spec = MEDIA_FORMAT_REGISTRY.get(Path(filename).suffix.lower())
     return spec.media_type if spec is not None else (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+
+
 def is_generated_filename_allowed(filename: str) -> bool:
     return bool(suffix := Path(filename).suffix.lower()) and suffix not in GENERATED_SKIP_EXTENSIONS
+
+
 def _check_filename_chars(name: str) -> None:
     _req(bool(name) and len(name) <= 255 and name not in {".", ".."}, "文件名无效")
     _req(Path(name).name == name and not any(ord(c) < 32 for c in name) and "\\" not in name, "文件名包含非法字符")
+
+
 def validate_upload_filename(filename: str) -> tuple[str, str]:
     _check_filename_chars(cleaned := filename.strip())
     _req(Path(cleaned).suffix.lower() not in BLOCKED_FILE_EXTENSIONS, "不支持的文件格式")
     return cleaned, _guess_media_type(cleaned)
+
+
 DocumentOcrHook = Callable[[bytes, str], Awaitable[str | None]]
 _DOCUMENT_OCR_HOOK: PluginSlot[DocumentOcrHook] = PluginSlot("artifacts.codecs.document_ocr_hook")
-def register_document_ocr_hook(hook: DocumentOcrHook | None) -> None:
-    _DOCUMENT_OCR_HOOK.set(hook)
-def get_document_ocr_hook() -> DocumentOcrHook | None:
-    return _DOCUMENT_OCR_HOOK.get()
+
+
+register_document_ocr_hook, get_document_ocr_hook = _DOCUMENT_OCR_HOOK.set, _DOCUMENT_OCR_HOOK.get
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractedSection:
     title: str
     char_start: int
     char_end: int
     metadata: dict[str, Any] = field(default_factory=dict)
-    def to_dict(self) -> dict[str, Any]:
-        return {"title": self.title, "char_start": self.char_start, "char_end": self.char_end, "metadata": self.metadata}
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractedDocument:
     codec_version: int
@@ -140,11 +197,15 @@ class ExtractedDocument:
     outline: str
     warnings: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+
     def to_dict(self) -> dict[str, Any]:
-        return {"codec_version": self.codec_version, "text": self.text, "sections": [s.to_dict() for s in self.sections], "total_chars": self.total_chars,
-                "truncated": self.truncated, "outline": self.outline, "warnings": list(self.warnings), "metadata": self.metadata}
+        return asdict(self)
+
+
 def _bad_zip_path(name: str) -> bool:
     return name.startswith("/") or ".." in Path(name).parts or "\\" in name
+
+
 def _validate_office_zip(
     source: Path | bytes, *, required_entry: str, guard_entry: tuple[str, int, str] | None = None, guard_prefixes: tuple[tuple[str, int, str], ...] = ()
 ) -> None:
@@ -152,10 +213,16 @@ def _validate_office_zip(
         with zipfile.ZipFile(io.BytesIO(source) if isinstance(source, bytes) else source) as arc:
             infos, names = arc.infolist(), {i.filename for i in arc.infolist()}
             _req(len(names) == len(infos) and "[Content_Types].xml" in names and required_entry in names, "Office 文件结构无效")
-            _req(not any(_bad_zip_path(i.filename) or stat.S_ISLNK(i.external_attr >> 16) or "vbaproject.bin" in i.filename.lower() or i.flag_bits & 1
-                         for i in infos), "Office 文件包含不允许的内容")
-            checks = [*([guard_entry] if guard_entry else ()),
-                      *((i.filename, mb, lb) for pfx, mb, lb in guard_prefixes for i in infos if i.filename.startswith(pfx) and i.filename.endswith(".xml"))]
+            _req(
+                not any(
+                    _bad_zip_path(i.filename) or stat.S_ISLNK(i.external_attr >> 16) or "vbaproject.bin" in i.filename.lower() or i.flag_bits & 1 for i in infos
+                ),
+                "Office 文件包含不允许的内容",
+            )
+            checks = [
+                *([guard_entry] if guard_entry else ()),
+                *((i.filename, mb, lb) for pfx, mb, lb in guard_prefixes for i in infos if i.filename.startswith(pfx) and i.filename.endswith(".xml")),
+            ]
             for name, max_b, label in checks:
                 if (info := arc.NameToInfo.get(name)) is None:
                     continue
@@ -166,6 +233,8 @@ def _validate_office_zip(
                         _req((total := total + len(chunk)) <= max_b, msg)
     except _ZIP_ERRORS as exc:
         raise ArtifactValidationError("Office 文件损坏或不可读取") from exc
+
+
 def _verify_png_chunks(path: Path, max_bytes: int) -> None:
     _req((file_size := path.stat().st_size) >= 24, "PNG 文件损坏或缺少结束块")
     with path.open("rb") as s:
@@ -179,6 +248,8 @@ def _verify_png_chunks(path: Path, max_bytes: int) -> None:
             _req(s.tell() + length + 4 <= file_size, "PNG 文件已截断")
             s.seek(length + 4, os.SEEK_CUR)
         raise ArtifactValidationError("PNG 文件缺少结束块")
+
+
 def validate_file(path: Path, filename: str, *, generated: bool = False, max_image_bytes: int | None = None) -> str:
     _check_filename_chars(filename)
     suffix = Path(filename).suffix.lower()
@@ -221,19 +292,27 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, max_ima
     else:
         raise ArtifactValidationError("不支持的文件格式")
     return spec.media_type
+
+
 class _HTMLText(HTMLParser):
     _BLOCKS = frozenset({"p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"})
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.lines, self.skip = [], 0
+
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         self.skip += int(tag in {"script", "style"})
         self.lines.append("\n") if (tag == "br" or tag in self._BLOCKS) else None
+
     def handle_endtag(self, tag: str) -> None:
         self.skip = max(0, self.skip - int(tag in {"script", "style"}))
         self.lines.append("\n") if tag in self._BLOCKS else None
+
     def handle_data(self, data: str) -> None:
         self.lines.append(data) if not self.skip else None
+
+
 def _collect_bounded_lines(lines: Iterable[str], *, max_bytes: int) -> tuple[str, bool]:
     collected, size, truncated = [], 0, False
     for raw in lines:
@@ -246,25 +325,38 @@ def _collect_bounded_lines(lines: Iterable[str], *, max_bytes: int) -> tuple[str
         collected.append(line)
     _req(bool(collected), "文档没有可提取的文本")
     return "\n".join(collected), truncated
+
+
+_NO_TEXT_PDF_WARN = "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
 NO_TEXT_LAYER_PDF_NOTICE = (
-    "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
-    "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 读取 sandbox_path 并将所需页面渲染为 PNG 保存到 /workspace/，"
+    _NO_TEXT_PDF_WARN
+    + "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 读取 sandbox_path 并将所需页面渲染为 PNG 保存到 /workspace/，"
     "再调用 read_workspace_file 查看图片内容；"
-    "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。")
+    "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。"
+)
+
+
 def is_no_text_layer_pdf(metadata: dict[str, Any] | None) -> bool:
     return bool(metadata) and metadata.get("has_text_layer") is False and not metadata.get("ocr_fallback")
+
+
 def build_no_text_layer_pdf_fields(
     *, sandbox_path: str, outline: str | None = None, warnings: Sequence[str] = (), metadata: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    return {
-        "status": "no_text_layer", "sandbox_path": sandbox_path, "notice": NO_TEXT_LAYER_PDF_NOTICE,
-        **({k: metadata[k] for k in ("total_pages", "embedded_images") if metadata.get(k) is not None} if metadata else {}),
-        **({"outline": outline} if outline else {}), **({"warnings": list(warnings)} if warnings else {})}
+    out: dict[str, Any] = {"status": "no_text_layer", "sandbox_path": sandbox_path, "notice": NO_TEXT_LAYER_PDF_NOTICE}
+    out.update({k: metadata[k] for k in ("total_pages", "embedded_images") if metadata.get(k) is not None} if metadata else {})
+    out.update({**({"outline": outline} if outline else {}), **({"warnings": list(warnings)} if warnings else {})})
+    return out
+
+
 def _single_doc(
     text: str, title: str, outline: str, media_type: str, *, truncated: bool, warnings: tuple[str, ...] = (), extra: dict[str, Any] | None = None
 ) -> ExtractedDocument:
-    return ExtractedDocument(CODEC_VERSION, text, (ExtractedSection(title, 0, len(text)),), len(text), truncated, outline, warnings,
-                             {"media_type": media_type, **(extra or {})})
+    return ExtractedDocument(
+        CODEC_VERSION, text, (ExtractedSection(title, 0, len(text)),), len(text), truncated, outline, warnings, {"media_type": media_type, **(extra or {})}
+    )
+
+
 def _iter_shape_lines(shapes: Iterable[Any]) -> Iterator[str]:
     for s in shapes:
         if s.shape_type == MSO_SHAPE_TYPE.GROUP:
@@ -276,6 +368,8 @@ def _iter_shape_lines(shapes: Iterable[Any]) -> Iterator[str]:
                 for row in s.table.rows:
                     if any(vals := [c.text.replace("\n", " ").strip() for c in row.cells]):
                         yield "\t".join(vals)
+
+
 def _extract_pptx(content: bytes, *, limit: int) -> ExtractedDocument:
     g = (("ppt/slides/", _HOST_XML_PART_MAX_BYTES, "PPTX 幻灯片 XML"), ("ppt/notesSlides/", _HOST_XML_PART_MAX_BYTES, "PPTX 备注 XML"))
     _validate_office_zip(content, required_entry="ppt/presentation.xml", guard_prefixes=g)
@@ -295,8 +389,10 @@ def _extract_pptx(content: bytes, *, limit: int) -> ExtractedDocument:
         lines.extend([f"[幻灯片 {page}]", *s_lines, *([f"[备注] {notes}"] if notes else [])]) if (s_lines or notes) else None
     text, trunc = _collect_bounded_lines(lines, max_bytes=limit)
     outline = f"PPTX 演示文稿（共 {len(slides)} 页，{len(text)} 字符" + ("，已按预算截断" if trunc else "") + "）"
-    return _single_doc(text, "PPTX 正文", outline, PPTX_MEDIA_TYPE, truncated=trunc,
-                       warnings=("图片、图表及嵌入对象不作语义识别；如需完整版面请核对原文件。",), extra={"slide_count": len(slides), "hidden_slides": hidden})
+    w, ex = ("图片、图表及嵌入对象不作语义识别；如需完整版面请核对原文件。",), {"slide_count": len(slides), "hidden_slides": hidden}
+    return _single_doc(text, "PPTX 正文", outline, PPTX_MEDIA_TYPE, truncated=trunc, warnings=w, extra=ex)
+
+
 def _extract_pdf(content: bytes, *, limit: int) -> ExtractedDocument:
     try:
         doc = pymupdf.open(stream=content, filetype="pdf")
@@ -325,31 +421,46 @@ def _extract_pdf(content: bytes, *, limit: int) -> ExtractedDocument:
             used, cursor = used + added, (start := cursor + int(len(parts) > 1)) + len(block)
             sections.append(ExtractedSection(f"第 {idx + 1} 页", start, cursor, {"page": idx + 1}))
     extracted = len(parts)
-    meta: dict[str, Any] = {"media_type": "application/pdf", "total_pages": total_pages, "extracted_pages": extracted,
-                            "embedded_images": images, "has_text_layer": bool(parts), **({"no_text_pages": no_text[:20]} if (parts and no_text) else {})}
+    meta: dict[str, Any] = {
+        "media_type": "application/pdf",
+        "total_pages": total_pages,
+        "extracted_pages": extracted,
+        "embedded_images": images,
+        "has_text_layer": bool(parts),
+    }
+    meta.update({"no_text_pages": no_text[:20]} if (parts and no_text) else {})
     if not parts:
-        return ExtractedDocument(CODEC_VERSION, "", (), 0, False, f"PDF 文档（共 {total_pages} 页，未检测到可提取文字层，内嵌图像 {images} 张）",
-                                 ("该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。",), meta)
+        outline = f"PDF 文档（共 {total_pages} 页，未检测到可提取文字层，内嵌图像 {images} 张）"
+        return ExtractedDocument(CODEC_VERSION, "", (), 0, False, outline, (_NO_TEXT_PDF_WARN,), meta)
     wn = f"其中 {len(no_text)} 页未检测到可提取文字层（可能为扫描图或纯图片页）；如需查看原图细节，视觉模型可在沙箱使用 pymupdf 渲染页面查看。"
     wt = f"PDF 共 {total_pages} 页，已提取前 {extracted} 页正文；完整内容请通过分页读取或沙箱分析。"
     warns = (*([wn] if no_text else ()), *([wt] if trunc else ()))
     text = "\n".join(parts)
-    return ExtractedDocument(CODEC_VERSION, text, tuple(sections), len(text), trunc,
-                             f"PDF 文档（共 {total_pages} 页，已提取 {extracted} 页，{len(text)} 字符" + ("，已截断" if trunc else "") + "）", warns, meta)
+    outline = f"PDF 文档（共 {total_pages} 页，已提取 {extracted} 页，{len(text)} 字符" + ("，已截断" if trunc else "") + "）"
+    return ExtractedDocument(CODEC_VERSION, text, tuple(sections), len(text), trunc, outline, warns, meta)
+
+
 def _extract_docx(content: bytes, *, limit: int) -> ExtractedDocument:
     _validate_office_zip(content, required_entry="word/document.xml", guard_entry=("word/document.xml", _HOST_DOM_XML_MAX_BYTES, "DOCX 正文 XML"))
-    lines = [t for b in Document(io.BytesIO(content)).iter_inner_content()
-             for t in ([b.text] if isinstance(b, Paragraph) else (["\t".join(c.text for c in r.cells) for r in b.rows] if isinstance(b, Table) else []))]
+    lines = [
+        t
+        for b in Document(io.BytesIO(content)).iter_inner_content()
+        for t in ([b.text] if isinstance(b, Paragraph) else (["\t".join(c.text for c in r.cells) for r in b.rows] if isinstance(b, Table) else []))
+    ]
     text, trunc = _collect_bounded_lines(lines, max_bytes=limit)
     return _single_doc(text, "DOCX 正文", f"DOCX 文档（共 {len(text)} 字符" + ("，已按预算截断" if trunc else "") + "）", DOCX_MEDIA_TYPE, truncated=trunc)
+
+
 def _extract_xlsx(content: bytes, *, limit: int) -> ExtractedDocument:
     _validate_office_zip(content, required_entry="xl/workbook.xml", guard_entry=("xl/sharedStrings.xml", _HOST_DOM_XML_MAX_BYTES, "XLSX 共享字符串表"))
+
     def _push(lines: list[str], used: list[int], line: str) -> bool:
         if used[0] + (sb := len(line.encode("utf-8")) + int(bool(lines))) > limit:
             return False
         lines.append(line)
         used[0] += sb
         return True
+
     wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         _req((total_sheets := len(wb.worksheets)) >= 1, "工作簿不包含有效工作表")
@@ -385,7 +496,11 @@ def _extract_xlsx(content: bytes, *, limit: int) -> ExtractedDocument:
         return _single_doc(text, "XLSX 工作簿", outline, XLSX_MEDIA_TYPE, truncated=trunc, warnings=warns, extra=ex)
     finally:
         wb.close()
+
+
 _EXTRACTORS = {PPTX_MEDIA_TYPE: _extract_pptx, "application/pdf": _extract_pdf, DOCX_MEDIA_TYPE: _extract_docx, XLSX_MEDIA_TYPE: _extract_xlsx}
+
+
 def extract_document(content: bytes, media_type: str, *, max_bytes: int | None = None) -> ExtractedDocument:
     limit = context_max_bytes() if max_bytes is None else max_bytes
     if media_type in UTF8_TEXT_MEDIA_TYPES or media_type == "text/html":
@@ -399,23 +514,28 @@ def extract_document(content: bytes, media_type: str, *, max_bytes: int | None =
     if (fn := _EXTRACTORS.get(media_type)) is not None:
         return fn(content, limit=limit)
     raise ArtifactValidationError("附件格式不能作为模型文本上下文")
+
+
 async def extract_document_async(content: bytes, media_type: str, *, max_bytes: int | None = None) -> ExtractedDocument:
     doc = await asyncio.to_thread(extract_document, content, media_type, max_bytes=max_bytes)
-    if (media_type == "application/pdf" and is_no_text_layer_pdf(doc.metadata) and (hook := get_document_ocr_hook()) is not None
-            and (ocr := await hook(content, media_type)) and (cleaned := ocr.strip())):
+    hook = get_document_ocr_hook() if (media_type == "application/pdf" and is_no_text_layer_pdf(doc.metadata)) else None
+    if hook is not None and (ocr := await hook(content, media_type)) and (cleaned := ocr.strip()):
         limit, enc = context_max_bytes() if max_bytes is None else max_bytes, cleaned.encode("utf-8")
         cleaned = enc[:limit].decode("utf-8", errors="ignore") if (trunc := len(enc) > limit) else cleaned
-        extra = {**doc.metadata, "has_text_layer": False, "ocr_fallback": True}
-        return _single_doc(cleaned, "OCR 识别正文", f"PDF（OCR 识别，共 {len(cleaned)} 字符）", media_type, truncated=trunc,
-                           warnings=("原始 PDF 无可选中文字层，已通过内网 OCR 识别提取。",), extra=extra)
+        extra, w = {**doc.metadata, "has_text_layer": False, "ocr_fallback": True}, ("原始 PDF 无可选中文字层，已通过内网 OCR 识别提取。",)
+        return _single_doc(cleaned, "OCR 识别正文", f"PDF（OCR 识别，共 {len(cleaned)} 字符）", media_type, truncated=trunc, warnings=w, extra=extra)
     return doc
+
+
 def normalize_image_for_vision(
     content: bytes, media_type: str, *, max_bytes: int = MAX_IMAGE_BYTES, max_dimension: int = MAX_VISION_IMAGE_DIMENSION
 ) -> tuple[str, bytes]:
     _req((expected_fmt := {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}.get(media_type)) is not None, "不支持的图片格式")
+
     def _save(im: Image.Image, fmt: str, q: int | None = None) -> bytes:
         im.save(buf := io.BytesIO(), format=fmt, **({"quality": q, "optimize": True} if q is not None else {}))
         return buf.getvalue()
+
     with Image.open(io.BytesIO(content)) as img:
         _req(img.format == expected_fmt and getattr(img, "n_frames", 1) == 1, "图片格式无效")
         _req(1 <= img.width <= MAX_UPLOAD_IMAGE_DIMENSION and 1 <= img.height <= MAX_UPLOAD_IMAGE_DIMENSION, "图片尺寸无效")
