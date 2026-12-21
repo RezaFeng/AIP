@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """远端 MCP 连接管理、工具同步探测与细粒度共享授权路由（v2）。"""
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -10,208 +9,106 @@ from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, get_current_actor, require_permission
 from app.db.session import get_db_session
 from app.schemas.mcp_connection import (
-    McpConnectionCreateIn,
-    McpConnectionOut,
-    McpConnectionPageOut,
-    McpConnectionSyncIn,
-    McpConnectionUpdateIn,
-    McpSyncResultOut,
-    McpUserBindingStartIn,
-    McpUserBindingStartOut,
-    McpUserBindingStatusOut,
-    McpUserBindingUnbindOut,
-    McpUserSecretUpdateIn,
-)
+    McpConnectionCreateIn, McpConnectionOut, McpConnectionPageOut, McpConnectionSyncIn, McpConnectionUpdateIn,
+    McpSyncResultOut, McpUserBindingStartIn, McpUserBindingStartOut, McpUserBindingStatusOut, McpUserBindingUnbindOut, McpUserSecretUpdateIn)
 from app.services.mcp.connections import (
-    create_owned_connection,
-    delete_owned_connection,
-    get_connection_user_binding_status,
-    get_owned_connection_detail,
-    list_mcp_connections_page,
-    save_connection_user_secret,
-    start_connection_user_binding,
-    sync_owned_connection,
-    unbind_connection_user,
-    update_owned_connection,
-)
+    create_owned_connection, delete_owned_connection, get_connection_user_binding_status, get_owned_connection_detail,
+    list_mcp_connections_page, save_connection_user_secret, start_connection_user_binding, sync_owned_connection,
+    unbind_connection_user, update_owned_connection)
 from app.services.runtime.lifecycle import drain_run_notifications
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 
-
 @router.get("", response_model=McpConnectionPageOut, summary="分页查询本人、获共享或公开的 MCP 连接")
 async def list_mcp_connections_route(
-    scope: str = Query(
-        default="all",
-        pattern="^(owned|shared|public|bindable|all)$",
-        description="范围筛选：owned/shared/public/bindable/all",
-    ),
+    scope: str = Query(default="all", pattern="^(owned|shared|public|bindable|all)$", description="范围筛选：owned/shared/public/bindable/all"),
     include_tools: bool = Query(default=True, description="是否附带已同步工具目录"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionPageOut:
     raw = await list_mcp_connections_page(
-        db,
-        actor.user_id,
-        scope=scope,
-        include_tools=include_tools,
-        page=page,
-        page_size=page_size,
-        settings=get_config().to_mcp_settings(),
-        actor=actor,
-    )
+        db, actor.user_id, scope=scope, include_tools=include_tools, page=page, page_size=page_size, settings=get_config().to_mcp_settings(), actor=actor)
     return McpConnectionPageOut.model_validate(raw)
-
 
 @router.post("", response_model=McpConnectionOut, status_code=201, summary="创建远端 MCP 连接")
 async def create_mcp_connection_route(
-    body: McpConnectionCreateIn,
-    response: Response,
-    actor: RequestActorContext = Depends(require_permission(PermissionCode.MCP_CREATE)),
-    db: AsyncSession = Depends(get_db_session),
+    body: McpConnectionCreateIn, response: Response,
+    actor: RequestActorContext = Depends(require_permission(PermissionCode.MCP_CREATE)), db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionOut:
-    raw = await create_owned_connection(db, actor.user_id, body, actor_role=actor.user.role, actor=actor)
-    out = McpConnectionOut.model_validate(raw)
+    out = McpConnectionOut.model_validate(await create_owned_connection(db, actor.user_id, body, actor_role=actor.user.role, actor=actor))
     set_etag(response, out.version)
     return out
-
 
 @router.get("/{connection_id}", response_model=McpConnectionOut, summary="查看 MCP 连接详情")
 async def get_mcp_connection_route(
-    connection_id: int,
-    response: Response,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, response: Response, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionOut:
-    raw = await get_owned_connection_detail(
-        db,
-        connection_id,
-        actor.user_id,
-        settings=get_config().to_mcp_settings(),
-        actor=actor,
-    )
-    out = McpConnectionOut.model_validate(raw)
+    out = McpConnectionOut.model_validate(
+        await get_owned_connection_detail(db, connection_id, actor.user_id, settings=get_config().to_mcp_settings(), actor=actor))
     set_etag(response, out.version)
     return out
 
-
 @router.post("/{connection_id}/update", response_model=McpConnectionOut, summary="局部更新 MCP 连接配置与凭据")
 async def update_mcp_connection_route(
-    connection_id: int,
-    body: McpConnectionUpdateIn,
-    response: Response,
-    expected_version: int = Depends(require_if_match),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, body: McpConnectionUpdateIn, response: Response, expected_version: int = Depends(require_if_match),
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionOut:
-    cfg = get_config()
     raw = await update_owned_connection(
-        db,
-        connection_id,
-        actor.user_id,
-        body,
-        expected_version=expected_version,
-        settings=cfg.to_mcp_settings(),
-        actor_role=actor.user.role,
-        actor=actor,
-    )
+        db, connection_id, actor.user_id, body, expected_version=expected_version,
+        settings=get_config().to_mcp_settings(), actor_role=actor.user.role, actor=actor)
     await drain_run_notifications(db)
     out = McpConnectionOut.model_validate(raw)
     set_etag(response, out.version)
     return out
 
-
 @router.post("/{connection_id}/delete", status_code=204, response_class=Response, summary="删除 MCP 连接")
 async def delete_mcp_connection_route(
-    connection_id: int,
-    expected_version: int = Depends(require_if_match),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, expected_version: int = Depends(require_if_match),
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_owned_connection(db, connection_id, actor.user_id, expected_version=expected_version, actor=actor)
     await drain_run_notifications(db)
     return Response(status_code=204)
 
-
 @router.post("/{connection_id}/sync", response_model=McpSyncResultOut, summary="同步或探测远端 MCP 工具目录")
 async def sync_mcp_connection_route(
-    connection_id: int,
-    body: McpConnectionSyncIn | None = None,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, body: McpConnectionSyncIn | None = None,
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpSyncResultOut:
     cfg = get_config()
     raw = await sync_owned_connection(
-        db,
-        connection_id,
-        actor.user_id,
-        dry_run=body.dry_run if body is not None else False,
-        mcp_settings=cfg.to_mcp_settings(),
-        run_settings=cfg.to_run_runtime_settings(),
-        actor=actor,
-    )
+        db, connection_id, actor.user_id, dry_run=(body.dry_run if body is not None else False),
+        mcp_settings=cfg.to_mcp_settings(), run_settings=cfg.to_run_runtime_settings(), actor=actor)
     await drain_run_notifications(db)
     return McpSyncResultOut.model_validate(raw)
 
-
 @router.get("/{connection_id}/binding", response_model=McpUserBindingStatusOut, summary="查询当前用户在 MCP 连接上的个人绑定状态")
 async def get_mcp_connection_user_binding_route(
-    connection_id: int,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpUserBindingStatusOut:
-    raw = await get_connection_user_binding_status(
-        db,
-        connection_id,
-        actor,
-        settings=get_config().to_mcp_settings(),
-    )
-    return McpUserBindingStatusOut.model_validate(raw)
-
+    return McpUserBindingStatusOut.model_validate(await get_connection_user_binding_status(db, connection_id, actor, settings=get_config().to_mcp_settings()))
 
 @router.post("/{connection_id}/binding/start", response_model=McpUserBindingStartOut, summary="发起当前用户的远端 MCP 个人绑定流程")
 async def start_mcp_connection_user_binding_route(
-    connection_id: int,
-    body: McpUserBindingStartIn | None = None,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, body: McpUserBindingStartIn | None = None,
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpUserBindingStartOut:
-    raw = await start_connection_user_binding(
-        db,
-        connection_id,
-        actor,
-        body,
-        settings=get_config().to_mcp_settings(),
-    )
-    return McpUserBindingStartOut.model_validate(raw)
-
+    return McpUserBindingStartOut.model_validate(await start_connection_user_binding(db, connection_id, actor, body, settings=get_config().to_mcp_settings()))
 
 @router.post("/{connection_id}/binding/secret", response_model=McpUserBindingStatusOut, summary="保存或更新当前用户在 MCP 连接上的个人凭据")
 async def save_mcp_connection_user_secret_route(
-    connection_id: int,
-    body: McpUserSecretUpdateIn,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, body: McpUserSecretUpdateIn,
+    actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpUserBindingStatusOut:
     raw = await save_connection_user_secret(db, connection_id, actor, body)
     await drain_run_notifications(db)
     return McpUserBindingStatusOut.model_validate(raw)
 
-
 @router.post("/{connection_id}/binding/unbind", response_model=McpUserBindingUnbindOut, summary="解除当前用户在 MCP 连接上的个人绑定")
 async def unbind_mcp_connection_user_route(
-    connection_id: int,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
+    connection_id: int, actor: RequestActorContext = Depends(get_current_actor), db: AsyncSession = Depends(get_db_session),
 ) -> McpUserBindingUnbindOut:
-    cfg = get_config()
-    raw = await unbind_connection_user(
-        db,
-        connection_id,
-        actor,
-        settings=cfg.to_mcp_settings(),
-    )
+    raw = await unbind_connection_user(db, connection_id, actor, settings=get_config().to_mcp_settings())
     await drain_run_notifications(db)
     return McpUserBindingUnbindOut.model_validate(raw)

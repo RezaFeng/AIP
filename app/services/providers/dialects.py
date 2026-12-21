@@ -1,543 +1,288 @@
 # -*- coding: utf-8 -*-
-"""极薄协议方言配置、历史思考剥离、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
-
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields as dataclass_fields, replace
+"""协议方言、标准模型目录、原生 Profile 解析与统一上游错误分类（零 DB 依赖）。"""
+from collections import namedtuple
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import ipaddress
-from typing import Any, cast
-
+import math
+from typing import Any, NoReturn, cast
 from genai_prices.data import providers as _GENAI_PROVIDERS
 import httpx
 from openai import OpenAIError
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UnexpectedModelBehavior
-from pydantic_ai.messages import (
-    ModelMessage, ModelRequest, ModelResponse, PartDeltaEvent, PartStartEvent, ThinkingPart, ThinkingPartDelta, UserPromptPart,
-)
-from pydantic_ai.profiles import ModelProfile, merge_profile
-from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
-from pydantic_ai.providers.litellm import LiteLLMProvider
+from pydantic_ai import exceptions as pe, messages as pm
+from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles.openai import OpenAIModelProfile
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
-
 from app.core.context_budget import ContextWindowSource, DEFAULT_CONTEXT_WINDOW, ResolvedModelCapabilities
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
-from app.core.enums.run import RunModelFailureReason
+from app.core.enums.model import ModelCapability as _CAP, ModelKind as _MK, ModelThinkingMode as _MTM, ProviderKind as _PK
+from app.core.enums.run import RunModelFailureReason as _RMFR
 
-_FORBIDDEN_HEADER_NAMES = frozenset({"host", "content-length", "transfer-encoding"})
-_ALLOWED_HEADER_SYMBOLS = frozenset("!#$%&'*+-.^_`|~")
-_BLOCKED_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata.goog", "fd00:ec2::254"})
-_FIRST_PARTY_PROVIDER_PRIORITY = (
-    "openai", "anthropic", "google", "deepseek", "qwen", "alibaba",
-    "moonshot", "zhipu", "minimax", "xai", "mistral", "cohere", "meta",
-)
-_CHAT_TEMPLATE_KWARGS_FAMILIES = ("qwen", "qwq", "glm", "internlm", "minimax", "yi", "baichuan", "hunyuan")
-_OPENAI_O_SERIES_PREFIXES = ("o1", "o3", "o4")
-_OPENAI_GPT5_PLUS_PREFIXES = ("gpt-5", "gpt-6")
-_EFFORT_MODES = {ModelThinkingMode.LOW, ModelThinkingMode.MEDIUM, ModelThinkingMode.HIGH}
-_OVERFLOW_CODES = frozenset({"context_length_exceeded", "max_tokens_exceeded", "prompt_too_long"})
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+_FORBIDDEN_HEADERS, _HEADER_SYMBOLS = frozenset({"host", "content-length", "transfer-encoding"}), frozenset("!#$%&'*+-.^_`|~")
+_BLOCKED_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata.goog", "fd00:ec2::254"})
+_FIRST_PARTY = ("openai", "anthropic", "google", "deepseek", "qwen", "alibaba", "moonshot", "zhipu", "minimax", "xai", "mistral", "cohere", "meta")
+_CHAT_TPL, _O_SERIES, _GPT5_PLUS = ("qwen", "qwq", "glm", "internlm", "minimax", "yi", "baichuan", "hunyuan"), ("o1", "o3", "o4"), ("gpt-5", "gpt-6")
+_EFFORT_MODES, _OVERFLOW_CODES = {_MTM.LOW, _MTM.MEDIUM, _MTM.HIGH}, frozenset({"context_length_exceeded", "max_tokens_exceeded", "prompt_too_long"})
 _OVERFLOW_PATTERNS = (
-    ("maximum context length", "tokens"), ("context length", "longer than"), ("context_length_exceeded", ""),
-    ("exceeds max_input_len", ""), ("maximum sequence length", ""), ("max_model_len", ""),
-    ("prompt is too long", ""), ("input token", "exceed"), ("input length", "exceed"),
-)
-_MODEL_FAILURE_TYPES: tuple[type[BaseException], ...] = (
-    ModelAPIError, UnexpectedModelBehavior, OpenAIError, httpx.HTTPError,
-)
-_STATUS_REASONS = {404: RunModelFailureReason.NOT_FOUND, 401: RunModelFailureReason.AUTHENTICATION, 403: RunModelFailureReason.ACCESS_DENIED}
-_DEFAULT_CHAT_MODEL_PROFILE = OpenAIModelProfile(
-    supports_tools=True, supports_text_output=True, supports_image_input=True,
-    supports_json_schema_output=True, supports_json_object_output=True, default_structured_output_mode="native",
-)
-_VLLM_FAMILY_PREFIXES = ("llama", "gemma", "qwen", "qwq", "deepseek", "mistral", "command", "c4ai-command", "gpt-oss", "glm")
-
-
+    ("maximum context length", "tokens"), ("context length", "longer than"), ("context_length_exceeded", ""), ("exceeds max_input_len", ""),
+    ("maximum sequence length", ""), ("max_model_len", ""), ("prompt is too long", ""), ("input token", "exceed"), ("input length", "exceed"))
+_VLLM_PREFIXES = ("llama", "gemma", "qwen", "qwq", "deepseek", "mistral", "command", "c4ai-command", "gpt-oss", "glm")
+_BARE_VENDORS = (("claude", "anthropic"), ("gemini", "google"), ("grok", "xai"), ("kimi", "moonshotai"), ("moonshot", "moonshotai"), ("minimax", "minimax"))
+_DEFAULT_CHAT_PROFILE = OpenAIModelProfile(supports_tools=True, supports_text_output=True, supports_image_input=True,
+                                           supports_json_schema_output=True, supports_json_object_output=True, default_structured_output_mode="native")
+_TIMEOUT_EXCS = (TimeoutError, httpx.TimeoutException, pe.ModelTimeoutError, pe.ModelRequestTimeout)
+_CONN_EXCS = (pe.ModelConnectionError, httpx.ConnectError, httpx.RemoteProtocolError, httpx.RequestError)
+_TRANSIENT_EXCS = (pe.ModelRateLimitError, pe.ModelOverloadedError, pe.ModelUnavailableError, pe.ModelServerError)
+_STATUS_CATS = {401: "auth", 403: "access_denied", 404: "not_found", 408: "timeout",
+                 402: "quota", 429: "rate_limit", 400: "invalid_request", 422: "invalid_request"}
+_DIRECT_EXCS = ((pe.ModelQuotaExceededError, "quota", 402), (pe.ModelAuthenticationError, "auth", 401), (pe.ModelNotFoundError, "not_found", 404),
+                (pe.ModelRequestRejectedError, "invalid_request", None), (pe.OutputTokenLimitExceeded, "output_limit", None))
 class ProviderError(Exception):
-    """模型网关基础异常。"""
-
-
+    pass
+class ProviderConnectionError(ProviderError):
+    pass
+class ModelRetryWindowExpired(TimeoutError, ProviderError):
+    pass
 class ProviderStatusError(ProviderError):
-    """上游返回非 2xx HTTP 状态码（仅保存结构化元信息）。"""
-
     def __init__(self, status_code: int, *, body: Any = None, headers: Mapping[str, str] | None = None, message: str = "上游推理服务返回错误状态") -> None:
         super().__init__(message)
-        self.status_code = int(status_code)
-        self.body = body
-        self.headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
-
-
-class ProviderConnectionError(ProviderError):
-    """网络建连或传输异常。"""
-
-
+        self.status_code, self.body, self.headers = int(status_code), body, {str(k).lower(): str(v) for k, v in (headers or {}).items()}
 class ProviderTimeoutError(TimeoutError, ProviderError):
-    """上游建连、首字节 Prefill 或流式分片空闲超时。"""
-
     def __init__(self, message: str = "模型上游读取超时", *, phase: str = "read") -> None:
         super().__init__(message)
         self.phase = phase
-
-
-class ProviderContextOverflowError(ModelContextWindowExceededError, ProviderError):
-    """上下文超限异常（继承原生 ModelContextWindowExceededError 自动触发溢出压缩与重发）。"""
-
+class ProviderContextOverflowError(pe.ModelContextWindowExceededError, ProviderError):
     def __init__(self, message: str = "模型上下文窗口已满", *, model_name: str = "") -> None:
-        ModelContextWindowExceededError.__init__(self, model_name=model_name, message=message)
-
-
-class ModelRetryWindowExpired(TimeoutError, ProviderError):
-    """模型重试总窗口到期。"""
-
-
+        pe.ModelContextWindowExceededError.__init__(self, model_name=model_name, message=message)
 class ModelCircuitOpenError(ProviderError):
-    """模型处于熔断冷却期或并发槽位等待超时。"""
-
     def __init__(self, status_code: int, retry_after: float) -> None:
         super().__init__("模型通道正在冷却或达到并发上限")
-        self.status_code = int(status_code)
-        self.retry_after = float(retry_after)
-
-
-@dataclass(frozen=True, slots=True)
-class StandardModelSpec:
-    """源自 genai_prices 的标准模型元信息快照。"""
-
-    canonical_id: str
-    provider_id: str
-    model_id: str
-    display_name: str
-    context_window: int | None
-
-
-def _pos_int(value: Any) -> int | None:
-    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
-
-
+        self.status_code, self.retry_after = int(status_code), float(retry_after)
+UpstreamErrorInfo = namedtuple("UpstreamErrorInfo", ("category", "status_code", "retry_after", "should_retry_disabled", "is_model_error"),
+                               defaults=(None, 0.0, False, True))
+StandardModelSpec = namedtuple("StandardModelSpec", ("canonical_id", "provider_id", "model_id", "display_name", "context_window"))
+DialectProfile = namedtuple("DialectProfile", (
+    "thinking_param_style", "parse_inline_think_tags", "think_open_tag", "think_close_tag", "initial_in_think", "reasoning_history_policy",
+    "supports_stream_usage", "supports_parallel_tool_calls", "send_prompt_cache_key", "structured_output_mode", "rerank_path"),
+    defaults=("auto", True, "<think>", "</think>", False, "keep_in_turn_strip_cross_turn", True, True, False, "json_schema", "/rerank"))
+_DIALECT_KEYS = DialectProfile._fields
+def _pos_int(v: Any) -> int | None:
+    return int(v) if type(v) is int and v > 0 else None
+def _bad(detail: str) -> NoReturn:
+    raise CustomException(status_code=400, custom_code=10006, detail=detail)
 @lru_cache(maxsize=1)
-def _ordered_genai_providers() -> tuple[Any, ...]:
-    rank = {pid: idx for idx, pid in enumerate(_FIRST_PARTY_PROVIDER_PRIORITY)}
-    return tuple(sorted(_GENAI_PROVIDERS, key=lambda p: (rank.get(str(p.id).lower(), 999), str(p.id).lower())))
-
-
-@lru_cache(maxsize=1)
-def _standard_model_index() -> tuple[tuple[StandardModelSpec, ...], dict[str, StandardModelSpec], dict[str, StandardModelSpec]]:
-    specs: list[StandardModelSpec] = []
-    by_canonical: dict[str, StandardModelSpec] = {}
-    by_model_id: dict[str, StandardModelSpec] = {}
-    for provider in _ordered_genai_providers():
-        pid = str(provider.id).strip().lower()
-        for model in provider.models:
-            cw, mid = _pos_int(getattr(model, "context_window", None)), str(model.id).strip()
-            if cw is None or not mid or (canonical := f"{pid}:{mid}".lower()) in by_canonical:
-                continue
-            spec = StandardModelSpec(canonical, pid, mid, str(getattr(model, "name", None) or mid).strip() or mid, cw)
-            specs.append(spec)
-            by_canonical[canonical] = spec
-            by_model_id.setdefault(mid.lower(), spec)
-    return tuple(specs), by_canonical, by_model_id
-
-
+def _std_index() -> tuple[dict[str, StandardModelSpec], dict[str, StandardModelSpec], tuple[Any, ...]]:
+    rank = {pid: i for i, pid in enumerate(_FIRST_PARTY)}
+    provs = tuple(sorted(_GENAI_PROVIDERS, key=lambda p: (rank.get(str(p.id).lower(), 999), str(p.id).lower())))
+    by_cid, by_mid = dict[str, StandardModelSpec](), dict[str, StandardModelSpec]()
+    for prov in provs:
+        pid = str(prov.id).strip().lower()
+        for m in prov.models:
+            if (cw := _pos_int(getattr(m, "context_window", None))) and (mid := str(m.id).strip()) and (cid := f"{pid}:{mid}".lower()) not in by_cid:
+                by_cid[cid] = sp = StandardModelSpec(cid, pid, mid, str(getattr(m, "name", None) or mid).strip() or mid, cw)
+                by_mid.setdefault(mid.lower(), sp)
+    return by_cid, by_mid, provs
 def get_standard_model(canonical_id: str | None) -> StandardModelSpec | None:
-    if not isinstance(canonical_id, str) or not canonical_id.strip():
-        return None
-    return _standard_model_index()[1].get(canonical_id.strip().lower())
-
-
+    return _std_index()[0].get(canonical_id.strip().lower()) if isinstance(canonical_id, str) and canonical_id.strip() else None
 def normalize_standard_model_id(raw: str | None) -> str | None:
-    cleaned = raw.strip().lower() if raw is not None else ""
-    if not cleaned:
+    if not (cl := (raw.strip().lower() if raw is not None else "")):
         return None
-    spec = get_standard_model(cleaned)
-    if spec is None:
+    if (sp := get_standard_model(cl)) is None:
         raise ValueError(f"未在标准模型目录中找到 {raw!r}，请从标准模型列表中选择有效标识（如 openai:gpt-5）")
-    return spec.canonical_id
-
-
+    return sp.canonical_id
 def list_standard_models(*, q: str | None = None, provider_id: str | None = None, limit: int = 50) -> list[StandardModelSpec]:
-    specs = _standard_model_index()[0]
-    pid_filter = provider_id.strip().lower() if isinstance(provider_id, str) and provider_id.strip() else None
-    needle = q.strip().lower() if isinstance(q, str) and q.strip() else None
-    cap = max(1, min(int(limit), 200))
-    matched: list[tuple[int, int, StandardModelSpec]] = []
-    for idx, spec in enumerate(specs):
-        if pid_filter is not None and spec.provider_id != pid_filter:
-            continue
-        if needle is None:
-            matched.append((0, idx, spec))
-            if len(matched) >= cap:
-                break
-            continue
-        cid, mid, name = spec.canonical_id, spec.model_id.lower(), spec.display_name.lower()
-        if needle in (cid, mid, name):
-            score = 0
-        elif mid.startswith(needle) or cid.startswith(needle) or name.startswith(needle):
-            score = 1
-        elif needle in cid or needle in name or needle in spec.provider_id:
-            score = 2
-        else:
-            continue
-        matched.append((score, idx, spec))
-    matched.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in matched[:cap]]
-
-
+    pid_f, nd, cap = ((provider_id or "").strip().lower() or None), ((q or "").strip().lower() or None), max(1, min(int(limit), 200))
+    rows = [s for s in _std_index()[0].values() if not pid_f or s.provider_id == pid_f]
+    if not nd:
+        return rows[:cap]
+    return [x[2] for x in sorted(
+        (0 if nd in (s.canonical_id, s.model_id.lower(), s.display_name.lower())
+         else 1 if any(t.startswith(nd) for t in (s.model_id.lower(), s.canonical_id, s.display_name.lower())) else 2, i, s)
+        for i, s in enumerate(rows) if any(nd in t for t in (s.canonical_id, s.display_name.lower(), s.provider_id)))[:cap]]
 @lru_cache(maxsize=512)
-def _auto_resolve_context_window(external_id: str) -> int | None:
-    cleaned = external_id.strip()
-    if not cleaned:
+def _auto_cw(external_id: str) -> int | None:
+    if not (cl := external_id.strip()):
         return None
-    tail = cleaned.rsplit("/", 1)[-1].strip()
-    candidates = (cleaned, tail) if "/" in cleaned and tail and tail != cleaned else (cleaned,)
-    _, by_canonical, by_model_id = _standard_model_index()
-    for cand in candidates:
-        low = cand.lower()
-        if spec := (by_canonical.get(low) or by_model_id.get(low)):
-            return spec.context_window
-    for cand in candidates:
-        for provider in _ordered_genai_providers():
-            if (found := provider.find_model(cand)) is not None and (cw := _pos_int(getattr(found, "context_window", None))):
-                return cw
-    return None
-
-
-def _lookup_catalog_context_window(standard_model: str | None, external_id: str | None) -> int | None:
-    if standard_model and (spec := get_standard_model(standard_model)) is not None and (cw := _pos_int(spec.context_window)):
-        return cw
-    if isinstance(external_id, str) and external_id.strip():
-        return _pos_int(_auto_resolve_context_window(external_id))
-    return None
-
-
-def resolve_effective_context_window(
-    *, explicit_context_window: int | None, probed_context_window: int | None = None,
-    standard_model: str | None = None, external_id: str | None = None,
-) -> int | None:
-    """已知目录上下文窗口解析：显式值 > 上游 /models 探测值 > 标准模型映射 > external_id 自动识别 > None。"""
-    return (
-        _pos_int(explicit_context_window)
-        or _pos_int(probed_context_window)
-        or _lookup_catalog_context_window(standard_model, external_id)
-    )
-
-
+    cands, (bc, bm, provs) = ({cl, cl.rsplit("/", 1)[-1].strip()} - {""}), _std_index()
+    return (next((sp.context_window for c in cands if (sp := bc.get(c.lower()) or bm.get(c.lower()))), None)
+            or next((cw for c in cands for p in provs if (f := p.find_model(c)) is not None and (cw := _pos_int(getattr(f, "context_window", None)))), None))
+def resolve_effective_context_window(*, explicit_context_window: int | None, probed_context_window: int | None = None,
+                                     standard_model: str | None = None, external_id: str | None = None) -> int | None:
+    sp = get_standard_model(standard_model)
+    cat = (_pos_int(sp.context_window) if sp else None) or (_pos_int(_auto_cw(external_id)) if isinstance(external_id, str) and external_id.strip() else None)
+    return _pos_int(explicit_context_window) or _pos_int(probed_context_window) or cat
 def resolve_model_capabilities(
-    *, explicit_context_window: int | None = None, probed_context_window: int | None = None,
-    standard_model: str | None = None, external_id: str | None = None,
-    max_output_tokens: int | None = None, unknown_fallback_window: int = DEFAULT_CONTEXT_WINDOW,
+    *, explicit_context_window: int | None = None, probed_context_window: int | None = None, standard_model: str | None = None,
+    external_id: str | None = None, max_output_tokens: int | None = None, unknown_fallback_window: int = DEFAULT_CONTEXT_WINDOW,
 ) -> ResolvedModelCapabilities:
-    """单一模型能力事实解析：显式配置 > 上游探测 > 标准目录 > 保守基线（默认 32,768）。"""
-    declared, probed = _pos_int(explicit_context_window), _pos_int(probed_context_window)
-    catalog_win = _lookup_catalog_context_window(standard_model, external_id)
-    fallback = max(2048, int(unknown_fallback_window or DEFAULT_CONTEXT_WINDOW))
-    if declared is not None:
-        eff_win, src = declared, ContextWindowSource.DECLARED
-    elif probed is not None:
-        eff_win, src = probed, ContextWindowSource.PROBED
-    elif catalog_win is not None:
-        eff_win, src = catalog_win, ContextWindowSource.STANDARD_CATALOG
-    else:
-        eff_win, src = fallback, ContextWindowSource.UNKNOWN_FALLBACK
-    return ResolvedModelCapabilities(
-        effective_context_window=eff_win, source=src, declared_context_window=declared,
-        probed_context_window=probed, catalog_context_window=catalog_win,
-        max_output_tokens=_pos_int(max_output_tokens), strict_window=True,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class DialectProfile:
-    """协议级与模型级覆盖合成后的不可变方言配置。"""
-
-    thinking_param_style: str = "auto"
-    parse_inline_think_tags: bool = True
-    think_open_tag: str = "<think>"
-    think_close_tag: str = "</think>"
-    initial_in_think: bool = False
-    reasoning_history_policy: str = "keep_in_turn_strip_cross_turn"
-    supports_stream_usage: bool = True
-    supports_parallel_tool_calls: bool = True
-    send_prompt_cache_key: bool = False
-    structured_output_mode: str = "json_schema"
-    rerank_path: str = "/rerank"
-
-
-_DIALECT_KEYS = tuple(f.name for f in dataclass_fields(DialectProfile))
-
-
+    dec, prb = _pos_int(explicit_context_window), _pos_int(probed_context_window)
+    cat = resolve_effective_context_window(explicit_context_window=None, standard_model=standard_model, external_id=external_id)
+    eff, src = ((dec, ContextWindowSource.DECLARED) if dec else (prb, ContextWindowSource.PROBED) if prb else (cat, ContextWindowSource.STANDARD_CATALOG)
+                if cat else (max(2048, int(unknown_fallback_window or DEFAULT_CONTEXT_WINDOW)), ContextWindowSource.UNKNOWN_FALLBACK))
+    return ResolvedModelCapabilities(eff, src, dec, prb, cat, _pos_int(max_output_tokens), True)
 def resolve_dialect(overrides: Mapping[str, Any] | None = None) -> DialectProfile:
-    if not isinstance(overrides, Mapping):
-        return DialectProfile()
-    patch = {k: overrides[k] for k in _DIALECT_KEYS if k in overrides and overrides[k] is not None}
-    return replace(DialectProfile(), **patch) if patch else DialectProfile()
-
-
+    p = {k: overrides[k] for k in _DIALECT_KEYS if overrides.get(k) is not None} if isinstance(overrides, Mapping) else {}
+    return DialectProfile()._replace(**p) if p else DialectProfile()
 def supports_max_completion_tokens(external_id: str) -> bool:
-    leaf = (external_id or "").strip().rsplit("/", 1)[-1].lower()
-    return leaf.startswith((*_OPENAI_O_SERIES_PREFIXES, *_OPENAI_GPT5_PLUS_PREFIXES))
-
-
-def infer_thinking_param_style(
-    dialect: DialectProfile, *, provider_kind: str = ProviderKind.OPENAI_CHAT,
-    external_id: str = "", has_reasoning: bool = False,
-) -> str:
+    return (external_id or "").strip().rsplit("/", 1)[-1].lower().startswith((*_O_SERIES, *_GPT5_PLUS))
+def infer_thinking_param_style(dialect: DialectProfile, *, provider_kind: str = _PK.OPENAI_CHAT, external_id: str = "", has_reasoning: bool = False) -> str:
     if dialect.thinking_param_style not in {"auto", ""}:
         return dialect.thinking_param_style
-    if not has_reasoning:
-        return "none"
     ext = (external_id or "").strip().lower()
     leaf = ext.rsplit("/", 1)[-1]
-    if leaf.startswith(_OPENAI_O_SERIES_PREFIXES):
-        return "openai_o_series"
-    if provider_kind == ProviderKind.OPENAI_RESPONSES or leaf.startswith(_OPENAI_GPT5_PLUS_PREFIXES):
-        return "reasoning_effort"
-    if "deepseek" in ext:
-        return "deepseek"
-    if "doubao" in ext or "seed" in ext:
-        return "thinking_object"
-    if any(fam in ext for fam in _CHAT_TEMPLATE_KWARGS_FAMILIES):
-        return "chat_template_kwargs"
-    return "none"
-
-
-def supports_reasoning_effort(
-    dialect: DialectProfile, *, provider_kind: str = ProviderKind.OPENAI_CHAT,
-    external_id: str = "", has_reasoning: bool = False,
-) -> bool:
-    return infer_thinking_param_style(
-        dialect, provider_kind=provider_kind, external_id=external_id, has_reasoning=has_reasoning,
-    ) in {"reasoning_effort", "openai_o_series", "deepseek"}
-
-
-def allows_sampling_params(
-    dialect: DialectProfile, thinking_mode: str | None, *,
-    provider_kind: str | None = None, external_id: str | None = None, has_reasoning: bool | None = None,
-) -> bool:
-    if not has_reasoning or ModelThinkingMode(thinking_mode or ModelThinkingMode.AUTO) != ModelThinkingMode.DISABLED:
+    return ("none" if not has_reasoning else "openai_o_series" if leaf.startswith(_O_SERIES)
+            else "reasoning_effort" if (provider_kind == _PK.OPENAI_RESPONSES or leaf.startswith(_GPT5_PLUS))
+            else "deepseek" if "deepseek" in ext else "thinking_object" if ("doubao" in ext or "seed" in ext)
+            else "chat_template_kwargs" if any(f in ext for f in _CHAT_TPL) else "none")
+def supports_reasoning_effort(dialect: DialectProfile, *, provider_kind: str = _PK.OPENAI_CHAT, external_id: str = "", has_reasoning: bool = False) -> bool:
+    return infer_thinking_param_style(dialect, provider_kind=provider_kind, external_id=external_id, has_reasoning=has_reasoning) in {
+        "reasoning_effort", "openai_o_series", "deepseek"}
+def allows_sampling_params(dialect: DialectProfile, thinking_mode: str | None, *, provider_kind: str | None = None,
+                           external_id: str | None = None, has_reasoning: bool | None = None) -> bool:
+    if not has_reasoning or _MTM(thinking_mode or _MTM.AUTO) != _MTM.DISABLED:
         return not has_reasoning
-    return infer_thinking_param_style(
-        dialect, provider_kind=provider_kind or ProviderKind.OPENAI_CHAT, external_id=external_id or "", has_reasoning=True,
-    ) != "openai_o_series"
-
-
-def build_thinking_payload(
-    dialect: DialectProfile, thinking_mode: str | None, *,
-    provider_kind: str | None = None, external_id: str | None = None, has_reasoning: bool | None = None,
-) -> dict[str, Any]:
-    """根据方言与思考偏好生成注入请求体的思考控制参数（auto 模式与非推理模型不注入）。"""
-    mode = ModelThinkingMode(thinking_mode or ModelThinkingMode.AUTO)
-    if mode == ModelThinkingMode.AUTO:
+    st = infer_thinking_param_style(dialect, provider_kind=provider_kind or _PK.OPENAI_CHAT, external_id=external_id or "", has_reasoning=True)
+    return st != "openai_o_series"
+def build_thinking_payload(dialect: DialectProfile, thinking_mode: str | None, *, provider_kind: str | None = None,
+                           external_id: str | None = None, has_reasoning: bool | None = None) -> dict[str, Any]:
+    if (mode := _MTM(thinking_mode or _MTM.AUTO)) == _MTM.AUTO or (dialect.thinking_param_style in {"auto", ""} and has_reasoning is not True):
         return {}
-    style = dialect.thinking_param_style
-    if style in {"auto", ""}:
-        if has_reasoning is not True:
-            return {}
-        style = infer_thinking_param_style(
-            dialect, provider_kind=provider_kind or ProviderKind.OPENAI_CHAT, external_id=external_id or "", has_reasoning=True,
-        )
-    if style in {"auto", "none"}:
-        return {}
-    enabled = mode != ModelThinkingMode.DISABLED
-    if style == "chat_template_kwargs":
-        return {"chat_template_kwargs": {"enable_thinking": enabled}}
-    if style == "enable_thinking":
-        return {"enable_thinking": enabled}
-    if style == "thinking_object":
-        return {"thinking": {"type": "enabled" if enabled else "disabled"}}
-    if style == "deepseek":
-        if not enabled:
-            return {"thinking": {"type": "disabled"}}
-        return {"thinking": {"type": "enabled"}, **({"reasoning_effort": mode.value} if mode in _EFFORT_MODES else {})}
-    if style == "openai_o_series":
-        return {"reasoning_effort": "low" if not enabled else (mode.value if mode in _EFFORT_MODES else "medium")}
-    if style == "reasoning_effort":
-        return {"reasoning_effort": mode.value if mode in _EFFORT_MODES else ("medium" if enabled else "none")}
-    return {}
-
-
-def strip_thinking_for_policy(messages: Sequence[ModelMessage], policy: str) -> list[ModelMessage]:
-    """按方言策略剥离历史思考段：默认保留当前用户轮内推理，跨轮自动清除。"""
+    st = (infer_thinking_param_style(dialect, provider_kind=provider_kind or _PK.OPENAI_CHAT, external_id=external_id or "", has_reasoning=True)
+          if dialect.thinking_param_style in {"auto", ""} else dialect.thinking_param_style)
+    on, eff = mode != _MTM.DISABLED, (mode.value if mode in _EFFORT_MODES else None)
+    return {"chat_template_kwargs": {"chat_template_kwargs": {"enable_thinking": on}}, "enable_thinking": {"enable_thinking": on},
+            "thinking_object": {"thinking": {"type": "enabled" if on else "disabled"}},
+            "deepseek": {"thinking": {"type": "enabled" if on else "disabled"}, **({"reasoning_effort": eff} if on and eff else {})},
+            "openai_o_series": {"reasoning_effort": "low" if not on else (eff or "medium")},
+            "reasoning_effort": {"reasoning_effort": eff or ("medium" if on else "none")}}.get(st, {})
+def strip_thinking_for_policy(messages: Sequence[pm.ModelMessage], policy: str) -> list[pm.ModelMessage]:
     if policy not in {"keep_in_turn_strip_cross_turn", "strip_all"}:
         return list(messages)
-    last_user_idx = -1
-    if policy == "keep_in_turn_strip_cross_turn":
-        last_user_idx = next(
-            (i for i in range(len(messages) - 1, -1, -1)
-             if isinstance(messages[i], ModelRequest) and any(isinstance(p, UserPromptPart) for p in messages[i].parts)),
-            -1,
-        )
-    return [
-        replace(msg, parts=[p for p in msg.parts if not isinstance(p, ThinkingPart)])
-        if isinstance(msg, ModelResponse) and (policy == "strip_all" or idx < last_user_idx)
-        and any(isinstance(p, ThinkingPart) for p in msg.parts) else msg
-        for idx, msg in enumerate(messages)
-    ]
-
-
+    last_u = (-1 if policy == "strip_all" else next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], pm.ModelRequest)
+                                                     and any(isinstance(p, pm.UserPromptPart) for p in messages[i].parts)), -1))
+    return [replace(m, parts=[p for p in m.parts if not isinstance(p, pm.ThinkingPart)]) if isinstance(m, pm.ModelResponse)
+            and (policy == "strip_all" or i < last_u) and any(isinstance(p, pm.ThinkingPart) for p in m.parts) else m for i, m in enumerate(messages)]
 def public_reasoning_text(obj: Any) -> str:
-    """从 ModelResponse、ThinkingPart 或流式事件提取公开推理文本。"""
-    if isinstance(obj, ThinkingPart):
-        return obj.content or ""
-    if isinstance(obj, ThinkingPartDelta):
-        return obj.content_delta or ""
-    if isinstance(obj, PartStartEvent):
-        return obj.part.content or "" if isinstance(obj.part, ThinkingPart) else ""
-    if isinstance(obj, PartDeltaEvent):
-        return obj.delta.content_delta or "" if isinstance(obj.delta, ThinkingPartDelta) else ""
-    if isinstance(obj, ModelResponse):
-        return "".join(part.content for part in obj.parts if isinstance(part, ThinkingPart) and part.content)
-    return ""
-
-
-def _body_indicates_context_overflow(body: Any) -> bool:
-    if isinstance(body, dict):
-        inner = body.get("error", body)
-        if isinstance(inner, dict):
-            if str(inner.get("code") or "").lower() in _OVERFLOW_CODES:
-                return True
-            message = str(inner.get("message") or "").lower()
-        else:
-            message = str(inner or "").lower()
-    elif isinstance(body, str):
-        message = body.lower()
-    else:
-        return False
-    return bool(message) and any(a in message and (not b or b in message) for a, b in _OVERFLOW_PATTERNS)
-
-
-def _iter_exception_chain(error: BaseException, limit: int = 8):
-    current: BaseException | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen and len(seen) < limit:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__ or current.__context__
-
-
+    if isinstance(obj, (pm.ThinkingPart, pm.PartStartEvent)):
+        return (p.content or "") if isinstance(p := (obj.part if isinstance(obj, pm.PartStartEvent) else obj), pm.ThinkingPart) else ""
+    if isinstance(obj, (pm.ThinkingPartDelta, pm.PartDeltaEvent)):
+        return (d.content_delta or "") if isinstance(d := (obj.delta if isinstance(obj, pm.PartDeltaEvent) else obj), pm.ThinkingPartDelta) else ""
+    return "".join(p.content for p in obj.parts if isinstance(p, pm.ThinkingPart) and p.content) if isinstance(obj, pm.ModelResponse) else ""
+def retry_after_seconds(headers: Mapping[str, str]) -> float:
+    low, best = {str(k).lower(): str(v) for k, v in headers.items()}, 0.0
+    for name, mult in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        if val := low.get(name):
+            with suppress(ValueError, OverflowError, TypeError):
+                d = (float(val) * mult if not (name == "retry-after" and not val.replace(".", "", 1).replace("-", "", 1).isdigit())
+                     else ((dt := parsedate_to_datetime(val)).replace(tzinfo=dt.tzinfo or UTC) - datetime.now(UTC)).total_seconds())
+                best = max(best, d) if math.isfinite(d) else best
+    return best
+def _iter_chain(error: BaseException, limit: int = 8) -> Iterator[BaseException]:
+    cur, seen = error, set()
+    while cur is not None and id(cur) not in seen and len(seen) < limit:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
 def is_model_context_overflow(error: BaseException) -> bool:
-    """识别 SDK 上下文异常及上游超窗拒绝指纹。"""
-    for exc in _iter_exception_chain(error):
-        if isinstance(exc, (ProviderContextOverflowError, ModelContextWindowExceededError)):
+    for exc in _iter_chain(error):
+        if isinstance(exc, (ProviderContextOverflowError, pe.ModelContextWindowExceededError)):
             return True
-        status_code, body = getattr(exc, "status_code", None), getattr(exc, "body", None)
-        if body is not None and status_code in {None, 400, 413, 422} and _body_indicates_context_overflow(body):
-            return True
+        if (body := getattr(exc, "body", None)) is not None and getattr(exc, "status_code", None) in {None, 400, 413, 422}:
+            inner = body.get("error", body) if isinstance(body, dict) else body
+            msg = str(inner.get("message") or "" if isinstance(inner, dict) else inner or "").lower()
+            if ((isinstance(inner, dict) and str(inner.get("code") or "").lower() in _OVERFLOW_CODES)
+                    or (msg and any(a in msg and (not b or b in msg) for a, b in _OVERFLOW_PATTERNS))):
+                return True
     return False
-
-
-def classify_model_failure(error: BaseException) -> tuple[str, int | None]:
-    """区分上游模型故障（404/401/403/context/upstream）与内部运行时异常。"""
-    context_overflow = is_model_context_overflow(error)
-    status: int | None = None
-    is_model_failure = False
-    for exc in _iter_exception_chain(error):
-        if isinstance(exc, (ProviderError, *_MODEL_FAILURE_TYPES)):
-            is_model_failure = True
-        cand = getattr(exc, "status_code", None)
-        if cand is None:
-            cand = getattr(getattr(exc, "response", None), "status_code", None)
+def classify_http_status(status: int) -> str:
+    return _STATUS_CATS.get(status, "upstream" if status >= 500 else "invalid_response")
+def classify_upstream_error(error: BaseException) -> UpstreamErrorInfo:
+    overflow, status, ra, no_retry, is_me = is_model_context_overflow(error), None, 0.0, False, False
+    for exc in _iter_chain(error):
+        is_me |= isinstance(exc, (ProviderError, pe.ModelAPIError, pe.UnexpectedModelBehavior, OpenAIError, httpx.HTTPError))
+        hdrs = getattr(exc, "headers", None) or getattr(getattr(exc, "response", None), "headers", None) or {}
+        low = {str(k).lower(): str(v) for k, v in hdrs.items()} if isinstance(hdrs, Mapping) else {}
+        era, cand = getattr(exc, "retry_after", None), getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+        ra = max(ra, float(era) if isinstance(era, (int, float)) else retry_after_seconds(low))
+        no_retry |= low.get("x-should-retry", "").lower() == "false"
         if type(cand) is int and 400 <= cand <= 599:
-            status, is_model_failure = cand, True
-            if (reason := _STATUS_REASONS.get(status)) is not None and not context_overflow:
-                return reason, status
-    if context_overflow:
-        return RunModelFailureReason.CONTEXT, status
-    return (RunModelFailureReason.UPSTREAM, status) if is_model_failure else ("runtime_error", None)
-
-
+            status, is_me = cand, True
+        if overflow:
+            continue
+        sc = status or (429 if isinstance(exc, pe.ModelRateLimitError) else 503 if isinstance(exc, pe.ModelUnavailableError) else 500)
+        hit = (("timeout", status) if (isinstance(exc, _TIMEOUT_EXCS) or status == 408)
+               else ("connection", status) if (isinstance(exc, (ProviderConnectionError, *_CONN_EXCS)) or type(exc).__name__ == "APIConnectionError")
+               else (classify_http_status(status), status) if (isinstance(exc, (ModelCircuitOpenError, ProviderStatusError, pe.ModelHTTPError)) and status)
+               else next(((c, status or dc) for cls, c, dc in _DIRECT_EXCS if isinstance(exc, cls)), None)
+               or ((("rate_limit" if sc == 429 else "upstream"), sc) if isinstance(exc, _TRANSIENT_EXCS)
+                   else ((classify_http_status(status), status) if status is not None else None)))
+        if hit is not None:
+            return UpstreamErrorInfo(hit[0], hit[1], ra, no_retry, True)
+    cat = ("context_overflow" if overflow else "invalid_response" if isinstance(error, (pe.UnexpectedModelBehavior, pe.ModelAPIError))
+           else "upstream" if is_me else "internal")
+    return UpstreamErrorInfo(cat, status, ra, no_retry, True if overflow or cat == "invalid_response" else is_me)
+def classify_model_failure(error: BaseException) -> tuple[str, int | None]:
+    info = classify_upstream_error(error)
+    return (("runtime_error", None) if not info.is_model_error else (
+        {"context_overflow": _RMFR.CONTEXT, "auth": _RMFR.AUTHENTICATION, "access_denied": _RMFR.ACCESS_DENIED,
+         "not_found": _RMFR.NOT_FOUND}.get(info.category, _RMFR.UPSTREAM), info.status_code))
 def validate_base_url(value: str | None) -> str:
-    """规范化推理服务根地址：放行私网 RFC1918/localhost，阻断云元数据地址与非法 URL。"""
-    if not value or not value.strip():
-        raise CustomException(status_code=400, custom_code=10006, detail="推理服务根地址不能为空")
+    raw = (value or "").strip() or _bad("推理服务根地址不能为空")
     try:
-        url = httpx.URL(value.strip())
+        url = httpx.URL(raw)
     except httpx.InvalidURL:
-        raise CustomException(status_code=400, custom_code=10006, detail="推理服务根地址无效") from None
-    if url.scheme not in {"http", "https"} or not url.host or url.username or url.password or url.query or url.fragment:
-        raise CustomException(status_code=400, custom_code=10006, detail="推理服务根地址无效")
-    host = url.host.lower().strip("[]")
-    if host in _BLOCKED_METADATA_HOSTS:
-        raise CustomException(status_code=400, custom_code=10006, detail="禁止使用云元数据服务地址")
-    try:
+        _bad("推理服务根地址无效")
+    if url.scheme not in {"http", "https"} or not url.host or any((url.username, url.password, url.query, url.fragment)):
+        _bad("推理服务根地址无效")
+    if (host := url.host.lower().strip("[]")) in _BLOCKED_HOSTS:
+        _bad("禁止使用云元数据服务地址")
+    with suppress(ValueError):
         if ipaddress.ip_address(host).is_link_local:
-            raise CustomException(status_code=400, custom_code=10006, detail="禁止使用链路本地元数据地址")
-    except ValueError:
-        pass
+            _bad("禁止使用链路本地元数据地址")
     return str(url).rstrip("/")
-
-
 def validate_headers(headers: Mapping[str, str]) -> None:
-    """校验自定义或敏感请求头，阻止破坏 HTTP 帧的保留头。"""
     if len(headers) > 32:
-        raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头数量超过限制")
-    for name, value in headers.items():
-        valid_name = bool(name) and len(name) <= 128 and name.isascii() and all(ch.isalnum() or ch in _ALLOWED_HEADER_SYMBOLS for ch in name)
-        if not valid_name or not isinstance(value, str) or len(value) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头无效")
+        _bad("自定义请求头数量超过限制")
+    for k, v in headers.items():
+        if k.lower() in _FORBIDDEN_HEADERS:
+            _bad("自定义请求头包含传输保留字段")
         try:
-            httpx.Headers({name: value})
+            if not (k and len(k) <= 128 and k.isascii() and all(c.isalnum() or c in _HEADER_SYMBOLS for c in k)
+                    and isinstance(v, str) and len(v) <= 4096 and not any(ord(c) < 32 or ord(c) == 127 for c in v)):
+                raise ValueError
+            httpx.Headers({k: v})
         except (ValueError, TypeError):
-            raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头无效") from None
-        if name.lower() in _FORBIDDEN_HEADER_NAMES:
-            raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头包含传输保留字段")
-
-
-def _matches_vllm_family(model_name: str) -> bool:
-    lowered = model_name.strip().lower()
-    bare = lowered.rpartition("/")[2]
-    return any(lowered.startswith(p) or bare.startswith(p) for p in _VLLM_FAMILY_PREFIXES)
-
-
-def resolve_native_model_profile(
-    external_id: str, *, standard_model: str | None = None,
-    provider_kind: str = ProviderKind.OPENAI_CHAT, model_kind: str = ModelKind.CHAT,
-) -> OpenAIModelProfile:
-    """基于 Pydantic AI 公开厂商 Profile（LiteLLMProvider / VLLMProvider / openai_model_profile）解析原生能力画像。"""
+            _bad("自定义请求头无效")
+def resolve_native_model_profile(external_id: str, *, standard_model: str | None = None, provider_kind: str = _PK.OPENAI_CHAT,
+                                 model_kind: str = _MK.CHAT) -> OpenAIModelProfile:
     del provider_kind
-    if ModelKind(model_kind) != ModelKind.CHAT:
-        return OpenAIModelProfile(
-            supports_tools=False, supports_text_output=False, supports_image_input=False,
-            supports_json_schema_output=False, supports_json_object_output=False,
-            supports_thinking=False, openai_supports_reasoning=False,
-        )
-    cleaned = (standard_model.strip().replace(":", "/", 1) if isinstance(standard_model, str) and standard_model.strip() else (external_id or "").strip())
-    resolved: ModelProfile | None = None
-    if cleaned:
-        vllm_profile = VLLMProvider.model_profile(cleaned) if _matches_vllm_family(cleaned) else None
-        vendor_profile = LiteLLMProvider.model_profile(cleaned) if "/" in cleaned else None
-        if vendor_profile is not None and vllm_profile is not None:
-            resolved = merge_profile(vendor_profile, vllm_profile)
-        elif vendor_profile is not None:
-            resolved = vendor_profile
-        elif vllm_profile is not None:
-            resolved = vllm_profile
-        else:
-            resolved = openai_model_profile(cleaned)
-    return cast(OpenAIModelProfile, merge_profile(_DEFAULT_CHAT_MODEL_PROFILE, resolved))
-
-
-def native_capabilities_from_profile(profile: Mapping[str, Any], *, model_kind: ModelKind | str = ModelKind.CHAT) -> list[str]:
-    """从 Pydantic AI ModelProfile 纯派生原生模型能力标签列表。"""
-    kind = ModelKind(model_kind)
-    if kind in (ModelKind.EMBEDDING, ModelKind.RERANK):
-        return [ModelCapability.EMBEDDING.value if kind == ModelKind.EMBEDDING else ModelCapability.RERANK.value]
-    caps: set[str] = {ModelCapability.STREAMING.value}
-    if profile.get("supports_text_output", True) is not False:
-        caps.add(ModelCapability.TEXT.value)
-    if profile.get("supports_tools", False):
-        caps.add(ModelCapability.TOOLS.value)
-    if profile.get("supports_image_input", False):
-        caps.add(ModelCapability.VISION.value)
-    if profile.get("supports_json_schema_output", False):
-        caps.add(ModelCapability.STRUCTURED_OUTPUT.value)
-    if profile.get("supports_thinking", False) or profile.get("openai_supports_reasoning", False):
-        caps.add(ModelCapability.REASONING.value)
-    return [cap.value for cap in ModelCapability if cap.value in caps]
-
-
-def infer_model_kind(external_id: str) -> ModelKind:
-    lowered = external_id.lower()
-    if any(k in lowered for k in ("rerank", "bge-reranker")):
-        return ModelKind.RERANK
-    if any(k in lowered for k in ("embed", "bge-m3", "bge-large", "text-embedding")):
-        return ModelKind.EMBEDDING
-    return ModelKind.CHAT
+    if _MK(model_kind) != _MK.CHAT:
+        return OpenAIModelProfile(supports_tools=False, supports_text_output=False, supports_image_input=False, supports_json_schema_output=False,
+                                  supports_json_object_output=False, supports_thinking=False, openai_supports_reasoning=False)
+    cleaned = standard_model.strip().replace(":", "/", 1) if isinstance(standard_model, str) and standard_model.strip() else (external_id or "").strip()
+    if not cleaned:
+        return _DEFAULT_CHAT_PROFILE
+    low, bare = cleaned.lower(), cleaned.lower().rpartition("/")[2]
+    vllm_p = VLLMProvider.model_profile(cleaned) if any(low.startswith(p) or bare.startswith(p) for p in _VLLM_PREFIXES) else None
+    bare_v = next((v for p, v in _BARE_VENDORS if low.startswith(p)), None)
+    vendor_p = OpenAICompatibleProvider.model_profile(cleaned if "/" in cleaned else f"{bare_v}/{cleaned}") if ("/" in cleaned or bare_v) else None
+    res = merge_profile(vendor_p, vllm_p) if (vendor_p and vllm_p) else (vendor_p or vllm_p or OpenAICompatibleProvider.model_profile(cleaned))
+    return cast(OpenAIModelProfile, merge_profile(_DEFAULT_CHAT_PROFILE, res))
+def native_capabilities_from_profile(profile: Mapping[str, Any], *, model_kind: _MK | str = _MK.CHAT) -> list[str]:
+    if (kind := _MK(model_kind)) in (_MK.EMBEDDING, _MK.RERANK):
+        return [_CAP.EMBEDDING.value if kind == _MK.EMBEDDING else _CAP.RERANK.value]
+    caps = ({_CAP.STREAMING.value} | ({_CAP.TEXT.value} if profile.get("supports_text_output", True) is not False else set())
+            | {c.value for k, c in (("supports_tools", _CAP.TOOLS), ("supports_image_input", _CAP.VISION),
+                                    ("supports_json_schema_output", _CAP.STRUCTURED_OUTPUT)) if profile.get(k, False)}
+            | ({_CAP.REASONING.value} if profile.get("supports_thinking", False) or profile.get("openai_supports_reasoning", False) else set()))
+    return [c.value for c in _CAP if c.value in caps]
+def infer_model_kind(external_id: str) -> _MK:
+    low = external_id.lower()
+    return (_MK.RERANK if any(k in low for k in ("rerank", "bge-reranker"))
+            else _MK.EMBEDDING if any(k in low for k in ("embed", "bge-m3", "bge-large", "text-embedding")) else _MK.CHAT)

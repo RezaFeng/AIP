@@ -21,10 +21,7 @@ class SkillUpdateIn(BaseModel):
     @field_validator("category")
     @classmethod
     def normalize_category(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned or None
+        return value.strip() or None if value is not None else None
 
 
 class SkillFileOut(BaseModel):
@@ -60,20 +57,12 @@ class SkillOut(BaseModel):
     description: str = Field(description="Skill 简介", examples=["企业合同条款风险核查技能"])
     category: str | None = Field(default=None, description="分组名称", examples=["法务"])
     visibility: Visibility = Field(description="可见性范围", examples=["private"])
-    share_scope: str = Field(
-        default="private",
-        description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
-        examples=["private", "scoped", "tenant"],
-    )
+    share_scope: str = Field(default="private", description="共享授权范围（private/scoped/tenant/platform）", examples=["private", "scoped", "tenant"])
     enabled: bool = Field(description="是否启用", examples=[True])
-    owner_scope: AssetOwnerScope = Field(
-        default=AssetOwnerScope.TENANT,
-        description="资产归属作用域：tenant 租户级，platform 平台级统发",
-        examples=["tenant"],
-    )
+    owner_scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="资产归属作用域：tenant 租户级，platform 平台级统发", examples=["tenant"])
     publish_status: AssetPublishStatus = Field(
         default=AssetPublishStatus.DRAFT,
-        description="资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动",
+        description="资产发布状态：draft/pending_approval/published/published_with_draft",
         examples=["draft"],
     )
     published_version: int | None = Field(default=None, ge=1, description="当前已发布对外生效的不可变版本号", examples=[1, None])

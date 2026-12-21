@@ -1,6 +1,6 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from typing import Any
@@ -9,46 +9,22 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.common import Visibility
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.tool import (
-    RecoveryPolicy,
-    ToolActionDomain,
-    ToolApprovalMode,
-    ToolAuthOutcome,
-    ToolAuthReason,
-    ToolBlockReason,
-    ToolCallability,
-    ToolEffect,
-    ToolKind,
-    narrow_access_tier,
-)
+    RecoveryPolicy, ToolActionDomain, ToolApprovalMode as _TAM, ToolAuthOutcome as _TAO, ToolAuthReason as _TAR,
+    ToolBlockReason as _TBR, ToolCallability as _TC, ToolEffect, ToolKind, narrow_access_tier)
+from app.core.execution import TERMINAL_STATES, RunConflictError, RunNotFoundError, get_system_run_cancel_port
 from app.core.security import ExecutionPrincipal, PrincipalResourceScope
 from app.core.settings import McpSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
-from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
+from app.models.mcp import AgentMcpConnection as _AMC, McpConnection as _MC, McpConnectionTool as _MCT, McpUserCredential as _MUC, RunMcpTool as _RMT
 from app.models.run import AgentRun
+from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts, compose_tool_authorization
 from app.services.auth.grants import GrantPrincipalContext, evaluate_mcp_grant_access, list_resource_grants
 from app.services.auth.hooks import (
-    AssetPublicationMeta,
-    register_asset_publication_adapter,
-    register_grant_revoked_listener,
-    register_grant_target_validator,
-)
-from app.core.execution import (
-    TERMINAL_STATES,
-    RunConflictError,
-    RunNotFoundError,
-    get_system_run_cancel_port,
-)
-from app.services.auth.delegation import (
-    ToolDefinition,
-    ToolPolicyFacts,
-    compose_tool_authorization,
-)
-
+    AssetPublicationMeta, register_asset_publication_adapter, register_grant_revoked_listener, register_grant_target_validator)
 
 @dataclass(frozen=True, slots=True)
 class StoredMcpPolicy:
@@ -57,810 +33,293 @@ class StoredMcpPolicy:
     scope_access_tier: str | None
     source: str
     grant_access_tier: str | None = None
-    outcome: ToolAuthOutcome = ToolAuthOutcome.ALLOW
-    reason: ToolAuthReason = ToolAuthReason.ALLOWED
+    outcome: _TAO = _TAO.ALLOW
+    reason: _TAR = _TAR.ALLOWED
     constraints: tuple[str, ...] = ()
     policy_version: str = "v1"
-
     @property
     def is_denied(self) -> bool:
-        return self.outcome == ToolAuthOutcome.DENY
-
+        return self.outcome == _TAO.DENY
     @property
     def requires_approval(self) -> bool:
-        return self.outcome == ToolAuthOutcome.REQUIRE_APPROVAL
-
-
+        return self.outcome == _TAO.REQUIRE_APPROVAL
 def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
-    """单一真相源解析持久化在 RunMcpTool.approval_policy 中的策略快照。"""
-    data = raw if isinstance(raw, Mapping) else {}
-    access_tier = str(data.get("access_tier") or ToolApprovalMode.CONTROLLED_WRITE.value)
-    binding_mode = str(data.get("binding_mode") or ToolApprovalMode.INHERIT.value)
-    raw_scope = data.get("scope_access_tier")
-    scope_access_tier = str(raw_scope) if raw_scope is not None else None
-    raw_grant = data.get("grant_access_tier")
-    grant_access_tier = str(raw_grant) if raw_grant is not None else None
-    source = str(data.get("source") or "connection")
-    legacy_write_blocked = bool(data.get("write_blocked"))
-    raw_outcome = data.get("outcome")
-    if isinstance(raw_outcome, str) and raw_outcome in set(ToolAuthOutcome):
-        outcome = ToolAuthOutcome(raw_outcome)
-    elif source == "invalid_policy" or legacy_write_blocked:
-        outcome = ToolAuthOutcome.DENY
-    elif bool(data.get("requires_approval")):
-        outcome = ToolAuthOutcome.REQUIRE_APPROVAL
-    else:
-        outcome = ToolAuthOutcome.ALLOW
-    raw_reason = data.get("reason")
-    if isinstance(raw_reason, str) and raw_reason in set(ToolAuthReason):
-        reason = ToolAuthReason(raw_reason)
-    elif source == "invalid_policy":
-        reason = ToolAuthReason.INVALID_POLICY
-    elif legacy_write_blocked or outcome == ToolAuthOutcome.DENY:
-        reason = ToolAuthReason.READ_ONLY_PERMISSION
-    elif outcome == ToolAuthOutcome.REQUIRE_APPROVAL:
-        reason = ToolAuthReason.APPROVAL_REQUIRED
-    else:
-        reason = ToolAuthReason.ALLOWED
-    raw_constraints = data.get("constraints")
-    constraints = tuple(str(c) for c in raw_constraints) if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, str) else ()
-    policy_version = str(data.get("policy_version") or f"v{data.get('connection_policy_version') or 1}")
+    d = raw if isinstance(raw, Mapping) else {}
+    src, ro, rr, rc = str(d.get("source") or "connection"), d.get("outcome"), d.get("reason"), d.get("constraints")
+    out = (
+        _TAO(ro) if isinstance(ro, str) and ro in set(_TAO)
+        else _TAO.DENY if src == "invalid_policy" else (_TAO.REQUIRE_APPROVAL if bool(d.get("requires_approval")) else _TAO.ALLOW))
+    rsn = (
+        _TAR(rr) if isinstance(rr, str) and rr in set(_TAR) else _TAR.INVALID_POLICY if src == "invalid_policy"
+        else _TAR.READ_ONLY_PERMISSION if out == _TAO.DENY else (_TAR.APPROVAL_REQUIRED if out == _TAO.REQUIRE_APPROVAL else _TAR.ALLOWED))
     return StoredMcpPolicy(
-        access_tier=access_tier,
-        binding_mode=binding_mode,
-        scope_access_tier=scope_access_tier,
-        source=source,
-        grant_access_tier=grant_access_tier,
-        outcome=outcome,
-        reason=reason,
-        constraints=constraints,
-        policy_version=policy_version,
-    )
-
-
+        access_tier=str(d.get("access_tier") or _TAM.CONTROLLED_WRITE.value), binding_mode=str(d.get("binding_mode") or _TAM.INHERIT.value),
+        scope_access_tier=(str(d["scope_access_tier"]) if d.get("scope_access_tier") is not None else None), source=src,
+        grant_access_tier=(str(d["grant_access_tier"]) if d.get("grant_access_tier") is not None else None), outcome=out, reason=rsn,
+        constraints=(tuple(str(c) for c in rc) if isinstance(rc, Sequence) and not isinstance(rc, str) else ()),
+        policy_version=str(d.get("policy_version") or f"v{d.get('connection_policy_version') or 1}"))
 @dataclass(frozen=True, slots=True)
 class ConnectionInvalidity:
-    reason: ToolBlockReason
+    reason: _TBR
     message: str
     action: str
 
-
-def inspect_connection_validity(
-    connection: McpConnection | None,
-    *,
-    owner_id: int | None = None,
-) -> ConnectionInvalidity | None:
+def inspect_connection_validity(connection: _MC | None, *, owner_id: int | None = None) -> ConnectionInvalidity | None:
     if connection is None or connection.is_deleted != 0 or connection.status != 1 or (owner_id is not None and connection.owner_id != owner_id):
-        return ConnectionInvalidity(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接不可用", "请检查 MCP 连接状态")
+        return ConnectionInvalidity(_TBR.CONNECTION_UNAVAILABLE, "MCP 连接不可用", "请检查 MCP 连接状态")
     if not connection.enabled:
-        return ConnectionInvalidity(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
+        return ConnectionInvalidity(_TBR.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
     if (connection.config or {}).get("transport") != McpTransport.STREAMABLE_HTTP:
-        return ConnectionInvalidity(
-            ToolBlockReason.CONNECTION_UNAVAILABLE,
-            "MCP 传输方式已下线，仅支持 Streamable HTTP",
-            "请改为 Streamable HTTP 连接",
-        )
+        return ConnectionInvalidity(_TBR.CONNECTION_UNAVAILABLE, "MCP 传输方式已下线，仅支持 Streamable HTTP", "请改为 Streamable HTTP 连接")
     return None
-
-
-def is_public_connection(connection: McpConnection) -> bool:
-    return (getattr(connection, "visibility", None) or Visibility.PRIVATE.value) == Visibility.PUBLIC.value
-
-
-def connection_user_binding_mode(connection: McpConnection) -> str:
+def connection_user_binding_mode(connection: _MC) -> str:
     return str((connection.config or {}).get("user_binding_mode") or McpUserBindingMode.NONE.value)
-
-
-def connection_propagates_user_identity(connection: McpConnection) -> bool:
+def connection_propagates_user_identity(connection: _MC) -> bool:
     return bool((connection.config or {}).get("propagate_user_identity", False))
-
-
-def is_per_user_identity_connection(connection: McpConnection) -> bool:
+def is_per_user_identity_connection(connection: _MC) -> bool:
     return connection_propagates_user_identity(connection) or connection_user_binding_mode(connection) != McpUserBindingMode.NONE.value
-
-
-def is_personal_mcp_connection(connection: McpConnection) -> bool:
-    return (not bool(connection.share_credentials)) or is_per_user_identity_connection(connection)
-
-
-def resolve_mcp_actors(
-    *,
-    owner_id: int,
-    credential_actor_id: int | None = None,
-    triggered_by_user_id: int | None = None,
-) -> tuple[int, int]:
-    """解析运行态 MCP 的 (委托凭据主体, 触发调用主体) 二元组。"""
+_is_pu = is_per_user_identity_connection
+def is_personal_mcp_connection(connection: _MC) -> bool:
+    return (not bool(connection.share_credentials)) or _is_pu(connection)
+def resolve_mcp_actors(*, owner_id: int, credential_actor_id: int | None = None, triggered_by_user_id: int | None = None) -> tuple[int, int]:
     return (int(credential_actor_id or owner_id), int(triggered_by_user_id or owner_id))
-
-
-def effective_mcp_actor_for_connection(run: AgentRun, connection: McpConnection) -> int:
-    """按连接身份模式解析生效主体：per-user 连接严格透传触发人，静态连接沿用委托凭据主体。"""
-    delegator_id, caller_id = resolve_mcp_actors(
-        owner_id=run.owner_id,
-        credential_actor_id=run.credential_actor_id,
-        triggered_by_user_id=run.triggered_by_user_id,
-    )
-    return caller_id if is_per_user_identity_connection(connection) else delegator_id
-
-
-def can_access_connection(connection: McpConnection, share: Any | None, actor_id: int) -> bool:
-    return connection.owner_id == actor_id or is_public_connection(connection) or (share is not None and bool(getattr(share, "is_shared", True)))
-
-
-async def user_credential_record(db: AsyncSession, connection_id: int, actor_id: int) -> McpUserCredential | None:
-    return await db.scalar(
-        select(McpUserCredential).where(
-            McpUserCredential.connection_id == connection_id,
-            McpUserCredential.user_id == actor_id,
-            McpUserCredential.is_deleted == 0,
-            McpUserCredential.status == 1,
-        )
-    )
-
-
-def share_allows_tool(share: Any | None, remote_name: str) -> bool:
-    if share is None:
-        return False
-    if share.selection_mode == McpSelectionMode.ALL:
-        return True
-    return remote_name in (share.allowed_tool_names or ())
-
-
-def binding_allows_tool(binding: AgentMcpConnection, remote_name: str) -> bool:
-    if binding.selection_mode == McpSelectionMode.ALL:
-        return True
-    return remote_name in (binding.allowed_tool_names or ())
-
-
-def can_borrow_connection_credentials(connection: McpConnection, share: Any | None, actor_id: int) -> bool:
-    if is_per_user_identity_connection(connection):
-        return True
-    if connection.owner_id == actor_id or not connection.encrypted_credentials:
-        return True
-    if is_public_connection(connection) and connection.share_credentials:
-        return True
-    if share is not None and getattr(share, "is_shared", True) and getattr(share, "allow_credentials", False):
-        return True
-    return bool(connection.share_credentials)
-
-
-def filter_authorized_connection_tools(
-    catalog_tools: list[McpConnectionTool],
-    *,
-    is_owner: bool,
-    share: Any | None,
-    binding: AgentMcpConnection | None = None,
-    is_public: bool = False,
-) -> list[McpConnectionTool]:
-    result: list[McpConnectionTool] = []
-    for item in catalog_tools:
-        if not item.enabled or item.is_deleted != 0:
-            continue
-        if not is_owner and not is_public and not share_allows_tool(share, item.remote_name):
-            continue
-        if binding is not None and not binding_allows_tool(binding, item.remote_name):
-            continue
-        result.append(item)
-    return result
-
-
-def is_mcp_connection_published(connection: McpConnection | None) -> bool:
-    """判定 MCP 连接是否已对外发布且具备有效配置快照。"""
-    return (
-        connection is not None
-        and connection.published_version is not None
-        and isinstance(connection.published_snapshot, Mapping)
-    )
-
-
-def project_mcp_connection_for_consumer(
-    connection: McpConnection,
-    *,
-    is_owner: bool,
-) -> McpConnection:
-    """草稿/发布分离投影（SSOT）：所有者返回主列草稿，非所有者返回基于 published_snapshot 与 published_encrypted_credentials 的离线投影。"""
+def effective_mcp_actor_for_connection(run: AgentRun, connection: _MC) -> int:
+    d_id, c_id = resolve_mcp_actors(owner_id=run.owner_id, credential_actor_id=run.credential_actor_id, triggered_by_user_id=run.triggered_by_user_id)
+    return c_id if _is_pu(connection) else d_id
+def binding_allows_tool(binding: _AMC, remote_name: str) -> bool:
+    return binding.selection_mode == McpSelectionMode.ALL or remote_name in (binding.allowed_tool_names or ())
+def is_mcp_connection_published(connection: _MC | None) -> bool:
+    return connection is not None and connection.published_version is not None and isinstance(connection.published_snapshot, Mapping)
+async def user_credential_record(db: AsyncSession, connection_id: int, actor_id: int) -> _MUC | None:
+    return await db.scalar(select(_MUC).where(_MUC.connection_id == connection_id, _MUC.user_id == actor_id, _MUC.is_deleted == 0, _MUC.status == 1))
+async def load_enabled_catalog_tools(db: AsyncSession, conn_ids: Sequence[int]) -> dict[int, list[_MCT]]:
+    if not (uids := list(dict.fromkeys(conn_ids))):
+        return {}
+    out: dict[int, list[_MCT]] = {}
+    q = select(_MCT).where(_MCT.connection_id.in_(uids), _MCT.is_deleted == 0, _MCT.enabled.is_(True)).order_by(_MCT.connection_id, _MCT.remote_name)
+    for t in (await db.scalars(q)).all():
+        out.setdefault(t.connection_id, []).append(t)
+    return out
+def project_mcp_connection_for_consumer(connection: _MC, *, is_owner: bool) -> _MC:
     if is_owner:
         return connection
-    if not is_mcp_connection_published(connection):
+    if connection.published_version is None or not isinstance(snap := connection.published_snapshot, Mapping):
         raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在或尚未发布")
-    snap = connection.published_snapshot or {}
-    snap_config = snap.get("config")
-    projected_config = dict(snap_config) if isinstance(snap_config, Mapping) else {}
-    assert connection.published_version is not None
-    return McpConnection(
-        id=connection.id,
-        tenant_id=connection.tenant_id,
-        owner_id=connection.owner_id,
-        name=str(snap.get("name") or connection.name),
-        version=int(connection.published_version),
-        config=projected_config,
-        encrypted_credentials=connection.published_encrypted_credentials,
-        enabled=bool(connection.enabled) and bool(snap.get("enabled", True)),
-        share_credentials=bool(snap.get("share_credentials", False)),
-        approval_mode=str(snap.get("approval_mode") or connection.approval_mode),
-        published_version=connection.published_version,
-        published_snapshot=connection.published_snapshot,
-        published_encrypted_credentials=connection.published_encrypted_credentials,
-        status=connection.status,
-        is_deleted=connection.is_deleted,
-        create_time=connection.create_time,
-        update_time=connection.update_time,
-    )
-
-
-async def filter_layered_mcp_grants(
-    db: AsyncSession,
-    ctx: GrantPrincipalContext,
-    connection: McpConnection,
-    effective_grants: Sequence[Any],
-) -> list[Any]:
-    """按平台/租户两层授权规则收敛非所有者对 MCP 连接生效的授权列表。"""
+    return _MC(
+        id=connection.id, tenant_id=connection.tenant_id, owner_id=connection.owner_id, name=str(snap.get("name") or connection.name),
+        version=int(connection.published_version), config=dict(snap["config"]) if isinstance(snap.get("config"), Mapping) else {},
+        encrypted_credentials=connection.published_encrypted_credentials, enabled=bool(connection.enabled) and bool(snap.get("enabled", True)),
+        share_credentials=bool(snap.get("share_credentials", False)), approval_mode=str(snap.get("approval_mode") or connection.approval_mode),
+        published_version=connection.published_version, published_snapshot=connection.published_snapshot,
+        published_encrypted_credentials=connection.published_encrypted_credentials, status=connection.status, is_deleted=connection.is_deleted,
+        create_time=connection.create_time, update_time=connection.update_time)
+def resolve_connection_for_actor(raw_connection: _MC, pick_actor: Callable[[_MC], int]) -> tuple[_MC | None, int, bool, ConnectionInvalidity | None]:
+    if raw_connection.owner_id == (c_act := pick_actor(raw_connection)):
+        return raw_connection, c_act, True, None
+    if not is_mcp_connection_published(raw_connection):
+        return None, c_act, False, None
+    proj = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
+    if (pinv := inspect_connection_validity(proj)) is not None:
+        return proj, c_act, False, pinv
+    c_act = pick_actor(proj)
+    return (raw_connection, c_act, True, None) if proj.owner_id == c_act else (proj, c_act, False, None)
+async def filter_layered_mcp_grants(db: AsyncSession, ctx: GrantPrincipalContext, connection: _MC, effective_grants: Sequence[Any]) -> list[Any]:
     if not effective_grants:
         return []
     if connection.tenant_id is not None:
         return [g for g in effective_grants if getattr(g, "tenant_id", None) == ctx.tenant_id]
-
-    platform_eff = [g for g in effective_grants if getattr(g, "tenant_id", -1) is None]
-    if not platform_eff:
+    if not (plat := [g for g in effective_grants if getattr(g, "tenant_id", -1) is None]):
         return []
-
-    now = shanghai_now(naive=True)
-    all_grants = await list_resource_grants(db, resource_type=ResourceType.MCP_CONNECTION, resource_id=connection.id)
-    has_tenant_layer_config = any(
-        g.tenant_id == ctx.tenant_id and (g.expires_at is None or g.expires_at > now)
-        for g in all_grants
-    )
-    if not has_tenant_layer_config:
-        return platform_eff
-
-    tenant_eff = [g for g in effective_grants if getattr(g, "tenant_id", None) == ctx.tenant_id]
-    if not tenant_eff:
-        return []
-    return [*platform_eff, *tenant_eff]
-
+    now, all_g = shanghai_now(naive=True), await list_resource_grants(db, resource_type=ResourceType.MCP_CONNECTION, resource_id=connection.id)
+    if not any(g.tenant_id == ctx.tenant_id and (g.expires_at is None or g.expires_at > now) for g in all_g):
+        return plat
+    ten = [g for g in effective_grants if getattr(g, "tenant_id", None) == ctx.tenant_id]
+    return [*plat, *ten] if ten else []
 
 def evaluate_connection_tool_grants(
-    connection: McpConnection,
-    *,
-    tool_name: str,
-    actor_id: int,
-    grants: Sequence[Any],
-    has_user_secret: bool = False,
+    connection: _MC, *, tool_name: str, actor_id: int, grants: Sequence[Any], has_user_secret: bool = False
 ) -> dict[str, Any]:
-    """基于统一 ResourceGrant 集合评估调用者对某 MCP 工具的访问、凭据借用与强制审批策略（支持平台/租户两层交集收敛）。"""
     if connection.owner_id == actor_id:
-        return {
-            "allowed": True,
-            "allow_credentials": True,
-            "grant_access_tier": ToolApprovalMode.INHERIT.value,
-        }
-    is_per_user = is_per_user_identity_connection(connection)
+        return {"allowed": True, "allow_credentials": True, "grant_access_tier": _TAM.INHERIT.value}
+    pu, sc, hc = _is_pu(connection), bool(connection.share_credentials), bool(connection.encrypted_credentials)
+    def _ev(gs: Sequence[Any]) -> dict[str, Any]:
+        return evaluate_mcp_grant_access(
+            gs, tool_name=tool_name, connection_share_credentials=sc, has_user_secret=(has_user_secret or pu), connection_has_credentials=hc)
     if connection.tenant_id is None:
-        platform_grants = [g for g in grants if getattr(g, "tenant_id", -1) is None]
-        tenant_grants = [g for g in grants if getattr(g, "tenant_id", -1) is not None]
-        if platform_grants and tenant_grants:
-            p_dec = evaluate_mcp_grant_access(
-                platform_grants,
-                tool_name=tool_name,
-                connection_share_credentials=bool(connection.share_credentials),
-                has_user_secret=has_user_secret or is_per_user,
-                connection_has_credentials=bool(connection.encrypted_credentials),
-            )
-            t_dec = evaluate_mcp_grant_access(
-                tenant_grants,
-                tool_name=tool_name,
-                connection_share_credentials=bool(connection.share_credentials),
-                has_user_secret=has_user_secret or is_per_user,
-                connection_has_credentials=bool(connection.encrypted_credentials),
-            )
-            allowed = bool(p_dec.get("allowed") and t_dec.get("allowed"))
-            allow_creds = bool(p_dec.get("allow_credentials") and t_dec.get("allow_credentials"))
-            if is_per_user and allowed:
-                allow_creds = True
-            return {
-                "allowed": allowed,
-                "allow_credentials": allow_creds,
-                "grant_access_tier": narrow_access_tier(
-                    str(p_dec.get("grant_access_tier") or ToolApprovalMode.INHERIT.value),
-                    str(t_dec.get("grant_access_tier") or ToolApprovalMode.INHERIT.value),
-                ),
-            }
-    decision = evaluate_mcp_grant_access(
-        grants,
-        tool_name=tool_name,
-        connection_share_credentials=bool(connection.share_credentials),
-        has_user_secret=has_user_secret or is_per_user,
-        connection_has_credentials=bool(connection.encrypted_credentials),
-    )
-    if is_per_user and decision.get("allowed"):
-        decision = {**decision, "allow_credentials": True}
-    return decision
-
-
+        pg, tg = [g for g in grants if getattr(g, "tenant_id", -1) is None], [g for g in grants if getattr(g, "tenant_id", -1) is not None]
+        if pg and tg:
+            pd, td = _ev(pg), _ev(tg)
+            ok = bool(pd.get("allowed") and td.get("allowed"))
+            ac = True if (pu and ok) else bool(pd.get("allow_credentials") and td.get("allow_credentials"))
+            gt = narrow_access_tier(str(pd.get("grant_access_tier") or _TAM.INHERIT.value), str(td.get("grant_access_tier") or _TAM.INHERIT.value))
+            return {"allowed": ok, "allow_credentials": ac, "grant_access_tier": gt}
+    dec = _ev(grants)
+    return {**dec, "allow_credentials": True} if (pu and dec.get("allowed")) else dec
 def filter_authorized_connection_tools_by_grants(
-    catalog_tools: list[McpConnectionTool],
-    *,
-    connection: McpConnection,
-    actor_id: int,
-    grants: Sequence[Any],
-    has_user_secret: bool = False,
-    binding: AgentMcpConnection | None = None,
-) -> list[tuple[McpConnectionTool, dict[str, Any]]]:
-    """按统一 ResourceGrant 集合与 Agent 绑定白名单过滤可调用工具，并返回每项的授权评估结果。"""
-    result: list[tuple[McpConnectionTool, dict[str, Any]]] = []
-    for item in catalog_tools:
-        if not item.enabled or item.is_deleted != 0:
-            continue
-        if binding is not None and not binding_allows_tool(binding, item.remote_name):
-            continue
-        decision = evaluate_connection_tool_grants(
-            connection,
-            tool_name=item.remote_name,
-            actor_id=actor_id,
-            grants=grants,
-            has_user_secret=has_user_secret,
-        )
-        if not decision.get("allowed"):
-            continue
-        result.append((item, decision))
-    return result
-
-
+    catalog_tools: list[_MCT], *, connection: _MC, actor_id: int, grants: Sequence[Any], has_user_secret: bool = False, binding: _AMC | None = None
+) -> list[tuple[_MCT, dict[str, Any]]]:
+    out: list[tuple[_MCT, dict[str, Any]]] = []
+    for t in catalog_tools:
+        if t.enabled and t.is_deleted == 0 and (binding is None or binding_allows_tool(binding, t.remote_name)):
+            dec = evaluate_connection_tool_grants(connection, tool_name=t.remote_name, actor_id=actor_id, grants=grants, has_user_secret=has_user_secret)
+            if dec.get("allowed"):
+                out.append((t, dec))
+    return out
 def mcp_approval_policy(
-    connection: McpConnection,
-    *,
-    effect: str,
-    actor_id: int,
-    binding_approval_mode: str = ToolApprovalMode.INHERIT,
-    grant_access_tier: str | None = None,
-    scope_access_tier: str | None = None,
-    require_all: bool = False,
-    settings: McpSettings | None = None,
-    principal: ExecutionPrincipal | None = None,
-    facts: ToolPolicyFacts | None = None,
+    connection: _MC, *, effect: str, actor_id: int, binding_approval_mode: str = _TAM.INHERIT, grant_access_tier: str | None = None,
+    scope_access_tier: str | None = None, require_all: bool = False, settings: McpSettings | None = None,
+    principal: ExecutionPrincipal | None = None, facts: ToolPolicyFacts | None = None,
 ) -> dict:
-    """将 MCP 连接策略与主体事实统一委托给 compose_tool_authorization 产出唯一决策快照（消除双轨授权与 write_blocked 布尔传递）。"""
-    active = settings or McpSettings()
-    conn_mode = str(connection.approval_mode or "")
-    raw_grant = str(grant_access_tier) if grant_access_tier is not None else None
-    raw_binding = str(binding_approval_mode or ToolApprovalMode.INHERIT.value)
-    raw_scope = str(scope_access_tier) if scope_access_tier is not None else None
-    resolved_effect = ToolEffect.READ if effect == ToolEffect.READ else ToolEffect.WRITE
-
-    extra_constraints: list[str] = []
-    if actor_id != connection.owner_id and resolved_effect == ToolEffect.WRITE and not is_per_user_identity_connection(connection):
-        extra_constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL.value)
-
-    if facts is not None:
-        effective_principal = principal or facts.principal
-        effective_facts = ToolPolicyFacts(
-            principal=effective_principal,
-            principal_active=facts.principal_active,
-            principal_denial_reason=facts.principal_denial_reason,
-            principal_denial_message=facts.principal_denial_message,
-            tenant_ceiling=facts.tenant_ceiling,
-            scope_access_tier=raw_scope if raw_scope is not None else facts.scope_access_tier,
-            delegation_ceiling_tier=facts.delegation_ceiling_tier,
-            delegation_workspace_mode=facts.delegation_workspace_mode,
-            delegation_capabilities=facts.delegation_capabilities,
-            force_approval=bool(facts.force_approval or active.force_approval),
-            policy_version=f"mcp:{connection.id}:v{connection.version}",
-            platform_capabilities=facts.platform_capabilities,
-            tenant_capabilities=facts.tenant_capabilities,
-            principal_capabilities=facts.principal_capabilities,
-            delegation_capability_constraints=facts.delegation_capability_constraints,
-            max_delegation_depth=facts.max_delegation_depth,
-        )
-    else:
-        effective_principal = principal or ExecutionPrincipal(
-            tenant_id=int(getattr(connection, "tenant_id", None) or 1),
-            initiator_user_id=actor_id,
-            effective_principal_id=actor_id,
-            run_owner_id=actor_id,
-            delegated_agent_id=None,
-            delegation_chain=(),
-            trigger_source="user",
-            resource_scope=PrincipalResourceScope(scope_kind="personal"),
-            require_mcp_approval=bool(require_all),
-        )
-        effective_facts = ToolPolicyFacts(
-            principal=effective_principal,
-            scope_access_tier=raw_scope,
-            force_approval=bool(active.force_approval),
-            policy_version=f"mcp:{connection.id}:v{connection.version}",
-        )
-
+    active, cmode = settings or McpSettings(), str(connection.approval_mode or "")
+    rgrant = str(grant_access_tier) if grant_access_tier is not None else None
+    rbind, rscope = str(binding_approval_mode or _TAM.INHERIT.value), (str(scope_access_tier) if scope_access_tier is not None else None)
+    eff, pver = (ToolEffect.READ if effect == ToolEffect.READ else ToolEffect.WRITE), f"mcp:{connection.id}:v{connection.version}"
+    extra = [McpApprovalConstraint.UNTRUSTED_TOOL.value] if (actor_id != connection.owner_id and eff == ToolEffect.WRITE and not _is_pu(connection)) else []
+    eff_p = principal or (facts.principal if facts is not None else ExecutionPrincipal(
+        tenant_id=int(getattr(connection, "tenant_id", None) or 1), initiator_user_id=actor_id, effective_principal_id=actor_id,
+        run_owner_id=actor_id, delegated_agent_id=None, delegation_chain=(), trigger_source="user",
+        resource_scope=PrincipalResourceScope(scope_kind="personal"), require_mcp_approval=bool(require_all)))
+    eff_f = (
+        replace(facts, principal=eff_p, scope_access_tier=(rscope if rscope is not None else facts.scope_access_tier),
+                force_approval=bool(facts.force_approval or active.force_approval), policy_version=pver)
+        if facts is not None else ToolPolicyFacts(principal=eff_p, scope_access_tier=rscope, force_approval=bool(active.force_approval), policy_version=pver))
     defn = ToolDefinition(
-        name=f"mcp_{connection.id}_tool",
-        effect=resolved_effect,
-        recovery=RecoveryPolicy.SAFE if resolved_effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
-        tool_kind=ToolKind.MCP,
-        action_domain=ToolActionDomain.EXTERNAL_CONNECTOR,
-    )
-    # 连接器 approval_mode 必须为合法具体档位（禁止 inherit 或非法字符串）
-    resource_ceiling_invalid = not conn_mode or conn_mode == ToolApprovalMode.INHERIT.value
-    decision = compose_tool_authorization(
-        defn,
-        principal=effective_principal,
-        facts=effective_facts,
-        resource_ceiling_tier="__invalid__" if resource_ceiling_invalid else conn_mode,
-        grant_access_tier=raw_grant,
-        binding_access_tier=raw_binding,
-        extra_constraints=extra_constraints,
-        require_all=require_all,
-        policy_version=f"mcp:{connection.id}:v{connection.version}",
-    )
+        name=f"mcp_{connection.id}_tool", effect=eff, recovery=(RecoveryPolicy.SAFE if eff == ToolEffect.READ else RecoveryPolicy.MANUAL),
+        tool_kind=ToolKind.MCP, action_domain=ToolActionDomain.EXTERNAL_CONNECTOR)
+    dec = compose_tool_authorization(
+        defn, principal=eff_p, facts=eff_f, resource_ceiling_tier=("__invalid__" if (not cmode or cmode == _TAM.INHERIT.value) else cmode),
+        grant_access_tier=rgrant, binding_access_tier=rbind, extra_constraints=extra, require_all=require_all, policy_version=pver)
     return {
-        "schema_version": 5,
-        "outcome": decision.outcome.value,
-        "reason": decision.reason.value,
-        "policy_version": decision.policy_version,
-        "access_tier": decision.effective_tier or ToolApprovalMode.READ_ONLY.value,
-        "grant_access_tier": raw_grant,
-        "binding_mode": raw_binding,
-        "scope_access_tier": raw_scope,
-        "source": decision.source,
-        "connection_policy_version": connection.version,
-        "requires_approval": decision.requires_approval,
-        "constraints": list(decision.constraints),
-    }
-
-
+        "schema_version": 5, "outcome": dec.outcome.value, "reason": dec.reason.value, "policy_version": dec.policy_version,
+        "access_tier": dec.effective_tier or _TAM.READ_ONLY.value, "grant_access_tier": rgrant, "binding_mode": rbind,
+        "scope_access_tier": rscope, "source": dec.source, "connection_policy_version": connection.version,
+        "requires_approval": dec.requires_approval, "constraints": list(dec.constraints)}
+def _callability(status: _TC, reason: _TBR | None, msg: str, action: str | None, policy: dict | None = None) -> dict:
+    return {"status": status, "reason": reason, "message": msg, "action": action, "policy": policy}
 def mcp_tool_callability(
-    connection: McpConnection,
-    tool: McpConnectionTool,
-    actor_id: int,
-    *,
-    share: Any | None = None,
-    grant_decision: dict[str, Any] | None = None,
-    binding_approval_mode: str = ToolApprovalMode.INHERIT,
-    scope_access_tier: str | None = None,
-    require_all: bool = False,
-    settings: McpSettings | None = None,
+    connection: _MC, tool: _MCT, actor_id: int, *, grant_decision: dict[str, Any] | None = None,
+    binding_approval_mode: str = _TAM.INHERIT, scope_access_tier: str | None = None, require_all: bool = False, settings: McpSettings | None = None,
 ) -> dict:
-    invalidity = inspect_connection_validity(connection)
-    if invalidity is not None:
-        return {
-            "status": ToolCallability.BLOCKED,
-            "reason": invalidity.reason,
-            "message": invalidity.message,
-            "action": invalidity.action,
-            "policy": None,
-        }
+    if (inv := inspect_connection_validity(connection)) is not None:
+        return _callability(_TC.BLOCKED, inv.reason, inv.message, inv.action)
     if tool.is_deleted != 0 or not tool.enabled:
-        return {
-            "status": ToolCallability.BLOCKED,
-            "reason": ToolBlockReason.DISABLED,
-            "message": "工具已下线或停用",
-            "action": "请重新同步连接工具",
-            "policy": None,
-        }
-    if grant_decision is not None:
-        can_borrow = bool(grant_decision.get("allow_credentials", False))
-        grant_tier = grant_decision.get("grant_access_tier")
-    else:
-        can_borrow = can_borrow_connection_credentials(connection, share, actor_id)
-        grant_tier = None
-    if not can_borrow:
-        return {
-            "status": ToolCallability.BLOCKED,
-            "reason": ToolBlockReason.CREDENTIALS_NOT_SHARED,
-            "message": "未授权借用连接凭据",
-            "action": "请所有者在连接共享中授予凭据借用权限",
-            "policy": None,
-        }
-    policy = mcp_approval_policy(
-        connection,
-        effect=tool.effect,
-        actor_id=actor_id,
-        binding_approval_mode=binding_approval_mode,
-        grant_access_tier=grant_tier,
-        scope_access_tier=scope_access_tier,
-        require_all=require_all,
-        settings=settings,
-    )
-    if policy.get("outcome") == ToolAuthOutcome.DENY.value:
-        is_invalid = policy.get("reason") == ToolAuthReason.INVALID_POLICY.value
-        return {
-            "status": ToolCallability.BLOCKED,
-            "reason": ToolBlockReason.ACCESS_DENIED,
-            "message": "权限策略配置无效，已按 fail-closed 拒绝调用" if is_invalid else "当前权限档位为只读，禁止执行写操作",
-            "action": "请检查并修复连接器、智能体或协作空间权限档位",
-            "policy": policy,
-        }
-    return {
-        "status": ToolCallability.APPROVAL_REQUIRED if policy["requires_approval"] else ToolCallability.DIRECT,
-        "reason": None,
-        "message": "审批后可调用" if policy["requires_approval"] else "可直接调用",
-        "action": "在对话中确认本次操作" if policy["requires_approval"] else None,
-        "policy": policy,
-    }
-
+        return _callability(_TC.BLOCKED, _TBR.DISABLED, "工具已下线或停用", "请重新同步连接工具")
+    own_ok = _is_pu(connection) or connection.owner_id == actor_id or not connection.encrypted_credentials or bool(connection.share_credentials)
+    can_b = bool(grant_decision.get("allow_credentials", False)) if grant_decision is not None else own_ok
+    if not can_b:
+        return _callability(_TC.BLOCKED, _TBR.CREDENTIALS_NOT_SHARED, "未授权借用连接凭据", "请所有者在连接共享中授予凭据借用权限")
+    pol = mcp_approval_policy(
+        connection, effect=tool.effect, actor_id=actor_id, binding_approval_mode=binding_approval_mode,
+        grant_access_tier=(grant_decision.get("grant_access_tier") if grant_decision is not None else None),
+        scope_access_tier=scope_access_tier, require_all=require_all, settings=settings)
+    if pol.get("outcome") == _TAO.DENY.value:
+        msg = "权限策略配置无效，已按 fail-closed 拒绝调用" if pol.get("reason") == _TAR.INVALID_POLICY.value else "当前权限档位为只读，禁止执行写操作"
+        return _callability(_TC.BLOCKED, _TBR.ACCESS_DENIED, msg, "请检查并修复连接器、智能体或协作空间权限档位", pol)
+    if pol["requires_approval"]:
+        return _callability(_TC.APPROVAL_REQUIRED, None, "审批后可调用", "在对话中确认本次操作", pol)
+    return _callability(_TC.DIRECT, None, "可直接调用", None, pol)
 
 async def cancel_affected_mcp_runs(
-    db: AsyncSession,
-    connection: McpConnection,
-    *,
-    user_id: int | None = None,
-    others_only: bool = False,
-    remote_names: Sequence[str] | None = None,
-    only_newly_requiring_approval: bool = False,
-    effect_overrides: dict[str, str] | None = None,
-    settings: McpSettings | None = None,
+    db: AsyncSession, connection: _MC, *, user_id: int | None = None, others_only: bool = False,
+    remote_names: Sequence[str] | None = None, only_newly_requiring_approval: bool = False,
+    effect_overrides: dict[str, str] | None = None, settings: McpSettings | None = None,
 ) -> None:
     if remote_names is not None and not remote_names:
         return
-    query = (
-        select(AgentRun, RunMcpTool)
-        .join(RunMcpTool, RunMcpTool.run_id == AgentRun.id)
-        .where(
-            RunMcpTool.connection_id == connection.id,
-            AgentRun.state.not_in(TERMINAL_STATES),
-        )
-    )
-    effective_actor_expr = (
-        func.coalesce(AgentRun.triggered_by_user_id, AgentRun.owner_id)
-        if is_per_user_identity_connection(connection)
-        else func.coalesce(AgentRun.credential_actor_id, AgentRun.owner_id)
-    )
-    if user_id is not None:
-        query = query.where(effective_actor_expr == user_id)
-    elif others_only:
-        query = query.where(effective_actor_expr != connection.owner_id)
-    if remote_names is not None:
-        query = query.where(RunMcpTool.remote_name.in_(list(remote_names)))
-    rows = (await db.execute(query)).all()
+    q = select(AgentRun, _RMT).join(_RMT, _RMT.run_id == AgentRun.id).where(_RMT.connection_id == connection.id, AgentRun.state.not_in(TERMINAL_STATES))
+    aexpr = func.coalesce(AgentRun.triggered_by_user_id if _is_pu(connection) else AgentRun.credential_actor_id, AgentRun.owner_id)
+    q = q.where(aexpr == user_id) if user_id is not None else (q.where(aexpr != connection.owner_id) if others_only else q)
+    q = q.where(_RMT.remote_name.in_(list(remote_names))) if remote_names is not None else q
     cancelled: set[str] = set()
-    for run, fixed in rows:
+    for run, fixed in (await db.execute(q)).all():
         if run.id in cancelled:
             continue
-        effective_actor_id = effective_mcp_actor_for_connection(run, connection)
         if only_newly_requiring_approval:
-            stored = parse_stored_mcp_policy(fixed.approval_policy)
-            effective_effect = (effect_overrides or {}).get(fixed.remote_name, fixed.effect)
-            policy = mcp_approval_policy(
-                connection,
-                effect=effective_effect,
-                actor_id=effective_actor_id,
-                binding_approval_mode=stored.binding_mode,
-                grant_access_tier=stored.grant_access_tier,
-                scope_access_tier=stored.scope_access_tier,
-                require_all=run.require_mcp_approval,
-                settings=settings,
-            )
-            newly_denied = (not stored.is_denied) and policy.get("outcome") == ToolAuthOutcome.DENY.value
-            newly_approval = (not fixed.requires_approval) and bool(policy["requires_approval"])
-            if not (newly_denied or newly_approval):
+            st = parse_stored_mcp_policy(fixed.approval_policy)
+            pol = mcp_approval_policy(
+                connection, effect=(effect_overrides or {}).get(fixed.remote_name, fixed.effect),
+                actor_id=effective_mcp_actor_for_connection(run, connection), binding_approval_mode=st.binding_mode,
+                grant_access_tier=st.grant_access_tier, scope_access_tier=st.scope_access_tier, require_all=run.require_mcp_approval, settings=settings)
+            if not (((not st.is_denied) and pol.get("outcome") == _TAO.DENY.value) or ((not fixed.requires_approval) and bool(pol["requires_approval"]))):
                 continue
         with suppress(RunNotFoundError, RunConflictError):
             await get_system_run_cancel_port().request_cancel_by_system(db, run.id)
         cancelled.add(run.id)
 
-
-def _canonical_mcp_snapshot_sha256(snapshot: dict[str, Any]) -> str:
-    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _build_mcp_publish_snapshot(conn: McpConnection) -> dict[str, Any]:
+def _snap_sha256(snap: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(snap, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+def _build_snap(c: _MC) -> dict[str, Any]:
     return {
-        "name": conn.name,
-        "config": dict(conn.config or {}),
-        "enabled": bool(conn.enabled),
-        "share_credentials": bool(conn.share_credentials),
-        "approval_mode": conn.approval_mode,
-    }
-
-
-async def _validate_mcp_grant_target(
-    db: AsyncSession,
-    tenant_id: int | None,
-    resource_id: str,
-    policy_payload: dict[str, Any] | None = None,
-) -> bool:
-    if not str(resource_id).isdecimal():
+        "name": c.name, "config": dict(c.config or {}), "enabled": bool(c.enabled),
+        "share_credentials": bool(c.share_credentials), "approval_mode": c.approval_mode}
+async def _load_conn(db: AsyncSession, resource_id: int, *, active_only: bool = True) -> _MC | None:
+    return await db.scalar(select(_MC).where(_MC.id == int(resource_id), _MC.is_deleted == 0, *([_MC.status == 1] if active_only else [])))
+async def _validate_mcp_grant_target(db: AsyncSession, tenant_id: int | None, resource_id: str, policy_payload: dict[str, Any] | None = None) -> bool:
+    if not str(resource_id).isdecimal() or (conn := await _load_conn(db, int(resource_id))) is None:
         return False
-    conn_id = int(resource_id)
-    conn = await db.scalar(
-        select(McpConnection).where(
-            McpConnection.id == conn_id,
-            McpConnection.is_deleted == 0,
-            McpConnection.status == 1,
-        )
-    )
-    if conn is None:
+    if conn.tenant_id is not None if tenant_id is None else conn.tenant_id not in (tenant_id, None):
         return False
-    if tenant_id is None:
-        if conn.tenant_id is not None:
-            return False
-    elif conn.tenant_id not in (tenant_id, None):
-        return False
-    if isinstance(policy_payload, dict):
-        allowed_names = policy_payload.get("allowed_tool_names")
-        if isinstance(allowed_names, list) and allowed_names:
-            catalog_names = set(
-                (
-                    await db.scalars(
-                        select(McpConnectionTool.remote_name).where(
-                            McpConnectionTool.connection_id == conn_id,
-                            McpConnectionTool.is_deleted == 0,
-                            McpConnectionTool.enabled.is_(True),
-                        )
-                    )
-                ).all()
-            )
-            if any(str(name) not in catalog_names for name in allowed_names):
-                return False
+    if isinstance(allowed := (policy_payload.get("allowed_tool_names") if isinstance(policy_payload, dict) else None), list) and allowed:
+        names = {t.remote_name for t in (await load_enabled_catalog_tools(db, [conn.id])).get(conn.id, ())}
+        return all(str(n) in names for n in allowed)
     return True
-
-
 async def _on_mcp_grant_revoked(
-    db: AsyncSession,
-    tenant_id: int | None,
-    resource_type: str,
-    resource_id: str,
-    grantee_type: str,
-    grantee_id: str,
+    db: AsyncSession, tenant_id: int | None, resource_type: str, resource_id: str, grantee_type: str, grantee_id: str
 ) -> None:
     if resource_type != ResourceType.MCP_CONNECTION.value or not str(resource_id).isdecimal():
         return
-    conds = [
-        McpConnection.id == int(resource_id),
-        McpConnection.is_deleted == 0,
-    ]
-    if tenant_id is None:
-        conds.append(McpConnection.tenant_id.is_(None))
-    else:
-        conds.append((McpConnection.tenant_id == tenant_id) | McpConnection.tenant_id.is_(None))
-    conn = await db.scalar(select(McpConnection).where(*conds))
-    if conn is None:
-        return
-    if grantee_type == GranteeType.USER.value and str(grantee_id).isdecimal():
-        await cancel_affected_mcp_runs(db, conn, user_id=int(grantee_id))
-    else:
-        await cancel_affected_mcp_runs(db, conn, others_only=True)
-
-
+    tc = _MC.tenant_id.is_(None) if tenant_id is None else ((_MC.tenant_id == tenant_id) | _MC.tenant_id.is_(None))
+    if (conn := await db.scalar(select(_MC).where(_MC.id == int(resource_id), _MC.is_deleted == 0, tc))) is not None:
+        uid = int(grantee_id) if (grantee_type == GranteeType.USER.value and str(grantee_id).isdecimal()) else None
+        await cancel_affected_mcp_runs(db, conn, user_id=uid, others_only=(uid is None))
 class McpPublicationAdapter:
-    """MCP 连接资产发布生命周期适配器（快照不含凭据明文，commit 时独立固化 published_encrypted_credentials）。"""
-
-    async def inspect_asset(
-        self,
-        db: AsyncSession,
-        resource_id: int,
-    ) -> AssetPublicationMeta | None:
-        conn = await db.scalar(
-            select(McpConnection).where(
-                McpConnection.id == int(resource_id),
-                McpConnection.is_deleted == 0,
-                McpConnection.status == 1,
-            )
-        )
-        if conn is None:
+    async def _require(self, db: AsyncSession, resource_id: int) -> _MC:
+        if (c := await _load_conn(db, resource_id)) is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
+        return c
+    async def _flush_pub(self, db: AsyncSession, c: _MC, reason: str) -> None:
+        with system_cross_tenant_scope(reason) if c.tenant_id is None else nullcontext():
+            await db.flush()
+    async def inspect_asset(self, db: AsyncSession, resource_id: int) -> AssetPublicationMeta | None:
+        if (c := await _load_conn(db, resource_id)) is None:
             return None
-        is_publishable = bool(conn.enabled)
-        reason = None if is_publishable else "MCP 连接已停用，请先启用后再发布"
-        has_unpublished = conn.published_version is not None and int(conn.version) != int(conn.published_version)
+        pub = bool(c.enabled)
         return AssetPublicationMeta(
-            resource_type=ResourceType.MCP_CONNECTION.value,
-            resource_id=conn.id,
-            tenant_id=conn.tenant_id,
-            owner_id=conn.owner_id,
-            name=conn.name,
-            current_version=int(conn.version),
-            published_version=int(conn.published_version) if conn.published_version is not None else None,
-            has_unpublished_changes=has_unpublished,
-            enabled=bool(conn.enabled),
-            has_scripts=False,
-            is_publishable=is_publishable,
-            non_publishable_reason=reason,
-        )
-
-    async def capture_publish_snapshot(
-        self,
-        db: AsyncSession,
-        resource_id: int,
-    ) -> tuple[int, dict[str, Any], str]:
-        conn = await db.scalar(
-            select(McpConnection).where(
-                McpConnection.id == int(resource_id),
-                McpConnection.is_deleted == 0,
-                McpConnection.status == 1,
-            )
-        )
-        if conn is None:
-            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
-        snapshot = _build_mcp_publish_snapshot(conn)
-        return int(conn.version), snapshot, _canonical_mcp_snapshot_sha256(snapshot)
-
+            resource_type=ResourceType.MCP_CONNECTION.value, resource_id=c.id, tenant_id=c.tenant_id, owner_id=c.owner_id, name=c.name,
+            current_version=int(c.version), published_version=(int(c.published_version) if c.published_version is not None else None),
+            has_unpublished_changes=(c.published_version is not None and int(c.version) != int(c.published_version)),
+            enabled=pub, has_scripts=False, is_publishable=pub, non_publishable_reason=(None if pub else "MCP 连接已停用，请先启用后再发布"))
+    async def capture_publish_snapshot(self, db: AsyncSession, resource_id: int) -> tuple[int, dict[str, Any], str]:
+        snap = _build_snap(c := await self._require(db, resource_id))
+        return int(c.version), snap, _snap_sha256(snap)
     async def commit_publication(
-        self,
-        db: AsyncSession,
-        resource_id: int,
-        *,
-        target_version: int,
-        snapshot: dict[str, Any] | None,
-        snapshot_sha256: str | None,
+        self, db: AsyncSession, resource_id: int, *, target_version: int, snapshot: dict[str, Any] | None, snapshot_sha256: str | None
     ) -> int:
-        conn = await db.scalar(
-            select(McpConnection).where(
-                McpConnection.id == int(resource_id),
-                McpConnection.is_deleted == 0,
-                McpConnection.status == 1,
-            )
-        )
-        if conn is None:
-            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
-        effective_snapshot = dict(snapshot) if snapshot is not None else _build_mcp_publish_snapshot(conn)
-        if snapshot_sha256 is not None and _canonical_mcp_snapshot_sha256(effective_snapshot) != snapshot_sha256:
+        c = await self._require(db, resource_id)
+        snap = dict(snapshot) if snapshot is not None else _build_snap(c)
+        if snapshot_sha256 is not None and _snap_sha256(snap) != snapshot_sha256:
             raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="MCP 发布快照完整性校验失败")
-        published_ver = int(target_version)
-        conn.published_version = published_ver
-        conn.published_snapshot = effective_snapshot
-        conn.published_encrypted_credentials = conn.encrypted_credentials
-        with system_cross_tenant_scope("commit_platform_mcp_publication") if conn.tenant_id is None else nullcontext():
-            await db.flush()
-        return published_ver
-
-    async def clear_publication(
-        self,
-        db: AsyncSession,
-        resource_id: int,
-    ) -> None:
-        conn = await db.scalar(
-            select(McpConnection).where(
-                McpConnection.id == int(resource_id),
-                McpConnection.is_deleted == 0,
-            )
-        )
-        if conn is None:
+        c.published_version, c.published_snapshot, c.published_encrypted_credentials = int(target_version), snap, c.encrypted_credentials
+        await self._flush_pub(db, c, "commit_platform_mcp_publication")
+        return int(target_version)
+    async def clear_publication(self, db: AsyncSession, resource_id: int) -> None:
+        if (c := await _load_conn(db, resource_id, active_only=False)) is None:
             return
-        conn.published_version = None
-        conn.published_snapshot = None
-        conn.published_encrypted_credentials = None
-        with system_cross_tenant_scope("clear_platform_mcp_publication") if conn.tenant_id is None else nullcontext():
-            await db.flush()
-        await cancel_affected_mcp_runs(db, conn, others_only=True)
-
+        c.published_version = c.published_snapshot = c.published_encrypted_credentials = None
+        await self._flush_pub(db, c, "clear_platform_mcp_publication")
+        await cancel_affected_mcp_runs(db, c, others_only=True)
     async def inspect_publish_dependencies(
-        self,
-        db: AsyncSession,
-        resource_id: int,
-        *,
-        target_tenant_id: int | None,
-        grants: Sequence[dict[str, Any]],
+        self, db: AsyncSession, resource_id: int, *, target_tenant_id: int | None, grants: Sequence[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         del target_tenant_id
-        conn = await db.scalar(
-            select(McpConnection).where(
-                McpConnection.id == int(resource_id),
-                McpConnection.is_deleted == 0,
-                McpConnection.status == 1,
-            )
-        )
-        if conn is None:
+        c = await _load_conn(db, resource_id)
+        if c is None or not c.encrypted_credentials or c.share_credentials or _is_pu(c) or any(
+            bool((g.get("policy_payload") or {}).get("allow_credentials", False)) for g in grants):
             return []
-        warnings: list[dict[str, Any]] = []
-        if (
-            conn.encrypted_credentials
-            and not conn.share_credentials
-            and not is_per_user_identity_connection(conn)
-            and not any(bool((g.get("policy_payload") or {}).get("allow_credentials", False)) for g in grants)
-        ):
-            warnings.append(
-                {
-                    "code": "MCP_CREDENTIALS_NOT_SHARED",
-                    "resource_type": ResourceType.MCP_CONNECTION.value,
-                    "resource_id": conn.id,
-                    "name": conn.name,
-                    "message": "该静态凭据连接未开启 share_credentials，且授权未显式允许借用凭据，共享成员可能无法直接调用工具",
-                }
-            )
-        return warnings
-
-
+        return [{
+            "code": "MCP_CREDENTIALS_NOT_SHARED", "resource_type": ResourceType.MCP_CONNECTION.value, "resource_id": c.id, "name": c.name,
+            "message": "该静态凭据连接未开启 share_credentials，且授权未显式允许借用凭据，共享成员可能无法直接调用工具"}]
 def register_mcp_governance_plugins() -> None:
-    """注册 MCP 领域的统一资产授权校验器、撤销联动监听器与发布生命周期适配器。"""
     register_grant_target_validator(ResourceType.MCP_CONNECTION.value, _validate_mcp_grant_target)
     register_grant_revoked_listener("mcp_connection_revoked", _on_mcp_grant_revoked)
     register_asset_publication_adapter(ResourceType.MCP_CONNECTION.value, McpPublicationAdapter())

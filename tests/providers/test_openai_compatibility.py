@@ -531,8 +531,12 @@ async def test_prefill_think_split_open_tag_non_str_and_existing_reasoning_conte
             200,
             json={
                 "id": "c3",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "DeepSeek-R1",
                 "choices": [
                     {
+                        "index": 0,
                         "message": {
                             "role": "assistant",
                             "reasoning_content": "非流式推理",
