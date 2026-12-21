@@ -1,4 +1,4 @@
-import { Download, Eye } from 'lucide-react';
+import { Download } from 'lucide-react';
 import type { FileRef } from '@/api/chat';
 import { fileType, FileTypeIcon } from '@/components/FileTypeIcon';
 import { Button } from '@/components/ui/button';
@@ -8,7 +8,7 @@ import { formatBytes } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { useFilePrefetchHandlers } from './filePreviewPrefetch';
 
-/** 消息中的文件：点击预览，悬停或聚焦时浮层显示预览与下载，常态不挤占文件名宽度。 */
+/** 消息中的文件：点击卡片直接预览，右侧提供下载按钮。 */
 function FileChip({ file, className }: { file: FileRef; className?: string }) {
   const { previewFile, downloadFile } = useChatActions();
   const prefetchHandlers = useFilePrefetchHandlers(file);
@@ -41,7 +41,7 @@ function FileChip({ file, className }: { file: FileRef; className?: string }) {
         }
       }}
       className={cn(
-        'group relative flex min-w-0 items-center gap-3 overflow-hidden rounded-lg border border-border bg-card px-3 py-2 text-left transition-colors outline-none',
+        'group/file flex min-w-0 items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2 text-left transition-colors outline-none',
         file.available
           ? 'cursor-pointer hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)]/35 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
           : 'cursor-not-allowed opacity-60',
@@ -63,26 +63,7 @@ function FileChip({ file, className }: { file: FileRef; className?: string }) {
         </div>
       </div>
       {file.available && (
-        <span
-          className="pointer-events-none absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border bg-card/95 p-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="预览"
-                  onClick={() => previewFile(file)}
-                />
-              }
-            >
-              <Eye className="size-3.5" />
-            </TooltipTrigger>
-            <TooltipContent>预览</TooltipContent>
-          </Tooltip>
+        <span className="flex shrink-0 items-center" onClick={(e) => e.stopPropagation()}>
           <Tooltip>
             <TooltipTrigger
               render={
@@ -91,6 +72,7 @@ function FileChip({ file, className }: { file: FileRef; className?: string }) {
                   variant="ghost"
                   size="icon-xs"
                   aria-label="下载"
+                  className="text-muted-foreground opacity-70 transition-opacity hover:text-foreground group-focus-within/file:opacity-100 group-hover/file:opacity-100"
                   onClick={() => downloadFile(file)}
                 />
               }
