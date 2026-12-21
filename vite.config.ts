@@ -11,7 +11,15 @@ const s3Target = process.env.S3_PROXY_TARGET ?? 'http://127.0.0.1:19000';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
+    alias: [
+      {
+        find: '@file-viewer/renderer-iwork',
+        replacement: fileURLToPath(
+          new URL('./src/features/chat/emptyIworkRenderer.ts', import.meta.url),
+        ),
+      },
+      { find: '@', replacement: fileURLToPath(new URL('./src', import.meta.url)) },
+    ],
   },
   server: {
     host: '0.0.0.0',

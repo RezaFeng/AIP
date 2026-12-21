@@ -65,13 +65,8 @@ import {
   type SubagentThreadView,
 } from './subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from './submit';
-import {
-  buildChatEntries,
-  convertChatEntry,
-  createYPointAttachmentAdapter,
-  extractAppendPayload,
-  type ChatEntry,
-} from './yPointRuntime';
+import { createYPointAttachmentAdapter, extractAppendPayload } from './attachmentAdapter';
+import { buildChatEntries, convertChatEntry, type ChatEntry } from './chatEntryAdapter';
 
 interface Props {
   sessionId: string;

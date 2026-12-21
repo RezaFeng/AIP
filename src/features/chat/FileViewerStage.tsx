@@ -34,10 +34,17 @@ const extensionOf = (name: string) => name.split('.').pop()?.toUpperCase() ?? ''
 /** 表格底部有工作表标签栏，缩放控件需上移避让。 */
 const isSpreadsheet = (name: string) => /\.(xlsx?|xlsm|csv|tsv|ods)$/i.test(name);
 
+const filteredOfficeRenderers = {
+  ...officeRenderers,
+  renderers: officeRenderers.renderers.filter(
+    (renderer) => (renderer.definitions?.length ?? 0) > 0,
+  ),
+};
+
 /** 预览器自带的工具栏全部关闭，由悬浮控件统一提供缩放、搜索与下载。 */
 const viewerOptions: ViewerOptions = {
   // 显式注册渲染器（不用 vite 插件自动发现：其包解析在 WSL /mnt 盘上极慢）
-  preset: [officeRenderers, liteRenderers],
+  preset: [filteredOfficeRenderers, liteRenderers],
   autoRenderers: false,
   theme: 'light',
   locale: 'zh-CN',

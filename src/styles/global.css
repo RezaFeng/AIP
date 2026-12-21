@@ -271,3 +271,8 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+.nw-cv-turn {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}

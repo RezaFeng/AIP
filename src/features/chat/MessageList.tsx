@@ -36,18 +36,21 @@ import type {
   NoticePartData,
   ProcessPartData,
   QueuedPartData,
-} from './yPointRuntime';
+} from './chatEntryAdapter';
 
 /** 元贝用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
 export const YPointUserMessage = memo(function YPointUserMessage() {
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
+  const totalMessages = useAuiState((s) => s.thread.messages.length);
   const [expanded, setExpanded] = useState(false);
 
   const isDelegation = Boolean(turn?.question.delegation);
   const isHandoff = Boolean(turn?.question.handoffFromRunId);
   const content = turn?.question.content ?? '';
   const isLongDelegation = isDelegation && (content.length > 180 || content.split('\n').length > 4);
+  const skipOffscreen =
+    Boolean(turn && terminalStates.has(turn.reply.state)) && index < totalMessages - 6;
 
   if (turn?.question.triggerSource === 'reactive_wakeup') {
     return null;
@@ -60,7 +63,10 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
       <MessagePrimitive.Root
         data-turn-id={turn?.runId}
         data-turn-index={Math.floor(index / 2)}
-        className="flex scroll-mt-6 flex-col items-start gap-1.5"
+        className={cn(
+          'flex scroll-mt-6 flex-col items-start gap-1.5',
+          skipOffscreen && 'nw-cv-turn',
+        )}
       >
         <div className="w-full rounded-xl border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 px-3.5 py-2 text-xs text-foreground">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -99,7 +105,10 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
     <MessagePrimitive.Root
       data-turn-id={turn?.runId}
       data-turn-index={Math.floor(index / 2)}
-      className="group flex scroll-mt-6 flex-col items-end gap-2"
+      className={cn(
+        'group flex scroll-mt-6 flex-col items-end gap-2',
+        skipOffscreen && 'nw-cv-turn',
+      )}
     >
       {turn && (isDelegation || turn.question.mentionedAgents.length > 0) && (
         <div className="flex max-w-[88%] flex-wrap justify-end gap-1.5 md:max-w-[80%]">
@@ -151,10 +160,15 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
 export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
   const reply = useAuiState((s) => s.message.metadata.custom?.reply as Reply | undefined);
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
+  const index = useAuiState((s) => s.message.index);
+  const totalMessages = useAuiState((s) => s.thread.messages.length);
   const finished = reply ? terminalStates.has(reply.state) : false;
+  const skipOffscreen = finished && index < totalMessages - 6;
 
   return (
-    <MessagePrimitive.Root className="group flex min-w-0 flex-col gap-3">
+    <MessagePrimitive.Root
+      className={cn('group flex min-w-0 flex-col gap-3', skipOffscreen && 'nw-cv-turn')}
+    >
       <AnswerHeader reply={reply} turn={turn} />
 
       <div className="flex min-w-0 flex-col gap-3">
