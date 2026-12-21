@@ -848,6 +848,7 @@ function ChatConversation({
             <WorkspaceSplitLayout
               open={Boolean(effectiveSession && tabs.open)}
               onCollapse={tabs.collapse}
+              onExpand={effectiveSession ? tabs.expand : undefined}
               width={workspaceWidth}
               onWidthCommit={(next) => resizeChatPanel('workspace', next)}
               panelId="workspace"

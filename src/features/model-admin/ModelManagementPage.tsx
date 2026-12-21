@@ -2,11 +2,14 @@ import { Boxes } from 'lucide-react';
 import { useState } from 'react';
 import { useSearchParams } from 'react-router';
 import type { Model, Provider } from '@/api/models';
+import { breakpoints } from '@/app/breakpoints';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
+import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
 import { ModelGrantDrawer } from './ModelGrantDrawer';
@@ -16,6 +19,8 @@ import { ProviderTable } from './ProviderTable';
 import { useModels, useProviders } from './queries';
 
 type Tab = 'models' | 'providers';
+
+const tabKeys = ['models', 'providers'] as const;
 
 type Overlay =
   | { type: 'provider'; provider?: Provider }
@@ -28,6 +33,7 @@ const guideSteps = ['添加供应商', '多选接入模型', '配置单位授权
 export function ModelManagementPage() {
   const [params, setParams] = useSearchParams();
   const { canManageProvider } = usePermissions();
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
   const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -44,6 +50,17 @@ export function ModelManagementPage() {
   const allProviders = providers.data ?? [];
   const allModels = models.data ?? [];
   const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
+
+  const setTab = (key: Tab) => setParams(key === 'models' ? {} : { tab: key }, { replace: true });
+  const tabIndex = tabKeys.indexOf(tab);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !isLaptopUp && !isEmpty,
+    onSwipeLeft:
+      tabIndex >= 0 && tabIndex < tabKeys.length - 1
+        ? () => setTab(tabKeys[tabIndex + 1])
+        : undefined,
+    onSwipeRight: tabIndex > 0 ? () => setTab(tabKeys[tabIndex - 1]) : undefined,
+  });
 
   const grantTarget =
     overlay?.type === 'grant' ? allModels.find((m) => m.id === overlay.modelId) : undefined;
@@ -63,14 +80,10 @@ export function ModelManagementPage() {
   const headerActions = !isEmpty && primaryAction ? primaryAction : undefined;
 
   return (
-    <PageShell>
+    <PageShell className="min-h-full touch-pan-y" {...swipeHandlers}>
       <PageHeader title="模型管理" actions={headerActions} />
 
-      <Tabs
-        value={tab}
-        onValueChange={(key) => setParams(key === 'models' ? {} : { tab: key }, { replace: true })}
-        className="gap-4"
-      >
+      <Tabs value={tab} onValueChange={(key) => setTab(key as Tab)} className="gap-4">
         <TabsList variant="line">
           <TabsTrigger value="models">模型列表</TabsTrigger>
           <TabsTrigger value="providers">供应商</TabsTrigger>

@@ -1,10 +1,13 @@
-import type { ReactNode } from 'react';
+import type { ComponentPropsWithoutRef, ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 
 /** 列表类页面公共外壳：页头 → 标签 → 筛选行 → 内容。 */
-export function PageShell({ children, className }: { children: ReactNode; className?: string }) {
+export function PageShell({ children, className, ...props }: ComponentPropsWithoutRef<'div'>) {
   return (
-    <div className={cn('mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-4 md:p-8', className)}>
+    <div
+      className={cn('mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-4 md:p-8', className)}
+      {...props}
+    >
       {children}
     </div>
   );

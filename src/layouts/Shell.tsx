@@ -15,6 +15,7 @@ import {
   buildMessageCenterPath,
   useMessageCenterStore,
 } from '@/features/messages/messageCenterStore';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
 import { SideNav } from './SideNav';
@@ -32,7 +33,6 @@ export function Shell(props: Props) {
   const navigate = useNavigate();
   const navCollapsed = useUiStore((s) => s.navCollapsed);
   const setNavCollapsed = useUiStore((s) => s.setNavCollapsed);
-  const toggleNav = useUiStore((s) => s.toggleNav);
   const pendingTarget = useMessageCenterStore((s) => s.pendingTarget);
   const consumeTarget = useMessageCenterStore((s) => s.consumeTarget);
 
@@ -48,15 +48,33 @@ export function Shell(props: Props) {
       onOpenChange={(open) => setNavCollapsed(!open)}
       style={{ '--sidebar-width': `${props.navWidth}px` } as CSSProperties}
     >
+      <ShellContent {...props} />
+    </SidebarProvider>
+  );
+}
+
+function ShellContent(props: Props) {
+  const { isMobile, openMobile, setOpenMobile } = useSidebar();
+  const { pathname } = useLocation();
+  const navCollapsed = useUiStore((s) => s.navCollapsed);
+  const toggleNav = useUiStore((s) => s.toggleNav);
+
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: isMobile && !openMobile && !pathname.startsWith('/chat'),
+    onSwipeRight: () => setOpenMobile(true),
+  });
+
+  return (
+    <>
       <Sidebar collapsible="icon">
         <SideNav {...props} collapsed={navCollapsed} onToggle={toggleNav} />
         <SidebarRail />
       </Sidebar>
-      <SidebarInset>
+      <SidebarInset className="touch-pan-y" {...swipeHandlers}>
         <MobileHeader />
         <Outlet />
       </SidebarInset>
-    </SidebarProvider>
+    </>
   );
 }
 

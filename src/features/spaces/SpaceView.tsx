@@ -1854,6 +1854,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
                 panelId="space-workspace"
                 open={tabs.open}
                 onCollapse={tabs.collapse}
+                onExpand={tabs.expand}
                 width={workspaceWidth}
                 onWidthCommit={(w) => resizeChatPanel('workspace', w)}
                 sheetTitle="协作工作区"

@@ -178,6 +178,8 @@ export function MarkdownTable({ className, children, ...rest }: TableProps) {
           </div>
         )}
         <div
+          data-base-ui-swipe-ignore="x"
+          data-swipe-ignore=""
           className="overflow-auto rounded-md border border-border bg-background"
           style={maxHeightStyle}
         >
@@ -223,7 +225,11 @@ export function MarkdownTable({ className, children, ...rest }: TableProps) {
                   <X className="size-4" />
                 </DialogClose>
               </div>
-              <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-background [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+              <div
+                data-base-ui-swipe-ignore="x"
+                data-swipe-ignore=""
+                className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-background [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10"
+              >
                 <table
                   ref={fullscreenTableRef}
                   data-streamdown="table"

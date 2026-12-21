@@ -144,7 +144,11 @@ export function MermaidBlock({ source }: { source: string }) {
         )}
       </header>
       {view === 'diagram' ? (
-        <div className="overflow-auto bg-background p-4">
+        <div
+          data-base-ui-swipe-ignore="x"
+          data-swipe-ignore=""
+          className="overflow-auto bg-background p-4"
+        >
           {/* mermaid 以 strict 安全级别渲染，输出已做净化 */}
           <div
             className="mx-auto flex w-fit justify-center [&_svg]:max-w-none"

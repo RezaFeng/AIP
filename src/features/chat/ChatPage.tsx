@@ -21,6 +21,7 @@ import type { Project } from '@/api/projects';
 import { breakpoints } from '@/app/breakpoints';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import {
   ChatLayoutContext,
   type ChatLayout,
@@ -75,6 +76,10 @@ export function ChatPage() {
   const isCollab = pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/');
   const [lastPath, setLastPath] = useState(pathname);
   const containerRef = useRef<HTMLDivElement>(null);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !isLaptopUp && !drawerOpen,
+    onSwipeRight: () => setDrawerOpen(true),
+  });
 
   const openProjectDrawer = useCallback((options: OpenProjectDrawerOptions = {}) => {
     setProjectDrawerMounted(true);
@@ -157,8 +162,10 @@ export function ChatPage() {
   if (!isLaptopUp) {
     return (
       <ChatLayoutContext.Provider value={layout}>
-        <div className="relative h-full min-h-0 overflow-hidden">{content}</div>
-        <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <div {...swipeHandlers} className="relative h-full min-h-0 touch-pan-y overflow-hidden">
+          {content}
+        </div>
+        <Sheet side="left" open={drawerOpen} onOpenChange={setDrawerOpen}>
           <SheetContent
             side="left"
             showCloseButton={false}

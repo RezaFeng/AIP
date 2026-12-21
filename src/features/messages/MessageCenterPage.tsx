@@ -4,17 +4,22 @@ import { useCallback } from 'react';
 import { useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { automationApi } from '@/api/automations';
+import { breakpoints } from '@/app/breakpoints';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePermissions } from '@/features/auth/permissions';
 import { automationKeys, useAutomationInboxSummary } from '@/features/automations/queries';
+import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { useDesktopNotifyControl } from '@/layouts/DesktopNotifyControl';
 import { ApprovalCenterPanel } from './ApprovalCenterPanel';
 import type { MessageCenterTab } from './messageCenterStore';
 import { usePendingReviewCount } from '@/features/governance/queries';
 import { TaskNotificationsPanel } from './TaskNotificationsPanel';
+
+const tabKeys = ['approvals', 'tasks'] as const;
 
 /** 消息中心与审批中心统一页面入口（/messages）。 */
 export function MessageCenterPage() {
@@ -22,6 +27,7 @@ export function MessageCenterPage() {
   const queryClient = useQueryClient();
   const { user, canReviewApproval } = usePermissions();
   const desktopNotify = useDesktopNotifyControl();
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
 
   const activeTab: MessageCenterTab = params.get('tab') === 'tasks' ? 'tasks' : 'approvals';
   const selectedTicketId = params.get('ticket');
@@ -65,6 +71,16 @@ export function MessageCenterPage() {
     [setParams],
   );
 
+  const tabIndex = tabKeys.indexOf(activeTab);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !isLaptopUp,
+    onSwipeLeft:
+      tabIndex >= 0 && tabIndex < tabKeys.length - 1
+        ? () => handleTabChange(tabKeys[tabIndex + 1])
+        : undefined,
+    onSwipeRight: tabIndex > 0 ? () => handleTabChange(tabKeys[tabIndex - 1]) : undefined,
+  });
+
   const handleSelectTicket = useCallback(
     (ticketId: string | null) => {
       setParams(
@@ -85,7 +101,7 @@ export function MessageCenterPage() {
   );
 
   return (
-    <PageShell>
+    <PageShell className="min-h-full touch-pan-y" {...swipeHandlers}>
       <PageHeader
         title="消息中心"
         actions={

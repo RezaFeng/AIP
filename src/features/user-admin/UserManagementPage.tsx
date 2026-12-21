@@ -5,11 +5,14 @@ import { toast } from 'sonner';
 import { ApiError } from '@/api/client';
 import type { Tenant, TenantMember, TenantRole } from '@/api/tenants';
 import { userApi, type ManagedUser } from '@/api/users';
+import { breakpoints } from '@/app/breakpoints';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { AccountsPanel } from './accounts/AccountsPanel';
 import { MemberAddDrawer } from './members/MemberAddDrawer';
 import { MemberEditDrawer } from './members/MemberEditDrawer';
@@ -67,12 +70,13 @@ export function UserManagementPage() {
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
 
   const forbidden = tenantQuery.error instanceof ApiError && tenantQuery.error.status === 403;
+  const isForbidden = forbidden && !permissions.isPlatformAdmin;
   useEffect(() => {
-    if (forbidden && !permissions.isPlatformAdmin) toast.error('当前账号没有管理本单位用户的权限');
-  }, [forbidden, permissions.isPlatformAdmin]);
-  if (forbidden && !permissions.isPlatformAdmin) return <Navigate to="/" replace />;
+    if (isForbidden) toast.error('当前账号没有管理本单位用户的权限');
+  }, [isForbidden]);
 
   const requested = params.get('tab') as Tab | null;
   const tab: Tab =
@@ -81,6 +85,23 @@ export function UserManagementPage() {
     (permissions.isPlatformAdmin || !PLATFORM_TABS.includes(requested))
       ? requested
       : 'members';
+  const visibleTabs = (Object.keys(TAB_LABELS) as Tab[]).filter(
+    (key) => permissions.isPlatformAdmin || !PLATFORM_TABS.includes(key),
+  );
+  const setTab = (next: Tab) =>
+    setParams(next === 'members' ? {} : { tab: next }, { replace: true });
+  const tabIndex = visibleTabs.indexOf(tab);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !isLaptopUp && !isForbidden,
+    onSwipeLeft:
+      tabIndex >= 0 && tabIndex < visibleTabs.length - 1
+        ? () => setTab(visibleTabs[tabIndex + 1])
+        : undefined,
+    onSwipeRight: tabIndex > 0 ? () => setTab(visibleTabs[tabIndex - 1]) : undefined,
+  });
+
+  if (isForbidden) return <Navigate to="/" replace />;
+
   const selectedOrgId = selection.tenantId === tenantId ? selection.orgId : null;
 
   const openOverlay = (next: Overlay) => {
@@ -88,8 +109,6 @@ export function UserManagementPage() {
     setSessionKey((key) => key + 1);
     setOverlayOpen(true);
   };
-  const setTab = (next: Tab) =>
-    setParams(next === 'members' ? {} : { tab: next }, { replace: true });
   const selectOrg = (orgId: number | null) => setSelection({ tenantId, orgId });
 
   const openResetPassword = async (member: TenantMember) => {
@@ -127,12 +146,8 @@ export function UserManagementPage() {
     ),
   };
 
-  const visibleTabs = (Object.keys(TAB_LABELS) as Tab[]).filter(
-    (key) => permissions.isPlatformAdmin || !PLATFORM_TABS.includes(key),
-  );
-
   return (
-    <PageShell>
+    <PageShell className="min-h-full touch-pan-y" {...swipeHandlers}>
       <PageHeader
         title={
           <span className="flex flex-wrap items-center gap-3">

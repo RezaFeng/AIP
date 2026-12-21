@@ -18,6 +18,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { cn } from '@/lib/utils';
 import { TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
 
@@ -271,6 +272,7 @@ export function WorkspacePreviewPane({
 export function WorkspaceSplitLayout({
   open,
   onCollapse,
+  onExpand,
   width,
   onWidthCommit,
   panelId,
@@ -281,6 +283,7 @@ export function WorkspaceSplitLayout({
 }: {
   open: boolean;
   onCollapse: () => void;
+  onExpand?: () => void;
   width: number;
   onWidthCommit: (width: number) => void;
   panelId: string;
@@ -292,6 +295,10 @@ export function WorkspaceSplitLayout({
   const isDesktop = useMinWidth(breakpoints.desktop);
   const isTablet = useMinWidth(breakpoints.tablet);
   const widthRef = useRef(width);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !open && Boolean(onExpand),
+    onSwipeLeft: onExpand,
+  });
 
   if (isDesktop) {
     return (
@@ -327,8 +334,10 @@ export function WorkspaceSplitLayout({
 
   return (
     <>
-      {main}
-      <Sheet open={open} onOpenChange={(next) => !next && onCollapse()}>
+      <div {...swipeHandlers} className="h-full min-h-0 w-full touch-pan-y">
+        {main}
+      </div>
+      <Sheet side="right" open={open} onOpenChange={(next) => !next && onCollapse()}>
         <SheetContent
           side="right"
           showCloseButton={false}
@@ -427,6 +436,7 @@ export function useSectionDynamicTabs<TSection extends string, TTab extends { ke
   }, []);
 
   const collapse = useCallback(() => setOpen(false), []);
+  const expand = useCallback(() => setOpen(true), []);
 
   return useMemo(
     () => ({
@@ -440,6 +450,7 @@ export function useSectionDynamicTabs<TSection extends string, TTab extends { ke
       openTab,
       closeTab,
       collapse,
+      expand,
     }),
     [
       open,
@@ -452,6 +463,7 @@ export function useSectionDynamicTabs<TSection extends string, TTab extends { ke
       openTab,
       closeTab,
       collapse,
+      expand,
     ],
   );
 }

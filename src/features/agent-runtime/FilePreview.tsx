@@ -83,7 +83,12 @@ export function FilePreview({ file, onDownload }: Props) {
   }
 
   return (
-    <div ref={stage} className="relative h-full min-h-0 overflow-hidden bg-[var(--nw-canvas-bg)]">
+    <div
+      ref={stage}
+      data-base-ui-swipe-ignore="x"
+      data-swipe-ignore=""
+      className="relative h-full min-h-0 overflow-hidden bg-[var(--nw-canvas-bg)]"
+    >
       {source.data.text === undefined ? (
         <Suspense fallback={<PreviewSpinner />}>
           <FileViewerStage
