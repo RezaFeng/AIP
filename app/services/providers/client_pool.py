@@ -47,9 +47,18 @@ class TransportProfile(_TPBase):
 class _GatewayAsyncOpenAI(openai.AsyncOpenAI):
     def __init__(self, *, custom_auth: httpx.Auth | None = None, **kwargs: Any) -> None:
         self._gateway_auth = custom_auth
+        kwargs["_enforce_credentials"] = False
         super().__init__(**kwargs)
 
     custom_auth = cast(Any, property(lambda self: self._gateway_auth))
+
+    def copy(self, *args: Any, **kwargs: Any) -> "_GatewayAsyncOpenAI":
+        kwargs.setdefault("_enforce_credentials", False)
+        copied = cast(_GatewayAsyncOpenAI, super().copy(*args, **kwargs))
+        copied._gateway_auth = self._gateway_auth
+        return copied
+
+    with_options = copy
 
     def _validate_headers(self, headers: Any, custom_headers: Any) -> None:
         del headers, custom_headers

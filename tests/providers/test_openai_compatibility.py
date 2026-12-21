@@ -29,7 +29,8 @@ from pydantic_ai.tools import ToolDefinition
 from app.core.enums.model import ModelCapability, ModelThinkingMode, ProviderKind
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.harness.context import sanitize_messages_for_model
-from app.services.providers.client_pool import get_provider_client_pool
+from app.services.providers.auth import build_auth_signer
+from app.services.providers.client_pool import ProviderClientPool, TransportProfile, get_provider_client_pool
 from app.services.providers.dialects import (
     DialectProfile,
     ProviderContextOverflowError,
@@ -904,3 +905,25 @@ def test_gateway_build_target_settings_omits_temperature_for_reasoning_without_w
     )
     built_plain = gw_plain.build_target_settings(plain_target, {}, stream=True)
     assert built_plain["temperature"] == 0.6
+
+
+@pytest.mark.anyio
+async def test_gateway_openai_client_with_options_and_copy_preserve_auth_without_env_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 pydantic_ai RetryOnModelErrors 调用 with_options/copy 时不会丢弃 _enforce_credentials=False 与 custom_auth。"""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_ADMIN_KEY", raising=False)
+    pool = ProviderClientPool()
+    try:
+        profile = TransportProfile(provider_id=1, base_url="http://127.0.0.1:9999/v1")
+        signer = build_auth_signer("none", {}, None)
+        orig = pool.get_openai_client(profile, signer)
+        opt_client = orig.with_options(max_retries=0)
+        copied = orig.copy(max_retries=1)
+        assert opt_client.max_retries == 0
+        assert copied.max_retries == 1
+        assert opt_client.custom_auth is orig.custom_auth
+        assert copied.custom_auth is orig.custom_auth
+        assert opt_client._client is orig._client
+        assert copied._client is orig._client
+    finally:
+        await pool.close_all()
