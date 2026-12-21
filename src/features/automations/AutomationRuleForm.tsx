@@ -24,7 +24,7 @@ import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { StandingGrantsSection, WebhookInfoSection } from './AutomationSections';
-import { FieldLabel } from './FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import { useSchedulePreview } from './queries';
 import {
   APPROVAL_POLICY_HINT,

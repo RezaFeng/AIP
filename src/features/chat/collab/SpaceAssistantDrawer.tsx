@@ -37,7 +37,7 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldHint } from '@/features/extensions/ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import { ConnectorBindingsField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
 import { useSelectable, type Selectable } from '@/features/extensions/agents/queries';
 import { approvalModeOf } from '@/features/extensions/connectors/connector';

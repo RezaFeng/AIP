@@ -2,6 +2,7 @@ import type { AGUIEvent } from '@ag-ui/core';
 import {
   ApiError,
   authorizedFetch,
+  buildQuery,
   idempotencyKey,
   ifMatch,
   request,
@@ -177,17 +178,17 @@ interface SessionListOptions {
 }
 
 export const sessionApi = {
-  list: (opts: SessionListOptions = {}) => {
-    const query = new URLSearchParams({
-      page: '1',
-      page_size: String(opts.pageSize ?? 100),
-    });
-    if (opts.archived !== undefined) query.set('archived', String(opts.archived));
-    if (opts.projectId) query.set('project_id', opts.projectId);
-    else if (opts.unassigned) query.set('unassigned', 'true');
-    if (opts.q?.trim()) query.set('q', opts.q.trim());
-    return request<Page<Session>>(`/sessions?${query}`).then((p) => p.items);
-  },
+  list: (opts: SessionListOptions = {}) =>
+    request<Page<Session>>(
+      `/sessions${buildQuery({
+        page: 1,
+        page_size: opts.pageSize ?? 100,
+        archived: opts.archived,
+        project_id: opts.projectId,
+        unassigned: !opts.projectId && opts.unassigned ? true : undefined,
+        q: opts.q?.trim(),
+      })}`,
+    ).then((p) => p.items),
   get: (sessionId: string) => request<Session>(sessionPath(sessionId)),
   create: (title: string, modelId?: number | null, projectId?: string | null) =>
     request<Session>('/sessions', {
@@ -222,11 +223,13 @@ export const sessionApi = {
       headers: ifMatch(session.version),
       json: { before_run_id: beforeRunId } satisfies SessionRewindInput,
     }),
-  messages: (sessionId: string, params?: { before?: string; limit?: number }) => {
-    const query = new URLSearchParams({ limit: String(params?.limit ?? 200) });
-    if (params?.before) query.set('before', params.before);
-    return request<SessionMessagesPage>(`${sessionPath(sessionId)}/messages?${query}`);
-  },
+  messages: (sessionId: string, params?: { before?: string; limit?: number }) =>
+    request<SessionMessagesPage>(
+      `${sessionPath(sessionId)}/messages${buildQuery({
+        limit: params?.limit ?? 200,
+        before: params?.before,
+      })}`,
+    ),
   /** 提交新一轮对话运行（V2 原生接口，带 Accept: text/event-stream 直接返回实时事件流）。 */
   submitRun: (
     sessionId: string,

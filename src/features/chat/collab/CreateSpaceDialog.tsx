@@ -39,7 +39,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldHint } from '@/features/extensions/ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import { useSessionModels } from '../queries';
 import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning';
 import {

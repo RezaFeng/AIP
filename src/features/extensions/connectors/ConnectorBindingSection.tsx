@@ -30,7 +30,7 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { FieldHint } from '../ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import { SecretInput } from './ConnectionFields';
 import {
   bindingModeOf,
@@ -149,6 +149,103 @@ function BindingErrorAlert({
   );
 }
 
+function confirmUnbind({
+  title,
+  description,
+  confirmText = '解除绑定',
+  successText = '已解除个人绑定',
+  errorText = '解除绑定失败',
+  unbind,
+  onAfter,
+}: {
+  title: string;
+  description: string;
+  confirmText?: string;
+  successText?: string;
+  errorText?: string;
+  unbind: () => Promise<unknown>;
+  onAfter?: () => void;
+}) {
+  return confirmDialog({
+    title,
+    description,
+    confirmText,
+    destructive: true,
+    onConfirm: async () => {
+      try {
+        await unbind();
+        onAfter?.();
+        toast.success(successText);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : errorText);
+        throw error;
+      }
+    },
+  });
+}
+
+function RefreshBindingButton({
+  fetching,
+  onRefresh,
+}: {
+  fetching: boolean;
+  onRefresh: () => void;
+}) {
+  return (
+    <Button type="button" variant="outline" disabled={fetching} onClick={onRefresh}>
+      <RefreshCw className={cn('size-4', fetching && 'animate-spin motion-reduce:animate-none')} />
+      刷新状态
+    </Button>
+  );
+}
+
+function BindingSectionShell({
+  connection,
+  disabledWarning,
+  binding,
+  infoItems,
+  children,
+}: {
+  connection: McpConnection;
+  disabledWarning: string;
+  binding: {
+    isPending: boolean;
+    isError: boolean;
+    isFetching: boolean;
+    error: unknown;
+    refetch: () => unknown;
+  };
+  infoItems: InfoItem[];
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="flex flex-col gap-4">
+      {!connection.enabled && (
+        <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+          <AlertTriangle className="text-[var(--nw-warning)]" />
+          <AlertTitle className="line-clamp-none">{disabledWarning}</AlertTitle>
+        </Alert>
+      )}
+      {binding.isPending ? (
+        <BindingSkeleton />
+      ) : (
+        <>
+          {binding.isError ? (
+            <BindingErrorAlert
+              message={binding.error instanceof Error ? binding.error.message : '查询绑定状态失败'}
+              retrying={binding.isFetching}
+              onRetry={() => void binding.refetch()}
+            />
+          ) : (
+            <InfoPanel items={infoItems} />
+          )}
+          {children}
+        </>
+      )}
+    </section>
+  );
+}
+
 function PairingCodeBinding({ connection, active }: Props) {
   const binding = useConnectorBinding(connection.id, active);
   const start = useStartConnectorBinding(connection.id);
@@ -190,20 +287,10 @@ function PairingCodeBinding({ connection, active }: Props) {
   };
 
   const handleUnbind = () =>
-    confirmDialog({
+    confirmUnbind({
       title: `解除“${connection.name}”的个人绑定？`,
       description: '解除后将断开当前账号在该连接器上的个人关联，进行中的相关任务会被取消。',
-      confirmText: '解除绑定',
-      destructive: true,
-      onConfirm: async () => {
-        try {
-          await unbind.mutateAsync();
-          toast.success('已解除个人绑定');
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : '解除绑定失败');
-          throw error;
-        }
-      },
+      unbind: () => unbind.mutateAsync(),
     });
 
   const infoItems: InfoItem[] = status
@@ -220,69 +307,41 @@ function PairingCodeBinding({ connection, active }: Props) {
     : [];
 
   return (
-    <section className="flex flex-col gap-4">
-      {!connection.enabled && (
-        <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-          <AlertTriangle className="text-[var(--nw-warning)]" />
-          <AlertTitle className="line-clamp-none">连接器已停用，启用后才能生成配对码</AlertTitle>
-        </Alert>
-      )}
-
-      {binding.isPending ? (
-        <BindingSkeleton />
-      ) : (
-        <>
-          {binding.isError ? (
-            <BindingErrorAlert
-              message={binding.error instanceof Error ? binding.error.message : '查询绑定状态失败'}
-              retrying={binding.isFetching}
-              onRetry={() => void binding.refetch()}
-            />
-          ) : (
-            <InfoPanel items={infoItems} />
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              disabled={!connection.enabled}
-              loading={start.isPending}
-              onClick={() => void generateCode()}
-            >
-              {!start.isPending && <QrCode className="size-4" />}
-              {status?.bound ? '重新生成配对码' : '生成配对码'}
-            </Button>
-
+    <>
+      <BindingSectionShell
+        connection={connection}
+        disabledWarning="连接器已停用，启用后才能生成配对码"
+        binding={binding}
+        infoItems={infoItems}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            disabled={!connection.enabled}
+            loading={start.isPending}
+            onClick={() => void generateCode()}
+          >
+            {!start.isPending && <QrCode className="size-4" />}
+            {status?.bound ? '重新生成配对码' : '生成配对码'}
+          </Button>
+          <RefreshBindingButton
+            fetching={binding.isFetching}
+            onRefresh={() => void binding.refetch()}
+          />
+          {status?.bound && (
             <Button
               type="button"
               variant="outline"
-              disabled={binding.isFetching}
-              onClick={() => void binding.refetch()}
+              className="text-destructive hover:text-destructive"
+              loading={unbind.isPending}
+              onClick={() => void handleUnbind()}
             >
-              <RefreshCw
-                className={cn(
-                  'size-4',
-                  binding.isFetching && 'animate-spin motion-reduce:animate-none',
-                )}
-              />
-              刷新状态
+              {!unbind.isPending && <Link2Off className="size-4" />}
+              解除绑定
             </Button>
-
-            {status?.bound && (
-              <Button
-                type="button"
-                variant="outline"
-                className="text-destructive hover:text-destructive"
-                loading={unbind.isPending}
-                onClick={() => void handleUnbind()}
-              >
-                {!unbind.isPending && <Link2Off className="size-4" />}
-                解除绑定
-              </Button>
-            )}
-          </div>
-        </>
-      )}
+          )}
+        </div>
+      </BindingSectionShell>
 
       <PairingCodeDialog
         open={dialogOpen}
@@ -296,7 +355,7 @@ function PairingCodeBinding({ connection, active }: Props) {
         onRefresh={() => void binding.refetch()}
         onRegenerate={() => void generateCode()}
       />
-    </section>
+    </>
   );
 }
 
@@ -341,21 +400,11 @@ function OAuthRedirectBinding({ connection, active }: Props) {
   };
 
   const handleUnbind = () =>
-    confirmDialog({
+    confirmUnbind({
       title: `解除“${connection.name}”的 OAuth 授权？`,
       description: '解除后将撤销当前账号在该连接器上的个人授权，进行中的相关任务会被取消。',
-      confirmText: '解除绑定',
-      destructive: true,
-      onConfirm: async () => {
-        try {
-          await unbind.mutateAsync();
-          setAuthSession(undefined);
-          toast.success('已解除个人绑定');
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : '解除绑定失败');
-          throw error;
-        }
-      },
+      unbind: () => unbind.mutateAsync(),
+      onAfter: () => setAuthSession(undefined),
     });
 
   const infoItems: InfoItem[] = status
@@ -372,120 +421,88 @@ function OAuthRedirectBinding({ connection, active }: Props) {
     : [];
 
   return (
-    <section className="flex flex-col gap-4">
-      {!connection.enabled && (
-        <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-          <AlertTriangle className="text-[var(--nw-warning)]" />
-          <AlertTitle className="line-clamp-none">
-            连接器已停用，启用后才能发起 OAuth 授权
-          </AlertTitle>
-        </Alert>
-      )}
+    <BindingSectionShell
+      connection={connection}
+      disabledWarning="连接器已停用，启用后才能发起 OAuth 授权"
+      binding={binding}
+      infoItems={infoItems}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          disabled={!connection.enabled}
+          loading={start.isPending}
+          onClick={() => void startAuthorize()}
+        >
+          {!start.isPending && <ExternalLink className="size-4" />}
+          {status?.bound ? '重新授权' : '前往授权'}
+        </Button>
+        <RefreshBindingButton
+          fetching={binding.isFetching}
+          onRefresh={() => void binding.refetch()}
+        />
+        {status?.bound && (
+          <Button
+            type="button"
+            variant="outline"
+            className="text-destructive hover:text-destructive"
+            loading={unbind.isPending}
+            onClick={() => void handleUnbind()}
+          >
+            {!unbind.isPending && <Link2Off className="size-4" />}
+            解除绑定
+          </Button>
+        )}
+      </div>
 
-      {binding.isPending ? (
-        <BindingSkeleton />
-      ) : (
-        <>
-          {binding.isError ? (
-            <BindingErrorAlert
-              message={binding.error instanceof Error ? binding.error.message : '查询绑定状态失败'}
-              retrying={binding.isFetching}
-              onRetry={() => void binding.refetch()}
-            />
-          ) : (
-            <InfoPanel items={infoItems} />
+      {authSession?.data.authorize_url && (
+        <div className="flex flex-col gap-3 rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-medium text-foreground">授权链接已生成</span>
+            {remaining !== null &&
+              (expired ? (
+                <Badge
+                  variant="outline"
+                  className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
+                >
+                  已过期
+                </Badge>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className="border-[var(--nw-primary-border)] bg-background font-normal text-[var(--nw-type-accent)] tabular-nums"
+                >
+                  <Clock className="size-3" />
+                  剩余 {formatCountdown(remaining)}
+                </Badge>
+              ))}
+          </div>
+
+          {authSession.data.instruction && (
+            <p className="text-sm leading-relaxed whitespace-pre-line text-foreground">
+              {authSession.data.instruction}
+            </p>
           )}
 
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              disabled={!connection.enabled}
-              loading={start.isPending}
-              onClick={() => void startAuthorize()}
-            >
-              {!start.isPending && <ExternalLink className="size-4" />}
-              {status?.bound ? '重新授权' : '前往授权'}
-            </Button>
-
-            <Button
-              type="button"
-              variant="outline"
-              disabled={binding.isFetching}
-              onClick={() => void binding.refetch()}
-            >
-              <RefreshCw
-                className={cn(
-                  'size-4',
-                  binding.isFetching && 'animate-spin motion-reduce:animate-none',
-                )}
-              />
-              刷新状态
-            </Button>
-
-            {status?.bound && (
-              <Button
-                type="button"
-                variant="outline"
-                className="text-destructive hover:text-destructive"
-                loading={unbind.isPending}
-                onClick={() => void handleUnbind()}
+            {!expired && (
+              <a
+                href={authSession.data.authorize_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={buttonVariants({ variant: 'default', size: 'sm' })}
               >
-                {!unbind.isPending && <Link2Off className="size-4" />}
-                解除绑定
-              </Button>
+                <ExternalLink className="size-3.5" />
+                打开授权页面
+              </a>
+            )}
+            {!expired && (
+              <CopyActionButton text={authSession.data.authorize_url} label="复制授权链接" />
             )}
           </div>
-
-          {authSession?.data.authorize_url && (
-            <div className="flex flex-col gap-3 rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 p-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-medium text-foreground">授权链接已生成</span>
-                {remaining !== null &&
-                  (expired ? (
-                    <Badge
-                      variant="outline"
-                      className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
-                    >
-                      已过期
-                    </Badge>
-                  ) : (
-                    <Badge
-                      variant="outline"
-                      className="border-[var(--nw-primary-border)] bg-background font-normal text-[var(--nw-type-accent)] tabular-nums"
-                    >
-                      <Clock className="size-3" />
-                      剩余 {formatCountdown(remaining)}
-                    </Badge>
-                  ))}
-              </div>
-
-              {authSession.data.instruction && (
-                <p className="text-sm leading-relaxed whitespace-pre-line text-foreground">
-                  {authSession.data.instruction}
-                </p>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                {!expired && (
-                  <a
-                    href={authSession.data.authorize_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={buttonVariants({ variant: 'default', size: 'sm' })}
-                  >
-                    <ExternalLink className="size-3.5" />
-                    打开授权页面
-                  </a>
-                )}
-                {!expired && (
-                  <CopyActionButton text={authSession.data.authorize_url} label="复制授权链接" />
-                )}
-              </div>
-            </div>
-          )}
-        </>
+        </div>
       )}
-    </section>
+    </BindingSectionShell>
   );
 }
 
@@ -521,13 +538,21 @@ function buildUserSecretSchema(apiKeyHeader?: string) {
         if (err) ctx.addIssue({ code: 'custom', path: ['secret'], message: err });
       }
 
+      const headerCounts = new Map<string, number>();
+      for (const row of values.headers) {
+        const key = headerKey(row.name);
+        if (key) headerCounts.set(key, (headerCounts.get(key) ?? 0) + 1);
+      }
+
       values.headers.forEach((row, index) => {
         const trimmedName = row.name.trim();
         if (!trimmedName) {
           ctx.addIssue({ code: 'custom', path: ['headers', index, 'name'], message: '请输入名称' });
         } else {
-          const others = values.headers.filter((_, i) => i !== index).map((h) => h.name ?? '');
-          const err = headerNameError(row.name, others, apiKeyHeader);
+          const key = headerKey(row.name);
+          const err =
+            headerNameError(row.name, [], apiKeyHeader) ??
+            ((headerCounts.get(key) ?? 0) > 1 ? '名称重复（不区分大小写）' : undefined);
           if (err) ctx.addIssue({ code: 'custom', path: ['headers', index, 'name'], message: err });
         }
 
@@ -644,20 +669,13 @@ function UserSecretForm({
   };
 
   const handleClear = () =>
-    confirmDialog({
+    confirmUnbind({
       title: `清除“${connection.name}”的个人凭据？`,
       description: '将清除你在此连接器保存的个人密钥与敏感请求头，进行中的相关任务会被取消。',
       confirmText: '清除凭据',
-      destructive: true,
-      onConfirm: async () => {
-        try {
-          await unbind.mutateAsync();
-          toast.success('已清除个人凭据');
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : '清除个人凭据失败');
-          throw error;
-        }
-      },
+      successText: '已清除个人凭据',
+      errorText: '清除个人凭据失败',
+      unbind: () => unbind.mutateAsync(),
     });
 
   const infoItems: InfoItem[] = [

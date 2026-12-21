@@ -19,7 +19,7 @@ export const TOOL_PAGE_SIZE = 10;
 /** 后端合计最多 16 个额外 Header。 */
 export const MAX_HEADERS = 16;
 
-export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
+const DEFAULT_API_KEY_HEADER = 'X-API-Key';
 
 export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
   none: '免绑定',
@@ -91,7 +91,7 @@ export function resolveBindingApprovalMode(
  * 额外 Header：值只写不回显。新增的一律作为敏感 Header 保存；saved 为已保存项的类型，
  * 值留空表示保持不变（普通 Header 只能整体替换，修改其中任一项时须重填其余普通 Header 的值）。
  */
-export interface HeaderValue {
+interface HeaderValue {
   name: string;
   value?: string;
   saved?: 'secret' | 'plain';

@@ -18,7 +18,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
-import { FieldHint, PendingLabel } from '../ExtensionsLayout';
+import { FieldHint, PendingLabel } from '@/components/FieldLabel';
 import { changeSettings } from './publish';
 import { useRefreshSkills } from './queries';
 

@@ -10,6 +10,7 @@ import {
   ComboboxList,
   useComboboxAnchor,
 } from '@/components/ui/combobox';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { formatContextLength } from './labels';
 import { useStandardModelDetail, useStandardModels } from './queries';
 
@@ -46,15 +47,8 @@ export function StandardModelCombobox({
   const anchorRef = useComboboxAnchor();
   const [open, setOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(searchText.trim(), 200);
   const [pickedSpec, setPickedSpec] = useState<StandardModel | null>(null);
-
-  useEffect(() => {
-    const trimmed = searchText.trim();
-    if (!trimmed) return;
-    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 200);
-    return () => window.clearTimeout(timer);
-  }, [searchText]);
 
   const effectiveQuery = searchText.trim() ? debouncedQuery : '';
   const needDetail = Boolean(value && pickedSpec?.canonical_id !== value);
@@ -101,7 +95,6 @@ export function StandardModelCombobox({
           setOpen(nextOpen);
           if (!nextOpen) {
             setSearchText('');
-            setDebouncedQuery('');
           }
         }}
         items={items}
@@ -115,7 +108,6 @@ export function StandardModelCombobox({
             setSearchText(next);
           } else if (details.reason === 'input-clear' || details.reason === 'clear-press') {
             setSearchText('');
-            setDebouncedQuery('');
           }
         }}
         itemToStringLabel={itemToStringLabel}

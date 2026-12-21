@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePermissions } from '@/features/auth/permissions';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ACCESS_LEVEL_LABELS, GRANTEE_TYPE_LABELS } from '../labels';
@@ -79,6 +80,7 @@ export function ShareScopeSection({
   const [granteeType, setGranteeType] = useState<GranteeType>(() => availableGranteeTypes[0]);
   const [granteeId, setGranteeId] = useState('');
   const [userSearch, setUserSearch] = useState('');
+  const debouncedUserSearch = useDebouncedValue(userSearch.trim(), 250);
   const [selectedUserLabel, setSelectedUserLabel] = useState('');
   const [selectedUserDetail, setSelectedUserDetail] = useState('');
   const [accessLevel, setAccessLevel] = useState<GrantAccessLevel>('use');
@@ -120,8 +122,8 @@ export function ShareScopeSection({
   });
 
   const usersQuery = useQuery({
-    queryKey: ['governance-picker-users', user?.tenant_id, userSearch.trim()],
-    queryFn: () => spaceApi.searchUsers(userSearch.trim(), 20),
+    queryKey: ['governance-picker-users', user?.tenant_id, debouncedUserSearch],
+    queryFn: () => spaceApi.searchUsers(debouncedUserSearch, 20),
     enabled: canOperate && publishLayer === 'tenant' && effectiveGranteeType === 'user',
     retry: false,
   });

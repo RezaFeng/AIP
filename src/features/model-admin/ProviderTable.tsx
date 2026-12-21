@@ -1,5 +1,5 @@
 import { Ellipsis } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { providerApi, type Model, type Provider } from '@/api/models';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { PageFilters } from '@/components/PageShell';
@@ -44,6 +44,11 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
   const cache = useModelAdminCache();
   const { data: kinds = [] } = useProviderKinds();
   const tests = useProviderTests(providers);
+  const modelCountByProviderId = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const m of models) counts.set(m.provider_id, (counts.get(m.provider_id) ?? 0) + 1);
+    return counts;
+  }, [models]);
   const [keyword, setKeyword] = useState('');
   const [health, setHealth] = useState<HealthFilter>('all');
   const [deactivating, setDeactivating] = useState<{ provider: Provider; key: number }>();
@@ -105,7 +110,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
     {
       key: 'models',
       title: '已接入模型',
-      render: (_, p) => `${models.filter((m) => m.provider_id === p.id).length} 个`,
+      render: (_, p) => `${modelCountByProviderId.get(p.id) ?? 0} 个`,
     },
     { key: 'health', title: '连接状态', render: (_, p) => <HealthTag row={p} /> },
     {

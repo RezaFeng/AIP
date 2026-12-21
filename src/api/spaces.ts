@@ -14,7 +14,15 @@ import {
   type BatchArtifactUploadOptions,
   type BlackboardSnapshot,
 } from './chat';
-import { ApiError, authorizedFetch, idempotencyKey, ifMatch, request, type Page } from './client';
+import {
+  ApiError,
+  authorizedFetch,
+  buildQuery,
+  idempotencyKey,
+  ifMatch,
+  request,
+  type Page,
+} from './client';
 import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
 
@@ -153,13 +161,16 @@ export const spaceApi = {
     spaceId: string,
     params?: { before_seq?: number; after_seq?: number; around_seq?: number; limit?: number },
     signal?: AbortSignal,
-  ) => {
-    const query = new URLSearchParams({ limit: String(params?.limit ?? 50) });
-    if (params?.before_seq !== undefined) query.set('before_seq', String(params.before_seq));
-    if (params?.after_seq !== undefined) query.set('after_seq', String(params.after_seq));
-    if (params?.around_seq !== undefined) query.set('around_seq', String(params.around_seq));
-    return request<SpaceMessagesPage>(`${spacePath(spaceId)}/messages?${query}`, { signal });
-  },
+  ) =>
+    request<SpaceMessagesPage>(
+      `${spacePath(spaceId)}/messages${buildQuery({
+        limit: params?.limit ?? 50,
+        before_seq: params?.before_seq,
+        after_seq: params?.after_seq,
+        around_seq: params?.around_seq,
+      })}`,
+      { signal },
+    ),
 
   sendMessage: (spaceId: string, body: SpaceMessageCreateInput, idemKey?: string) =>
     request<SpaceMessageCreateResult>(`${spacePath(spaceId)}/messages`, {
@@ -178,33 +189,36 @@ export const spaceApi = {
     spaceId: string,
     params?: { agentId?: number; includeArchived?: boolean; limit?: number },
     signal?: AbortSignal,
-  ) => {
-    const query = new URLSearchParams({
-      include_archived: String(params?.includeArchived ?? false),
-      limit: String(params?.limit ?? 100),
-    });
-    if (params?.agentId !== undefined) query.set('agent_id', String(params.agentId));
-    return request<SpaceSession[]>(`${spacePath(spaceId)}/sessions?${query}`, { signal });
-  },
+  ) =>
+    request<SpaceSession[]>(
+      `${spacePath(spaceId)}/sessions${buildQuery({
+        include_archived: params?.includeArchived ?? false,
+        limit: params?.limit ?? 100,
+        agent_id: params?.agentId,
+      })}`,
+      { signal },
+    ),
 
-  runs: (spaceId: string, params: SpaceRunsParams = {}, signal?: AbortSignal) => {
-    const query = new URLSearchParams({
-      active_only: String(params.activeOnly ?? false),
-      limit: String(params.limit ?? 100),
-    });
-    if (params.agentId !== undefined) query.set('agent_id', String(params.agentId));
-    return request<SpaceRunSummary[]>(`${spacePath(spaceId)}/runs?${query}`, { signal });
-  },
+  runs: (spaceId: string, params: SpaceRunsParams = {}, signal?: AbortSignal) =>
+    request<SpaceRunSummary[]>(
+      `${spacePath(spaceId)}/runs${buildQuery({
+        active_only: params.activeOnly ?? false,
+        limit: params.limit ?? 100,
+        agent_id: params.agentId,
+      })}`,
+      { signal },
+    ),
 
-  files: (spaceId: string, params?: SpaceFilesParams, signal?: AbortSignal) => {
-    const query = new URLSearchParams();
-    if (params?.sourceType) query.set('source_type', params.sourceType);
-    if (params?.q?.trim()) query.set('q', params.q.trim());
-    if (params?.limit !== undefined) query.set('limit', String(params.limit));
-    if (params?.offset !== undefined) query.set('offset', String(params.offset));
-    const qs = query.toString();
-    return request<SpaceFile[]>(`${spacePath(spaceId)}/files${qs ? `?${qs}` : ''}`, { signal });
-  },
+  files: (spaceId: string, params?: SpaceFilesParams, signal?: AbortSignal) =>
+    request<SpaceFile[]>(
+      `${spacePath(spaceId)}/files${buildQuery({
+        source_type: params?.sourceType,
+        q: params?.q?.trim(),
+        limit: params?.limit,
+        offset: params?.offset,
+      })}`,
+      { signal },
+    ),
 
   fileVersions: (spaceId: string, fileId: string, signal?: AbortSignal) =>
     request<SpaceFile[]>(`${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/versions`, {

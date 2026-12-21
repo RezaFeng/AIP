@@ -1,5 +1,4 @@
 import { ReducedMotionConfig, useShouldReduceMotion } from '@animate-ui/react/utils/motion';
-import { CircleHelp } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { PageFilters } from '@/components/PageShell';
@@ -7,11 +6,9 @@ import { PaginationBar } from '@/components/PaginationBar';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
-import { Label } from '@/components/ui/label';
 import { Select, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePagination } from '@/hooks/usePagination';
 
 export const extensionTabs = [
@@ -45,49 +42,6 @@ export function ExtensionsTabBar({
         ))}
       </TabsList>
     </Tabs>
-  );
-}
-
-/** 表单项标签：后端尚不支持的项在名称后标注“暂未开放”。 */
-export const PendingLabel = ({ label }: { label: string }) => (
-  <span className="inline-flex items-center gap-1.5">
-    <span>{label}</span>
-    <span className="text-xs font-normal text-[var(--nw-text-tertiary)]">暂未开放</span>
-  </span>
-);
-
-/** 表单字段标签，可选问号悬停说明或“暂未开放”标记。 */
-export function FieldHint({
-  label,
-  hint,
-  pending,
-  htmlFor,
-}: {
-  label: string;
-  hint?: string;
-  pending?: boolean;
-  htmlFor?: string;
-}) {
-  return (
-    <div className="flex items-center gap-1.5">
-      <Label htmlFor={htmlFor}>{pending ? <PendingLabel label={label} /> : label}</Label>
-      {hint && (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground"
-                aria-label={`${label}说明`}
-              />
-            }
-          >
-            <CircleHelp className="size-3.5" />
-          </TooltipTrigger>
-          <TooltipContent className="max-w-xs">{hint}</TooltipContent>
-        </Tooltip>
-      )}
-    </div>
   );
 }
 

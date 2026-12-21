@@ -8,7 +8,8 @@ import {
   type ResourceGrant,
 } from '@/api/governance';
 import type { Model } from '@/api/models';
-import { tenantApi, type OrgUnit } from '@/api/tenants';
+import { tenantApi } from '@/api/tenants';
+import { flattenOrgTree } from '@/features/governance/publish/helpers';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
@@ -716,26 +717,4 @@ function ModelGrantBody({
       </SheetFooter>
     </>
   );
-}
-
-function flattenOrgTree(orgs: OrgUnit[]): Array<{ org: OrgUnit; depth: number }> {
-  const byParent = new Map<number | null, OrgUnit[]>();
-  for (const org of orgs) {
-    const key = org.parent_id ?? null;
-    const list = byParent.get(key) ?? [];
-    list.push(org);
-    byParent.set(key, list);
-  }
-  for (const list of byParent.values()) {
-    list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  }
-  const result: Array<{ org: OrgUnit; depth: number }> = [];
-  const walk = (parentId: number | null, depth: number) => {
-    for (const org of byParent.get(parentId) ?? []) {
-      result.push({ org, depth });
-      walk(org.id, depth + 1);
-    }
-  };
-  walk(null, 0);
-  return result;
 }

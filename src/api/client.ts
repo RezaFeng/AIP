@@ -72,6 +72,18 @@ export function idempotencyKey(key?: string): Record<string, string> {
   return { 'Idempotency-Key': key ?? randomUuid() };
 }
 
+/** 构造跳过空值的查询字符串。 */
+export function buildQuery(
+  params: Record<string, string | number | boolean | null | undefined>,
+): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
+  }
+  const str = query.toString();
+  return str ? `?${str}` : '';
+}
+
 type SessionMessage = 'logout' | 'session-updated' | 'tenant-switched';
 
 const sessionChannel =

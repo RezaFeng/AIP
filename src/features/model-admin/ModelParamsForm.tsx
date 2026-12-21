@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint } from '@/features/extensions/ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import { cn } from '@/lib/utils';
 import {
   capabilityLabels,
@@ -310,7 +310,7 @@ interface PickerProps {
   onChange?: (value: Record<string, boolean>) => void;
 }
 
-export function CapabilityPicker({
+function CapabilityPicker({
   nativeCapabilities,
   overrides = {},
   disabled = false,

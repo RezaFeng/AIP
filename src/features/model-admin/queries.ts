@@ -11,7 +11,6 @@ const keys = {
   kinds: ['provider-kinds'],
   providers: ['providers'],
   models: ['models'],
-  defaults: ['model-defaults'],
   providerTest: (id: number) => ['provider-test', id],
   standardModels: (q: string) => ['standard-models', q] as const,
   standardModelDetail: (id: string) => ['standard-model-detail', id] as const,
@@ -23,9 +22,6 @@ export const useProviderKinds = () =>
 export const useProviders = () => useQuery({ queryKey: keys.providers, queryFn: providerApi.list });
 
 export const useModels = () => useQuery({ queryKey: keys.models, queryFn: modelApi.list });
-
-export const useModelDefaults = () =>
-  useQuery({ queryKey: keys.defaults, queryFn: modelApi.defaults });
 
 export const useStandardModels = (q: string, enabled = true) =>
   useQuery({
@@ -63,11 +59,7 @@ export function useModelAdminCache() {
   const client = useQueryClient();
   return {
     refreshProviders: () => client.invalidateQueries({ queryKey: keys.providers }),
-    refreshModels: () =>
-      Promise.all([
-        client.invalidateQueries({ queryKey: keys.models }),
-        client.invalidateQueries({ queryKey: keys.defaults }),
-      ]),
+    refreshModels: () => client.invalidateQueries({ queryKey: keys.models }),
     retestProvider: (id: number) => client.invalidateQueries({ queryKey: keys.providerTest(id) }),
     putProviderTest: (id: number, result: ConnectionTest) =>
       client.setQueryData(keys.providerTest(id), result),

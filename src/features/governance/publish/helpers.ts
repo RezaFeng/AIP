@@ -144,6 +144,9 @@ export function flattenOrgTree(orgs: OrgUnit[]): { org: OrgUnit; depth: number }
     list.push(org);
     byParent.set(key, list);
   }
+  for (const list of byParent.values()) {
+    list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  }
   const result: { org: OrgUnit; depth: number }[] = [];
   const visit = (parentId: number | null, depth: number) => {
     const children = byParent.get(parentId) ?? [];

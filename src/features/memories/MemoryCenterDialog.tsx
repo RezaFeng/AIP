@@ -1,5 +1,5 @@
 import { Brain, Plus, Search, Sparkles } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { EmptyState } from '@/components/EmptyState';
 import { PaginationBar } from '@/components/PaginationBar';
 import { SearchInput } from '@/components/SearchInput';
@@ -21,6 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { MemoryFormDialog, type MemoryFormState } from './MemoryFormDialog';
 import {
@@ -49,15 +50,10 @@ export function MemoryCenterDialog({ open, onOpenChange }: Props) {
   const [stateFilter, setStateFilter] = useState<StateFilter>('active');
   const [kindFilter, setKindFilter] = useState<MemoryKindFilter>('all');
   const [searchText, setSearchText] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(searchText.trim(), SEARCH_DEBOUNCE_MS);
   const [recallMode, setRecallMode] = useState(false);
   const [page, setPage] = useState(1);
   const [formState, setFormState] = useState<MemoryFormState | null>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedQuery(searchText.trim()), SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [searchText]);
 
   const resetScopeFilters = useCallback(() => {
     setPage(1);

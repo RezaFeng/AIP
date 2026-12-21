@@ -23,7 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { THINKING_MODES, thinkingModeLabels } from '@/features/chat/reasoning';
-import { FieldHint } from '../ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import {
   AGENT_APPROVAL_MODE_LABELS,
   APPROVAL_MODE_LABELS,

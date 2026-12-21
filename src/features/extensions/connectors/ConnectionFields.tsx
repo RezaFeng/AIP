@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint } from '../ExtensionsLayout';
+import { FieldHint } from '@/components/FieldLabel';
 import {
   APPROVAL_MODE_LABELS,
   hasStaticCredentials,
