@@ -63,9 +63,9 @@ def test_decide_recovery_full_matrix() -> None:
     # 1. CANCEL_REQUESTED -> cancel_timeout
     assert decide_orphan_recovery(_run(state=RunState.CANCEL_REQUESTED), _snap(), max_recovery_attempts=3) == ("cancel", "cancel_timeout")
 
-    # 2. Missing snapshot or unsupported cursor -> checkpoint_mismatch
+    # 2. Missing snapshot -> checkpoint_mismatch; unsupported cursor -> checkpoint_error
     assert decide_orphan_recovery(_run(cp_id="cp-missing"), None, max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
-    assert decide_orphan_recovery(_run(), _snap(cursor={"version": 99, "phase": "before_model"}), max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
+    assert decide_orphan_recovery(_run(), _snap(cursor={"version": 99, "phase": "before_model"}), max_recovery_attempts=3) == ("fail", "checkpoint_error")
 
     # 3. Pending interrupt + interrupt record -> restore_interrupt
     assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=intr) == ("restore_interrupt", "cp-1")
