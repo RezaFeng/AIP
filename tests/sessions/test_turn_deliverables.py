@@ -494,6 +494,7 @@ async def test_workspace_output_single_file_fault_isolation(
             await ws2.write_bytes("/workspace/output/d.md", b"# File D")
 
             import app.services.artifacts.store as _artifact_store_mod
+
             orig_stage = _artifact_store_mod.stage_generated_artifact_from_path
 
             async def _faulty_stage(*args: Any, **kwargs: Any) -> Any:

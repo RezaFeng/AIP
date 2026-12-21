@@ -193,9 +193,7 @@ async def test_issue46_seq1_intent_persistence_and_idempotent_replays_across_lif
         assert r_new.status_code == 201
         run_new_id = r_new.json()["id"]
         async with env.sessions() as db:
-            seq1_new = await db.scalar(
-                select(AgentRunEvent).where(AgentRunEvent.run_id == run_new_id, AgentRunEvent.sequence == 1)
-            )
+            seq1_new = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_new_id, AgentRunEvent.sequence == 1))
             assert seq1_new is not None
             assert seq1_new.details == {"submitted_task_intent": {"mode": "start_new"}}
         fin_new = await execute_text_run(env.sessions, run_new_id, ScriptedChatModel([ai_text("新任务完成")]))
@@ -210,9 +208,7 @@ async def test_issue46_seq1_intent_persistence_and_idempotent_replays_across_lif
         assert r_res_b.status_code == 201
         run_res_b_id = r_res_b.json()["id"]
         async with env.sessions() as db:
-            seq1_res = await db.scalar(
-                select(AgentRunEvent).where(AgentRunEvent.run_id == run_res_b_id, AgentRunEvent.sequence == 1)
-            )
+            seq1_res = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_res_b_id, AgentRunEvent.sequence == 1))
             assert seq1_res is not None
             assert seq1_res.details == {"submitted_task_intent": {"mode": "resume", "resume_task_id": "task-B"}}
         fin_res_b = await execute_text_run(env.sessions, run_res_b_id, ScriptedChatModel([ai_text("恢复 B 完成")]))
@@ -264,9 +260,7 @@ async def test_issue46_bidirectional_conflict_pairs_zero_side_effects_and_legacy
 
         async def _snapshot_state() -> tuple[int, dict[str, Any] | None]:
             async with env.sessions() as db:
-                cnt = int(
-                    (await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.session_id == session_id))) or 0
-                )
+                cnt = int((await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.session_id == session_id))) or 0)
                 srow = await db.get(AgentSession, session_id)
                 assert srow is not None
                 return cnt, deepcopy(srow.task_ledger_json)
@@ -345,9 +339,7 @@ async def test_issue46_bidirectional_conflict_pairs_zero_side_effects_and_legacy
         for corrupted_details in corrupted_details_cases:
             async with env.sessions.begin() as db:
                 await db.execute(
-                    update(AgentRunEvent)
-                    .where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1)
-                    .values(details=corrupted_details)
+                    update(AgentRunEvent).where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1).values(details=corrupted_details)
                 )
             # 通过完整 HTTP 端点与 matching_retry 双向验证均 fail-closed 返 409，绝不降级放行
             await _assert_conflict("k-new", {"input_text": "新开任务文案", "start_new_task": True})

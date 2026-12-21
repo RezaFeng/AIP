@@ -253,7 +253,7 @@ async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_mul
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     try:
         async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+            await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     except Exception as exc:
         await admin_engine.dispose()
         pytest.skip(f"PostgreSQL 不可用，跳过 PG 16 双连接交错验证: {exc}")

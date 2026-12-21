@@ -238,11 +238,7 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
                         {
                             "id": "call-esc",
                             "name": "delegate_to_agent",
-                            "args": {
-                                "tasks": [
-                                    {"agent_id": ro_id, "task": "t", "instruction": "i", "workspace_mode": "shared"}
-                                ]
-                            },
+                            "args": {"tasks": [{"agent_id": ro_id, "task": "t", "instruction": "i", "workspace_mode": "shared"}]},
                         }
                     ]
                 ),
@@ -309,9 +305,7 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
         await client.post(f"/api/v2/runs/{run1_id}/cancel", headers=headers)
 
         # 2. 验证并发波次多个 unpinned shared 专职自动升级为 ISOLATED，且真实 bwrap 沙箱 /workspace 与 /skills 隔离
-        run2_id = (
-            await submit_agent_run(client, f"/api/v2/sessions/{session_id}/runs", json={"input_text": "test2"}, headers=headers)
-        ).json()["id"]
+        run2_id = (await submit_agent_run(client, f"/api/v2/sessions/{session_id}/runs", json={"input_text": "test2"}, headers=headers)).json()["id"]
         m2 = ScriptedChatModel(
             responses=[
                 ai_tool_calls(
@@ -509,11 +503,7 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         # 恢复父运行：验证 await_subagents 对已终态子代理直接返回结果并完成
         final_model = ScriptedChatModel(
             responses=[
-                ai_tool_calls(
-                    [
-                        {"id": "call-await-already-done", "name": "await_subagents", "args": {"run_ids": [followup_a["id"]]}}
-                    ]
-                ),
+                ai_tool_calls([{"id": "call-await-already-done", "name": "await_subagents", "args": {"run_ids": [followup_a["id"]]}}]),
                 ai_text("全部核心探索已完成。"),
             ],
         )
@@ -562,9 +552,7 @@ async def test_delegation_tool_source_exposes_four_tools_and_explicit_only_filte
         sess = (await client.post("/api/v2/sessions", json={"title": "显式委派过滤", "agent_id": orchestrator_id}, headers=headers)).json()
 
         # 1. 未 @ 提及时，explicit_only 不出现在默认提示词中，且工具集合精确为 4 个
-        run1_id = (
-            await submit_agent_run(client, f"/api/v2/sessions/{sess['id']}/runs", json={"input_text": "隐私合规评估"}, headers=headers)
-        ).json()["id"]
+        run1_id = (await submit_agent_run(client, f"/api/v2/sessions/{sess['id']}/runs", json={"input_text": "隐私合规评估"}, headers=headers)).json()["id"]
 
         async with sessions() as db:
             run1_row = await db.get(AgentRun, run1_id)

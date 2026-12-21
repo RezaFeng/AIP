@@ -251,11 +251,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                 )
                 await db.flush()
                 await complete_run(db, done_child.id, attempt_from_run(done_child), final_text="历史合同无异常。")
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == done_child.id)
-                    .values(finished_at=shanghai_now(naive=True) + timedelta(seconds=5))
-                )
+                await db.execute(update(AgentRun).where(AgentRun.id == done_child.id).values(finished_at=shanghai_now(naive=True) + timedelta(seconds=5)))
 
                 # 收件箱写入 1 条 pending 信号 + 1 条 consumed 信号
                 ev_pending = await enqueue_session_inbox_event(
@@ -655,6 +651,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
 
         register_run_blackboard_provider("sessions", _counting_provider)
         try:
+
             async def _drive() -> None:
                 await asyncio.sleep(0.15)
                 # 连续触发两次无实际变化的运行通知：不应重复触发 _counting_provider

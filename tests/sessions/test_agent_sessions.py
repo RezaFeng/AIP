@@ -44,7 +44,7 @@ async def test_personal_session_list_with_mcp_grant_and_new_session(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_session_lifecycle_messages_step_fork_and_grants(tmp_path: Path):
+async def test_session_lifecycle_messages_and_grants(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="sessions-v2.db",
@@ -123,20 +123,7 @@ async def test_session_lifecycle_messages_step_fork_and_grants(tmp_path: Path):
         )
         assert revoked.status_code == 204
 
-        # 旧 /runs/{id}/fork 已删除；统一通过 GET /runs/{id}/steps + POST /runs/{id}/steps/{step_id}/fork 分叉
-        assert (
-            await client.post(f"/api/v2/runs/{run1_id}/fork", headers={**h1, "Idempotency-Key": str(uuid4())})
-        ).status_code == 404
-
-        steps_resp = await client.get(f"/api/v2/runs/{run1_id}/steps", headers=h1)
-        assert steps_resp.status_code == 200, steps_resp.text
-        steps = steps_resp.json()["steps"]
-        assert steps and steps[-1]["forkable"] is True
-        step_id = steps[-1]["id"]
-
-        fork_key = str(uuid4())
-        fork1 = await client.post(
-            f"/api/v2/runs/{run1_id}/steps/{step_id}/fork",
-            headers={**h1, "Idempotency-Key": fork_key},
-        )
-        assert fork1.status_code == 410, fork1.text
+        # 旧 /runs/{id}/fork、/runs/{id}/steps 与 /runs/{id}/steps/{step_id}/fork 均已退休
+        assert (await client.post(f"/api/v2/runs/{run1_id}/fork", headers={**h1, "Idempotency-Key": str(uuid4())})).status_code == 404
+        assert (await client.get(f"/api/v2/runs/{run1_id}/steps", headers=h1)).status_code == 404
+        assert (await client.post(f"/api/v2/runs/{run1_id}/steps/any/fork", headers={**h1, "Idempotency-Key": str(uuid4())})).status_code == 404

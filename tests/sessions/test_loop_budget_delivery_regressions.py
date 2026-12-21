@@ -130,12 +130,8 @@ async def test_p1_04_http_v2_blocks_reserved_request_key_prefixes_and_personal_c
         client = env.client
         headers = env.auth("ws1-owner")
 
-        sess_a = (
-            await client.post("/api/v2/sessions", headers=headers, json={"title": "私人会话A", "model_id": 1})
-        ).json()["id"]
-        sess_b_resp = (
-            await client.post("/api/v2/sessions", headers=headers, json={"title": "私人会话B", "model_id": 1})
-        ).json()
+        sess_a = (await client.post("/api/v2/sessions", headers=headers, json={"title": "私人会话A", "model_id": 1})).json()["id"]
+        sess_b_resp = (await client.post("/api/v2/sessions", headers=headers, json={"title": "私人会话B", "model_id": 1})).json()
         sess_b = sess_b_resp["id"]
         sess_b_thread = sess_b_resp["thread_id"]
 
@@ -165,9 +161,7 @@ async def test_p1_04_http_v2_blocks_reserved_request_key_prefixes_and_personal_c
             assert resp.status_code == 422, f"prefix key {key!r} should be rejected with 422, got {resp.status_code}: {resp.text}"
 
         async with env.sessions() as db:
-            created_cnt = int(
-                await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.session_id == sess_b)) or 0
-            )
+            created_cnt = int(await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.session_id == sess_b)) or 0)
             assert created_cnt == 0
 
         # 验证子代理用户直聊入口同样拦截保留前缀
@@ -345,7 +339,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
 
             # 1) max_subagent_budget == 0 -> delegate_to_agent 拒绝且派生 0 个子运行
             ctx_zero = _make_ctx(root_claimed, root_lease, max_budget=0, max_depth=3, call_id="tc-zero-del")
-            with pytest.raises(ModelRetry, match="max_subagent_budget=0"):
+            with pytest.raises(ModelRetry, match="子代理预算为 0|max_subagent_budget=0"):
                 await invoke_tool(
                     make_delegation_tool(ctx_zero, allowed_agent_ids=frozenset(), allow_ad_hoc=True),
                     ctx_zero,
@@ -373,9 +367,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                 )
 
             async with env.sessions() as db:
-                spawned_after_denials = int(
-                    await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == root_id)) or 0
-                )
+                spawned_after_denials = int(await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == root_id)) or 0)
                 assert spawned_after_denials == 0
 
             # 3) 祖先 ResourceGrant + capability max_depth=1（窄于平台 max_delegation_depth=3）：
@@ -442,7 +434,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
             async with env.sessions.begin() as db:
                 await complete_run(db, child_id, attempt_from_run(child_claimed), final_text="child done")
             ctx_zero_send = _make_ctx(root_claimed, root_lease, max_budget=0, max_depth=3, call_id="tc-zero-send")
-            with pytest.raises(ModelRetry, match="max_subagent_budget=0"):
+            with pytest.raises(ModelRetry, match="子代理预算为 0|max_subagent_budget=0"):
                 await invoke_tool(
                     make_send_message_to_subagent_tool(ctx_zero_send),
                     ctx_zero_send,
@@ -488,13 +480,9 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                 )
 
             async with env.sessions() as db:
-                gc_cnt = int(
-                    await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == child_id)) or 0
-                )
+                gc_cnt = int(await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == child_id)) or 0)
                 assert gc_cnt == 0
-                reactive_spawned = int(
-                    await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == reactive_claimed.id)) or 0
-                )
+                reactive_spawned = int(await db.scalar(select(func.count(AgentRun.id)).where(AgentRun.parent_run_id == reactive_claimed.id)) or 0)
                 assert reactive_spawned == 0
 
 
@@ -663,11 +651,7 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
 
         # 先消费完旧会话 pending 事件，避免 claim 到无关会话
         async with env.sessions.begin() as db:
-            await db.execute(
-                update(SessionInboxEvent)
-                .where(SessionInboxEvent.session_id == sess_id)
-                .values(state=INBOX_STATE_CONSUMED)
-            )
+            await db.execute(update(SessionInboxEvent).where(SessionInboxEvent.session_id == sess_id).values(state=INBOX_STATE_CONSUMED))
 
         batch = await claim_due_session_inbox_batch("w-inbox-defer", sessions=env.sessions, include_not_due=True)
         assert batch is not None and batch.session_id == defer_sid
@@ -781,18 +765,13 @@ async def test_no_silent_truncation_on_large_child_prompts_space_context_and_com
         assert len(compact_caps) == 1
         assert compact_caps[0].max_per_run is None
 
-        clear_caps = [
-            tier
-            for c in captured_caps
-            for tier in (getattr(c, "tiers", ()) or ())
-            if isinstance(tier, ClearToolResults)
-        ]
+        clear_caps = [tier for c in captured_caps for tier in (getattr(c, "tiers", ()) or ()) if isinstance(tier, ClearToolResults)]
         assert len(clear_caps) == 1
         assert clear_caps[0].keep_turns == 4
 
 
 def test_context_budget_preview_mode_does_not_drop_l4_l5_when_enforce_window_false() -> None:
-    """Long-Task Context 预览模式回归：enforce_window=False 时，即使 L3 耗尽窗口余额也不得提前丢弃 L4/L5。"""
+    """Long-Task Context 预览模式回归：enforce_window=False 时，仅追加尾部装配保留历史消息且不丢弃 L4/L5。"""
     l3_msg = ModelRequest(parts=[UserPromptPart(content="历史长对话 " + ("甲乙丙丁" * 600))])
     l1_msg = ModelRequest(parts=[UserPromptPart(content="当前用户输入")])
     l4_frag = ContextFragment(
@@ -817,5 +796,9 @@ def test_context_budget_preview_mode_does_not_drop_l4_l5_when_enforce_window_fal
     dropped_ids = {d.fragment_id for d in res.report.dropped}
     assert "l4-doc-1" not in dropped_ids
     assert "l5-mem-1" not in dropped_ids
-    assert "l4-doc-1" in res.report.kept_fragment_ids
-    assert "l5-mem-1" in res.report.kept_fragment_ids
+    # 仅追加尾部装配：原 base_messages 原封不动位于前缀，L4/L5 作为不可信参考资料追加在尾部（保护 KV Cache）
+    assert res.messages[:2] == [l3_msg, l1_msg]
+    assert len(res.messages) == 4
+    tail_text = "\n".join(str(p.content) for m in res.messages[2:] for p in m.parts if hasattr(p, "content"))
+    assert "关键项目规范背景内容" in tail_text
+    assert "关键长期记忆背景内容" in tail_text

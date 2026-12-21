@@ -317,10 +317,7 @@ async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path:
             )
             assert len(contributions3) == 1
             delta_docs = [d for d in contributions3[0].documents if d.source == "subagent_delta_update"]
-            assert any(
-                "后台竞品调研已完成" in d.content and "竞品调研报告.md" in d.content and deliverable_id in d.content
-                for d in delta_docs
-            )
+            assert any("后台竞品调研已完成" in d.content and "竞品调研报告.md" in d.content and deliverable_id in d.content for d in delta_docs)
             await complete_run(db, main3_id, attempt_from_run(main3), final_text="已基于竞品调研报告给出最终建议。")
 
         after_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
@@ -478,9 +475,7 @@ async def test_new_main_message_queues_fifo_while_waiting_delegation(tmp_path: P
         assert ran_main1.state == RunState.INTERRUPTED, ran_main1.failure_code
 
         async with env.sessions() as db:
-            children = list(
-                (await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == main1_id, AgentRun.is_deleted == 0))).all()
-            )
+            children = list((await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == main1_id, AgentRun.is_deleted == 0))).all())
             assert len(children) == 1
             child = children[0]
             child_id = child.id
@@ -509,9 +504,7 @@ async def test_new_main_message_queues_fifo_while_waiting_delegation(tmp_path: P
             assert c_after.execution_mode == RunExecutionMode.SYNC.value
             assert c_after.state == RunState.QUEUED
 
-            intr = await db.scalar(
-                select(RunInterrupt).where(RunInterrupt.run_id == main1_id, RunInterrupt.kind == InterruptKind.DELEGATION)
-            )
+            intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == main1_id, RunInterrupt.kind == InterruptKind.DELEGATION))
             assert intr is not None
             assert intr.state == InterruptState.PENDING
 

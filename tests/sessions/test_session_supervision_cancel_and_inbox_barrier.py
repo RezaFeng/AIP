@@ -695,11 +695,7 @@ async def test_cancelled_subagent_and_tombstone_silenced_and_new_user_turn_clear
                 assert dropped is None
 
                 # 设置会话取消墓碑 cancelled_at = t_cancel，并插入一条早于墓碑的残余事件
-                await db.execute(
-                    update(AgentSession)
-                    .where(AgentSession.id == session_id)
-                    .values(cancel_epoch=1, cancelled_at=t_cancel)
-                )
+                await db.execute(update(AgentSession).where(AgentSession.id == session_id).values(cancel_epoch=1, cancelled_at=t_cancel))
                 stale_ev = SessionInboxEvent(
                     id=str(uuid4()),
                     session_id=session_id,
@@ -847,10 +843,7 @@ async def test_sse_parent_terminal_closes_immediately_with_detached_background_s
         sub_states = [b["data"] for b in blocks if b["event"] == "y-point.subagent-state"]
         assert any(isinstance(item, dict) and item.get("state") == RunState.COMPLETED.value for item in run_states)
         assert any(
-            isinstance(item, dict)
-            and item.get("id") == bg_child.id
-            and item.get("execution_mode") == RunExecutionMode.BACKGROUND.value
-            for item in sub_states
+            isinstance(item, dict) and item.get("id") == bg_child.id and item.get("execution_mode") == RunExecutionMode.BACKGROUND.value for item in sub_states
         )
 
 
