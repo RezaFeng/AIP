@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from decimal import Decimal
 import gc
@@ -116,8 +117,8 @@ from app.services.auth.delegation import ToolAuthorizationDecision, ToolBinding,
 from app.services.harness.state import HarnessState
 from app.services.mcp.tool_source import McpToolSource, resolve_mcp_tool_facts, snapshot_run_mcp_tools
 from app.services.runtime.attempts import (
-    ROOT_BUDGET_OP_AUDIT_ACTION,
     ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+    ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
     append_system_ag_ui_events,
     attempt_from_run,
     claim_run,
@@ -911,7 +912,6 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                 with tenant_scope(1):
                     tracker_s1 = await load_root_budget_tracker(db, run_id=root_run_id)
                     assert tracker_s1 is not None
-                    assert tracker_s1.evicted_settled_ops_count > 0
                     assert tracker_s1.settled_steps == committed_steps
                     assert tracker_s1.settled_model_calls_by_role[ModelCallRole.PRIMARY.value] == primary_calls_expected
                     assert tracker_s1.settled_model_calls_by_role[ModelCallRole.COMPACTION_SUMMARY.value] == summary_calls_expected
@@ -920,7 +920,7 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                     assert tracker_s1.unknown_model_calls == 1
                     assert tracker_s1.unknown_model_tokens == 100
                     assert tracker_s1.remaining_tokens == rem_before_reconcile + 70
-                    assert len(json.dumps(tracker_s1.to_dict(), ensure_ascii=False).encode("utf-8")) < _MAX_BUDGET_LEDGER_BYTES
+                    assert len(json.dumps(asdict(tracker_s1), ensure_ascii=False).encode("utf-8")) < _MAX_BUDGET_LEDGER_BYTES
 
             # ------------------------------------------------------------------
             # 阶段 2（交接点 ①）：长审批等待（模拟跨日）释放并发槽 -> 期间收紧策略并撤销 MCP 授权 ->
@@ -3827,7 +3827,8 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
 
         await asyncio.gather(_concurrent_settle_worker("w1"), _concurrent_settle_worker("w2"))
 
-        # 重放第 1 笔迟到回执与第 1 笔已淘汰非顺序回执 -> 严格零二次计费
+        # 重放第 1 笔曾为 UNKNOWN 的迟到回执 -> 经精确审计键严格零二次计费
+        # （单轨化后普通 settled 调用不再写入 yp_audit_event 重放表，故仅验证 UNKNOWN 迟到回执幂等去重）
         assert sample_nonseq_op is not None
         with tenant_scope(1):
             async with sessions.begin() as db:
@@ -3837,14 +3838,6 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
                     op_id=spilled_ops[0],
                     model_calls=1,
                     total_tokens=999,
-                    role=ModelCallRole.PRIMARY.value,
-                )
-                await settle_root_model_usage(
-                    db,
-                    run_id=root_run_id,
-                    op_id=sample_nonseq_op,
-                    model_calls=1,
-                    total_tokens=888,
                     role=ModelCallRole.PRIMARY.value,
                 )
 
@@ -3860,7 +3853,7 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
                 assert tracker_final.settled_total_tokens == expected_total_tokens
                 assert tracker_final.unknown_model_calls == 0
                 assert tracker_final.unknown_model_tokens == 0
-                assert tracker_final.spilled_unknown_model_ops_count == 0
+                assert tracker_final.unknown_model_ops_count == 0
 
         async with pg_engine.connect() as conn:
             end_lsn = (await conn.execute(text("SELECT pg_current_wal_lsn()"))).scalar_one()
@@ -3884,7 +3877,7 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
             audit_rows_total = int(
                 (
                     await conn.execute(
-                        text("SELECT COUNT() FROM yp_audit_event WHERE tenant_id = 1 AND resource_type = :rtype"),
+                        text("SELECT COUNT(*) FROM yp_audit_event WHERE tenant_id = 1 AND resource_type = :rtype"),
                         {"rtype": ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE},
                     )
                 ).scalar_one()
@@ -3895,7 +3888,7 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
                 text("VACUUM ANALYZE yp_audit_event")
             )
 
-        target_sha = hashlib.sha256(sample_nonseq_op.encode("utf-8")).hexdigest()
+        target_sha = hashlib.sha256(spilled_ops[0].encode("utf-8")).hexdigest()
         target_res_id = f"{root_run_id}:{target_sha[:36]}"
         explain_audit_sql = (
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
@@ -3909,7 +3902,7 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
                     text(explain_audit_sql),
                     {
                         "tid": 1,
-                        "act": ROOT_BUDGET_OP_AUDIT_ACTION,
+                        "act": ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
                         "rtype": ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
                         "res_id": target_res_id,
                     },
@@ -3928,7 +3921,9 @@ async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain
 
         assert budget_ver >= total_expected_calls
         assert wal_bytes > 0
-        assert audit_rows_total >= total_expected_calls
+        # 单轨化后仅 UNKNOWN 标记与关闭写 yp_audit_event（普通 settled/released 零审计写入）
+        assert audit_rows_total >= spilled_unknown_count * 2
+        assert audit_rows_total < total_expected_calls
         assert len(lock_wait_latencies_ms) == concurrent_per_worker * 2
 
         bench_10k_report = {

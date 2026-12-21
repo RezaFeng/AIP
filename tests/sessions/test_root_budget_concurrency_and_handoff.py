@@ -233,8 +233,8 @@ async def test_p1_05_p1_06_handoff_migrates_in_flight_model_and_rolls_back_when_
             assert s_tracker is not None
             assert f"subagent:{c_id}" in s_tracker.reserved_by_action
             assert "tool_action:act-in-flight" in s_tracker.reserved_by_action
-            assert op_id in s_tracker.in_flight_model_ops
-            assert f_tracker is not None and f_tracker.committed_and_reserved == 0 and f_tracker.in_flight_model_ops == {}
+            assert op_id in s_tracker.reserved_model_calls_by_op
+            assert f_tracker is not None and f_tracker.committed_and_reserved == 0 and f_tracker.reserved_model_calls_by_op == {}
 
         # 2) 转交给额度充足的新根 T：全部在途预留原子迁至 T，旧根 S 归零；随后结算 42 Token 精准落到 T 且 S 零残留
         async with sessions.begin() as db:
@@ -254,12 +254,12 @@ async def test_p1_05_p1_06_handoff_migrates_in_flight_model_and_rolls_back_when_
             assert s_after.committed_and_reserved == 0
             assert s_after.committed_and_reserved_model_calls == 0
             assert s_after.in_flight_reserved_tokens == 0
-            assert s_after.in_flight_model_ops == {}
+            assert s_after.reserved_model_calls_by_op == {}
 
             assert t_after is not None
             assert f"subagent:{c_id}" in t_after.reserved_by_action
             assert "tool_action:act-in-flight" in t_after.reserved_by_action
-            assert op_id in t_after.in_flight_model_ops
+            assert op_id in t_after.reserved_model_calls_by_op
             assert t_after.in_flight_reserved_tokens == 50
 
         async with sessions.begin() as db:
@@ -269,10 +269,10 @@ async def test_p1_05_p1_06_handoff_migrates_in_flight_model_and_rolls_back_when_
             s_final = await load_root_budget_tracker(db, run_id=s_id)
             t_final = await load_root_budget_tracker(db, run_id=t_id)
             assert s_final is not None
-            assert s_final.in_flight_model_ops == {}
+            assert s_final.reserved_model_calls_by_op == {}
             assert s_final.settled_total_tokens == 0
             assert t_final is not None
-            assert t_final.in_flight_model_ops == {}
+            assert t_final.reserved_model_calls_by_op == {}
             assert t_final.in_flight_reserved_tokens == 0
             assert t_final.settled_model_calls == 1
             assert t_final.settled_total_tokens == 42
@@ -424,8 +424,8 @@ async def test_pg16_p1_05_p1_06_dual_connection_concurrent_token_cap_and_handoff
                 assert c_check is not None and c_check.parent_run_id == src_id
                 src_tr = await load_root_budget_tracker(db, run_id=src_id)
                 dst_tr = await load_root_budget_tracker(db, run_id=dst_id)
-                assert src_tr is not None and op_child in src_tr.in_flight_model_ops
-                assert dst_tr is not None and dst_tr.in_flight_model_ops == {} and dst_tr.committed_and_reserved == 0
+                assert src_tr is not None and op_child in src_tr.reserved_model_calls_by_op
+                assert dst_tr is not None and dst_tr.reserved_model_calls_by_op == {} and dst_tr.committed_and_reserved == 0
 
             # 扩容目标根后转交成功，随后在途模型调用结算到新根且旧根 in_flight 归零
             async with sessions.begin() as db:
@@ -445,8 +445,8 @@ async def test_pg16_p1_05_p1_06_dual_connection_concurrent_token_cap_and_handoff
             async with sessions() as db:
                 src_final = await load_root_budget_tracker(db, run_id=src_id)
                 dst_final = await load_root_budget_tracker(db, run_id=dst_id)
-                assert src_final is not None and src_final.in_flight_model_ops == {} and src_final.committed_and_reserved == 0
-                assert dst_final is not None and dst_final.in_flight_model_ops == {} and dst_final.settled_total_tokens == 42
+                assert src_final is not None and src_final.reserved_model_calls_by_op == {} and src_final.committed_and_reserved == 0
+                assert dst_final is not None and dst_final.reserved_model_calls_by_op == {} and dst_final.settled_total_tokens == 42
     finally:
         await test_engine.dispose()
         async with admin_engine.connect() as conn:

@@ -159,7 +159,7 @@ class DistributedConcurrencyLimiter:
         priority: int = 0,
     ) -> ConcurrencyLease | None:
         """原子获取一个或多个 Redis ZSET 并发桶租约；满额超时抛 ConcurrencyLimitExceeded。"""
-        del priority  # 待 integrator-p3 统一全仓清理
+        del priority
         deduped: dict[str, int] = {}
         for key, limit in buckets:
             if limit is None or limit <= 0:

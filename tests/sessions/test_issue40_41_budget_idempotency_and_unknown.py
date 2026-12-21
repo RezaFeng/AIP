@@ -849,7 +849,21 @@ async def test_pg16_issue40_41_dual_worker_concurrent_receipt_takeover_and_hando
                     )
                 ).all()
             )
-            assert len(evs) == 1
+            assert len(evs) == 0
+            unk_evs = list(
+                (
+                    await db.scalars(
+                        select(AuditEvent)
+                        .where(
+                            AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                            AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                            AuditEvent.resource_id == res_id_unk,
+                        )
+                        .order_by(AuditEvent.id.asc())
+                    )
+                ).all()
+            )
+            assert len(unk_evs) >= 1 and (unk_evs[-1].details or {}).get("active") is False
 
         # --- 场景 2：超 512 非顺序淘汰 + 双 Worker 同时重放第 1 笔被淘汰 op ---
         async with sessions.begin() as db:
@@ -1023,3 +1037,85 @@ async def test_pg16_issue40_41_dual_worker_concurrent_receipt_takeover_and_hando
                 assert tr_new.settled_total_tokens == 30
                 assert tr_new.written_off_model_calls == 0
                 assert tr_new.written_off_total_tokens == 0
+
+
+@pytest.mark.anyio
+async def test_unknown_write_off_and_double_settle_survive_empty_process_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """跨进程/重启场景：清空进程内预算缓存后，write_off 与重复 settle 仍凭精确审计键原子互斥、零双扣。"""
+    from app.services.runtime import attempts as attempts_mod
+
+    engine = create_test_sqlite_engine(tmp_path / "issue41-restart-writeoff.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="restart-admin", password="unused", role=UserRole.ADMIN))
+            run = await create_run(
+                db,
+                1,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="restart unknown test",
+                run_settings=RunRuntimeSettings(
+                    root_max_total_actions=100,
+                    root_max_model_calls=100,
+                    root_max_total_tokens=10_000,
+                ),
+            )
+            root_id = run.id
+            op_wo = f"model:primary:{root_id}:wo_after_restart"
+            op_settle = f"model:primary:{root_id}:settle_after_restart"
+            await mark_root_model_call_unknown(
+                db, run_id=root_id, op_id=op_wo, calls=1, estimated_tokens=120, role="primary"
+            )
+            await mark_root_model_call_unknown(
+                db, run_id=root_id, op_id=op_settle, calls=1, estimated_tokens=80, role="primary"
+            )
+
+        # 模拟服务重启或另一 Worker 进程：进程内缓存完全为空
+        monkeypatch.setattr(attempts_mod, "_BUDGET_STATE", {})
+        monkeypatch.setattr(attempts_mod, "_BUDGET_HOLDERS", {})
+
+        async with sessions.begin() as db:
+            ok1, snap1 = await write_off_root_unknown_model_call(
+                db, run_id=root_id, op_id=op_wo, reason="post_restart_write_off", actor_id=1
+            )
+            assert ok1 is True and snap1 is not None
+            assert snap1.unknown_model_ops_count == 1
+            assert snap1.unknown_model_tokens == 80
+            assert snap1.written_off_model_calls == 1
+            assert snap1.written_off_total_tokens == 120
+
+        # 再次清空缓存并重复 write_off / late settle：严格幂等、零双扣
+        monkeypatch.setattr(attempts_mod, "_BUDGET_STATE", {})
+        monkeypatch.setattr(attempts_mod, "_BUDGET_HOLDERS", {})
+        async with sessions.begin() as db:
+            ok2, snap2 = await write_off_root_unknown_model_call(
+                db, run_id=root_id, op_id=op_wo, reason="duplicate_write_off", actor_id=1
+            )
+            assert ok2 is False and snap2 is not None
+            assert snap2.unknown_model_ops_count == 1
+            assert snap2.written_off_model_calls == 1
+            snap_s1 = await settle_root_model_usage(
+                db, run_id=root_id, op_id=op_settle, model_calls=1, total_tokens=45, role="primary"
+            )
+            assert snap_s1 is not None
+            assert snap_s1.unknown_model_ops_count == 0
+            assert snap_s1.unknown_model_tokens == 0
+            assert snap_s1.settled_model_calls == 1
+            assert snap_s1.settled_total_tokens == 45
+
+        monkeypatch.setattr(attempts_mod, "_BUDGET_STATE", {})
+        monkeypatch.setattr(attempts_mod, "_BUDGET_HOLDERS", {})
+        async with sessions.begin() as db:
+            snap_s2 = await settle_root_model_usage(
+                db, run_id=root_id, op_id=op_settle, model_calls=1, total_tokens=45, role="primary"
+            )
+            assert snap_s2 is not None
+            assert snap_s2.unknown_model_ops_count == 0
+            assert snap_s2.settled_model_calls == 1
+            assert snap_s2.settled_total_tokens == 45
+    finally:
+        await engine.dispose()
