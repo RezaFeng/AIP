@@ -29,9 +29,6 @@ import {
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePermissions } from '@/features/auth/permissions';
-import { cn } from '@/lib/utils';
-import { formatListTime, formatTime } from '@/utils/format';
-import { matchesKeyword } from '@/utils/search';
 import {
   ACCESS_LEVEL_LABELS,
   CHAIN_STEP_STATUS_LABELS,
@@ -47,6 +44,9 @@ import {
   usePendingReviewCount,
   useRefreshGovernance,
 } from '@/features/governance/queries';
+import { cn } from '@/lib/utils';
+import { formatListTime, formatTime } from '@/utils/format';
+import { matchesKeyword } from '@/utils/search';
 
 const ALL = '__all__';
 const PAGE_SIZE = 20;

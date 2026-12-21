@@ -1,8 +1,8 @@
 'use client';
 
-import * as React from 'react';
 import { ContextMenu as ContextMenuPrimitive } from '@animate-ui/react/primitives/base-ui/context-menu';
 import { ChevronRightIcon } from 'lucide-react';
+import * as React from 'react';
 import { cn } from '@/lib/utils';
 
 function ContextMenu({ ...props }: ContextMenuPrimitive.Root.Props) {

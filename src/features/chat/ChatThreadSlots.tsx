@@ -8,13 +8,13 @@ import type { ThreadComponents } from '@/components/assistant-ui/elements/thread
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
 import { ComposerStartControls } from '@/features/agent-runtime/Composer';
 import { ComposerMentionInput } from '@/features/agent-runtime/MentionInput';
-import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
 import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
 import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
-import type { ModelThinkingCapabilities } from '@/utils/thinkingMode';
 import type { Approval } from '@/features/agent-runtime/reply';
 import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import type { SubagentThreadView } from '@/features/agent-runtime/subagentStatus';
+import type { ModelThinkingCapabilities } from '@/utils/thinkingMode';
+import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
 import type { SubagentTabTarget } from './Workspace';
 
 const ApprovalCard = lazy(() =>

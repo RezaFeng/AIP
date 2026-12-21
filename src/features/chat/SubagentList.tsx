@@ -5,9 +5,6 @@ import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useIncrementalList } from '@/hooks/useIncrementalList';
-import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
 import {
   blackboardIndicatorDotClass,
   BlackboardPanelView,
@@ -22,6 +19,9 @@ import {
   type SubagentThreadView,
   type SubagentTone,
 } from '@/features/agent-runtime/subagentStatus';
+import { useIncrementalList } from '@/hooks/useIncrementalList';
+import { cn } from '@/lib/utils';
+import { formatTime } from '@/utils/format';
 import type { SubagentTabTarget } from './Workspace';
 
 type SubagentFilter = 'all' | 'warning' | 'running' | 'error' | 'success';

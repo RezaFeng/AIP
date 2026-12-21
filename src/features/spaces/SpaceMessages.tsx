@@ -32,9 +32,6 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
-import { copyText } from '@/utils/clipboard';
-import { formatDuration, formatTime } from '@/utils/format';
 import { FileChips } from '@/features/agent-runtime/FileChip';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
 import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
@@ -48,6 +45,9 @@ import {
   TONE_DOT_CLASS,
   type SubagentTone,
 } from '@/features/agent-runtime/subagentStatus';
+import { cn } from '@/lib/utils';
+import { copyText } from '@/utils/clipboard';
+import { formatDuration, formatTime } from '@/utils/format';
 import { useSpaceLiveRuns } from './spaceLiveRuns';
 import {
   useIsSpaceSeqHighlighted,

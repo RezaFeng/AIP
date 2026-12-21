@@ -20,11 +20,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import { useIncrementalList } from '@/hooks/useIncrementalList';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
-import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import type { SubagentTabTarget } from './Workspace';
 
 type SessionFileFilter = 'all' | 'generated' | 'uploads';

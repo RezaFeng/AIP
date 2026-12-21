@@ -47,9 +47,10 @@ import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
-import { useUiStore } from '@/layouts/uiStore';
-import { randomUuid } from '@/utils/id';
+import {
+  createSessionAttachmentAdapter,
+  extractAppendPayload,
+} from '@/features/agent-runtime/attachmentAdapter';
 import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
 import { ComposerStartControls } from '@/features/agent-runtime/Composer';
 import { downloadFile } from '@/features/agent-runtime/download';
@@ -61,21 +62,21 @@ import {
   type MentionSpaceAssistant,
 } from '@/features/agent-runtime/MentionInput';
 import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
+import { subagentStateTone, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
+import { resolveInterrupt } from '@/features/agent-runtime/submit';
+import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
+import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useChatSkills, useSessionModels } from '@/hooks/useCatalogQueries';
+import { useUiStore } from '@/layouts/uiStore';
+import { randomUuid } from '@/utils/id';
 import {
   modelThinkingCapabilities,
   normalizeThinkingMode,
   toRunThinkingMode,
   type ModelThinkingCapabilities,
 } from '@/utils/thinkingMode';
-import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
-import { subagentStateTone, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
-import { resolveInterrupt } from '@/features/agent-runtime/submit';
-import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
-import {
-  createSessionAttachmentAdapter,
-  extractAppendPayload,
-} from '@/features/agent-runtime/attachmentAdapter';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import {
   useSpace,
@@ -95,24 +96,23 @@ import { SpaceFilesPanel } from './SpaceFilesPanel';
 import { memberDisplayName, SpaceGroupInfoPanel } from './SpaceGroupInfoPanel';
 import { SpaceHeader } from './SpaceHeader';
 import {
+  ensureSpaceRunObserved,
+  stopSpaceLiveRuns,
+  subscribeSpaceRunCallbacks,
+  useSpaceLiveRuns,
+} from './spaceLiveRuns';
+import { SpaceLookupProvider } from './spaceLookupContext';
+import {
   SpaceMessageActionsContext,
   SpaceTimelineItem,
   SpaceUserMessage,
   type SpaceMessageActions,
   type SpaceOptimisticMeta,
 } from './SpaceMessages';
-import { SpaceLookupProvider } from './spaceLookupContext';
 import { SpacePendingApprovalDock } from './SpacePendingApprovalDock';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
-import {
-  ensureSpaceRunObserved,
-  stopSpaceLiveRuns,
-  subscribeSpaceRunCallbacks,
-  useSpaceLiveRuns,
-} from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
-import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
 import { useSpaceEvents } from './useSpaceEvents';
 import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 

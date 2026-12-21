@@ -12,7 +12,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useAction } from '@/hooks/useAction';
-import { PasswordFields } from './PasswordFields';
 import { useRefreshUserAdmin } from '../queries';
 import {
   resetPasswordSchema,
@@ -20,6 +19,7 @@ import {
   userDisplayLabel,
   type ResetPasswordFormValues,
 } from '../validation';
+import { PasswordFields } from './PasswordFields';
 
 interface Props {
   user: ManagedUser | null;

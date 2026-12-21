@@ -34,13 +34,10 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
-import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
 import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
-import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
 import {
   answerOf,
   approvalFromInterrupt,
@@ -55,17 +52,20 @@ import {
   TONE_DOT_CLASS,
 } from '@/features/agent-runtime/subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
+import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import { cn } from '@/lib/utils';
+import { formatTime } from '@/utils/format';
 import { useSpaceCache } from './queries';
-import {
-  resolveEffectiveSpaceReply,
-  resolveSpaceRunFailure,
-  SpaceRunReplyBody,
-} from './SpaceRunReplyBody';
 import {
   ensureSpaceRunObserved,
   subscribeSpaceRunCallbacks,
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
+import {
+  resolveEffectiveSpaceReply,
+  resolveSpaceRunFailure,
+  SpaceRunReplyBody,
+} from './SpaceRunReplyBody';
 
 interface Props {
   spaceId: string;

@@ -6,11 +6,11 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { useCallLabel } from '@/hooks/useCatalogQueries';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { toggled } from '@/utils/set';
 import { useChatActions } from './chatContext';
-import { useCallLabel } from '@/hooks/useCatalogQueries';
 import type { Approval, ApprovalAction, ReconciliationOutcome } from './reply';
 import type { ApprovalDecision } from './submit';
 

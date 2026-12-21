@@ -2,6 +2,7 @@ import { Bot, Ellipsis, Sparkles } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { agentApi, type Agent, type AvailableModel, type DefaultAgentSummary } from '@/api/agents';
 import { confirmDialog } from '@/components/ConfirmDialog';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,7 +12,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { useAction } from '@/hooks/useAction';
 import { ResourceCard } from '../ExtensionsLayout';
 import { useRefreshAgents } from './queries';

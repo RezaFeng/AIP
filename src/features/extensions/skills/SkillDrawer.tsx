@@ -2,7 +2,9 @@ import { AlertTriangle, Share2 } from 'lucide-react';
 import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import type { SkillSettings, SkillSummary } from '@/api/extensions';
+import { FieldLabel, PendingLabel } from '@/components/FieldLabel';
 import { InfoPanel } from '@/components/InfoPanel';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,9 +18,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { useAction } from '@/hooks/useAction';
-import { FieldLabel, PendingLabel } from '@/components/FieldLabel';
 import { changeSettings } from './publish';
 import { useRefreshSkills } from './queries';
 

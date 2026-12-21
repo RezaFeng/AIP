@@ -4,6 +4,7 @@ import { Controller, useFieldArray, useForm, useWatch } from 'react-hook-form';
 import { tenantApi, type TenantMember } from '@/api/tenants';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { MemberAvatar } from '@/components/EntityAvatar';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -27,11 +28,10 @@ import {
 import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { MEMBER_STATUS_LABELS, memberDisplayLabel } from '../constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
-import { MemberRoleSection } from './MemberRoleSection';
 import { OrgSelect } from '../orgs/OrgSelect';
 import { useOrgTree, useRefreshUserAdmin, useTenantRoleBindings, useTenantRoles } from '../queries';
 import { memberEditSchema, STATUS_BADGE_CLASSES, type MemberEditFormValues } from '../validation';
+import { MemberRoleSection } from './MemberRoleSection';
 
 const EDIT_FORM_ID = 'member-edit-form';
 

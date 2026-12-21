@@ -10,16 +10,16 @@ import {
   X,
 } from 'lucide-react';
 import { useState } from 'react';
-import type {
-  MemoryEvidence,
-  MemoryItem,
-  MemoryItemOrigin,
-  MemoryKind,
-  MemoryKindCounts,
+import {
+  memoryApi,
+  type MemoryEvidence,
+  type MemoryItem,
+  type MemoryItemOrigin,
+  type MemoryKind,
+  type MemoryKindCounts,
 } from '@/api/memories';
-import { memoryApi } from '@/api/memories';
-import type { SegmentedOption } from '@/components/SegmentedControl';
 import { confirmDialog } from '@/components/ConfirmDialog';
+import type { SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useAction } from '@/hooks/useAction';

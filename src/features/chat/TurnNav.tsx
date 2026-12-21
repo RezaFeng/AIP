@@ -1,7 +1,7 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
 import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from '@/components/ui/preview-card';
-import { cn } from '@/lib/utils';
 import { answerOf, type Turn } from '@/features/agent-runtime/reply';
+import { cn } from '@/lib/utils';
 
 const BOTTOM_THRESHOLD = 80;
 const CURRENT_OFFSET = 96;

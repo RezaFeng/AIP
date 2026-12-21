@@ -1,10 +1,10 @@
 import { useMemo } from 'react';
 import type { UseFormRegisterReturn } from 'react-hook-form';
 import type { TenantRole } from '@/api/tenants';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { MultiSelect } from '@/components/MultiSelect';
 import { Input } from '@/components/ui/input';
 import type { OrgTree } from '../constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { OrgSelect } from '../orgs/OrgSelect';
 
 interface Props {

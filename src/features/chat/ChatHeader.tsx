@@ -8,12 +8,12 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
-import { useChatLayout } from '@/layouts/chatLayoutContext';
-import { ConversationDropdownItems, type ConversationMenuItem } from './conversationActions';
 import type { SubagentTone } from '@/features/agent-runtime/subagentStatus';
-import type { ChatWorkspaceSection } from './Workspace';
 import { HeaderIconButton } from '@/features/agent-runtime/WorkspaceDrawerShell';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
+import { cn } from '@/lib/utils';
+import { ConversationDropdownItems, type ConversationMenuItem } from './conversationActions';
+import type { ChatWorkspaceSection } from './Workspace';
 
 export interface HeaderSubagentSummary {
   count: number;

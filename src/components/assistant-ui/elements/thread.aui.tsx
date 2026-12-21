@@ -1,17 +1,17 @@
 import {
+  transition as motionTransition,
   spring,
   toCssTiming,
-  transition as motionTransition,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
 import {
   AuiIf,
-  type AssistantState,
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
   useAuiState,
+  type AssistantState,
 } from '@assistant-ui/react';
 import { ArrowUpIcon, SquareIcon } from 'lucide-react';
 import {

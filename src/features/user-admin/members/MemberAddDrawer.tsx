@@ -3,11 +3,11 @@ import { useState, type ReactNode } from 'react';
 import { useForm, useWatch } from 'react-hook-form';
 import { tenantApi, type TenantMember, type TenantRole } from '@/api/tenants';
 import { userApi, type ManagedUser } from '@/api/users';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { InfoPanel } from '@/components/InfoPanel';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Skeleton } from '@/components/ui/skeleton';
 import {
   Sheet,
   SheetContent,
@@ -16,14 +16,13 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { Skeleton } from '@/components/ui/skeleton';
 import { isPlatformAdminUser } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { AccountPicker } from '../accounts/AccountPicker';
-import { DEFAULT_TENANT_ID, primaryAffiliation, type OrgTree } from '../constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { PasswordFields } from '../accounts/PasswordFields';
-import { PlacementFields } from './PlacementFields';
+import { DEFAULT_TENANT_ID, primaryAffiliation, type OrgTree } from '../constants';
 import { useActiveTenantId, useOrgTree, useRefreshUserAdmin, useTenantRoles } from '../queries';
 import {
   memberAddExistingSchema,
@@ -32,6 +31,7 @@ import {
   type MemberAddExistingFormValues,
   type MemberCreateNewFormValues,
 } from '../validation';
+import { PlacementFields } from './PlacementFields';
 
 type AddMode = 'new' | 'existing';
 

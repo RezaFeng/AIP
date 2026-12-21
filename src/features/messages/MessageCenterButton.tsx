@@ -4,9 +4,9 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePermissions } from '@/features/auth/permissions';
 import { useAutomationInboxSummary } from '@/features/automations/queries';
+import { usePendingReviewCount } from '@/features/governance/queries';
 import { cn } from '@/lib/utils';
 import { buildMessageCenterPath } from './messageCenterStore';
-import { usePendingReviewCount } from '@/features/governance/queries';
 
 interface Props {
   tooltipSide?: 'top' | 'right' | 'bottom' | 'left';

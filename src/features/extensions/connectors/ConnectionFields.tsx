@@ -9,6 +9,7 @@ import type {
   McpUserBindingMode,
 } from '@/api/extensions';
 import type { AssetOwnerScope } from '@/api/governance';
+import { FieldLabel } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -21,7 +22,6 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldLabel } from '@/components/FieldLabel';
 import {
   APPROVAL_MODE_LABELS,
   hasStaticCredentials,

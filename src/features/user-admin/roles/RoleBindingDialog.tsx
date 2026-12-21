@@ -1,6 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, useForm, useWatch } from 'react-hook-form';
 import { tenantApi, type RoleSubjectType, type TenantRole } from '@/api/tenants';
+import { FormField } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -19,12 +20,11 @@ import {
 } from '@/components/ui/select';
 import { useAction } from '@/hooks/useAction';
 import { ROLE_SUBJECT_TYPE_OPTIONS } from '../constants';
-import { FormField } from '@/components/FieldLabel';
 import { MemberPicker } from '../members/MemberPicker';
 import { OrgSelect } from '../orgs/OrgSelect';
 import { useOrgTree, useRefreshUserAdmin } from '../queries';
-import { RoleSelect } from './RoleSelect';
 import { roleBindingCreateSchema, type RoleBindingCreateFormValues } from '../validation';
+import { RoleSelect } from './RoleSelect';
 
 const SCOPE_ALL = '0';
 const SCOPE_ALL_OPTIONS = [{ value: SCOPE_ALL, label: '全单位' }];

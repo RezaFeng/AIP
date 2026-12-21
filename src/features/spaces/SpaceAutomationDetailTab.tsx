@@ -24,6 +24,11 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  type SubagentTone,
+} from '@/features/agent-runtime/subagentStatus';
+import {
   StandingGrantsSection,
   WebhookInfoSection,
 } from '@/features/automations/AutomationSections';
@@ -37,11 +42,6 @@ import {
 } from '@/features/automations/WebhookSecretDialog';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import {
-  TONE_BADGE_CLASS,
-  TONE_DOT_CLASS,
-  type SubagentTone,
-} from '@/features/agent-runtime/subagentStatus';
 import {
   useSpace,
   useSpaceAgents,

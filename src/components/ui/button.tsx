@@ -1,8 +1,8 @@
-import * as React from 'react';
 import { Button as AnimateButton } from '@animate-ui/react/primitives/buttons/button';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { LoaderCircle } from 'lucide-react';
 import type { HTMLMotionProps } from 'motion/react';
+import * as React from 'react';
 import { cn } from '@/lib/utils';
 
 const buttonVariants = cva(

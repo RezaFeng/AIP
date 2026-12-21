@@ -42,16 +42,16 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import {
-  SPACE_APPROVAL_POLICY_OPTIONS,
-  SPACE_DEFAULT_APPROVAL_LABELS,
-  concreteSpaceApprovalPolicyOf,
-  concreteSpaceTierOf,
-  formatEffectiveApprovalSummary,
-} from './spacePolicies';
 import { useSpaceCache, useUsableAgents } from './queries';
 import { SpaceAgentDetailView } from './SpaceAgentDetailView';
 import { SpaceAssistantDrawer } from './SpaceAssistantDrawer';
+import {
+  concreteSpaceApprovalPolicyOf,
+  concreteSpaceTierOf,
+  formatEffectiveApprovalSummary,
+  SPACE_APPROVAL_POLICY_OPTIONS,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+} from './spacePolicies';
 import { SpaceAgentTierSelect } from './SpacePolicySelects';
 import { SpaceSettingsPanel } from './SpaceSettingsPanel';
 import { UserDirectoryPicker } from './UserDirectoryPicker';

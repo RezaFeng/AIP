@@ -1,13 +1,12 @@
 'use client';
 
-import { motion, type Variants } from 'motion/react';
-
 import {
   getVariants,
-  useAnimateIconContext,
   IconWrapper,
+  useAnimateIconContext,
   type IconProps,
 } from '@animate-ui/react/icons';
+import { motion, type Variants } from 'motion/react';
 
 type PanelLeftOpenProps = IconProps<keyof typeof animations>;
 

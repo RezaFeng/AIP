@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { memberDisplayLabel } from '../constants';
-import { PersonPicker } from './PersonPicker';
 import { useTenantMembers } from '../queries';
+import { PersonPicker } from './PersonPicker';
 
 interface Props {
   value: string;

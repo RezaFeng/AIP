@@ -4,7 +4,6 @@ import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
 import { TONE_DOT_CLASS, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
 import {
   useSectionDynamicTabs,
@@ -12,6 +11,7 @@ import {
   WorkspacePreviewPane,
   type DrawerTabItem,
 } from '@/features/agent-runtime/WorkspaceDrawerShell';
+import { cn } from '@/lib/utils';
 
 export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members';
 

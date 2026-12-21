@@ -21,6 +21,7 @@ import type {
 } from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { CopyActionButton } from '@/components/CopyActionButton';
+import { FieldLabel } from '@/components/FieldLabel';
 import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -30,7 +31,6 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { FieldLabel } from '@/components/FieldLabel';
 import { SecretInput } from './ConnectionFields';
 import {
   bindingModeOf,

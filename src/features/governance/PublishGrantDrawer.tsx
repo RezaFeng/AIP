@@ -26,9 +26,9 @@ import {
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
 import { usePermissions } from '@/features/auth/permissions';
+import { useMessageCenterStore } from '@/features/messages/messageCenterStore';
 import { cn } from '@/lib/utils';
 import { OwnerScopeBadge, PublishStatusBadge, RESOURCE_TYPE_LABELS } from './labels';
-import { useMessageCenterStore } from '@/features/messages/messageCenterStore';
 import { PreviewResultPanel } from './publish/PreviewResultPanel';
 import { ShareScopeSection } from './publish/ShareScopeSection';
 import type { PublishableAsset, PublishLayer, StagedGrant } from './publish/types';

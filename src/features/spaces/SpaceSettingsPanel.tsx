@@ -5,8 +5,8 @@ import {
   spaceApi,
   type Space,
   type SpaceAmbientAccessTier,
-  type SpaceAutoRespondMode,
   type SpaceAutomationManagePolicy,
+  type SpaceAutoRespondMode,
   type SpaceDefaultAccessTier,
   type SpaceDefaultApprovalPolicy,
   type SpaceThinkingMode,
@@ -31,7 +31,12 @@ import {
   reasoningLabels,
   routerThinkingCapabilities,
 } from '@/utils/thinkingMode';
+import { useSpaceCache } from './queries';
+import { ROUTER_AUTO_MODEL_LABEL, RouterModelPicker } from './RouterModelPicker';
 import {
+  ambientAccessTierOf,
+  concreteSpaceApprovalPolicyOf,
+  concreteSpaceTierOf,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_AMBIENT_TIER_LABELS,
@@ -39,12 +44,7 @@ import {
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
-  ambientAccessTierOf,
-  concreteSpaceApprovalPolicyOf,
-  concreteSpaceTierOf,
 } from './spacePolicies';
-import { useSpaceCache } from './queries';
-import { ROUTER_AUTO_MODEL_LABEL, RouterModelPicker } from './RouterModelPicker';
 import { SpaceAmbientTierSelect, SpaceDefaultTierSelect } from './SpacePolicySelects';
 import { useSpaceLifecycleActions } from './useSpaceLifecycleActions';
 

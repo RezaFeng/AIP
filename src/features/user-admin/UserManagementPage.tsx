@@ -8,25 +8,25 @@ import { userApi, type ManagedUser } from '@/api/users';
 import { breakpoints } from '@/app/breakpoints';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { AccountsPanel } from './accounts/AccountsPanel';
+import { ResetPasswordDialog } from './accounts/ResetPasswordDialog';
+import { UserFormDrawer } from './accounts/UserFormDrawer';
 import { MemberAddDrawer } from './members/MemberAddDrawer';
 import { MemberEditDrawer } from './members/MemberEditDrawer';
 import { MembersPanel, type OrgOverlayAction } from './members/MembersPanel';
 import { OrgUnitDialog, type OrgDialogState } from './orgs/OrgUnitDialog';
 import { useActiveTenantId, useCurrentTenant, useOrgTree, useTenantRoles } from './queries';
-import { ResetPasswordDialog } from './accounts/ResetPasswordDialog';
 import { RoleBindingDialog } from './roles/RoleBindingDialog';
 import { RoleFormDrawer } from './roles/RoleFormDrawer';
 import { RoleManagementPanel } from './roles/RoleManagementPanel';
 import { TenantFormDrawer } from './tenants/TenantFormDrawer';
 import { TenantManagementPanel } from './tenants/TenantManagementPanel';
 import { TenantSwitcher } from './tenants/TenantSwitcher';
-import { UserFormDrawer } from './accounts/UserFormDrawer';
 
 type Tab = 'members' | 'roles' | 'tenants' | 'accounts';
 

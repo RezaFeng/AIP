@@ -1,10 +1,10 @@
+import { useAuiState } from '@assistant-ui/react';
 import {
   escapeCurrencyDollars,
   normalizeMathDelimiters,
   StreamdownTextPrimitive,
   type StreamdownTextComponents,
 } from '@assistant-ui/react-streamdown';
-import { useAuiState } from '@assistant-ui/react';
 import { cjk } from '@streamdown/cjk';
 import {
   isValidElement,

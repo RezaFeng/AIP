@@ -14,6 +14,7 @@ import {
   type SpaceAssistantUpdateIn,
   type SpaceDefaultApprovalPolicy,
 } from '@/api/spaces';
+import { FieldLabel } from '@/components/FieldLabel';
 import type { MultiSelectOption } from '@/components/MultiSelect';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -36,25 +37,24 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldLabel } from '@/components/FieldLabel';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
 import { ConnectorBindingsField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
 import { useSelectable, type Selectable } from '@/features/extensions/agents/queries';
 import { approvalModeOf } from '@/features/extensions/connectors/connector';
-import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
 import { useSessionModels } from '@/hooks/useCatalogQueries';
 import { normalizeThinkingMode, routerThinkingCapabilities } from '@/utils/thinkingMode';
+import { useSpaceAssistantConfig, useSpaceCache } from './queries';
 import {
-  SPACE_ACCESS_TIER_BOUNDARY_HINT,
-  SPACE_APPROVER_POLICY_HINT,
-  SPACE_DEFAULT_APPROVAL_LABELS,
-  SPACE_DEFAULT_APPROVAL_OPTIONS,
   ambientAccessTierOf,
   concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
   resolveEffectiveSpaceTier,
+  SPACE_ACCESS_TIER_BOUNDARY_HINT,
+  SPACE_APPROVER_POLICY_HINT,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_APPROVAL_OPTIONS,
   spaceAccessTierOf,
 } from './spacePolicies';
-import { useSpaceAssistantConfig, useSpaceCache } from './queries';
 import { SpaceAgentTierSelect, SpaceEffectiveTierBadge } from './SpacePolicySelects';
 
 const FORM_ID = 'space-assistant-form';

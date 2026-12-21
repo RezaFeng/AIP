@@ -7,6 +7,7 @@ import { connectionApi, type McpConnection, type McpConnectionTool } from '@/api
 import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { PaginationBar } from '@/components/PaginationBar';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -20,13 +21,11 @@ import {
 } from '@/components/ui/sheet';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { useAction } from '@/hooks/useAction';
 import { usePagination } from '@/hooks/usePagination';
 import { cn } from '@/lib/utils';
 import { CallabilityTag } from './CallabilityTag';
 import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
-import { ConnectorBindingSection } from './ConnectorBindingSection';
 import {
   APPROVAL_MODE_LABELS,
   callabilityOf,
@@ -39,6 +38,7 @@ import {
   type ConnectionValues,
   type ConnectorPrivilegeFlags,
 } from './connector';
+import { ConnectorBindingSection } from './ConnectorBindingSection';
 import { EffectTag } from './EffectTag';
 import { saveConnection, useRefreshConnectors } from './queries';
 

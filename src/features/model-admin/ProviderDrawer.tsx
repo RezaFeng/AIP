@@ -15,6 +15,7 @@ import {
   type ProviderKind,
   type ProviderUpdateInput,
 } from '@/api/models';
+import { OwnerScopeBadge } from '@/components/ResourceBadges';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -36,7 +37,6 @@ import {
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
 import { usePermissions } from '@/features/auth/permissions';
-import { OwnerScopeBadge } from '@/components/ResourceBadges';
 import { authTypeLabels, failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
 import { TestStatus } from './TestStatus';

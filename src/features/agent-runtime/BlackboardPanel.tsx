@@ -16,8 +16,12 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { fileRefOf } from './reply';
-import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
-import type { SubagentTabTarget } from './subagentStatus';
+import {
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  type SubagentTabTarget,
+  type SubagentTone,
+} from './subagentStatus';
 
 type BlackboardViewMode = 'structured' | 'raw';
 

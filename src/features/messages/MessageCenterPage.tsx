@@ -11,12 +11,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePermissions } from '@/features/auth/permissions';
 import { automationKeys, useAutomationInboxSummary } from '@/features/automations/queries';
+import { usePendingReviewCount } from '@/features/governance/queries';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import { useDesktopNotifyControl } from '@/layouts/DesktopNotifyControl';
 import { ApprovalCenterPanel } from './ApprovalCenterPanel';
 import type { MessageCenterTab } from './messageCenterStore';
-import { usePendingReviewCount } from '@/features/governance/queries';
 import { TaskNotificationsPanel } from './TaskNotificationsPanel';
 
 const tabKeys = ['approvals', 'tasks'] as const;

@@ -5,6 +5,7 @@ import { Controller, useForm } from 'react-hook-form';
 import { z } from 'zod';
 import type { AssetOwnerScope } from '@/api/governance';
 import type { Capability, ModelKind, ModelParams, StandardModel } from '@/api/models';
+import { FieldLabel } from '@/components/FieldLabel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,7 +18,6 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldLabel } from '@/components/FieldLabel';
 import { cn } from '@/lib/utils';
 import {
   capabilityLabels,

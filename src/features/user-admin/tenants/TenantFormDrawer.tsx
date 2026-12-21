@@ -1,6 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, useForm } from 'react-hook-form';
 import { tenantApi, type OrgSyncMode, type Tenant, type TenantKind } from '@/api/tenants';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -29,7 +30,6 @@ import {
   tenantTrustedHosts,
   withPolicyValue,
 } from '../constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { useRefreshUserAdmin } from '../queries';
 import {
   tenantCreateSchema,

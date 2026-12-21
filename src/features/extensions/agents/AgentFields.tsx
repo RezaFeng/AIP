@@ -3,6 +3,7 @@ import { Controller, useFormContext } from 'react-hook-form';
 import type { AgentConnection, AvailableModel, ThinkingMode } from '@/api/agents';
 import type { ApprovalMode } from '@/api/extensions';
 import type { AssetOwnerScope } from '@/api/governance';
+import { FieldLabel } from '@/components/FieldLabel';
 import {
   MultiSelect,
   type MultiSelectGroup,
@@ -23,7 +24,6 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { THINKING_MODES, thinkingModeLabels } from '@/utils/thinkingMode';
-import { FieldLabel } from '@/components/FieldLabel';
 import {
   AGENT_APPROVAL_MODE_LABELS,
   APPROVAL_MODE_LABELS,

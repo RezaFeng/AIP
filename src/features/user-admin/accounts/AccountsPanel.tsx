@@ -13,8 +13,8 @@ import {
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useManagedUsers } from '../queries';
-import { UserTable } from './UserTable';
 import { ROLE_LABELS } from '../validation';
+import { UserTable } from './UserTable';
 
 type RoleFilter = 'all' | UserRole;
 type StatusFilter = 'all' | 'active' | 'disabled';

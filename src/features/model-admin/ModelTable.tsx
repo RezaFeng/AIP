@@ -32,7 +32,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { usePermissions } from '@/features/auth/permissions';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
-import { ModelCapabilityBadges, ModelOwnerScopeBadge } from './ModelBadges';
 import {
   availabilityFailureLabel,
   capabilityLabels,
@@ -42,6 +41,7 @@ import {
   formatContextLength,
   modelShareScopeLabel,
 } from './labels';
+import { ModelCapabilityBadges, ModelOwnerScopeBadge } from './ModelBadges';
 import { ModelMigrationDialog, type ModelLifecycleAction } from './ModelMigrationDialog';
 import { useModelAdminCache } from './queries';
 import { describeError, testModel } from './testing';

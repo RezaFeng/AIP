@@ -10,7 +10,6 @@ import type {
   AutomationTriggerType,
   WebhookAuthMode,
 } from '@/api/automations';
-
 import { formatDurationSeconds } from '@/utils/format';
 
 export type CronPresetKind = 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'custom';

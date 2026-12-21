@@ -1,11 +1,11 @@
-import { useCallback } from 'react';
-import { useAnimate } from 'motion/react';
 import {
   shift,
   transition,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
+import { useAnimate } from 'motion/react';
+import { useCallback } from 'react';
 
 /** 表单字段校验失败时的轻微水平提示抖动；开启减少动效时自动跳过。 */
 export function useShake<T extends HTMLElement>() {

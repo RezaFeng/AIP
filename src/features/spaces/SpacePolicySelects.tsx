@@ -9,11 +9,11 @@ import {
 } from '@/components/ui/select';
 import {
   ACCESS_TIER_OPTIONS,
+  formatEffectiveTierSummary,
   SPACE_AMBIENT_TIER_LABELS,
   SPACE_AMBIENT_TIER_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
   SPACE_DEFAULT_TIER_OPTIONS,
-  formatEffectiveTierSummary,
 } from './spacePolicies';
 
 interface BaseSelectProps {

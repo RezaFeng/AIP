@@ -9,7 +9,6 @@ import {
 } from '@/api/governance';
 import type { Model } from '@/api/models';
 import { tenantApi } from '@/api/tenants';
-import { flattenOrgTree } from '@/features/governance/publish/helpers';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
@@ -30,13 +29,14 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePermissions } from '@/features/auth/permissions';
-import { useMessageCenterStore } from '@/features/messages/messageCenterStore';
+import { flattenOrgTree } from '@/features/governance/publish/helpers';
 import { useRefreshGovernance, useResourceGrants } from '@/features/governance/queries';
+import { useMessageCenterStore } from '@/features/messages/messageCenterStore';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
-import { ModelOwnerScopeBadge } from './ModelBadges';
 import { modelShareScopeLabel } from './labels';
+import { ModelOwnerScopeBadge } from './ModelBadges';
 import { useModelAdminCache } from './queries';
 
 interface Props {

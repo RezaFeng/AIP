@@ -27,20 +27,24 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useUiStore } from '@/layouts/uiStore';
-import { cn } from '@/lib/utils';
 import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import {
+  createSessionAttachmentAdapter,
+  extractAppendPayload,
+} from '@/features/agent-runtime/attachmentAdapter';
 import {
   ChatActionsContext,
   useChatActions,
   type ChatActions,
 } from '@/features/agent-runtime/chatContext';
+import {
+  buildChatEntries,
+  convertChatEntry,
+  type ChatEntry,
+} from '@/features/agent-runtime/chatEntryAdapter';
 import { useComposerFilePicker } from '@/features/agent-runtime/Composer';
-import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
-import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
 import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
-import { useChatCache, useSubagentDetail } from './queries';
 import {
   answerOf,
   approvalFromInterrupt,
@@ -54,13 +58,6 @@ import {
 } from '@/features/agent-runtime/reply';
 import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import {
-  isTrackingSubagentRun,
-  observeSubagentRun,
-  trackSubagentRun,
-  useSubagentLiveRuns,
-  type SubagentLiveCallbacks,
-} from './subagentLiveRuns';
-import {
   isHumanInterrupt,
   subagentStateLabel,
   subagentStateTone,
@@ -69,15 +66,18 @@ import {
   type SubagentThreadView,
 } from '@/features/agent-runtime/subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
+import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import { useUiStore } from '@/layouts/uiStore';
+import { cn } from '@/lib/utils';
+import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
+import { useChatCache, useSubagentDetail } from './queries';
 import {
-  createSessionAttachmentAdapter,
-  extractAppendPayload,
-} from '@/features/agent-runtime/attachmentAdapter';
-import {
-  buildChatEntries,
-  convertChatEntry,
-  type ChatEntry,
-} from '@/features/agent-runtime/chatEntryAdapter';
+  isTrackingSubagentRun,
+  observeSubagentRun,
+  trackSubagentRun,
+  useSubagentLiveRuns,
+  type SubagentLiveCallbacks,
+} from './subagentLiveRuns';
 
 interface Props {
   sessionId: string;

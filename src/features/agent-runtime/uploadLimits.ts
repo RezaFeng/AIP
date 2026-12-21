@@ -2,8 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { toast } from 'sonner';
 import { platformApi } from '@/api/chat';
-import { formatBytes } from '@/utils/format';
 import { catalogKeys } from '@/hooks/useCatalogQueries';
+import { formatBytes } from '@/utils/format';
 
 export const DEFAULT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;

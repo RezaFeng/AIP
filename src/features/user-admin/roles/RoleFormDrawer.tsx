@@ -2,6 +2,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useMemo } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { tenantApi, type PermissionCode, type TenantRole } from '@/api/tenants';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
@@ -17,7 +18,6 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/useAction';
 import { PERMISSION_GROUPS, PERMISSION_LABELS } from '../constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { useRefreshUserAdmin } from '../queries';
 import { roleCreateSchema, type RoleCreateFormValues } from '../validation';
 

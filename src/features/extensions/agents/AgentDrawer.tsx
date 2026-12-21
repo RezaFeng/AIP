@@ -10,6 +10,7 @@ import {
   type AvailableModel,
   type BindingsHealth,
 } from '@/api/agents';
+import { OwnerScopeBadge, PublishStatusBadge } from '@/components/ResourceBadges';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
@@ -23,14 +24,13 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
-import { OwnerScopeBadge, PublishStatusBadge } from '@/components/ResourceBadges';
-import { useAvailableModels } from '@/hooks/useCatalogQueries';
 import { useAction } from '@/hooks/useAction';
+import { useAvailableModels } from '@/hooks/useCatalogQueries';
 import { cn } from '@/lib/utils';
-import { BasicFields, CapabilityFields } from './AgentFields';
-import { ToolUpgradeDialog } from './ToolUpgradeDialog';
 import { agentValuesOf, saveAgent, type AgentValues } from './agent';
+import { BasicFields, CapabilityFields } from './AgentFields';
 import { useBindingsHealth, useRefreshAgents, useSelectable, type Selectable } from './queries';
+import { ToolUpgradeDialog } from './ToolUpgradeDialog';
 
 interface Props {
   open: boolean;

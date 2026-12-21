@@ -14,6 +14,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  type SubagentTone,
+} from '@/features/agent-runtime/subagentStatus';
 import { AutomationRuleForm } from '@/features/automations/AutomationRuleForm';
 import { formValuesToInput, PAUSE_REASON_LABELS } from '@/features/automations/schedule';
 import {
@@ -22,13 +27,8 @@ import {
 } from '@/features/automations/WebhookSecretDialog';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import {
-  TONE_BADGE_CLASS,
-  TONE_DOT_CLASS,
-  type SubagentTone,
-} from '@/features/agent-runtime/subagentStatus';
-import { SPACE_DEFAULT_TIER_LABELS, concreteSpaceTierOf } from './spacePolicies';
 import { useSpaceCache } from './queries';
+import { concreteSpaceTierOf, SPACE_DEFAULT_TIER_LABELS } from './spacePolicies';
 
 export function automationStatusView(item: SpaceAutomation): {
   label: string;

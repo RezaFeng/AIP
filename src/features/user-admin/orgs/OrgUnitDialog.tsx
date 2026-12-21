@@ -2,6 +2,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useMemo } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { tenantApi, type OrgUnit, type OrgUnitKind } from '@/api/tenants';
+import { FormField } from '@/components/FieldLabel';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Button } from '@/components/ui/button';
 import {
@@ -28,8 +29,6 @@ import {
   ORG_UNIT_KIND_OPTIONS,
   type OrgTree,
 } from '../constants';
-import { FormField } from '@/components/FieldLabel';
-import { OrgSelect } from './OrgSelect';
 import { useRefreshUserAdmin } from '../queries';
 import {
   orgUnitCreateSchema,
@@ -39,6 +38,7 @@ import {
   type OrgUnitEditFormValues,
   type OrgUnitMoveFormValues,
 } from '../validation';
+import { OrgSelect } from './OrgSelect';
 
 export type OrgDialogState =
   | { mode: 'create'; parent: OrgUnit }

@@ -17,12 +17,34 @@ import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
+import { blackboardIndicatorTone } from '@/features/agent-runtime/BlackboardPanel';
+import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
+import { downloadFile } from '@/features/agent-runtime/download';
+import type { ModelOption } from '@/features/agent-runtime/ModelPicker';
+import {
+  canRewindTurn,
+  emptyReply,
+  fileRefOf,
+  uniqueFiles,
+  type Turn,
+} from '@/features/agent-runtime/reply';
+import {
+  aggregateSubagentStatus,
+  mergeLiveSubagents,
+} from '@/features/agent-runtime/subagentStatus';
+import { submitMessage, type ChatInput } from '@/features/agent-runtime/submit';
+import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
+import { useProjectCache, useProjects } from '@/features/projects/queries';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
-import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
+import {
+  modelThinkingCapabilities,
+  normalizeThinkingMode,
+  toRunThinkingMode,
+} from '@/utils/thinkingMode';
 import { ChatHeader } from './ChatHeader';
-import { useChatLayout } from '@/layouts/chatLayoutContext';
 import {
   ChatComposerContext,
   ChatComposerTopContext,
@@ -31,11 +53,7 @@ import {
   type ChatComposerTopState,
 } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
-import { downloadFile } from '@/features/agent-runtime/download';
-import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
-import type { ModelOption } from '@/features/agent-runtime/ModelPicker';
-import { blackboardIndicatorTone } from '@/features/agent-runtime/BlackboardPanel';
-import { useProjectCache, useProjects } from '@/features/projects/queries';
+import { isBusy, trackRun, useLiveRuns, useRunning } from './liveRuns';
 import {
   useChatAgents,
   useChatCache,
@@ -48,30 +66,12 @@ import {
   useSessionSubagents,
   useTurns,
 } from './queries';
-import {
-  canRewindTurn,
-  emptyReply,
-  fileRefOf,
-  uniqueFiles,
-  type Turn,
-} from '@/features/agent-runtime/reply';
-import {
-  modelThinkingCapabilities,
-  normalizeThinkingMode,
-  toRunThinkingMode,
-} from '@/utils/thinkingMode';
+import { useSessionRuntime } from './sessionRuntime';
 import { useSubagentLiveRuns } from './subagentLiveRuns';
-import {
-  aggregateSubagentStatus,
-  mergeLiveSubagents,
-} from '@/features/agent-runtime/subagentStatus';
-import { submitMessage, type ChatInput } from '@/features/agent-runtime/submit';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
-import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
-import { useSessionRuntime } from './sessionRuntime';
 
 const SessionFiles = lazy(() =>
   import('./SessionFiles').then((m) => ({ default: m.SessionFiles })),

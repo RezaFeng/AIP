@@ -16,8 +16,8 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useAction } from '@/hooks/useAction';
 import { useProjectCache, useProjects } from '@/features/projects/queries';
+import { useAction } from '@/hooks/useAction';
 import { useChatCache } from './queries';
 
 type SessionPatch = Partial<Pick<Session, 'title' | 'archived' | 'project_id'>>;

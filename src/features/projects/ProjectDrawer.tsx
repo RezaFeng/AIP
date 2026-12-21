@@ -42,11 +42,11 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useAction } from '@/hooks/useAction';
-import { formatBytes, formatTime } from '@/utils/format';
 import { downloadFile } from '@/features/agent-runtime/download';
-import { useChatAgents, useDefaultAgent, useSessionModels } from '@/hooks/useCatalogQueries';
 import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import { useAction } from '@/hooks/useAction';
+import { useChatAgents, useDefaultAgent, useSessionModels } from '@/hooks/useCatalogQueries';
+import { formatBytes, formatTime } from '@/utils/format';
 import { useProject, useProjectCache, useProjectFiles, useProjectFileVersions } from './queries';
 
 const FORM_ID = 'project-workspace-form';

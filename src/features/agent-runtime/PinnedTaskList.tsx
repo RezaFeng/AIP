@@ -17,9 +17,9 @@ import {
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
+  type SubagentTabTarget,
   type SubagentThreadView,
 } from './subagentStatus';
-import type { SubagentTabTarget } from './subagentStatus';
 
 type TaskItem = NonNullable<TaskListSnapshot['items']>[number];
 

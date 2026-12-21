@@ -7,11 +7,11 @@ import {
   type TenantMember,
   type TenantRole,
 } from '@/api/tenants';
+import { FormField } from '@/components/FieldLabel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useAction } from '@/hooks/useAction';
 import { resolveMemberRoles, type OrgTree } from '../constants';
-import { FormField } from '@/components/FieldLabel';
 import { OrgSelect } from '../orgs/OrgSelect';
 import { useRefreshUserAdmin } from '../queries';
 import { RoleSelect } from '../roles/RoleSelect';

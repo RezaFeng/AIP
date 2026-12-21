@@ -19,24 +19,24 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
-import { formatTime, formatTokens } from '@/utils/format';
 import { useChatActions } from '@/features/agent-runtime/chatContext';
-import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
-import { FileChips } from '@/features/agent-runtime/FileChip';
-import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
-import { failureLabel } from '@/features/agent-runtime/labels';
-import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
-import { useChatCache } from './queries';
-import { answerOf, canRewindTurn, type Reply, type Turn } from '@/features/agent-runtime/reply';
-import { RunProcess } from '@/features/agent-runtime/RunProcess';
-import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
 import type {
   ArtifactsPartData,
   NoticePartData,
   ProcessPartData,
   QueuedPartData,
 } from '@/features/agent-runtime/chatEntryAdapter';
+import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
+import { FileChips } from '@/features/agent-runtime/FileChip';
+import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { failureLabel } from '@/features/agent-runtime/labels';
+import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
+import { answerOf, canRewindTurn, type Reply, type Turn } from '@/features/agent-runtime/reply';
+import { RunProcess } from '@/features/agent-runtime/RunProcess';
+import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
+import { cn } from '@/lib/utils';
+import { formatTime, formatTokens } from '@/utils/format';
+import { useChatCache } from './queries';
 
 /** 元贝用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
 export const UserTurnMessage = memo(function UserTurnMessage() {

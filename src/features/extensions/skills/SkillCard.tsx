@@ -1,6 +1,7 @@
 import { Ellipsis, Sparkles } from 'lucide-react';
 import { skillApi, type SkillSummary } from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -9,7 +10,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { useAction } from '@/hooks/useAction';
 import { ResourceCard } from '../ExtensionsLayout';
 import { useRefreshSkills } from './queries';

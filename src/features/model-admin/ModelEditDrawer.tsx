@@ -12,8 +12,8 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { ModelOwnerScopeBadge } from './ModelBadges';
 import { buildCapabilityOverridesPatch, capabilityOverridesEqual } from './labels';
+import { ModelOwnerScopeBadge } from './ModelBadges';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache } from './queries';
 import { describeError, testModel, type TestOutcome } from './testing';

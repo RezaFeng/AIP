@@ -20,11 +20,11 @@ import { terminalStates, type CallKind } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { useCallLabel } from '@/hooks/useCatalogQueries';
 import { cn } from '@/lib/utils';
 import { formatDuration, splitDuration } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { callKindLabels, runStateLabels } from './labels';
-import { useCallLabel } from '@/hooks/useCatalogQueries';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
 import {
   isHumanInterrupt,

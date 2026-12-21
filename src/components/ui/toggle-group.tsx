@@ -1,9 +1,9 @@
 'use client';
 
-import * as React from 'react';
 import { Toggle as TogglePrimitive } from '@animate-ui/react/primitives/base-ui/toggle';
 import { ToggleGroup as ToggleGroupPrimitive } from '@animate-ui/react/primitives/base-ui/toggle-group';
 import { type VariantProps } from 'class-variance-authority';
+import * as React from 'react';
 import { toggleVariants } from '@/components/ui/toggle';
 import { cn } from '@/lib/utils';
 

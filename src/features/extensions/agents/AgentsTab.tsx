@@ -5,11 +5,11 @@ import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { usePermissions } from '@/features/auth/permissions';
-import { useAvailableModels, useDefaultAgent } from '@/hooks/useCatalogQueries';
 import {
   PublishGrantDrawer,
   type PublishableAsset,
 } from '@/features/governance/PublishGrantDrawer';
+import { useAvailableModels, useDefaultAgent } from '@/hooks/useCatalogQueries';
 import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { DefaultAgentCard, MyAgentCard, SharedAgentCard } from './AgentCard';

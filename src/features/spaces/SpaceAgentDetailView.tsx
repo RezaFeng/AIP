@@ -42,9 +42,17 @@ import {
 } from '@/features/extensions/connectors/connector';
 import { useConnectors } from '@/features/extensions/connectors/queries';
 import { useSkills } from '@/features/extensions/skills/queries';
-import { cn } from '@/lib/utils';
 import { useSessionModels } from '@/hooks/useCatalogQueries';
+import { cn } from '@/lib/utils';
+import { useSpaceCache } from './queries';
 import {
+  accessTierLabel,
+  concreteSpaceApprovalPolicyOf,
+  concreteSpaceTierOf,
+  formatEffectiveApprovalSummary,
+  formatEffectiveTierSummary,
+  resolveEffectiveSpaceApprovalPolicy,
+  resolveEffectiveSpaceTier,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_APPROVAL_POLICY_OPTIONS,
@@ -54,19 +62,11 @@ import {
   SPACE_WORKSPACE_MODE_HINT,
   SPACE_WORKSPACE_MODE_LABELS,
   SPACE_WORKSPACE_MODE_OPTIONS,
-  accessTierLabel,
-  concreteSpaceApprovalPolicyOf,
-  concreteSpaceTierOf,
-  formatEffectiveApprovalSummary,
-  formatEffectiveTierSummary,
-  resolveEffectiveSpaceApprovalPolicy,
-  resolveEffectiveSpaceTier,
   spaceAccessTierOf,
   spaceApprovalPolicyOf,
   spaceWorkspaceModeOf,
   type SpaceWorkspaceMode,
 } from './spacePolicies';
-import { useSpaceCache } from './queries';
 import { SpaceAgentTierSelect, SpaceEffectiveTierBadge } from './SpacePolicySelects';
 
 interface Props {

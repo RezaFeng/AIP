@@ -24,19 +24,19 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
+import { ProjectSidebarSection } from '@/features/projects/ProjectSidebarSection';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import { useChatLayout } from '@/layouts/chatLayoutContext';
 import {
   ConversationContextItems,
   ConversationDropdownItems,
   useConversationMenu,
 } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
-import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
-import { ProjectSidebarSection } from '@/features/projects/ProjectSidebarSection';
 import { useConversations, useSession } from './queries';
 
 const SpaceList = lazy(() =>

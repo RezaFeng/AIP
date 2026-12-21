@@ -1,6 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, useForm, useWatch } from 'react-hook-form';
 import { userApi, type ManagedUser } from '@/api/users';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -20,8 +21,6 @@ import {
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { useAction } from '@/hooks/useAction';
-import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
-import { PasswordFields } from './PasswordFields';
 import { useRefreshUserAdmin } from '../queries';
 import {
   createUserSchema,
@@ -31,6 +30,7 @@ import {
   type CreateUserFormValues,
   type EditUserFormValues,
 } from '../validation';
+import { PasswordFields } from './PasswordFields';
 
 const CREATE_FORM_ID = 'user-create-form';
 const EDIT_FORM_ID = 'user-edit-form';

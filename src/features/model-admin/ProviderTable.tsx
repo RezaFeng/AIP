@@ -17,8 +17,8 @@ import {
 import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
-import { ModelOwnerScopeBadge } from './ModelBadges';
 import { failureLabel } from './labels';
+import { ModelOwnerScopeBadge } from './ModelBadges';
 import { ProviderDeactivateDialog } from './ProviderDeactivateDialog';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';

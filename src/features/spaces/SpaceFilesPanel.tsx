@@ -27,10 +27,10 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
-import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import { useSpaceCache, useSpaceFilesInfinite, useSpaceFileVersions } from './queries';
 
 type FileFilter = 'all' | SpaceFileSourceType;

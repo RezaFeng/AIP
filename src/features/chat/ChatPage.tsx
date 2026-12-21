@@ -1,6 +1,6 @@
 import {
-  ReducedMotionConfig,
   transition as motionTransition,
+  ReducedMotionConfig,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';

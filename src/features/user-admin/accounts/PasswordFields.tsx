@@ -2,9 +2,9 @@ import { Eye, EyeOff, Wand2 } from 'lucide-react';
 import { useState } from 'react';
 import type { UseFormRegisterReturn } from 'react-hook-form';
 import { CopyActionButton } from '@/components/CopyActionButton';
+import { FormField } from '@/components/FieldLabel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { FormField } from '@/components/FieldLabel';
 import { generateStrongPassword } from '../validation';
 
 interface Props {

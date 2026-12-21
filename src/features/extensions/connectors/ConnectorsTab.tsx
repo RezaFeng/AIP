@@ -5,6 +5,7 @@ import { connectionApi, type McpConnection, type McpConnectionScope } from '@/ap
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { PageFilters } from '@/components/PageShell';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl, type SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
@@ -18,7 +19,6 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { usePermissions } from '@/features/auth/permissions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import {
   PublishGrantDrawer,
   type PublishableAsset,
@@ -27,13 +27,13 @@ import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceCard, ResourceGrid } from '../ExtensionsLayout';
 import { AddConnectorDrawer } from './AddConnectorDrawer';
-import { ConnectorDrawer, type ConnectorDrawerTab } from './ConnectorDrawer';
 import {
   bindingModeOf,
   connectionApprovalModeOf,
   hasPersonalBinding,
   USER_BINDING_MODE_LABELS,
 } from './connector';
+import { ConnectorDrawer, type ConnectorDrawerTab } from './ConnectorDrawer';
 import { useConnectors, useRefreshConnectors } from './queries';
 
 type Overlay =

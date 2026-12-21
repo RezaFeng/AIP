@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { FileRef } from '@/api/chat';
-import type { ApprovalDecision } from './submit';
 import type { SubagentTabTarget } from './subagentStatus';
+import type { ApprovalDecision } from './submit';
 
 /**
  * 消息气泡里的业务交互，通过 context 下发以保持组件引用稳定。

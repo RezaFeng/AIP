@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Agent, AvailableModel } from '@/api/agents';
 import type { Automation, AutomationTriggerType } from '@/api/automations';
 import type { Project } from '@/api/projects';
+import { FieldLabel } from '@/components/FieldLabel';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -24,18 +25,17 @@ import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { StandingGrantsSection, WebhookInfoSection } from './AutomationSections';
-import { FieldLabel } from '@/components/FieldLabel';
 import { useSchedulePreview } from './queries';
 import {
   APPROVAL_POLICY_HINT,
   APPROVAL_POLICY_OPTIONS,
-  SPACE_APPROVAL_POLICY_HINT,
   automationToFormValues,
   buildCronExpression,
   CRON_PRESET_OPTIONS,
   formValuesToTriggerConfig,
   INTERVAL_UNIT_OPTIONS,
   SESSION_MODE_OPTIONS,
+  SPACE_APPROVAL_POLICY_HINT,
   TIMEZONE_OPTIONS,
   toIntervalMinutes,
   TRIGGER_TYPE_LABELS,

@@ -13,6 +13,7 @@ import {
   type SpaceThinkingMode,
   type UserDirectoryItem,
 } from '@/api/spaces';
+import { FieldLabel } from '@/components/FieldLabel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -39,19 +40,18 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldLabel } from '@/components/FieldLabel';
 import { useSessionModels } from '@/hooks/useCatalogQueries';
 import { normalizeThinkingMode, routerThinkingCapabilities } from '@/utils/thinkingMode';
+import { useSpaceCache, useUsableAgents } from './queries';
+import { RouterModelPicker } from './RouterModelPicker';
 import {
+  formatEffectiveApprovalSummary,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_APPROVER_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
-  formatEffectiveApprovalSummary,
 } from './spacePolicies';
-import { useSpaceCache, useUsableAgents } from './queries';
-import { RouterModelPicker } from './RouterModelPicker';
 import {
   SpaceAgentTierSelect,
   SpaceAmbientTierSelect,
