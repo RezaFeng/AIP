@@ -18,11 +18,7 @@ from app.services.automations.dispatcher import (
     derive_automation_dispatch_keys,
 )
 from app.services.automations.spec import (
-    MAX_WEBHOOK_EXCERPT_BYTES,
-    WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX,
     WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX,
-    compute_unversioned_json_webhook_payload_digest,
-    compute_v1_webhook_payload_digest,
     compute_webhook_payload_digest,
 )
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
@@ -64,8 +60,8 @@ def test_derive_automation_dispatch_keys_distinct_fixed_length_and_no_truncation
         assert slot_a != req_a
 
 
-def test_webhook_payload_digest_explicit_v2_and_v1_versions() -> None:
-    """R5 纯单测：显式版本前缀 v2: / v1: 定长 64 字符、跨类型严格隔离、历史无版本摘要仅接受非空 JSON 容器。"""
+def test_webhook_payload_digest_explicit_v2_only() -> None:
+    """v2-only 纯单测：显式版本前缀 v2: 定长 64 字符且跨类型严格隔离。"""
     v2_obj = compute_webhook_payload_digest({"a": 1})
     v2_str = compute_webhook_payload_digest('{"a":1}')
     v2_arr = compute_webhook_payload_digest(["json", 1])
@@ -82,25 +78,6 @@ def test_webhook_payload_digest_explicit_v2_and_v1_versions() -> None:
     assert v2_arr != v2_num
     assert v2_num != v2_num_str
     assert v2_jstr != v2_raw
-
-    v1_arr = compute_v1_webhook_payload_digest(["json", 1])
-    v1_num = compute_v1_webhook_payload_digest(1)
-    v1_jstr = compute_v1_webhook_payload_digest("hello")
-    v1_raw = compute_v1_webhook_payload_digest("hello", is_raw_text=True)
-    for digest in (v1_arr, v1_num, v1_jstr, v1_raw):
-        assert digest.startswith(WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX)
-        assert len(digest) == 64
-    assert v1_arr != v1_num
-    assert v1_jstr != v1_raw
-
-    assert compute_unversioned_json_webhook_payload_digest({"a": 1}) == hashlib.sha256(b'{"a":1}').hexdigest()
-    assert compute_unversioned_json_webhook_payload_digest(["json", 1]) == hashlib.sha256(b'["json",1]').hexdigest()
-    assert compute_unversioned_json_webhook_payload_digest({}) is None
-    assert compute_unversioned_json_webhook_payload_digest([]) is None
-    assert compute_unversioned_json_webhook_payload_digest("hello") is None
-    assert compute_unversioned_json_webhook_payload_digest("hello", is_raw_text=True) is None
-    assert compute_unversioned_json_webhook_payload_digest(1) is None
-    assert compute_unversioned_json_webhook_payload_digest(True) is None
 
 
 @pytest.mark.slow
@@ -304,102 +281,12 @@ async def test_r5_versioned_webhook_digests_v2_v1_unknown_unversioned_and_pre019
         assert (await _post("v2-obj", b'{"a": 1}')).status_code == 202
         assert (await _post("v2-obj", b'"{\\"a\\":1}"')).status_code == 409
 
-        # 2) v1: 显式版本行——JSON "hello" 精确重放 202，跨类型 raw hello 409；["json",1] 精确重放 202，跨类型 1 409
-        async with env.sessions.begin() as db:
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_jstr.json()["dispatch_id"])
-                .values(webhook_payload_sha256=compute_v1_webhook_payload_digest("hello", is_raw_text=False))
-            )
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_arr.json()["dispatch_id"])
-                .values(webhook_payload_sha256=compute_v1_webhook_payload_digest(["json", 1], is_raw_text=False))
-            )
-        r_v1_str_ok = await _post("v2-jstr", b'"hello"')
-        assert r_v1_str_ok.status_code == 202 and r_v1_str_ok.json()["deduplicated"] is True
-        assert (await _post("v2-jstr", b"hello", "text/plain")).status_code == 409
-
-        r_v1_arr_ok = await _post("v2-arr", b'["json", 1]')
-        assert r_v1_arr_ok.status_code == 202 and r_v1_arr_ok.json()["deduplicated"] is True
-        assert (await _post("v2-arr", b"1")).status_code == 409
-
-        # 3) 未知版本标签 v3: -> 一律 fail-closed 409
-        async with env.sessions.begin() as db:
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_obj.json()["dispatch_id"])
-                .values(webhook_payload_sha256="v3:" + ("a" * 61))
-            )
-        assert (await _post("v2-obj", b'{"a":1}')).status_code == 409
-
-        # 4) 历史无版本 64 位小写 hex：
-        #    - ["json", 1]（带 [\n 摘录 + unversioned hex）重放 ["json", 1] -> 202；跨类型 1 -> 409
-        #    - 字符串 / raw / 标量 / 空 {} 均无法证明跨类型等价 -> 409
-        async with env.sessions.begin() as db:
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_arr.json()["dispatch_id"])
-                .values(webhook_payload_sha256=hashlib.sha256(b'["json",1]').hexdigest())
-            )
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_jstr.json()["dispatch_id"])
-                .values(webhook_payload_sha256=hashlib.sha256(b"hello").hexdigest())
-            )
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_num.json()["dispatch_id"])
-                .values(webhook_payload_sha256=hashlib.sha256(b"1").hexdigest())
-            )
-        r_unver_arr = await _post("v2-arr", b'["json", 1]')
-        assert r_unver_arr.status_code == 202 and r_unver_arr.json()["deduplicated"] is True
-        assert (await _post("v2-arr", b"1")).status_code == 409
-        assert (await _post("v2-jstr", b'"hello"')).status_code == 409
-        assert (await _post("v2-jstr", b"hello", "text/plain")).status_code == 409
-        assert (await _post("v2-num", b"1")).status_code == 409
-
-        # 历史无版本 64 位 hex + 截断大对象：精确重放 202，尾部变化 409
-        big_pad = "p" * (MAX_WEBHOOK_EXCERPT_BYTES + 128)
-        r_big = await _post("unver-big", f'{{"pad":"{big_pad}","tail":"ok"}}'.encode("utf-8"))
-        assert r_big.status_code == 202
-        await _complete_all_runs()
-        async with env.sessions.begin() as db:
-            await db.execute(
-                update(AutomationDispatch)
-                .where(AutomationDispatch.id == r_big.json()["dispatch_id"])
-                .values(
-                    webhook_payload_sha256=hashlib.sha256(
-                        f'{{"pad":"{big_pad}","tail":"ok"}}'.encode("utf-8")
-                    ).hexdigest()
-                )
-            )
-        r_big_ok = await _post("unver-big", f'{{"pad":"{big_pad}","tail":"ok"}}'.encode("utf-8"))
-        assert r_big_ok.status_code == 202 and r_big_ok.json()["deduplicated"] is True
-        assert (await _post("unver-big", f'{{"pad":"{big_pad}","tail":"bad"}}'.encode("utf-8"))).status_code == 409
-
-        # 5) pre-019 NULL：空 {}、标量 1、字符串、raw 一律 fail-closed 409；双空体 202；非空容器精确匹配 202
-        r_empty_obj = await _post("pre019-empty-obj", b"{}")
-        assert r_empty_obj.status_code == 202
-        await _complete_all_runs()
-        r_empty_body = await _post("pre019-empty-body", b"", "text/plain")
-        assert r_empty_body.status_code == 202
-        await _complete_all_runs()
-        async with env.sessions.begin() as db:
-            for disp_id in (
-                r_empty_obj.json()["dispatch_id"],
-                r_num.json()["dispatch_id"],
-                r_jstr.json()["dispatch_id"],
-                r_arr.json()["dispatch_id"],
-            ):
+        # 2) 非 v2: 摘要（v1:/v3:/无版本 64-hex/NULL）一律 fail-closed 409
+        for non_v2 in ("v1:" + ("b" * 61), "v3:" + ("a" * 61), hashlib.sha256(b'["json",1]').hexdigest(), None):
+            async with env.sessions.begin() as db:
                 await db.execute(
-                    update(AutomationDispatch).where(AutomationDispatch.id == disp_id).values(webhook_payload_sha256=None)
+                    update(AutomationDispatch)
+                    .where(AutomationDispatch.id == r_arr.json()["dispatch_id"])
+                    .values(webhook_payload_sha256=non_v2)
                 )
-        assert (await _post("pre019-empty-obj", b"{}")).status_code == 409
-        assert (await _post("v2-num", b"1")).status_code == 409
-        assert (await _post("v2-jstr", b'"hello"')).status_code == 409
-        assert (await _post("v2-jstr", b"hello", "text/plain")).status_code == 409
-        r_null_arr_ok = await _post("v2-arr", b'["json", 1]')
-        assert r_null_arr_ok.status_code == 202 and r_null_arr_ok.json()["deduplicated"] is True
-        r_null_empty_ok = await _post("pre019-empty-body", b"", "text/plain")
-        assert r_null_empty_ok.status_code == 202 and r_null_empty_ok.json()["deduplicated"] is True
+            assert (await _post("v2-arr", b'["json", 1]')).status_code == 409

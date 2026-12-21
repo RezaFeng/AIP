@@ -17,6 +17,7 @@ from sqlalchemy import select, update
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState, RunTriggerSource
 from app.core.enums.space import SpaceSenderType
+from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent
 from app.services.runtime.execution import execute_text_run
@@ -30,14 +31,14 @@ from app.services.spaces import router as space_router
 from app.services.spaces.hooks import _space_run_context_provider
 from app.services.spaces.router import (
     SPACE_ROUTING_WAKEUP_REASON,
-    AmbientTargetDecision,
     claim_due_space_routing_job,
-    evaluate_ambient_space_routing,
+    prepare_ambient_space_routing_context,
+    invoke_ambient_routing_model,
+    resolve_ambient_routing_decision,
 )
 from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.streaming import space_stream_key
-from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.worker.scheduler import BackgroundJobPool, JobSpec
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import presigned_upload_file
@@ -200,20 +201,15 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
                 custom_output_args=ack_payload,
             ),
         )
-        dispatched_targets: list[str] = []
-
-        async def _capture(db, space, trigger_msg, targets):
-            dispatched_targets.extend(t.kind for t in targets)
-            return []
-
         async with env.sessions() as db:
-            await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=ack_seq,
-                dispatch_fn=_capture,
-            )
-        assert dispatched_targets == ["space_assistant"]
+            ctx = await prepare_ambient_space_routing_context(db, space_id, ack_seq)
+            assert ctx is not None
+            decision = await invoke_ambient_routing_model(ctx)
+            assert decision is not None
+            msg_row = await db.get(CollabMessage, ack_after_ai.json()["message"]["id"])
+            assert msg_row is not None
+            resolved = await resolve_ambient_routing_decision(db, space_id, msg_row, decision, runnable_agent_ids=ctx.runnable_agent_ids)
+        assert resolved is not None and resolved.kind == "space_assistant"
 
 
 @pytest.mark.slow
@@ -598,18 +594,11 @@ async def test_quote_reply_mention_only_smart_assist_automation_and_disabled_spe
             msg_row = await db.get(CollabMessage, q_disabled_msg_id)
             assert space is not None and msg_row is not None
             assert (msg_row.payload or {}).get("suppress_ambient") is True
-            # 即使手动调用 dispatch_ambient_space_targets，也会因 suppress_ambient=True 拦截
-            blocked = await dispatch_ambient_space_targets(
-                db,
-                space,
-                msg_row,
-                [AmbientTargetDecision(kind="space_assistant", session_action="new", topic_title="不应创建")],
-            )
-            assert blocked == []
+            assert await prepare_ambient_space_routing_context(db, space_id, int(msg_row.seq)) is None
 
 
 @pytest.mark.anyio
-async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_abort(tmp_path: Path):
+async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_abort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """验证 dispatch_ambient_space_targets 复水附件、写入 ambient 触发源与低打扰上下文，且在更新人类发言时 TOCTOU 中止。"""
     async with v2_test_env(
         tmp_path,
@@ -668,15 +657,35 @@ async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_a
             space = await db.get(CollabSpace, space_id)
             trigger_msg = await db.get(CollabMessage, msg_art_id)
             assert space is not None and trigger_msg is not None
-            spawned = await dispatch_ambient_space_targets(
-                db,
-                space,
-                trigger_msg,
-                [AmbientTargetDecision(kind="space_assistant", session_action="new", topic_title="会议纪要待办")],
-            )
-            assert len(spawned) == 1
-            amb_run = spawned[0]
-            assert amb_run.trigger_source == RunTriggerSource.AMBIENT.value
+            trigger_msg.routing_state = "pending"
+            trigger_msg.routing_mode = "ambient"
+            trigger_msg.routing_due_at = shanghai_now(naive=True)
+            trigger_msg.routing_attempts = 0
+            trigger_msg.routing_payload = {"actor_id": 1}
+            await db.commit()
+
+        monkeypatch.setattr(
+            space_router,
+            "build_chat_model",
+            lambda *a, **kw: TestModel(
+                custom_output_args={
+                    "scene_analysis": "用户希望整理会议纪要待办",
+                    "intent_kind": "task_for_ai",
+                    "should_respond": True,
+                    "target_ref": "space_assistant",
+                    "session_action": "new",
+                    "session_id": None,
+                    "topic_title": "会议纪要待办",
+                }
+            ),
+        )
+        claim = await claim_due_space_routing_job("amb-art-worker", sessions=env.sessions, include_not_due=True)
+        assert claim is not None
+        spawned = await execute_space_routing_job(claim, "amb-art-worker", sessions=env.sessions)
+        assert len(spawned) == 1
+        amb_run = spawned[0]
+        assert amb_run.trigger_source == RunTriggerSource.AMBIENT.value
+        async with env.sessions() as db:
 
             # 验证 AgentMessageAttachment 已落库
             att = await db.scalar(
@@ -756,13 +765,6 @@ async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_a
             await db.commit()
 
         async with env.sessions() as db:
-            space = await db.get(CollabSpace, space_id)
             old_msg = await db.get(CollabMessage, m_old.json()["message"]["id"])
-            assert space is not None and old_msg is not None
-            aborted = await dispatch_ambient_space_targets(
-                db,
-                space,
-                old_msg,
-                [AmbientTargetDecision(kind="space_assistant", session_action="new", topic_title="旧问题")],
-            )
-            assert aborted == []
+            assert old_msg is not None
+            assert await prepare_ambient_space_routing_context(db, space_id, int(old_msg.seq)) is None

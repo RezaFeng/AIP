@@ -24,7 +24,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.auth.approvals import build_action_binding_payload
 from app.services.automations.dispatcher import (
-    _count_active_runs_for_automation,
+    _count_active_runs,
     dispatch_due_automations,
 )
 from app.services.automations.service import AutomationApprovalPolicyStore
@@ -439,7 +439,7 @@ async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
                 )
 
         async with env.sessions() as db:
-            assert await _count_active_runs_for_automation(db, auto_id) == 1
+            assert await _count_active_runs(db, auto_id) == 1
 
         # 第 2 次 Webhook 应正常受理（总根运行=2 <= 上限 2），第 3 次应返回 429
         second = await env.client.post(

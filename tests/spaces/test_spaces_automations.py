@@ -40,7 +40,8 @@ from app.services.runtime.finalization import fail_run
 from app.services.runtime.lifecycle import attempt_from_run
 from app.services.sessions.service import create_space_topic_session
 from app.services.sessions.delegation import _make_dispatch_workspace_task_tool
-from app.services.spaces.automations import _validate_space_automation_agent, launch_space_automation_run
+from app.services.spaces.automations import launch_space_automation_run
+from app.services.spaces.service import require_runnable_space_specialist
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.bindings import ToolContext
@@ -963,6 +964,6 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
             await db.execute(update(Admin).where(Admin.id == 1).values(status=0))
             await db.commit()
             with pytest.raises(CustomException) as exc_info:
-                await _validate_space_automation_agent(db, space_id, spec_id)
+                await require_runnable_space_specialist(db, space_id, spec_id, not_found_status=409)
             assert exc_info.value.status_code == 409
             assert exc_info.value.error_code == "SPACE_CREDENTIAL_DELEGATOR_DISABLED"

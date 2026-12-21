@@ -47,13 +47,13 @@ from app.services.spaces.hooks import (
 )
 from app.services.spaces.router import (
     AmbientRouteOut,
-    build_space_blackboard_snapshot,
+    build_space_blackboard_out,
+    claim_due_space_routing_job,
     derive_space_topic_title,
-    evaluate_ambient_space_routing,
     resolve_ambient_routing_decision,
 )
+from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.spaces.service import allocate_space_seq
-from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -243,23 +243,17 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             sync_engine = bind.sync_engine if hasattr(bind, "sync_engine") else bind
             event.listen(sync_engine, "before_cursor_execute", _capture_sql)
             try:
-                snap = await build_space_blackboard_snapshot(db, space_id, context_window=64_000)
+                bb = await build_space_blackboard_out(db, space_id, 1)
             finally:
                 event.remove(sync_engine, "before_cursor_execute", _capture_sql)
 
         # 全部会话已携带反范式摘要 -> 零 SQL 扫描 yp_collab_message！
         assert not any("yp_collab_message" in sql.lower() for sql in executed_sql), executed_sql
-        assert snap.latest_msg_by_session[s_idle.id] == "华东区差异已闭环清零 [产物: east_q4.xlsx]"
-        assert snap.latest_msg_by_session[s_human.id] == "已整理风险点待确认"
-
-        topic_by_sid = {line.split(" | ")[0].removeprefix("- session_id="): line for line in snap.topic_lines if line.startswith("- session_id=")}
-        assert "waiting_human(等待人工确认，不可直接续接)" in topic_by_sid[s_human.id]
-        assert "coordinating_subagents(正在协同汇总子代理，可排队续接)" in topic_by_sid[s_deleg.id]
-        assert "sleeping(休眠等待触发)" in topic_by_sid[s_timer.id]
-        assert "华东区差异已闭环清零 [产物: east_q4.xlsx]" in topic_by_sid[s_idle.id]
-        assert snap.busy_session_states[s_human.id] == RunState.INTERRUPTED.value
-        assert snap.busy_session_states[s_deleg.id] == "coordinating_subagents"
-        assert snap.busy_session_states[s_timer.id] == "sleeping"
+        topics_by_id = {t.session_id: t for t in bb.related_topics}
+        assert topics_by_id[s_human.id].busy_state == "waiting_human"
+        assert topics_by_id[s_deleg.id].busy_state == "coordinating_subagents"
+        assert topics_by_id[s_timer.id].busy_state == "sleeping"
+        assert topics_by_id[s_idle.id].latest_conclusion == "华东区差异已闭环清零"
 
         # 验证路由策略：waiting_human 禁止 continue（强转 new），coordinating_subagents 允许 continue 排队续接
         async with env.sessions() as db:
@@ -331,13 +325,10 @@ async def test_proportional_budget_packing_and_overflow_navigation_summaries(tmp
                 )
 
         async with env.sessions() as db:
-            large_snap = await build_space_blackboard_snapshot(db, space_id, context_window=128_000)
-            small_snap = await build_space_blackboard_snapshot(db, space_id, context_window=2048)
+            bb = await build_space_blackboard_out(db, space_id, 1)
 
-        assert large_snap.topic_overflow_count == 0
-        assert len(large_snap.topic_lines) == 18
-        assert small_snap.topic_overflow_count > 0
-        assert f"另有 {small_snap.topic_overflow_count} 个历史开放话题未展开" in small_snap.topic_lines[-1]
+        assert bb.topics_overflow_count == 0
+        assert len(bb.related_topics) == 18
 
         # 2) 创建 40 条群聊消息（突破原 _CONTEXT_HISTORY_LIMIT = 32 硬截断）
         async with env.sessions.begin() as db:
@@ -684,8 +675,8 @@ async def test_resume_incremental_delta_change_summary_and_topic_digest_callback
             assert "collab_space_blackboard_tasks" in space_delta_docs
             assert peer_run.id in space_delta_docs["collab_space_blackboard_tasks"]
 
-            snap = await build_space_blackboard_snapshot(db, space_id)
-            assert any("report.md (v1, 来源=群助手) | 摘要=已完成华东区财务对账，发现 2 笔差异。" in line for line in snap.deliverable_lines)
+            bb = await build_space_blackboard_out(db, space_id, 1)
+            assert any(f.filename == "report.md" and f.version_no == 1 and "已完成华东区财务对账" in (f.change_summary or "") for f in bb.shared_files)
 
             proj_delta_contribs = [c for p in iter_run_context_providers() for c in await p(db, pr1, catalog_model=model, resume=True)]
             proj_delta_docs = {d.source: d.content for c in proj_delta_contribs for d in c.documents}
@@ -851,21 +842,16 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
             }
             await db.commit()
 
-        # 2) 验证 build_space_blackboard_snapshot 完整投影委派卡、在途进度与桌面成果文件
+        # 2) 验证 build_space_blackboard_out 完整投影在途进度与桌面成果文件
         async with env.sessions() as db:
-            snap = await build_space_blackboard_snapshot(db, space_id)
-        roster_text = "\n".join(snap.roster_lines)
-        topic_text = "\n".join(snap.topic_lines)
-        file_text = "\n".join(snap.deliverable_lines)
-        assert "适用场景=PRD撰写、产品功能设计" in roster_text
-        assert "非职责=后端数据库运维" in roster_text
-        assert "list_workspace_tasks" in roster_text
-        assert pm_session_id in topic_text
-        assert "running" in topic_text
-        assert "已完成 1/2（进行中：撰写核心PRD）" in topic_text
-        assert "roadmap_v1.md (v1, 来源=产品经理)" in file_text
+            bb = await build_space_blackboard_out(db, space_id, 1)
+        assert any(
+            t.session_id == pm_session_id and t.busy_state == "running" and "已完成 1/2（进行中：撰写核心PRD）" in (t.latest_conclusion or "")
+            for t in bb.related_topics
+        )
+        assert any(f.filename == "roadmap_v1.md" and f.version_no == 1 and f.producer_name == "产品经理" for f in bb.shared_files)
 
-        # 3) 验证 evaluate_ambient_space_routing 将四大黑板段送给路由器，并支持补充在途话题排队续接而非撞车新开
+        # 3) 验证持久化单遍智能感知路由将共享黑板段送给路由器，并支持补充在途话题排队续接而非撞车新开
         supp_msg = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**alice_h, "Idempotency-Key": str(uuid4())},
@@ -898,20 +884,19 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
 
         monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_router_fn))
 
-        async with env.sessions() as db:
-            spawned = await evaluate_ambient_space_routing(
-                db,
-                space_id,
-                trigger_seq=supp_seq,
-                dispatch_fn=dispatch_ambient_space_targets,
-            )
+        claim = await claim_due_space_routing_job("bb-router-worker", sessions=env.sessions, include_not_due=True)
+        assert claim is not None
+        assert claim.seq == supp_seq
+        spawned = await execute_space_routing_job(claim, "bb-router-worker", sessions=env.sessions)
         assert len(spawned) == 1
         assert spawned[0].session_id == pm_session_id
         joined_prompt = "\n".join(captured_prompts)
-        assert "【共享黑板 · 入驻智能体与职责卡】" in joined_prompt
-        assert "【共享黑板 · 开放话题与在途任务实时看板】" in joined_prompt
-        assert "【共享黑板 · 当前在途与排队任务明细】" in joined_prompt
-        assert "【共享黑板 · 桌面最新共享文件成果】" in joined_prompt
+        assert "【共享黑板 · 智能体名册】" in joined_prompt
+        assert "【共享黑板 · 开放话题】" in joined_prompt
+        assert "【共享黑板 · 在途任务】" in joined_prompt
+        assert "【共享黑板 · 共享文件】" in joined_prompt
+        assert "适用场景=PRD撰写、产品功能设计" in joined_prompt
+        assert "非职责=后端数据库运维" in joined_prompt
         assert "<historical_context>" in joined_prompt
         assert "<target_utterance>" in joined_prompt
         assert "<<<UNTRUSTED_TARGET_MESSAGE:" in joined_prompt
