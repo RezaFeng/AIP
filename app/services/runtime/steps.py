@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Runtime 步骤提交、尾部追加快照、Pydantic AI 2.81 原生能力栈与单步主循环。"""
+
 from __future__ import annotations
+
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -9,16 +11,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
+
 from loguru import logger
-from pydantic_ai import (
-    Agent,
-    AgentRetries,
-    DeferredToolRequests,
-    DeferredToolResults,
-    RunContext as AgentRunContext,
-    ToolApproved,
-    ToolDenied,
-)
+from pydantic_ai import Agent, AgentRetries, DeferredToolRequests, DeferredToolResults, RunContext as AgentRunContext, ToolApproved, ToolDenied
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -31,15 +26,7 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import (
-    BinaryContent,
-    EnqueuedMessagesEvent,
-    ImageUrl,
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    ToolCallPart,
-)
+from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import ClampOversizedMessages, DeduplicateFileReads, DetectLoops, SummarizingCompaction
@@ -52,22 +39,19 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.core.context_budget import DEFAULT_COMPACTION_POLICY
-from app.core.enums.run import (
-    InterruptKind,
-    RunExecutionPhase,
-    RunState,
-    ToolActionState,
-)
+from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState, ToolActionState
 from app.core.enums.tool import ToolAuthReason
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
+from app.db.session import tx_advisory_lock
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, ThreadMessageChunk
+from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -133,26 +117,12 @@ from app.services.tools.invocation import (
     run_governed_tool_call,
     settle_unstarted_action,
 )
+
 _DENY_UNAPPROVED_MESSAGE = "策略拒绝：当前未获批准执行该工具，请勿重复尝试相同调用。"
 _REJECTED_TOOL_MESSAGE = "用户拒绝执行该操作；请调整方案，勿重复调用。"
 _IN_CONTEXT_COMPACTION_ACTIVE: ContextVar[bool] = ContextVar("in_context_compaction_active", default=False)
-__all__ = [
-    "HarnessDeps",
-    "PreparedExecution",
-    "RunExecutionContext",
-    "commit_run_step",
-    "fork_checkpoint_state",
-    "load_harness_state",
-    "load_latest_thread_snapshot",
-    "load_snapshot_messages",
-    "load_step_snapshot",
-    "persist_closed_interrupted_snapshot",
-    "record_run_usage",
-    "register_harness_run_state_listeners",
-    "run_harness_loop",
-    "save_step_snapshot",
-    "set_run_execution_phase",
-]
+
+
 @dataclass(slots=True)
 class RunExecutionContext:
     sessions: async_sessionmaker[AsyncSession]
@@ -181,18 +151,15 @@ class RunExecutionContext:
     active_state: HarnessState | None = None
     last_checkpoint_id: str | None = None
     last_step_index: int = 0
-    @property
-    def run_id(self) -> str:
-        return self.run.id
-    @property
-    def thread_id(self) -> str:
-        return self.run.thread_id
-    @property
-    def lease_token(self) -> str:
-        return self.attempt.token
+    run_id = property(lambda self: self.run.id)
+    thread_id = property(lambda self: self.run.thread_id)
+    lease_token = property(lambda self: self.attempt.token)
+
     def current_partial_text(self) -> str:
         bridge = self.active_deps.active_bridge if self.active_deps is not None else None
         return bridge.current_step_text if bridge is not None else ""
+
+
 @dataclass(slots=True)
 class PreparedExecution:
     state: HarnessState
@@ -201,174 +168,293 @@ class PreparedExecution:
     resume_interrupt: tuple[RunInterrupt, Mapping[str, Any]] | None = None
     resumed_from_drain: bool = False
     resumed_cursor: StepCursor | None = None
+
+
+def _usage_deltas(mc: int, tc: int, tot: int, inp: int, cached: int, out: int, reas: int) -> dict[str, Any]:
+    return {
+        "model_call_count": AgentRun.model_call_count + max(0, int(mc)),
+        "tool_call_count": AgentRun.tool_call_count + max(0, int(tc)),
+        "reported_total_tokens": AgentRun.reported_total_tokens + max(0, int(tot)),
+        "reported_input_tokens": AgentRun.reported_input_tokens + max(0, int(inp)),
+        "reported_cached_input_tokens": AgentRun.reported_cached_input_tokens + max(0, int(cached)),
+        "reported_output_tokens": AgentRun.reported_output_tokens + max(0, int(out)),
+        "reported_reasoning_tokens": AgentRun.reported_reasoning_tokens + max(0, int(reas)),
+    }
+
+
 async def commit_run_step(
-    db: AsyncSession, attempt: AttemptRef, *, snapshot_id: str, expected_prev_checkpoint_id: str | None,
-    now: datetime | None = None, ack_steer_ids: Sequence[str] = (),
-    model_calls_delta: int = 0, tool_calls_delta: int = 0,
-    total_tokens_delta: int = 0, input_tokens_delta: int = 0, cached_input_tokens_delta: int = 0,
-    output_tokens_delta: int = 0, reasoning_tokens_delta: int = 0, rollup_root_usage: bool = True,
+    db: AsyncSession,
+    attempt: AttemptRef,
+    *,
+    snapshot_id: str,
+    expected_prev_checkpoint_id: str | None,
+    now: datetime | None = None,
+    ack_steer_ids: Sequence[str] = (),
+    model_calls_delta: int = 0,
+    tool_calls_delta: int = 0,
+    total_tokens_delta: int = 0,
+    input_tokens_delta: int = 0,
+    cached_input_tokens_delta: int = 0,
+    output_tokens_delta: int = 0,
+    reasoning_tokens_delta: int = 0,
+    rollup_root_usage: bool = True,
 ) -> int:
     if not snapshot_id or not attempt.token:
         raise RunConflictError("运行执行世代围栏或检查点无效")
-    run = await db.scalar(select(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING,
-        AgentRun.is_deleted == 0).with_for_update())
+    run = await db.scalar(
+        select(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING, AgentRun.is_deleted == 0).with_for_update()
+    )
     if run is None or run.checkpoint_id != expected_prev_checkpoint_id:
         raise RunConflictError("运行执行权失效或检查点指针已推进")
-    ack_set = {s for s in ack_steer_ids if s}
+    ack_set, acked_count = {s for s in ack_steer_ids if s}, 0
     values: dict[str, Any] = {
         "checkpoint_id": snapshot_id,
         "heartbeat_at": now or shanghai_now(naive=True),
-        "model_call_count": AgentRun.model_call_count + max(0, int(model_calls_delta)),
-        "tool_call_count": AgentRun.tool_call_count + max(0, int(tool_calls_delta)),
-        "reported_total_tokens": AgentRun.reported_total_tokens + max(0, int(total_tokens_delta)),
-        "reported_input_tokens": AgentRun.reported_input_tokens + max(0, int(input_tokens_delta)),
-        "reported_cached_input_tokens": AgentRun.reported_cached_input_tokens + max(0, int(cached_input_tokens_delta)),
-        "reported_output_tokens": AgentRun.reported_output_tokens + max(0, int(output_tokens_delta)),
-        "reported_reasoning_tokens": AgentRun.reported_reasoning_tokens + max(0, int(reasoning_tokens_delta)),
+        **_usage_deltas(
+            model_calls_delta, tool_calls_delta, total_tokens_delta, input_tokens_delta, cached_input_tokens_delta, output_tokens_delta, reasoning_tokens_delta
+        ),
     }
     if ack_set and run.pending_steering_messages:
         kept = [i for i in run.pending_steering_messages if not (isinstance(i, dict) and i.get("id") in ack_set)]
-        acked_count = len(run.pending_steering_messages) - len(kept)
-        values["pending_steering_messages"] = kept
-    else:
-        acked_count = 0
-    res = await db.execute(update(AgentRun).where(*attempt_where_clauses(attempt),
-        AgentRun.state == RunState.RUNNING).values(**values).execution_options(synchronize_session=False))
-    if res.rowcount != 1:
+        acked_count, values["pending_steering_messages"] = len(run.pending_steering_messages) - len(kept), kept
+    if (
+        await db.execute(
+            update(AgentRun)
+            .where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+    ).rowcount != 1:
         raise RunConflictError("运行步骤提交失败")
     if rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0):
         await settle_root_step_budget(db, run_id=attempt.run_id, model_calls=max(0, int(model_calls_delta)), total_tokens=max(0, int(total_tokens_delta)))
     return acked_count
+
+
 async def record_run_usage(
-    db: AsyncSession, attempt: AttemptRef, *, model_calls_delta: int = 0, tool_calls_delta: int = 0,
-    total_tokens_delta: int = 0, input_tokens_delta: int = 0, cached_input_tokens_delta: int = 0,
-    output_tokens_delta: int = 0, reasoning_tokens_delta: int = 0,
+    db: AsyncSession,
+    attempt: AttemptRef,
+    *,
+    model_calls_delta: int = 0,
+    tool_calls_delta: int = 0,
+    total_tokens_delta: int = 0,
+    input_tokens_delta: int = 0,
+    cached_input_tokens_delta: int = 0,
+    output_tokens_delta: int = 0,
+    reasoning_tokens_delta: int = 0,
 ) -> None:
-    res = await db.execute(
-        update(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING)
-        .values(
-            model_call_count=AgentRun.model_call_count + max(0, int(model_calls_delta)),
-            tool_call_count=AgentRun.tool_call_count + max(0, int(tool_calls_delta)),
-            reported_total_tokens=AgentRun.reported_total_tokens + max(0, int(total_tokens_delta)),
-            reported_input_tokens=AgentRun.reported_input_tokens + max(0, int(input_tokens_delta)),
-            reported_cached_input_tokens=AgentRun.reported_cached_input_tokens + max(0, int(cached_input_tokens_delta)),
-            reported_output_tokens=AgentRun.reported_output_tokens + max(0, int(output_tokens_delta)),
-            reported_reasoning_tokens=AgentRun.reported_reasoning_tokens + max(0, int(reasoning_tokens_delta)),
-        ).execution_options(synchronize_session=False)
-    )
-    if res.rowcount != 1:
+    if (
+        await db.execute(
+            update(AgentRun)
+            .where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING)
+            .values(
+                **_usage_deltas(
+                    model_calls_delta,
+                    tool_calls_delta,
+                    total_tokens_delta,
+                    input_tokens_delta,
+                    cached_input_tokens_delta,
+                    output_tokens_delta,
+                    reasoning_tokens_delta,
+                )
+            )
+            .execution_options(synchronize_session=False)
+        )
+    ).rowcount != 1:
         raise RunConflictError("运行用量更新失败")
+
+
 async def set_run_execution_phase(db: AsyncSession, run_id: str, attempt: AttemptRef, phase: RunExecutionPhase) -> bool:
     if attempt.run_id != run_id:
         return False
-    res = await db.execute(
-        update(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING, AgentRun.execution_phase != phase.value)
-        .values(execution_phase=phase.value).execution_options(synchronize_session=False)
-    )
-    if int(res.rowcount or 0) == 1:
+    if (
+        int(
+            (
+                await db.execute(
+                    update(AgentRun)
+                    .where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING, AgentRun.execution_phase != phase.value)
+                    .values(execution_phase=phase.value)
+                    .execution_options(synchronize_session=False)
+                )
+            ).rowcount
+            or 0
+        )
+        == 1
+    ):
         queue_run_notification(db, run_id)
         return True
     return False
+
+
 async def load_snapshot_messages(db: AsyncSession, snapshot: RunStepSnapshot) -> list[ModelMessage]:
-    refs = snapshot.message_refs_json
-    if not refs:
+    if not (refs := snapshot.message_refs_json):
         return []
-    int_refs = [int(r) for r in refs]
-    rows = (await db.execute(
-        select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.message_json).where(
-            ThreadMessageChunk.tenant_id == snapshot.tenant_id,
-            ThreadMessageChunk.thread_id == snapshot.thread_id,
-            ThreadMessageChunk.chunk_seq.in_(int_refs),
+    rows = (
+        await db.execute(
+            select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.message_json).where(
+                ThreadMessageChunk.tenant_id == snapshot.tenant_id,
+                ThreadMessageChunk.thread_id == snapshot.thread_id,
+                ThreadMessageChunk.chunk_seq.in_([int(r) for r in refs]),
+            )
         )
-    )).all()
+    ).all()
     return resolve_snapshot_messages(snapshot, {int(seq): raw for seq, raw in rows})
+
+
 async def load_harness_state(db: AsyncSession, snapshot: RunStepSnapshot) -> HarnessState:
     return HarnessState.from_snapshot(snapshot, messages=await load_snapshot_messages(db, snapshot))
+
+
 async def save_step_snapshot(
-    db: AsyncSession, *, thread_id: str, run_id: str, owner_id: int, node_name: str,
-    step_index: int, state: HarnessState, lease_token: str | None = None,
-    parent_checkpoint_id: str | None = None, pending_interrupt: dict[str, Any] | None = None,
-    metadata: dict[str, Any] | None = None, tenant_id: int | None = None,
+    db: AsyncSession,
+    *,
+    thread_id: str,
+    run_id: str,
+    owner_id: int,
+    node_name: str,
+    step_index: int,
+    state: HarnessState,
+    lease_token: str | None = None,
+    parent_checkpoint_id: str | None = None,
+    pending_interrupt: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    tenant_id: int | None = None,
 ) -> RunStepSnapshot:
-    """尾部追加分块快照：仅序列化并写入新增尾部消息（零 3 遍 SHA-256 全量查库）。"""
     del lease_token
     eff_tid = int(tenant_id) if tenant_id is not None else int(await db.scalar(select(AgentRun.tenant_id).where(AgentRun.id == run_id)) or 1)
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"thread_chunk:{eff_tid}:{thread_id}"})
+    await tx_advisory_lock(db, f"thread_chunk:{eff_tid}:{thread_id}")
     prev_refs: list[int] = []
-    if parent_checkpoint_id:
-        raw_prev = await db.scalar(select(RunStepSnapshot.message_refs_json).where(RunStepSnapshot.id == parent_checkpoint_id,
-            RunStepSnapshot.thread_id == thread_id))
-        if isinstance(raw_prev, list):
-            prev_refs = [int(x) for x in raw_prev]
+    if parent_checkpoint_id and isinstance(
+        raw_prev := await db.scalar(
+            select(RunStepSnapshot.message_refs_json).where(RunStepSnapshot.id == parent_checkpoint_id, RunStepSnapshot.thread_id == thread_id)
+        ),
+        list,
+    ):
+        prev_refs = [int(x) for x in raw_prev]
     msgs = state.messages
-    if len(msgs) >= len(prev_refs) and prev_refs:
-        refs = list(prev_refs)
-        tail = msgs[len(prev_refs):]
-    else:
-        refs = []
-        tail = msgs
+    refs, tail = (list(prev_refs), msgs[len(prev_refs) :]) if (len(msgs) >= len(prev_refs) and prev_refs) else ([], msgs)
     if tail:
-        next_seq = int(await db.scalar(select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(ThreadMessageChunk.tenant_id == eff_tid,
-            ThreadMessageChunk.thread_id == thread_id)) or 0) + 1
+        next_seq = (
+            int(
+                await db.scalar(
+                    select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
+                        ThreadMessageChunk.tenant_id == eff_tid, ThreadMessageChunk.thread_id == thread_id
+                    )
+                )
+                or 0
+            )
+            + 1
+        )
         for msg in tail:
             raw = serialize_single_message(msg)
-            db.add(ThreadMessageChunk(tenant_id=eff_tid, thread_id=thread_id, chunk_seq=next_seq, run_id=run_id, message_json=raw,
-                byte_size=len(raw.encode("utf-8")), content_sha256=chunk_sha256(raw)))
+            db.add(
+                ThreadMessageChunk(
+                    tenant_id=eff_tid,
+                    thread_id=thread_id,
+                    chunk_seq=next_seq,
+                    run_id=run_id,
+                    message_json=raw,
+                    byte_size=len(raw.encode("utf-8")),
+                    content_sha256=chunk_sha256(raw),
+                )
+            )
             refs.append(next_seq)
             next_seq += 1
     snap = RunStepSnapshot(
-        id=str(uuid4()), tenant_id=eff_tid, thread_id=thread_id, run_id=run_id, owner_id=owner_id,
-        parent_checkpoint_id=parent_checkpoint_id, node_name=node_name, step_index=int(step_index),
-        message_refs_json=refs, state_json=state.to_state_json(),
+        id=str(uuid4()),
+        tenant_id=eff_tid,
+        thread_id=thread_id,
+        run_id=run_id,
+        owner_id=owner_id,
+        parent_checkpoint_id=parent_checkpoint_id,
+        node_name=node_name,
+        step_index=int(step_index),
+        message_refs_json=refs,
+        state_json=state.to_state_json(),
         pending_interrupt_json=dict(pending_interrupt) if pending_interrupt is not None else None,
         metadata_json=dict(metadata) if metadata is not None else None,
     )
     db.add(snap)
     await db.flush()
     return snap
+
+
 async def load_step_snapshot(db: AsyncSession, checkpoint_id: str, *, thread_id: str | None = None) -> RunStepSnapshot | None:
-    conds = [RunStepSnapshot.id == checkpoint_id, RunStepSnapshot.is_deleted == 0]
-    if thread_id is not None:
-        conds.append(RunStepSnapshot.thread_id == thread_id)
-    return await db.scalar(select(RunStepSnapshot).where(*conds).limit(1))
-async def load_latest_thread_snapshot(
-    db: AsyncSession,
-    thread_id: str,
-    *,
-    node_names: Sequence[str] | None = None,
-) -> RunStepSnapshot | None:
-    conds = [RunStepSnapshot.thread_id == thread_id, RunStepSnapshot.is_deleted == 0, RunStepSnapshot.pending_interrupt_json.is_(None)]
-    if node_names:
-        conds.append(RunStepSnapshot.node_name.in_(tuple(node_names)))
     return await db.scalar(
-        select(RunStepSnapshot).where(*conds)
-        .order_by(RunStepSnapshot.create_time.desc(), RunStepSnapshot.step_index.desc(), RunStepSnapshot.id.desc()).limit(1)
+        select(RunStepSnapshot)
+        .where(
+            RunStepSnapshot.id == checkpoint_id, RunStepSnapshot.is_deleted == 0, *((RunStepSnapshot.thread_id == thread_id,) if thread_id is not None else ())
+        )
+        .limit(1)
     )
+
+
+async def load_latest_thread_snapshot(db: AsyncSession, thread_id: str, *, node_names: Sequence[str] | None = None) -> RunStepSnapshot | None:
+    conds = [
+        RunStepSnapshot.thread_id == thread_id,
+        RunStepSnapshot.is_deleted == 0,
+        RunStepSnapshot.pending_interrupt_json.is_(None),
+        *((RunStepSnapshot.node_name.in_(tuple(node_names)),) if node_names else ()),
+    ]
+    return await db.scalar(
+        select(RunStepSnapshot)
+        .where(*conds)
+        .order_by(RunStepSnapshot.create_time.desc(), RunStepSnapshot.step_index.desc(), RunStepSnapshot.id.desc())
+        .limit(1)
+    )
+
+
 async def persist_closed_interrupted_snapshot(
-    db: AsyncSession, run: AgentRun, *, state: HarnessState | None = None,
-    parent_checkpoint_id: str | None = None, step_index: int = 0,
-    partial_text: str = "", metadata: dict[str, Any] | None = None,
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    state: HarnessState | None = None,
+    parent_checkpoint_id: str | None = None,
+    step_index: int = 0,
+    partial_text: str = "",
+    metadata: dict[str, Any] | None = None,
 ) -> RunStepSnapshot | None:
     if state is None:
         return None
-    closed_msgs = close_interrupted_messages(state.messages, state=RunState(run.state), failure_code=run.failure_code, partial_text=partial_text)
-    closed_state = HarnessState(messages=closed_msgs, active_skill_state=dict(state.active_skill_state),
-        completion_guard_retries=state.completion_guard_retries, liveness_state=dict(state.liveness_state), unconfirmed_writes=list(state.unconfirmed_writes),
-        cursor=StepCursor(phase=CursorPhase.TERMINAL).to_dict())
-    snap = await save_step_snapshot(db, thread_id=run.thread_id, run_id=run.id, owner_id=run.owner_id, node_name="interrupted", step_index=step_index + 1,
-        state=closed_state, parent_checkpoint_id=parent_checkpoint_id, metadata=metadata, tenant_id=int(run.tenant_id))
+    closed_state = HarnessState(
+        close_interrupted_messages(state.messages, state=RunState(run.state), failure_code=run.failure_code, partial_text=partial_text),
+        dict(state.active_skill_state),
+        state.completion_guard_retries,
+        dict(state.liveness_state),
+        list(state.unconfirmed_writes),
+        StepCursor(phase=CursorPhase.TERMINAL).to_dict(),
+    )
+    snap = await save_step_snapshot(
+        db,
+        thread_id=run.thread_id,
+        run_id=run.id,
+        owner_id=run.owner_id,
+        node_name="interrupted",
+        step_index=step_index + 1,
+        state=closed_state,
+        parent_checkpoint_id=parent_checkpoint_id,
+        metadata=metadata,
+        tenant_id=int(run.tenant_id),
+    )
     await bind_terminal_closed_checkpoint(db, run, snap.id)
     await write_committed_checkpoint(db, run, snap.id)
     return snap
+
+
 async def fork_checkpoint_state(
-    db: AsyncSession, source_thread_id: str, source_checkpoint_id: str, new_thread_id: str, *,
-    owner_id: int | None = None, expected_run_id: str | None = None, allow_intermediate: bool = False,
+    db: AsyncSession,
+    source_thread_id: str,
+    source_checkpoint_id: str,
+    new_thread_id: str,
+    *,
+    owner_id: int | None = None,
+    expected_run_id: str | None = None,
+    allow_intermediate: bool = False,
 ) -> tuple[str, list[ModelMessage]]:
-    lock_run_id = expected_run_id or await db.scalar(select(RunStepSnapshot.run_id).where(RunStepSnapshot.id == source_checkpoint_id,
-        RunStepSnapshot.is_deleted == 0))
-    if lock_run_id is not None:
+    if (
+        lock_run_id := expected_run_id
+        or await db.scalar(select(RunStepSnapshot.run_id).where(RunStepSnapshot.id == source_checkpoint_id, RunStepSnapshot.is_deleted == 0))
+    ) is not None:
         await db.scalar(select(AgentRun.id).where(AgentRun.id == lock_run_id).with_for_update())
     snap = await load_step_snapshot(db, source_checkpoint_id, thread_id=source_thread_id)
     if snap is None or snap.pending_interrupt_json is not None or (expected_run_id is not None and snap.run_id != expected_run_id):
@@ -380,24 +466,46 @@ async def fork_checkpoint_state(
     if not allow_intermediate and cursor.phase not in (CursorPhase.COMPLETED, CursorPhase.CANDIDATE_OUTPUT):
         raise ValueError("来源终态检查点不可用或状态不完整")
     messages = await load_snapshot_messages(db, snap)
-    if allow_intermediate:
-        messages = strip_unclosed_trailing_tool_calls(messages)
-    messages = [replace(m, workspace_ref=None) if isinstance(m, ModelResponse) and m.workspace_ref is not None else m for m in messages]
-    cloned = HarnessState(messages=messages, active_skill_state=dict((snap.state_json or {}).get("active_skill_state") or {}),
-        cursor=StepCursor(phase=CursorPhase.COMPLETED, guard_checked=True).to_dict())
-    seeded = await save_step_snapshot(db, thread_id=new_thread_id, run_id=snap.run_id, owner_id=snap.owner_id if owner_id is None else owner_id,
-        node_name="seed", step_index=0, state=cloned, parent_checkpoint_id=source_checkpoint_id, metadata={"forked_from_thread_id": source_thread_id},
-        tenant_id=snap.tenant_id)
+    messages = [
+        replace(m, workspace_ref=None) if isinstance(m, ModelResponse) and m.workspace_ref is not None else m
+        for m in (strip_unclosed_trailing_tool_calls(messages) if allow_intermediate else messages)
+    ]
+    cloned = HarnessState(
+        messages=messages,
+        active_skill_state=dict((snap.state_json or {}).get("active_skill_state") or {}),
+        cursor=StepCursor(phase=CursorPhase.COMPLETED, guard_checked=True).to_dict(),
+    )
+    seeded = await save_step_snapshot(
+        db,
+        thread_id=new_thread_id,
+        run_id=snap.run_id,
+        owner_id=snap.owner_id if owner_id is None else owner_id,
+        node_name="seed",
+        step_index=0,
+        state=cloned,
+        parent_checkpoint_id=source_checkpoint_id,
+        metadata={"forked_from_thread_id": source_thread_id},
+        tenant_id=snap.tenant_id,
+    )
     return seeded.id, messages
+
+
 async def _on_terminal_run_close_snapshot(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
     del now
-    if state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT) and db.info.get("_harness_snapshot_closed_run_id") != run.id:
-        prior = await load_latest_thread_snapshot(db, run.thread_id)
-        if prior is not None:
-            st = await load_harness_state(db, prior)
-            await persist_closed_interrupted_snapshot(db, run, state=st, parent_checkpoint_id=prior.id, step_index=int(prior.step_index))
+    if (
+        state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT)
+        and db.info.get("_harness_snapshot_closed_run_id") != run.id
+        and (prior := await load_latest_thread_snapshot(db, run.thread_id)) is not None
+    ):
+        await persist_closed_interrupted_snapshot(
+            db, run, state=await load_harness_state(db, prior), parent_checkpoint_id=prior.id, step_index=int(prior.step_index)
+        )
+
+
 def register_harness_run_state_listeners() -> None:
     register_run_state_listener("harness_terminal_snapshot", _on_terminal_run_close_snapshot)
+
+
 @dataclass(slots=True)
 class HarnessDeps:
     run_config: RuntimeRunConfig
@@ -430,76 +538,73 @@ class HarnessDeps:
     tool_call_semaphore: asyncio.Semaphore | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = field(default=None, repr=False)
-    @property
-    def lease_token(self) -> str:
-        return self.attempt.token
-    @property
-    def managed_tool_names(self) -> frozenset[str]:
-        return frozenset(self.resolved_toolset.tool_specs) | frozenset(self.resolved_toolset.interrupt_on)
+    lease_token = property(lambda self: self.attempt.token)
+    managed_tool_names = property(lambda self: frozenset(self.resolved_toolset.tool_specs) | frozenset(self.resolved_toolset.interrupt_on))
+
     def is_control_tool(self, name: str) -> bool:
         spec = self.resolved_toolset.tool_specs.get(self.resolved_toolset.aliases.get(name, name))
         return bool(spec is not None and spec.control_plane)
+
     def active_skill_allowed(self) -> frozenset[str] | None:
         raw = self.state.active_skill_state.get("allowed_tools") if isinstance(self.state.active_skill_state, Mapping) else None
         return frozenset(str(x) for x in raw if x) if isinstance(raw, list) else None
+
     @property
     def static_system_prompt(self) -> str:
-        cfg = self.run_config
+        c = self.run_config
         return build_system_prompt(
-            agent_instructions=cfg.system_prompt,
-            project_instructions=cfg.project_instructions,
-            tool_names=cfg.tool_names,
-            tool_prompt_groups=cfg.tool_prompt_groups or prompt_groups_for_tool_names(cfg.tool_names),
-            tool_prompt_fragments=cfg.tool_prompt_fragments,
+            agent_instructions=c.system_prompt,
+            project_instructions=c.project_instructions,
+            tool_names=c.tool_names,
+            tool_prompt_groups=c.tool_prompt_groups or prompt_groups_for_tool_names(c.tool_names),
+            tool_prompt_fragments=c.tool_prompt_fragments,
             deferred_tool_names=sorted(self.resolved_toolset.deferred_tool_names),
-            model_id=cfg.model_id,
-            model_name=cfg.model_name,
-            model_external_id=cfg.model_external_id,
+            model_id=c.model_id,
+            model_name=c.model_name,
+            model_external_id=c.model_external_id,
             current_date=shanghai_now().strftime("%Y-%m-%d"),
-            context_window=cfg.context_window,
+            context_window=c.context_window,
         )
+
+
 class _TrackedInContextCompaction(InContextCompaction[HarnessDeps]):
-    """通过 ContextVar 精确标记原生 InContextCompaction 调用（零英文字符串嗅探）。"""
     async def _compact(self, ctx: AgentRunContext[HarnessDeps], request: Any) -> Any:
-        token = _IN_CONTEXT_COMPACTION_ACTIVE.set(True)
+        tok = _IN_CONTEXT_COMPACTION_ACTIVE.set(True)
         try:
             return await super()._compact(ctx, request)
         finally:
-            _IN_CONTEXT_COMPACTION_ACTIVE.reset(token)
+            _IN_CONTEXT_COMPACTION_ACTIVE.reset(tok)
+
+
 class _EnqueuedEventsCapability(AbstractCapability[HarnessDeps]):
-    """通过 @on_event(EnqueuedMessagesEvent) 零私有属性登记已投递 steering 消息。"""
     @on_event(EnqueuedMessagesEvent)
     async def handle_enqueued(self, ctx: AgentRunContext[HarnessDeps], event: EnqueuedMessagesEvent) -> None:
         if ctx.deps.on_enqueued_event is not None:
             ctx.deps.on_enqueued_event(event)
+
+
 class _InboxTailCapability(AbstractCapability[HarnessDeps]):
-    """在模型请求前将到期收件箱事件严格追加至尾部（保护前缀 KV Cache）。"""
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: Any) -> Any:
         deps = ctx.deps
-        if _IN_CONTEXT_COMPACTION_ACTIVE.get():
-            return request_context
-        providers = iter_run_inbox_delivery_providers()
-        if not providers:
+        if _IN_CONTEXT_COMPACTION_ACTIVE.get() or not (providers := iter_run_inbox_delivery_providers()):
             return request_context
         async with deps.sessions() as db:
-            run = await db.get(AgentRun, deps.run_config.run_id)
-            if run is None:
+            if (run := await db.get(AgentRun, deps.run_config.run_id)) is None:
                 return request_context
-            items: list[dict[str, Any]] = []
-            for p in providers:
-                items.extend(await p(db, run, artifact_settings=deps.settings.artifact))
+            items = [x for p in providers for x in await p(db, run, artifact_settings=deps.settings.artifact)]
         if items:
             tail = [ModelRequest.user_text_prompt(format_inbox_event_content(i)) for i in items]
             deps.pending_inbox_messages.extend(tail)
             deps.pending_inbox_ids.extend(str(i["id"]) for i in items if i.get("id"))
-            seqs = [int(i.get("seq") or i.get("sequence") or 0) for i in items]
-            if seqs:
-                deps.acked_inbox_seq = max(deps.acked_inbox_seq, max(seqs))
+            deps.acked_inbox_seq = max(deps.acked_inbox_seq, *(int(i.get("seq") or i.get("sequence") or 0) for i in items))
             request_context.messages = [*request_context.messages, *tail]
             ctx.messages.extend(tail)
         return request_context
-async def _evaluate_action_batch_approval(deps: HarnessDeps, response: ModelResponse | None, action_calls: Sequence[ToolCallPart]) -> tuple[frozenset[str],
-    frozenset[str]]:
+
+
+async def _evaluate_action_batch_approval(
+    deps: HarnessDeps, response: ModelResponse | None, action_calls: Sequence[ToolCallPart]
+) -> tuple[frozenset[str], frozenset[str]]:
     batch_key = id(response) if response is not None else 0
     async with deps._approval_lock:
         if deps._approval_batch is not None and deps._approval_batch[0] == batch_key:
@@ -508,143 +613,162 @@ async def _evaluate_action_batch_approval(deps: HarnessDeps, response: ModelResp
             cur = await db.get(AgentRun, deps.run_config.run_id)
             deps.session_allowed_names = frozenset(await allowed_session_tools(db, cur, run_settings=deps.settings.run) if cur is not None else {})
             live_facts = await resolve_run_policy_facts(db, cur, settings=deps.settings, skip_agent_access=True) if cur is not None else None
-        interrupt_on, specs, aliases = deps.resolved_toolset.interrupt_on, deps.resolved_toolset.tool_specs, deps.resolved_toolset.aliases
-        approval_ids, denied_ids = set(), set()
+        interrupt_on, specs, aliases, approval_ids, denied_ids = (
+            deps.resolved_toolset.interrupt_on,
+            deps.resolved_toolset.tool_specs,
+            deps.resolved_toolset.aliases,
+            set(),
+            set(),
+        )
         for tc in action_calls:
             if tc.tool_call_id in deps.approved_call_ids:
                 continue
             name = aliases.get(tc.tool_name, tc.tool_name)
-            spec = specs.get(name) or specs.get(tc.tool_name)
-            allowed = tc.tool_name in deps.session_allowed_names or name in deps.session_allowed_names
+            spec, allowed = specs.get(name) or specs.get(tc.tool_name), tc.tool_name in deps.session_allowed_names or name in deps.session_allowed_names
             if spec is not None and live_facts is not None:
-                eff = tighten_authorization_decisions(spec.decision, compose_tool_authorization(spec.definition, principal=live_facts.principal,
-                    facts=live_facts, extra_constraints=spec.binding.constraints))
+                eff = tighten_authorization_decisions(
+                    spec.decision,
+                    compose_tool_authorization(spec.definition, principal=live_facts.principal, facts=live_facts, extra_constraints=spec.binding.constraints),
+                )
                 if eff.is_denied:
                     if not allowed and eff.reason in (ToolAuthReason.DENY_UNAPPROVED, ToolAuthReason.UNATTENDED_POLICY_EXCEEDS_GRANT):
                         denied_ids.add(tc.tool_call_id)
-                    continue
-                if (eff.requires_approval or interrupt_on.get(tc.tool_name) or interrupt_on.get(name)) and not allowed:
+                elif (eff.requires_approval or interrupt_on.get(tc.tool_name) or interrupt_on.get(name)) and not allowed:
                     approval_ids.add(tc.tool_call_id)
             elif (interrupt_on.get(tc.tool_name) or interrupt_on.get(name)) and not allowed:
                 approval_ids.add(tc.tool_call_id)
         res = (frozenset(approval_ids), frozenset(denied_ids))
-        deps._approval_batch = (batch_key, res[0], res[1])
+        deps._approval_batch = (batch_key, *res)
         return res
+
+
 class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
-    """工具审批门控、受控执行、on_tool_execute_error 优雅失败转化与完成守卫。"""
-    async def wrap_tool_execute(self, ctx: AgentRunContext[HarnessDeps], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any],
-        handler: WrapToolExecuteHandler) -> Any:
+    async def wrap_tool_execute(
+        self, ctx: AgentRunContext[HarnessDeps], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], handler: WrapToolExecuteHandler
+    ) -> Any:
         del tool_def
-        deps = ctx.deps
-        if deps.fenced:
+        if (deps := ctx.deps).fenced:
             raise RunConflictError("运行已失去执行权，停止执行工具调用")
         spec, is_ctrl = deps.resolved_toolset.tool_specs.get(call.tool_name), deps.is_control_tool(call.tool_name)
         last_resp = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
         all_calls = last_resp.tool_calls if last_resp is not None else [call]
         action_calls = [tc for tc in all_calls if not deps.is_control_tool(tc.tool_name)]
         verified = bool(ctx.tool_call_approved and call.tool_call_id in deps.approved_evidence)
-        if verified:
-            deps.approved_call_ids.add(call.tool_call_id)
-        elif ctx.tool_call_approved:
-            deps.approved_call_ids.discard(call.tool_call_id)
+        deps.approved_call_ids.add(call.tool_call_id) if verified else (deps.approved_call_ids.discard(call.tool_call_id) if ctx.tool_call_approved else None)
         if not is_ctrl:
             approval_ids, denied_ids = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
             if not verified:
                 if call.tool_call_id in denied_ids:
                     if (aid := deps.current_step_action_ids.get(call.tool_call_id)) is not None:
                         async with deps.sessions.begin() as db:
-                            await settle_unstarted_action(db, aid, tenant_id=deps.attempt.tenant_id, attempt=deps.attempt,
-                                outcome=ToolActionState.REJECTED, auth_ref=f"policy:{ToolAuthReason.DENY_UNAPPROVED.value}",
-                                result_ref={"content": _DENY_UNAPPROVED_MESSAGE})
+                            await settle_unstarted_action(
+                                db,
+                                aid,
+                                tenant_id=deps.attempt.tenant_id,
+                                attempt=deps.attempt,
+                                outcome=ToolActionState.REJECTED,
+                                auth_ref=f"policy:{ToolAuthReason.DENY_UNAPPROVED.value}",
+                                result_ref={"content": _DENY_UNAPPROVED_MESSAGE},
+                            )
                     return ToolDenied(_DENY_UNAPPROVED_MESSAGE)
                 if approval_ids and (not ctx.tool_call_approved or call.tool_call_id in approval_ids):
                     raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
         return await run_governed_tool_call(
-            sessions=deps.sessions, run_id=deps.run_config.run_id, owner_id=deps.run_config.owner_id,
-            lease_token=deps.lease_token, settings=deps.settings, call=call, args=args, handler=handler,
-            spec=spec, active_skill_allowed=(set(sa) if (sa := deps.active_skill_allowed()) is not None else None), managed_tool_names=deps.managed_tool_names,
-            session_allowed_names=deps.session_allowed_names, approved_call_ids=deps.approved_call_ids,
-            approved_evidence=deps.approved_evidence, action_id=deps.current_step_action_ids.get(call.tool_call_id),
+            sessions=deps.sessions,
+            run_id=deps.run_config.run_id,
+            owner_id=deps.run_config.owner_id,
+            lease_token=deps.lease_token,
+            settings=deps.settings,
+            call=call,
+            args=args,
+            handler=handler,
+            spec=spec,
+            active_skill_allowed=set(sa) if (sa := deps.active_skill_allowed()) is not None else None,
+            managed_tool_names=deps.managed_tool_names,
+            session_allowed_names=deps.session_allowed_names,
+            approved_call_ids=deps.approved_call_ids,
+            approved_evidence=deps.approved_evidence,
+            action_id=deps.current_step_action_ids.get(call.tool_call_id),
             tool_call_semaphore=deps.tool_call_semaphore or asyncio.Semaphore(8),
             tool_timeout_seconds=deps.tool_timeout_seconds,
-            batch_size=len(all_calls), action_batch_size=0 if is_ctrl else len(action_calls),
-            control_plane=is_ctrl, step_index=deps.current_model_step,
+            batch_size=len(all_calls),
+            action_batch_size=0 if is_ctrl else len(action_calls),
+            control_plane=is_ctrl,
+            step_index=deps.current_model_step,
         )
-    async def on_tool_execute_error(self, ctx: AgentRunContext[HarnessDeps], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any,
-        error: Exception) -> Any:
+
+    async def on_tool_execute_error(
+        self, ctx: AgentRunContext[HarnessDeps], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Exception
+    ) -> Any:
         del ctx, tool_def, args
         if isinstance(error, (ModelRetry, UnexpectedModelBehavior)):
             return ToolFailed(f"工具 {call.tool_name} 执行重试耗尽：{error}")
         raise error
-    async def wrap_output_process(self, ctx: AgentRunContext[HarnessDeps], *, output_context: OutputContext, output: Any,
-        handler: WrapOutputProcessHandler) -> Any:
+
+    async def wrap_output_process(
+        self, ctx: AgentRunContext[HarnessDeps], *, output_context: OutputContext, output: Any, handler: WrapOutputProcessHandler
+    ) -> Any:
         del output_context
-        if isinstance(output, str) and output.strip():
-            if correction := await evaluate_completion_guard_step(ctx.deps.state, ctx.deps.completion_guard):
-                raise ModelRetry(correction)
+        if isinstance(output, str) and output.strip() and (correction := await evaluate_completion_guard_step(ctx.deps.state, ctx.deps.completion_guard)):
+            raise ModelRetry(correction)
         return await handler(output)
-def _build_approval_actions(calls: Sequence[ToolCallPart], *, deps: HarnessDeps, expires_at: datetime) -> list[dict[str, Any]]:
-    specs, aliases = deps.resolved_toolset.tool_specs, deps.resolved_toolset.aliases
-    assert deps.principal is not None
-    actions: list[dict[str, Any]] = []
-    for call in calls:
-        norm_args, _, _ = canonicalize_tool_arguments(call.args_as_dict())
-        cname = aliases.get(call.tool_name, call.tool_name)
-        spec = specs.get(cname) or specs.get(call.tool_name)
-        action: dict[str, Any] = {"name": cname, "call_id": call.tool_call_id, "binding": build_action_binding_payload(spec, principal=deps.principal,
-            args=norm_args, tool_name=cname, expires_at=expires_at)}
-        if aid := deps.current_step_action_ids.get(call.tool_call_id):
-            action["action_id"] = aid
-        if spec is not None:
-            if spec.display_name:
-                action["display_name"] = spec.display_name
-            action["call_kind"] = spec.call_kind.value
-            if spec.binding.resource_id is not None:
-                action["resource_id"] = spec.binding.resource_id
-            if spec.search_metadata is not None:
-                if spec.search_metadata.connection_id is not None:
-                    action["connection_id"] = spec.search_metadata.connection_id
-                if spec.search_metadata.remote_name:
-                    action["remote_name"] = spec.search_metadata.remote_name
-        if preview := approval_preview(norm_args, tool_name=cname):
-            action["preview"] = preview
-        actions.append(action)
-    if not actions:
-        raise ValueError("审批中断没有待审核动作")
-    return actions
+
+
 async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Mapping[str, Any], deps: HarnessDeps) -> DeferredToolResults | None:
     kind = InterruptKind(str(pending_json.get("kind") or ""))
     if kind == InterruptKind.TOOL_APPROVAL:
-        saved = list((interrupt.payload or {}).get("actions") or [])
-        res = interrupt.resolution or {}
-        raw_decs = res.get("decisions")
-        if not isinstance(raw_decs, Sequence) or isinstance(raw_decs, str):
-            raw_decs = ["approve" if res.get("decision") == "approve" else "reject"] * len(saved)
+        saved, res = list((interrupt.payload or {}).get("actions") or []), interrupt.resolution or {}
+        raw_decs: Sequence[Any] = (
+            raw_d
+            if isinstance(raw_d := res.get("decisions"), Sequence) and not isinstance(raw_d, str)
+            else ["approve" if res.get("decision") == "approve" else "reject"] * len(saved)
+        )
         approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
-        any_rej = str(res.get("decision") or "") in ("reject", "reject_continue", "stop")
-        updates: list[tuple[str, bool, str, dict[str, Any] | None]] = []
+        any_rej, updates = str(res.get("decision") or "") in ("reject", "reject_continue", "stop"), []
         for idx, act in enumerate(saved):
-            cid = act.get("call_id") if isinstance(act, Mapping) else None
-            if not isinstance(cid, str) or not cid:
+            if not isinstance(act, Mapping) or not isinstance(cid := act.get("call_id"), str) or not cid:
                 continue
-            aid = act.get("action_id") if isinstance(act, Mapping) else None
+            aid = act.get("action_id")
             if isinstance(aid, str) and aid:
                 deps.current_step_action_ids[cid] = aid
-            if str(raw_decs[idx] if idx < len(raw_decs) else "reject") == "approve" and (ev := ApprovedActionEvidence.from_binding_dict(interrupt.id, cid,
-                act.get("binding"))) is not None:
+            if (
+                str(raw_decs[idx] if idx < len(raw_decs) else "reject") == "approve"
+                and (ev := ApprovedActionEvidence.from_binding_dict(interrupt.id, cid, act.get("binding"))) is not None
+            ):
                 deps.approved_call_ids.add(cid)
-                deps.approved_evidence[cid] = ev
-                approvals[cid] = ToolApproved()
+                deps.approved_evidence[cid], approvals[cid] = ev, ToolApproved()
                 if isinstance(aid, str) and aid:
                     updates.append((aid, True, f"interrupt:{interrupt.id}", None))
             else:
-                any_rej = True
-                approvals[cid] = ToolDenied(_REJECTED_TOOL_MESSAGE)
+                any_rej, approvals[cid] = True, ToolDenied(_REJECTED_TOOL_MESSAGE)
                 if isinstance(aid, str) and aid:
                     updates.append((aid, False, f"interrupt:{interrupt.id}", {"content": _REJECTED_TOOL_MESSAGE}))
-        for hid in [str(h) for h in (pending_json.get("held_call_ids") or ()) if isinstance(h, str) and h]:
-            if hid not in approvals:
-                approvals[hid] = ToolDenied(_REJECTED_TOOL_MESSAGE) if any_rej else ToolApproved()
+        held_ids = [str(h) for h in (pending_json.get("held_call_ids") or ()) if isinstance(h, str) and h]
+        for hid in held_ids:
+            approvals.setdefault(hid, ToolDenied(_REJECTED_TOOL_MESSAGE) if any_rej else ToolApproved())
+        if held_ids:
+            async with deps.sessions() as db:
+                held_rows = list(
+                    (
+                        await db.scalars(
+                            select(RunToolAction)
+                            .where(
+                                RunToolAction.tenant_id == deps.attempt.tenant_id,
+                                RunToolAction.run_id == deps.run_config.run_id,
+                                RunToolAction.tool_call_id.in_(held_ids),
+                                RunToolAction.state.in_(
+                                    (ToolActionState.PREPARED.value, ToolActionState.WAITING_APPROVAL.value, ToolActionState.AUTHORIZED.value)
+                                ),
+                                RunToolAction.is_deleted == 0,
+                            )
+                            .order_by(RunToolAction.step_seq.asc())
+                        )
+                    ).all()
+                )
+            for row in held_rows:
+                deps.current_step_action_ids.setdefault(row.tool_call_id, row.id)
+                if any_rej:
+                    updates.append((row.id, False, f"interrupt:{interrupt.id}", {"content": _REJECTED_TOOL_MESSAGE}))
         if updates:
             async with deps.sessions.begin() as db:
                 for aid, ok, auth_ref, rref in updates:
@@ -654,68 +778,113 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
         dc = pending_json.get("deferred_call")
         if not isinstance(dc, Mapping) or not dc.get("tool_call_id"):
             raise ValueError("延迟恢复中断缺少工具调用标识")
-        result = build_native_ask_user_result(interrupt.payload or {},
-            interrupt.resolution or {}) if kind == InterruptKind.USER_QUESTION else format_deferred_resume_result(kind, interrupt.payload or {},
-            interrupt.resolution or {})
+        result = (
+            build_native_ask_user_result(interrupt.payload or {}, interrupt.resolution or {})
+            if kind == InterruptKind.USER_QUESTION
+            else format_deferred_resume_result(kind, interrupt.payload or {}, interrupt.resolution or {})
+        )
         return DeferredToolResults(calls={str(dc["tool_call_id"]): result})
     raise ValueError(f"不支持的中断恢复类型：{kind}")
+
+
 def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps) -> dict[str, Any]:
     if requests.approvals:
         ap_calls = [tc for tc in requests.approvals if (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         held_ids = [tc.tool_call_id for tc in requests.approvals if not (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         ttl_s, exp_at = compute_approval_interrupt_expiry(deps.settings.run)
-        return {"kind": InterruptKind.TOOL_APPROVAL.value, "raw_payload": {"actions": _build_approval_actions(ap_calls or requests.approvals, deps=deps,
-            expires_at=exp_at)}, "held_call_ids": held_ids, "ttl_seconds": ttl_s, "expires_at": exp_at.isoformat()}
+        specs, aliases, actions = deps.resolved_toolset.tool_specs, deps.resolved_toolset.aliases, []
+        assert deps.principal is not None
+        for call in ap_calls or requests.approvals:
+            norm_args, _, _ = canonicalize_tool_arguments(call.args_as_dict())
+            cname = aliases.get(call.tool_name, call.tool_name)
+            spec = specs.get(cname) or specs.get(call.tool_name)
+            action: dict[str, Any] = {
+                "name": cname,
+                "call_id": call.tool_call_id,
+                "binding": build_action_binding_payload(spec, principal=deps.principal, args=norm_args, tool_name=cname, expires_at=exp_at),
+            }
+            if aid := deps.current_step_action_ids.get(call.tool_call_id):
+                action["action_id"] = aid
+            if spec is not None:
+                action["call_kind"] = spec.call_kind.value
+                if spec.display_name:
+                    action["display_name"] = spec.display_name
+                if spec.binding.resource_id is not None:
+                    action["resource_id"] = spec.binding.resource_id
+                if spec.search_metadata is not None:
+                    if spec.search_metadata.connection_id is not None:
+                        action["connection_id"] = spec.search_metadata.connection_id
+                    if spec.search_metadata.remote_name:
+                        action["remote_name"] = spec.search_metadata.remote_name
+            if preview := approval_preview(norm_args, tool_name=cname):
+                action["preview"] = preview
+            actions.append(action)
+        if not actions:
+            raise ValueError("审批中断没有待审核动作")
+        return {
+            "kind": InterruptKind.TOOL_APPROVAL.value,
+            "raw_payload": {"actions": actions},
+            "held_call_ids": held_ids,
+            "ttl_seconds": ttl_s,
+            "expires_at": exp_at.isoformat(),
+        }
     if requests.calls:
-        tc = requests.calls[0]
-        meta = requests.metadata.get(tc.tool_call_id) or {}
+        tc, meta = requests.calls[0], requests.metadata.get(requests.calls[0].tool_call_id) or {}
         if requests.kind(tc.tool_call_id) == "question":
-            return {"kind": InterruptKind.USER_QUESTION.value, "raw_payload": {"questions": list(meta.get("questions") or ()),
-                "request_id": meta.get("request_id") or tc.tool_call_id}, "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name}}
-        kind = InterruptKind(str(meta.get("interrupt_kind") or ""))
-        return {"kind": kind.value, "raw_payload": {k: v for k, v in (meta.get("payload") or {}).items() if k != "kind"},
-            "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name}}
+            return {
+                "kind": InterruptKind.USER_QUESTION.value,
+                "raw_payload": {"questions": list(meta.get("questions") or ()), "request_id": meta.get("request_id") or tc.tool_call_id},
+                "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name},
+            }
+        return {
+            "kind": InterruptKind(str(meta.get("interrupt_kind") or "")).value,
+            "raw_payload": {k: v for k, v in (meta.get("payload") or {}).items() if k != "kind"},
+            "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name},
+        }
     raise ValueError("延迟工具请求不包含待审批或待外部响应的调用")
+
+
 async def run_harness_loop(
-    *, deps: HarnessDeps, model: Model, parent_checkpoint_id: str | None,
-    initial_step_index: int = 0, resume_interrupt: tuple[RunInterrupt, Mapping[str, Any]] | None = None,
-    publish_text: bool = True, publish_reasoning: bool = True, on_model_step: Callable[[], int] | None = None,
-    run_timeout_seconds: float | None = None, drain_event: asyncio.Event | None = None,
-    can_yield_for_drain: Callable[[], bool] | None = None, suppress_run_started: bool = False,
-    initial_run_checkpoint_id: str | None = None, prior_model_calls: int = 0,
+    *,
+    deps: HarnessDeps,
+    model: Model,
+    parent_checkpoint_id: str | None,
+    initial_step_index: int = 0,
+    resume_interrupt: tuple[RunInterrupt, Mapping[str, Any]] | None = None,
+    publish_text: bool = True,
+    publish_reasoning: bool = True,
+    on_model_step: Callable[[], int] | None = None,
+    run_timeout_seconds: float | None = None,
+    drain_event: asyncio.Event | None = None,
+    can_yield_for_drain: Callable[[], bool] | None = None,
+    suppress_run_started: bool = False,
+    initial_run_checkpoint_id: str | None = None,
+    prior_model_calls: int = 0,
 ) -> LoopOutcome:
-    cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
-    # 1. 只读根预算预检 + 扣除已消耗 prior_model_calls + 原生 UsageLimits 封顶
-    token_limit: int | None = None
-    rem_requests = cfg.request_limit
-    if rem_requests is not None:
-        rem_requests = rem_requests - max(0, int(prior_model_calls))
-        if rem_requests <= 0:
-            raise UsageLimitExceeded(f"The next request would exceed the request_limit of {cfg.request_limit}")
+    cfg, state, tb, token_limit, rem_requests = deps.run_config, deps.state, deps.resolved_toolset, None, deps.run_config.request_limit
+    if rem_requests is not None and (rem_requests := rem_requests - max(0, int(prior_model_calls))) <= 0:
+        raise UsageLimitExceeded(f"The next request would exceed the request_limit of {cfg.request_limit}")
     async with deps.sessions() as db:
         snap = await load_root_budget_tracker(db, run_id=cfg.run_id)
     if snap is not None:
         if snap.max_model_calls is not None:
-            left_calls = snap.max_model_calls - snap.settled_model_calls
-            if left_calls <= 0:
+            if (left_calls := snap.max_model_calls - snap.settled_model_calls) <= 0:
                 raise RootBudgetExceededError("根任务模型调用配额已耗尽")
             rem_requests = min(rem_requests, left_calls) if rem_requests is not None else left_calls
         if snap.max_total_tokens is not None:
-            left_toks = snap.max_total_tokens - snap.settled_total_tokens
-            if left_toks <= 0:
+            if (left_toks := snap.max_total_tokens - snap.settled_total_tokens) <= 0:
                 raise RootBudgetExceededError("根任务 Token 预算已耗尽")
             token_limit = left_toks
-    def_win = deps.settings.run.unknown_model_context_window
-    policy = DEFAULT_COMPACTION_POLICY
+    def_win, policy = deps.settings.run.unknown_model_context_window, DEFAULT_COMPACTION_POLICY
     trigger_tokens, target_tokens = cfg.compaction_thresholds(default_window=def_win, policy=policy)
     input_budget = cfg.effective_input_budget(def_win)
     keep_tokens = policy.keep_tokens(input_budget)
     summarizer = SummarizingCompaction(model=deps.summary_model or model, keep_tokens=keep_tokens, keep_user_messages=True, incremental=True, receipts=True)
     sliding = SlidingWindowCompaction(keep_tokens=keep_tokens, preserve_first_user_message=True, receipts=True)
-    semantic_chain: list[AbstractCapability[Any]] = [_TrackedInContextCompaction(), summarizer, sliding] if deps.summary_model is None else [summarizer,
-        sliding]
-    allowed_names = frozenset(cfg.tool_names)
-    capability_builtins = frozenset({"compact_context", "search_tools", "read_tool_result"})
+    semantic_chain: list[AbstractCapability[Any]] = (
+        [_TrackedInContextCompaction(), summarizer, sliding] if deps.summary_model is None else [summarizer, sliding]
+    )
+    allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result"})
     capabilities: list[AbstractCapability[Any]] = [
         *tuple(getattr(tb, "capabilities", ()) or ()),
         RetryOnModelErrors(),
@@ -723,8 +892,11 @@ async def run_harness_loop(
         CompactionThreshold(tokens=trigger_tokens),
         CompactOnRequest(min_tokens=policy.compact_on_request_min_tokens(input_budget), max_per_run=None),
         TieredCompaction(
-            tiers=[DeduplicateFileReads(file_key=workspace_file_key), ClearToolResults(keep_turns=policy.clear_tool_keep_turns,
-                min_clear_tokens=policy.clear_tool_min_tokens(input_budget)), FallbackCompaction(fallback_chain=semantic_chain)],
+            tiers=[
+                DeduplicateFileReads(file_key=workspace_file_key),
+                ClearToolResults(keep_turns=policy.clear_tool_keep_turns, min_clear_tokens=policy.clear_tool_min_tokens(input_budget)),
+                FallbackCompaction(fallback_chain=semantic_chain),
+            ],
             target_tokens=target_tokens,
         ),
         DetectLoops(),
@@ -733,46 +905,74 @@ async def run_harness_loop(
         _EnqueuedEventsCapability(),
         _InboxTailCapability(),
         ToolGovernanceCapability(),
+        *([ToolSearch(strategy=make_cjk_tool_search(tb.tool_specs), max_results=10)] if tb.deferred_tool_names else []),
     ]
-    if tb.deferred_tool_names:
-        capabilities.append(ToolSearch(strategy=make_cjk_tool_search(tb.tool_specs), max_results=10))
     agent = Agent(
-        model, deps_type=HarnessDeps, instructions=deps.static_system_prompt,
+        model,
+        deps_type=HarnessDeps,
+        instructions=deps.static_system_prompt,
         output_type=[str, DeferredToolRequests, None],
         toolsets=[tb.toolset, *tuple(getattr(tb, "extra_toolsets", ()) or ())],
-        capabilities=capabilities, retries=AgentRetries(tools=50, output=1), end_strategy="graceful",
+        capabilities=capabilities,
+        retries=AgentRetries(tools=50, output=1),
+        end_strategy="graceful",
     )
     bridge = AGUIEventBridge(
-        sessions=deps.sessions, run_id=cfg.run_id, thread_id=deps.ag_ui_thread_id,
-        protocol_run_id=deps.protocol_run_id, attempt=deps.attempt,
-        publish_text=publish_text, publish_reasoning=publish_reasoning,
+        sessions=deps.sessions,
+        run_id=cfg.run_id,
+        thread_id=deps.ag_ui_thread_id,
+        protocol_run_id=deps.protocol_run_id,
+        attempt=deps.attempt,
+        publish_text=publish_text,
+        publish_reasoning=publish_reasoning,
         flush_interval_ms=deps.settings.run.stream_flush_interval_ms,
         flush_max_chars=deps.settings.run.stream_flush_max_chars,
         suppress_run_started=suppress_run_started,
     )
-    deps.active_bridge = bridge
-    last_cp_id, run_cp_id, step_index = parent_checkpoint_id, initial_run_checkpoint_id, initial_step_index
-    snapshot_meta = cfg.snapshot_metadata()
-    prev_usage = (0, 0, 0, 0, 0, 0)
+    deps.active_bridge, last_cp_id, run_cp_id, step_index, snapshot_meta, prev_usage = (
+        bridge,
+        parent_checkpoint_id,
+        initial_run_checkpoint_id,
+        initial_step_index,
+        cfg.snapshot_metadata(),
+        (0, 0, 0, 0, 0, 0),
+    )
     deferred_results = await _build_deferred_tool_results(resume_interrupt[0], resume_interrupt[1], deps) if resume_interrupt is not None else None
+
     async def _poll_steering() -> list[dict[str, Any]]:
         async with deps.sessions() as db:
             return await peek_run_steering(db, cfg.run_id, deps.attempt)
+
     async def _on_tool_exec() -> None:
         async with deps.sessions.begin() as db:
             await set_run_execution_phase(db, cfg.run_id, deps.attempt, RunExecutionPhase.TOOL_EXECUTING)
+
     driver = AgentDriver(
-        agent=agent, deps=deps, bridge=bridge,
-        step_input=DriverStepInput(cursor=state.cursor or {}, messages=tuple(state.messages), allowed_tool_names=allowed_names,
-            budget=StepBudget(remaining_requests=rem_requests, model_timeout_seconds=deps.model_timeout_seconds), resume_interrupt=resume_interrupt),
-        deferred_results=deferred_results, run_timeout_seconds=run_timeout_seconds, trace_metadata=snapshot_meta,
-        on_model_step=on_model_step, drain_event=drain_event, can_yield_for_drain=can_yield_for_drain,
-        has_committed_checkpoint=lambda: bool(last_cp_id), current_step_index=lambda: step_index,
+        agent=agent,
+        deps=deps,
+        bridge=bridge,
+        step_input=DriverStepInput(
+            state.cursor or {},
+            tuple(state.messages),
+            allowed_names,
+            StepBudget(rem_requests, model_timeout_seconds=deps.model_timeout_seconds),
+            resume_interrupt,
+        ),
+        deferred_results=deferred_results,
+        run_timeout_seconds=run_timeout_seconds,
+        trace_metadata=snapshot_meta,
+        on_model_step=on_model_step,
+        drain_event=drain_event,
+        can_yield_for_drain=can_yield_for_drain,
+        has_committed_checkpoint=lambda: bool(last_cp_id),
+        current_step_index=lambda: step_index,
         canonicalize_args=canonicalize_tool_arguments,
         build_paused_interrupt=lambda reqs: _build_paused_interrupt(reqs, deps=deps),
         make_planned_action=PlannedToolActionInput,
-        on_tool_executing=_on_tool_exec, poll_steering=_poll_steering,
-        make_fenced_error=RunConflictError, classify_failure=classify_model_failure,
+        on_tool_executing=_on_tool_exec,
+        poll_steering=_poll_steering,
+        make_fenced_error=RunConflictError,
+        classify_failure=classify_model_failure,
         token_limit=token_limit,
     )
     await bridge.start()
@@ -784,11 +984,10 @@ async def run_harness_loop(
                 if decision.model_response is not None:
                     check_model_output(decision.model_response)
                 if decision.yielded_for_drain:
-                    return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index, yielded_for_drain=True)
+                    return LoopOutcome(last_cp_id, list(state.messages), state, step_index, yielded_for_drain=True)
                 if decision.kind == StepDecisionKind.WAIT and decision.paused_interrupt is not None:
                     state.messages = list(decision.messages)
-                    return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index,
-                        paused_interrupt=decision.paused_interrupt)
+                    return LoopOutcome(last_cp_id, list(state.messages), state, step_index, paused_interrupt=decision.paused_interrupt)
                 if decision.messages:
                     state.messages = list(decision.messages)
                 if decision.cursor_phase is not None:
@@ -801,42 +1000,62 @@ async def run_harness_loop(
                     ).to_dict()
                 u = decision.usage
                 cur_usage = (
-                    int(getattr(u, "requests", 0) or 0),
-                    int(getattr(u, "tool_calls", 0) or 0),
-                    extract_response_total_tokens(u),
-                    int(getattr(u, "input_tokens", 0) or 0),
-                    int(getattr(u, "cache_read_tokens", 0) or 0),
-                    int(getattr(u, "output_tokens", 0) or 0),
-                ) if u is not None else prev_usage
-                deltas = tuple(max(0, c - p) for c, p in zip(cur_usage, prev_usage, strict=True))
-                prev_usage = cur_usage
+                    (
+                        int(getattr(u, "requests", 0) or 0),
+                        int(getattr(u, "tool_calls", 0) or 0),
+                        extract_response_total_tokens(u),
+                        int(getattr(u, "input_tokens", 0) or 0),
+                        int(getattr(u, "cache_read_tokens", 0) or 0),
+                        int(getattr(u, "output_tokens", 0) or 0),
+                    )
+                    if u is not None
+                    else prev_usage
+                )
+                deltas, prev_usage = tuple(max(0, c - p) for c, p in zip(cur_usage, prev_usage, strict=True)), cur_usage
                 ensure_liveness_state(state)
                 async with deps.sessions.begin() as db:
-                    snap = await save_step_snapshot(db, thread_id=cfg.thread_id, run_id=cfg.run_id, owner_id=cfg.owner_id,
-                        node_name=decision.commit_node_name or "model", step_index=step_index + 1, state=state, parent_checkpoint_id=last_cp_id,
-                        metadata=snapshot_meta, tenant_id=deps.attempt.tenant_id)
-                    if decision.planned_actions:
-                        created_actions = await prepare_planned_tool_actions(
-                            db, tenant_id=deps.attempt.tenant_id, run_id=cfg.run_id, committed_step_id=snap.id, items=decision.planned_actions,
-                        )
-                        deps.current_step_action_ids = {a.tool_call_id: a.id for a in created_actions}
-                    await commit_run_step(
-                        db, deps.attempt, snapshot_id=snap.id, expected_prev_checkpoint_id=run_cp_id,
-                        ack_steer_ids=decision.acked_steer_ids,
-                        model_calls_delta=deltas[0], tool_calls_delta=deltas[1],
-                        total_tokens_delta=deltas[2], input_tokens_delta=deltas[3],
-                        cached_input_tokens_delta=deltas[4], output_tokens_delta=deltas[5],
+                    snap = await save_step_snapshot(
+                        db,
+                        thread_id=cfg.thread_id,
+                        run_id=cfg.run_id,
+                        owner_id=cfg.owner_id,
+                        node_name=decision.commit_node_name or "model",
+                        step_index=step_index + 1,
+                        state=state,
+                        parent_checkpoint_id=last_cp_id,
+                        metadata=snapshot_meta,
+                        tenant_id=deps.attempt.tenant_id,
                     )
-                    if decision.acked_inbox_ids:
-                        run_obj = await db.get(AgentRun, cfg.run_id)
-                        if run_obj is not None:
-                            for ack_p in iter_run_inbox_ack_providers():
-                                await ack_p(db, run_obj, decision.acked_inbox_ids)
-                    if decision.acked_steer_items:
-                        run_obj = await db.get(AgentRun, cfg.run_id)
-                        if run_obj is not None:
-                            srcs = [RunSourceRecord(source_type="user_steering", source_id=str(i.get("id") or ""), text=str(i.get("content") or ""),
-                                run_id=cfg.run_id) for i in decision.acked_steer_items]
+                    if decision.planned_actions:
+                        deps.current_step_action_ids = {
+                            a.tool_call_id: a.id
+                            for a in await prepare_planned_tool_actions(
+                                db, tenant_id=deps.attempt.tenant_id, run_id=cfg.run_id, committed_step_id=snap.id, items=decision.planned_actions
+                            )
+                        }
+                    await commit_run_step(
+                        db,
+                        deps.attempt,
+                        snapshot_id=snap.id,
+                        expected_prev_checkpoint_id=run_cp_id,
+                        ack_steer_ids=decision.acked_steer_ids,
+                        model_calls_delta=deltas[0],
+                        tool_calls_delta=deltas[1],
+                        total_tokens_delta=deltas[2],
+                        input_tokens_delta=deltas[3],
+                        cached_input_tokens_delta=deltas[4],
+                        output_tokens_delta=deltas[5],
+                    )
+                    if (decision.acked_inbox_ids or decision.acked_steer_items) and (run_obj := await db.get(AgentRun, cfg.run_id)) is not None:
+                        for ack_p in iter_run_inbox_ack_providers() if decision.acked_inbox_ids else ():
+                            await ack_p(db, run_obj, decision.acked_inbox_ids)
+                        if decision.acked_steer_items:
+                            srcs = [
+                                RunSourceRecord(
+                                    source_type="user_steering", source_id=str(i.get("id") or ""), text=str(i.get("content") or ""), run_id=cfg.run_id
+                                )
+                                for i in decision.acked_steer_items
+                            ]
                             for listener in iter_run_source_extraction_listeners():
                                 with suppress(Exception):
                                     await listener(db, run_obj, srcs)
@@ -848,8 +1067,8 @@ async def run_harness_loop(
                 if deps.on_checkpoint is not None:
                     deps.on_checkpoint(snap.id, snap.step_index)
                 if decision.kind == StepDecisionKind.PROPOSE_COMPLETE and decision.guard_checked:
-                    return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
-        return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
+                    return LoopOutcome(last_cp_id, list(state.messages), state, step_index)
+        return LoopOutcome(last_cp_id, list(state.messages), state, step_index)
     except Exception as exc:
         logger.warning("Harness 主循环退出 run_id={} err={}", cfg.run_id, type(exc).__name__)
         await bridge.close(error=exc)

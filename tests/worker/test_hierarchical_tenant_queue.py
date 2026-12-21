@@ -3,11 +3,9 @@
 
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import event
-from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane
@@ -18,7 +16,6 @@ from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 from app.services.providers.gateway import GatewayModel
 from app.services.runtime.attempts import claim_run
@@ -236,12 +233,7 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
 
         def _before_exec(_conn, _cursor, statement, parameters, _context, _executemany):
             upper = statement.lstrip().upper()
-            if (
-                upper.startswith("SELECT")
-                and "FROM yp_agent_run" in statement
-                and "ORDER BY" in upper
-                and "EXPLAIN" not in upper
-            ):
+            if upper.startswith("SELECT") and "FROM yp_agent_run" in statement and "ORDER BY" in upper and "EXPLAIN" not in upper:
                 captured.append((statement, parameters))
 
         event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
@@ -262,28 +254,6 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
                 assert "USE TEMP B-TREE FOR ORDER BY" not in details, details
     finally:
         await engine.dispose()
-
-
-def test_pg_state_query_compiles_with_skip_locked_and_required_columns() -> None:
-    """验证 PostgreSQL 方言下 _build_state_query 选出新调度列、按 (create_time, id) 排序并带 FOR UPDATE SKIP LOCKED。"""
-    queue = DatabaseRunQueue(MagicMock())
-    fake_pg_db = MagicMock()
-    fake_pg_db.get_bind.return_value = MagicMock(dialect=postgresql.dialect())
-
-    stmt = queue._build_state_query(
-        fake_pg_db,
-        AgentRun.state == RunState.QUEUED,
-        limit=20,
-        exclude_ids=(),
-        blocked_predicates=(),
-        for_update=True,
-    )
-    compiled = str(stmt.compile(dialect=postgresql.dialect()))
-    for required_col in ("tenant_id", "execution_mode", "trigger_source", "automation_id"):
-        assert required_col in compiled, compiled
-    assert "ORDER BY yp_agent_run.create_time, yp_agent_run.id" in compiled, compiled
-    assert "FOR UPDATE SKIP LOCKED" in compiled, compiled
-    assert "OVER (" not in compiled.upper(), compiled
 
 
 @pytest.mark.anyio

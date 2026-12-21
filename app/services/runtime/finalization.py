@@ -1,31 +1,36 @@
 # -*- coding: utf-8 -*-
-"""终态提交内核、交付物两阶段晋升与异常终态收口（单次加载 RunToolAction，无 TOOL_RECONCILIATION 死锁）。"""
+"""终态提交内核、交付物两阶段晋升与异常终态收口。"""
+
 from __future__ import annotations
+
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import EllipsisType
 from typing import Any
+
 from httpx import TimeoutException as HttpTimeoutError
 from loguru import logger
 from openai import APITimeoutError as OpenAITimeoutError
-from pydantic_ai.exceptions import (
-    ModelContextWindowExceededError,
-    ModelRequestTimeout,
-    ModelTimeoutError,
-    OutputTokenLimitExceeded,
-    UsageLimitExceeded,
-)
-from pydantic_ai.messages import BinaryContent, ImageUrl, ModelResponse
+from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelRequestTimeout, ModelTimeoutError, OutputTokenLimitExceeded, UsageLimitExceeded
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai_harness.detect_loops import LoopDetectedError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.core.context_budget import ContextBudgetExceededError
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.run import (
-    InterruptKind, InterruptState, RunEventType, RunExecutionPhase,
-    RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason, ToolActionState,
+    InterruptKind,
+    InterruptState,
+    RunEventType,
+    RunExecutionPhase,
+    RunModelFailureReason,
+    RunRuntimeFailureReason,
+    RunState,
+    RunTimeoutReason,
+    ToolActionState,
 )
 from app.core.execution import RootBudgetExceededError
 from app.core.settings import ArtifactStorageSettings
@@ -34,18 +39,29 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction
 import app.services.artifacts.store as artifact_store
 from app.services.auth.authorization import resolve_run_policy_facts
-from app.services.harness.decisions import LoopOutcome, ModelOutputLimitExceeded, ensure_liveness_state, evaluate_completion_guard_step
+from app.services.harness.decisions import LoopOutcome, ModelOutputLimitExceeded, ensure_liveness_state
 from app.services.harness.state import HarnessState, ModelExecutionTimeout, ModelProviderTimeout
 from app.services.providers.availability import record_model_availability
 from app.services.providers.dialects import ProviderContextOverflowError, ProviderTimeoutError, classify_model_failure
 from app.services.runtime.attempts import (
-    AttemptRef, PostCommitSignals, allocate_event_sequences, flush_post_commit_signals,
-    notify_run_event, pop_post_commit_signals, transition_run_state,
+    AttemptRef,
+    PostCommitSignals,
+    allocate_event_sequences,
+    flush_post_commit_signals,
+    notify_run_event,
+    pop_post_commit_signals,
+    transition_run_state,
 )
 from app.services.runtime.contracts import (
-    CursorPhase, FinalResult, LeaseMonitorError, RunConflictError, RunNotFoundError,
-    RunSourceRecord, StepCursor, iter_run_completion_hooks, iter_run_source_extraction_listeners,
-    iter_run_state_listeners, write_committed_checkpoint,
+    CursorPhase,
+    FinalResult,
+    LeaseMonitorError,
+    RunConflictError,
+    RunNotFoundError,
+    StepCursor,
+    iter_run_completion_hooks,
+    iter_run_state_listeners,
+    write_committed_checkpoint,
 )
 from app.services.runtime.lifecycle import acknowledge_cancel, request_cancel
 from app.services.runtime.steps import RunExecutionContext, persist_closed_interrupted_snapshot, set_run_execution_phase
@@ -53,20 +69,32 @@ import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, publish_workspace_output_deliverables
 from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
 from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item
-__all__ = [
-    "FinalResult", "complete_run", "emit_run_sources", "evaluate_completion_guard_step",
-    "extract_plain_text_input", "fail_run", "finalize_run", "finish_interrupted",
-    "handle_execution_exception", "timeout_run",
-]
-async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
-    seq = await allocate_event_sequences(db, run.id, 1)
-    db.add(AgentRunEvent(run_id=run.id, sequence=seq, protocol_version=1, event_type=RunEventType.DELIVERY_COMPLETED, state=RunState.COMPLETED,
-        details={"version": 1, "final_text": final_text}))
-    await db.flush()
+
+_ALLOWED_FAILURE_CODES = frozenset(
+    {
+        *RunModelFailureReason,
+        *RunRuntimeFailureReason,
+        "checkpoint_error",
+        "checkpoint_mismatch",
+        "runtime_error",
+        "attachment_unavailable",
+        "context_window_exceeded",
+        "lease_monitor_error",
+        "agent_access_revoked",
+        "token_usage_unavailable",
+    }
+)
+
+
 async def complete_run(
-    db: AsyncSession, run_id: str, attempt: AttemptRef, *,
-    checkpoint_id: str | None = None, final_text: str | None = None,
-    final_result: FinalResult | None = None, artifact_settings: ArtifactStorageSettings | None = None,
+    db: AsyncSession,
+    run_id: str,
+    attempt: AttemptRef,
+    *,
+    checkpoint_id: str | None = None,
+    final_text: str | None = None,
+    final_result: FinalResult | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     if attempt.run_id != run_id:
         raise RunConflictError("执行器租约已失效")
@@ -77,31 +105,36 @@ async def complete_run(
         raise ValueError("最终回答为空或超过长度限制")
     if result_obj.unresolved_effects:
         raise RunConflictError("存在未确认的外部副作用，拒绝直接完成运行")
-    run = await db.get(AgentRun, run_id)
-    if run is None:
+    if (run := await db.get(AgentRun, run_id)) is None:
         raise RunNotFoundError("运行不存在")
     expected_cp: str | None | EllipsisType = ...
     if eff_cp is not None:
-        if await db.scalar(select(RunStepSnapshot.id).where(RunStepSnapshot.id == eff_cp, RunStepSnapshot.run_id == run_id,
-            RunStepSnapshot.is_deleted == 0).limit(1)) is None:
+        if (
+            await db.scalar(
+                select(RunStepSnapshot.id).where(RunStepSnapshot.id == eff_cp, RunStepSnapshot.run_id == run_id, RunStepSnapshot.is_deleted == 0).limit(1)
+            )
+            is None
+        ):
             raise RunConflictError("候选步骤快照不存在，拒绝完成运行")
         expected_cp = eff_cp
     if eff_text is not None:
         resolved = (await db.scalars(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.RESOLVED))).all()
-        rejected = [
-            action["name"] for intr in resolved if intr.kind == InterruptKind.TOOL_APPROVAL
+        if rejected := [
+            action["name"]
+            for intr in resolved
+            if intr.kind == InterruptKind.TOOL_APPROVAL
             for action, dec in zip(intr.payload.get("actions", []), (intr.resolution or {}).get("decisions", []), strict=True)
             if dec == "reject"
-        ]
-        if rejected:
+        ]:
             note = (
                 f"\n\n本轮执行记录：{int(run.tool_call_count or 0)} 次工具调用已完成；"
                 f"{len(rejected)} 项操作已拒绝且未执行。拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             )
             eff_text = eff_text[: 262144 - len(note)] + note
     completed_at = shanghai_now(naive=True)
-    completed = await transition_run_state(db, run, RunState.COMPLETED, now=completed_at, attempt=attempt, checkpoint_id=eff_cp,
-        expected_checkpoint_id=expected_cp, notify_listeners=False)
+    completed = await transition_run_state(
+        db, run, RunState.COMPLETED, now=completed_at, attempt=attempt, checkpoint_id=eff_cp, expected_checkpoint_id=expected_cp, notify_listeners=False
+    )
     if eff_text is not None:
         db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=eff_text))
         await db.flush()
@@ -109,54 +142,66 @@ async def complete_run(
         await hook(db, completed, completed_at, artifact_settings=artifact_settings)
     if eff_cp:
         await write_committed_checkpoint(db, completed, eff_cp)
-    await _append_delivery(db, completed, eff_text)
+    seq = await allocate_event_sequences(db, completed.id, 1)
+    db.add(
+        AgentRunEvent(
+            run_id=completed.id,
+            sequence=seq,
+            protocol_version=1,
+            event_type=RunEventType.DELIVERY_COMPLETED,
+            state=RunState.COMPLETED,
+            details={"version": 1, "final_text": eff_text},
+        )
+    )
+    await db.flush()
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
     return completed
+
+
 async def _discard_pending_run_artifacts(db: AsyncSession, run_id: str, *, tenant_id: int | None = None) -> int:
     art = artifact_store.Artifact
     conds = [art.run_id == run_id, art.source == ArtifactOrigin.GENERATED, art.state == ArtifactState.PENDING, art.is_deleted == 0]
     if tenant_id is not None:
         conds.append(art.tenant_id == int(tenant_id))
-    return int((await db.execute(update(art).where(*conds).values(state=ArtifactState.DELETED,
-        is_deleted=1).execution_options(synchronize_session=False))).rowcount or 0)
-async def fail_run(db: AsyncSession, run_id: str, attempt: AttemptRef, failure_code: str, *, checkpoint_id: str | None = None) -> AgentRun:
+    return int(
+        (await db.execute(update(art).where(*conds).values(state=ArtifactState.DELETED, is_deleted=1).execution_options(synchronize_session=False))).rowcount
+        or 0
+    )
+
+
+async def _terminate_with_code(
+    db: AsyncSession, run_id: str, attempt: AttemptRef, target_state: RunState, failure_code: str, *, checkpoint_id: str | None = None
+) -> AgentRun:
     if attempt.run_id != run_id:
         raise RunConflictError("执行器租约已失效")
-    allowed = {*RunModelFailureReason, "checkpoint_error", "checkpoint_mismatch", "runtime_error", "attachment_unavailable", "context_window_exceeded",
-        *RunRuntimeFailureReason, "lease_monitor_error", "agent_access_revoked", "token_usage_unavailable"}
-    if failure_code not in allowed:
-        raise ValueError("不允许的运行故障类别")
-    run = await db.get(AgentRun, run_id)
-    if run is None:
+    if (run := await db.get(AgentRun, run_id)) is None:
         raise RunNotFoundError("运行不存在")
-    failed = await transition_run_state(db, run, RunState.FAILED, now=shanghai_now(naive=True), attempt=attempt, failure_code=failure_code,
-        checkpoint_id=checkpoint_id)
+    ended = await transition_run_state(
+        db, run, target_state, now=shanghai_now(naive=True), attempt=attempt, failure_code=failure_code, checkpoint_id=checkpoint_id
+    )
     await _discard_pending_run_artifacts(db, run_id, tenant_id=attempt.tenant_id)
-    return failed
+    return ended
+
+
+async def fail_run(db: AsyncSession, run_id: str, attempt: AttemptRef, failure_code: str, *, checkpoint_id: str | None = None) -> AgentRun:
+    if failure_code not in _ALLOWED_FAILURE_CODES:
+        raise ValueError("不允许的运行故障类别")
+    return await _terminate_with_code(db, run_id, attempt, RunState.FAILED, failure_code, checkpoint_id=checkpoint_id)
+
+
 async def timeout_run(db: AsyncSession, run_id: str, attempt: AttemptRef, failure_code: str = RunTimeoutReason.EXECUTION) -> AgentRun:
-    if attempt.run_id != run_id:
-        raise RunConflictError("执行器租约已失效")
     if failure_code not in set(RunTimeoutReason):
         raise ValueError("不允许的超时故障类别")
-    run = await db.get(AgentRun, run_id)
-    if run is None:
-        raise RunNotFoundError("运行不存在")
-    timed_out = await transition_run_state(db, run, RunState.TIMED_OUT, now=shanghai_now(naive=True), attempt=attempt, failure_code=failure_code)
-    await _discard_pending_run_artifacts(db, run_id, tenant_id=attempt.tenant_id)
-    return timed_out
-def extract_plain_text_input(content: str | list[str | BinaryContent | ImageUrl]) -> str:
-    return content.strip() if isinstance(content, str) else "\n".join(p.strip() for p in content if isinstance(p, str) and p.strip()).strip()
-async def emit_run_sources(db: AsyncSession, run: AgentRun, sources: Sequence[RunSourceRecord | Mapping[str, Any]]) -> None:
-    for listener in iter_run_source_extraction_listeners():
-        try:
-            await listener(db, run, sources)
-        except Exception as exc:
-            logger.warning("运行来源提炼回调失败 run_id={} err={}", run.id, type(exc).__name__)
+    return await _terminate_with_code(db, run_id, attempt, RunState.TIMED_OUT, failure_code)
+
+
 @dataclass(frozen=True, slots=True)
 class _ExceptionPolicy:
     exc_type: type[BaseException] | tuple[type[BaseException], ...]
     failure_code: str
+
+
 EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy((ProviderContextOverflowError, ModelContextWindowExceededError, ContextBudgetExceededError), RunModelFailureReason.CONTEXT),
     _ExceptionPolicy((ModelOutputLimitExceeded, OutputTokenLimitExceeded), RunModelFailureReason.OUTPUT_LIMIT),
@@ -167,28 +212,38 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
     _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
     _ExceptionPolicy(LeaseMonitorError, "lease_monitor_error"),
-    _ExceptionPolicy((ModelProviderTimeout, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, OpenAITimeoutError, HttpTimeoutError),
-        RunTimeoutReason.PROVIDER),
+    _ExceptionPolicy(
+        (ModelProviderTimeout, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, OpenAITimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER
+    ),
     _ExceptionPolicy(ModelExecutionTimeout, RunTimeoutReason.MODEL),
     _ExceptionPolicy(TimeoutError, RunTimeoutReason.EXECUTION),
 )
+
+
 async def finish_interrupted(
-    sessions: async_sessionmaker[AsyncSession], run_id: str, attempt: AttemptRef, failure_code: str, *,
-    catalog_model: ModelCatalog | None = None, state: HarnessState | None = None,
-    parent_checkpoint_id: str | None = None, step_index: int = 0, partial_text: str = "", metadata: dict[str, Any] | None = None,
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    attempt: AttemptRef,
+    failure_code: str,
+    *,
+    catalog_model: ModelCatalog | None = None,
+    state: HarnessState | None = None,
+    parent_checkpoint_id: str | None = None,
+    step_index: int = 0,
+    partial_text: str = "",
+    metadata: dict[str, Any] | None = None,
 ) -> AgentRun:
-    settled: AgentRun | None = None
-    transitioned = False
-    signals = PostCommitSignals()
+    settled, transitioned, signals = None, False, PostCommitSignals()
     for _ in range(3):
         res_run: AgentRun | None = None
         async with sessions.begin() as db:
-            run = await db.get(AgentRun, run_id)
-            if run is None:
+            if (run := await db.get(AgentRun, run_id)) is None:
                 raise RunConflictError("运行已不存在")
             same = (
-                int(run.tenant_id) == attempt.tenant_id and run.worker_id == attempt.worker_id
-                and run.lease_token == attempt.token and int(run.lease_epoch or 0) == attempt.epoch
+                int(run.tenant_id) == attempt.tenant_id
+                and run.worker_id == attempt.worker_id
+                and run.lease_token == attempt.token
+                and int(run.lease_epoch or 0) == attempt.epoch
             )
             try:
                 persist_closed = state is not None and failure_code != "checkpoint_mismatch"
@@ -204,8 +259,9 @@ async def finish_interrupted(
                     settled = run
                     break
                 if persist_closed and res_run is not None:
-                    await persist_closed_interrupted_snapshot(db, res_run, state=state, parent_checkpoint_id=parent_checkpoint_id, step_index=step_index,
-                        partial_text=partial_text, metadata=metadata)
+                    await persist_closed_interrupted_snapshot(
+                        db, res_run, state=state, parent_checkpoint_id=parent_checkpoint_id, step_index=step_index, partial_text=partial_text, metadata=metadata
+                    )
                 signals = pop_post_commit_signals(db)
             except RunConflictError:
                 continue
@@ -214,45 +270,71 @@ async def finish_interrupted(
             break
     if settled is None:
         async with sessions() as db:
-            settled = await db.get(AgentRun, run_id)
-            if settled is None:
+            if (settled := await db.get(AgentRun, run_id)) is None:
                 raise RunConflictError("运行已不存在")
     if transitioned:
         await notify_run_event(run_id, terminal=True)
         if signals:
             await flush_post_commit_signals(sessions, signals)
     return settled
+
+
 async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseException) -> AgentRun:
-    snap_kw: dict[str, Any] = {"state": ctx.active_state, "parent_checkpoint_id": ctx.last_checkpoint_id, "step_index": ctx.last_step_index,
-        "partial_text": ctx.current_partial_text(), "metadata": ctx.runtime_config.snapshot_metadata()}
+    snap_kw: dict[str, Any] = {
+        "state": ctx.active_state,
+        "parent_checkpoint_id": ctx.last_checkpoint_id,
+        "step_index": ctx.last_step_index,
+        "partial_text": ctx.current_partial_text(),
+        "metadata": ctx.runtime_config.snapshot_metadata(),
+    }
     if isinstance(exc, asyncio.CancelledError):
+
         async def _load() -> AgentRun | None:
             async with ctx.sessions() as db:
                 return await db.get(AgentRun, ctx.run_id)
+
         run = await asyncio.wait_for(asyncio.shield(_load()), timeout=5.0)
         if run is not None and run.state == RunState.CANCEL_REQUESTED:
-            return await asyncio.wait_for(asyncio.shield(finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error",
-                catalog_model=ctx.catalog_model, **snap_kw)), timeout=15.0)
+            return await asyncio.wait_for(
+                asyncio.shield(finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error", catalog_model=ctx.catalog_model, **snap_kw)),
+                timeout=15.0,
+            )
         if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.attempt.token or int(run.lease_epoch or 0) != ctx.attempt.epoch):
             return run
         if ctx.drain_event is not None and ctx.drain_event.is_set() and run is not None:
-            return await asyncio.wait_for(asyncio.shield(finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt,
-                RunRuntimeFailureReason.WORKER_RESTARTED.value, catalog_model=ctx.catalog_model, **snap_kw)), timeout=10.0)
+            return await asyncio.wait_for(
+                asyncio.shield(
+                    finish_interrupted(
+                        ctx.sessions, ctx.run_id, ctx.attempt, RunRuntimeFailureReason.WORKER_RESTARTED.value, catalog_model=ctx.catalog_model, **snap_kw
+                    )
+                ),
+                timeout=10.0,
+            )
         raise exc
     if isinstance(exc, RunConflictError):
+        still_owned = False
         async with ctx.sessions.begin() as db:
             run = await db.get(AgentRun, ctx.run_id)
-            if (run is not None and run.state == RunState.CANCEL_REQUESTED
-                    and run.lease_token == ctx.attempt.token and int(run.lease_epoch or 0) == ctx.attempt.epoch):
+            if (
+                run is not None
+                and run.state == RunState.CANCEL_REQUESTED
+                and run.lease_token == ctx.attempt.token
+                and int(run.lease_epoch or 0) == ctx.attempt.epoch
+            ):
                 if ctx.active_state is not None:
                     db.info["_harness_snapshot_closed_run_id"] = ctx.run_id
                 cancelled = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
                 if ctx.active_state is not None:
                     await persist_closed_interrupted_snapshot(db, cancelled, **snap_kw)
-            elif run is not None:
+            elif run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.attempt.token or int(run.lease_epoch or 0) != ctx.attempt.epoch):
                 return run
+            elif run is not None:
+                still_owned = True
             else:
                 raise exc
+        if still_owned:
+            logger.opt(exception=exc).error("运行冲突且仍持有执行权 run_id={} err={}", ctx.run_id, exc)
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error", catalog_model=ctx.catalog_model, **snap_kw)
         await notify_run_event(ctx.run_id, terminal=True)
         return cancelled
     for policy in EXECUTION_EXCEPTION_POLICIES:
@@ -262,38 +344,62 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
     if reason == "runtime_error":
         logger.opt(exception=exc).error("运行执行内部异常 run_id={} err={}", ctx.run_id, type(exc).__name__)
     return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, reason, catalog_model=ctx.catalog_model, **snap_kw)
+
+
 async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
     final_text = (outcome.messages[-1].text or "") if outcome.messages and isinstance(outcome.messages[-1], ModelResponse) else ""
     if not final_text.strip():
-        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, RunModelFailureReason.EMPTY, catalog_model=ctx.catalog_model,
-            state=outcome.state, parent_checkpoint_id=outcome.checkpoint_id, step_index=outcome.step_index, metadata=ctx.runtime_config.snapshot_metadata())
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.attempt,
+            RunModelFailureReason.EMPTY,
+            catalog_model=ctx.catalog_model,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            step_index=outcome.step_index,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
     async with ctx.sessions.begin() as db:
-        phase_ok = await set_run_execution_phase(db, ctx.run_id, ctx.attempt, RunExecutionPhase.FINISHING)
-        phase_sigs = pop_post_commit_signals(db)
+        phase_ok, phase_sigs = await set_run_execution_phase(db, ctx.run_id, ctx.attempt, RunExecutionPhase.FINISHING), pop_post_commit_signals(db)
     if phase_ok and phase_sigs:
         await flush_post_commit_signals(ctx.sessions, phase_sigs)
     skipped: list[dict[str, Any]] = []
-    expected_out = (
-        any(isinstance(m, ModelResponse) and any("output/" in str(tc.args_as_dict()) for tc in m.tool_calls) for m in outcome.messages)
-        or any(bool(getattr(c, "recorded_output_paths", ())) for c in ctx.resolved_toolset.capabilities)
+    expected_out = any(isinstance(m, ModelResponse) and any("output/" in str(tc.args_as_dict()) for tc in m.tool_calls) for m in outcome.messages) or any(
+        bool(getattr(c, "recorded_output_paths", ())) for c in ctx.resolved_toolset.capabilities
     )
     try:
         staged = await publish_workspace_output_deliverables(
-            ctx.sessions, ctx.run, ctx.lease_token, ctx.resolved_toolset.capabilities, settings=ctx.settings,
-            skipped_out=skipped, publish_ready=False, replace_pending=True, checkpoint_id=outcome.checkpoint_id,
-            fail_on_unrecoverable=True, expected_output_written=expected_out,
+            ctx.sessions,
+            ctx.run,
+            ctx.lease_token,
+            ctx.resolved_toolset.capabilities,
+            settings=ctx.settings,
+            skipped_out=skipped,
+            publish_ready=False,
+            replace_pending=True,
+            checkpoint_id=outcome.checkpoint_id,
+            fail_on_unrecoverable=True,
+            expected_output_written=expected_out,
         )
     except UnrecoverableWorkspaceDeliverableError as exc:
         logger.warning("工作区交付物不可恢复 run_id={} err={}", ctx.run_id, exc)
-        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error", catalog_model=ctx.catalog_model, state=outcome.state,
-            parent_checkpoint_id=outcome.checkpoint_id, step_index=outcome.step_index, metadata=ctx.runtime_config.snapshot_metadata())
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.attempt,
+            "runtime_error",
+            catalog_model=ctx.catalog_model,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            step_index=outcome.step_index,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
     if skipped:
-        skipped_lines = "\n".join(f"> - `{i.get('filename', '')}`：{i.get('reason', '校验未通过')}" for i in skipped)
-        final_text = f"{final_text.rstrip()}\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布：\n{skipped_lines}"
-    live = ensure_liveness_state(outcome.state)
-    blocked_all = False
-    final_run: AgentRun | None = None
-    signals = PostCommitSignals()
+        final_text = f"{final_text.rstrip()}\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布：\n" + "\n".join(
+            f"> - `{i.get('filename', '')}`：{i.get('reason', '校验未通过')}" for i in skipped
+        )
+    live, blocked_all, final_run, signals = ensure_liveness_state(outcome.state), False, None, PostCommitSignals()
     async with ctx.sessions.begin() as db:
         cur = await db.scalar(select(AgentRun).where(AgentRun.id == ctx.run_id).execution_options(populate_existing=True))
         facts = await resolve_run_policy_facts(db, cur, settings=ctx.settings, skip_agent_access=True) if cur is not None else None
@@ -305,14 +411,24 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             final_run = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
             await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
         else:
-            # 单次加载 RunToolAction
-            all_actions = list((await db.scalars(select(RunToolAction).where(RunToolAction.tenant_id == ctx.attempt.tenant_id,
-                RunToolAction.run_id == ctx.run_id, RunToolAction.is_deleted == 0))).all())
-            db_rejected = sum(1 for a in all_actions if a.state == ToolActionState.FAILED.value and isinstance(a.result_ref,
-                Mapping) and a.result_ref.get("error") == RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value)
-            db_ok = sum(1 for a in all_actions if a.state == ToolActionState.SUCCEEDED.value)
-            total_rej = max(int(live.get("budget_exhausted_rejections") or 0), db_rejected)
-            total_ok = max(int(live.get("succeeded_tool_returns") or 0), db_ok)
+            all_actions = list(
+                (
+                    await db.scalars(
+                        select(RunToolAction).where(
+                            RunToolAction.tenant_id == ctx.attempt.tenant_id, RunToolAction.run_id == ctx.run_id, RunToolAction.is_deleted == 0
+                        )
+                    )
+                ).all()
+            )
+            db_rej = sum(
+                1
+                for a in all_actions
+                if a.state == ToolActionState.FAILED.value
+                and isinstance(a.result_ref, Mapping)
+                and a.result_ref.get("error") == RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value
+            )
+            total_rej = max(int(live.get("budget_exhausted_rejections") or 0), db_rej)
+            total_ok = max(int(live.get("succeeded_tool_returns") or 0), sum(1 for a in all_actions if a.state == ToolActionState.SUCCEEDED.value))
             if total_rej > 0 and total_ok == 0 and not staged:
                 await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
                 blocked_all = True
@@ -320,42 +436,84 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 if total_rej > 0 and "根任务累计操作配额已耗尽" not in final_text:
                     final_text = f"{final_text.rstrip()}\n\n> ⚠️ 根任务累计操作配额已耗尽：本运行共 {total_rej} 次受限工具调用被拒。"
                 if outcome.checkpoint_id:
-                    prev_cur = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
-                    done_state = {**outcome.state.to_state_json(), "cursor": StepCursor(phase=CursorPhase.COMPLETED, acked_steer_count=max(0,
-                        int(prev_cur.get("acked_steer_count") or 0)), acked_inbox_seq=max(0, int(prev_cur.get("acked_inbox_seq") or 0)),
-                        model_steps_used=max(0, int(prev_cur.get("model_steps_used") or 0)), completion_guard_retries=outcome.state.completion_guard_retries,
-                        guard_checked=True).to_dict()}
-                    if (await db.execute(update(RunStepSnapshot).where(RunStepSnapshot.id == outcome.checkpoint_id, RunStepSnapshot.run_id == ctx.run_id,
-                        RunStepSnapshot.is_deleted == 0).values(node_name="completed",
-                        state_json=done_state).execution_options(synchronize_session=False))).rowcount != 1:
+                    pc = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
+                    done_state = {
+                        **outcome.state.to_state_json(),
+                        "cursor": StepCursor(
+                            phase=CursorPhase.COMPLETED,
+                            acked_steer_count=max(0, int(pc.get("acked_steer_count") or 0)),
+                            acked_inbox_seq=max(0, int(pc.get("acked_inbox_seq") or 0)),
+                            model_steps_used=max(0, int(pc.get("model_steps_used") or 0)),
+                            completion_guard_retries=outcome.state.completion_guard_retries,
+                            guard_checked=True,
+                        ).to_dict(),
+                    }
+                    if (
+                        await db.execute(
+                            update(RunStepSnapshot)
+                            .where(RunStepSnapshot.id == outcome.checkpoint_id, RunStepSnapshot.run_id == ctx.run_id, RunStepSnapshot.is_deleted == 0)
+                            .values(node_name="completed", state_json=done_state)
+                            .execution_options(synchronize_session=False)
+                        )
+                    ).rowcount != 1:
                         raise RunConflictError("候选步骤快照不存在或已失效")
                 settled_states = {ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value}
-                resolved_tuple = tuple({"action_id": a.id, "tool_name": a.tool_name, "state": a.state,
-                    "step_seq": int(a.step_seq)} for a in all_actions if a.state in settled_states)
-                unresolved_tuple = tuple(build_reconciliation_action_item(a) for a in all_actions if a.state not in settled_states)
                 final_payload = FinalResult(
-                    answer=final_text, final_checkpoint_id=outcome.checkpoint_id,
-                    resolved_actions=resolved_tuple, deliverables=tuple(dict(i) for i in staged),
-                    unresolved_effects=unresolved_tuple,
-                    completion_evidence={"guard_checked": True, "completion_guard_retries": int(outcome.state.completion_guard_retries),
-                        "step_index": int(outcome.step_index)},
-                    usage={"model_call_count": int(cur.model_call_count or 0), "tool_call_count": int(cur.tool_call_count or 0),
-                        "total_tokens": int(cur.reported_total_tokens or 0), "input_tokens": int(cur.reported_input_tokens or 0),
-                        "output_tokens": int(cur.reported_output_tokens or 0)},
+                    answer=final_text,
+                    final_checkpoint_id=outcome.checkpoint_id,
+                    resolved_actions=tuple(
+                        {"action_id": a.id, "tool_name": a.tool_name, "state": a.state, "step_seq": int(a.step_seq)}
+                        for a in all_actions
+                        if a.state in settled_states
+                    ),
+                    deliverables=tuple(dict(i) for i in staged),
+                    unresolved_effects=tuple(build_reconciliation_action_item(a) for a in all_actions if a.state not in settled_states),
+                    completion_evidence={
+                        "guard_checked": True,
+                        "completion_guard_retries": int(outcome.state.completion_guard_retries),
+                        "step_index": int(outcome.step_index),
+                    },
+                    usage={
+                        "model_call_count": int(cur.model_call_count or 0),
+                        "tool_call_count": int(cur.tool_call_count or 0),
+                        "total_tokens": int(cur.reported_total_tokens or 0),
+                        "input_tokens": int(cur.reported_input_tokens or 0),
+                        "output_tokens": int(cur.reported_output_tokens or 0),
+                    },
                 )
                 final_run = await complete_run(db, ctx.run_id, ctx.attempt, final_result=final_payload, artifact_settings=ctx.settings.artifact)
                 await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)
     if blocked_all:
-        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED,
-            catalog_model=ctx.catalog_model, state=outcome.state, parent_checkpoint_id=outcome.checkpoint_id, step_index=outcome.step_index,
-            partial_text=final_text, metadata=ctx.runtime_config.snapshot_metadata())
-    if final_run is not None and final_run.state == RunState.COMPLETED and callable(commit_fn := getattr(workspace_tools,
-        "commit_completed_isolated_workspace_outputs", None)):
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.attempt,
+            RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED,
+            catalog_model=ctx.catalog_model,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            step_index=outcome.step_index,
+            partial_text=final_text,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
+    if (
+        final_run is not None
+        and final_run.state == RunState.COMPLETED
+        and callable(commit_fn := getattr(workspace_tools, "commit_completed_isolated_workspace_outputs", None))
+    ):
         try:
-            await commit_fn(ctx.sessions, ctx.run_id, expected_checkpoint_id=outcome.checkpoint_id,
-                declared_output_paths=[str(i["source_path"]) for i in staged if isinstance(i, Mapping) and isinstance(i.get("source_path"),
-                str) and i["source_path"].strip()], workspace_or_caps=ctx.resolved_toolset.capabilities, attempt=ctx.attempt, settings=ctx.settings)
+            await commit_fn(
+                ctx.sessions,
+                ctx.run_id,
+                expected_checkpoint_id=outcome.checkpoint_id,
+                declared_output_paths=[
+                    str(i["source_path"]) for i in staged if isinstance(i, Mapping) and isinstance(i.get("source_path"), str) and i["source_path"].strip()
+                ],
+                workspace_or_caps=ctx.resolved_toolset.capabilities,
+                attempt=ctx.attempt,
+                settings=ctx.settings,
+            )
         except Exception as exc:
             logger.warning("隔离子代理终态输出提交失败 run_id={} err={}", ctx.run_id, type(exc).__name__)
     await notify_run_event(ctx.run_id, terminal=True)

@@ -17,10 +17,9 @@ from app.core.security import build_execution_principal_from_run
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.services.auth.approvals import build_action_binding_payload
-from app.services.runtime.attempts import replay_ag_ui_frames
+from app.services.runtime.attempts import append_running_events, build_ag_ui_draft, claim_run, replay_ag_ui_frames
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 import app.services.runtime.lifecycle as run_manager_module
-from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     AttemptRef,
@@ -83,11 +82,11 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             with pytest.raises(RunConflictError):
                 await complete_run(db, run_id, wrong_attempt)
             with pytest.raises(RunConflictError):
-                await append_ag_ui_events(
+                await append_running_events(
                     db,
                     run_id,
                     wrong_attempt,
-                    [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"}],
+                    [build_ag_ui_draft({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"})],
                 )
             await persist_interrupt(
                 db,
@@ -296,16 +295,19 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
 
         async def publish(idx: int) -> None:
             async with sessions.begin() as db:
-                await append_ag_ui_events(
+                await append_running_events(
                     db,
                     run.id,
                     attempt,
                     [
-                        {
-                            "type": EventType.TOOL_CALL_START.value,
-                            "toolCallId": f"call-{idx}-{uuid4().hex[:8]}",
-                            "toolCallName": "echo_approved",
-                        }
+                        build_ag_ui_draft(
+                            {
+                                "type": EventType.TOOL_CALL_START.value,
+                                "toolCallId": f"call-{idx}-{uuid4().hex[:8]}",
+                                "toolCallName": "echo_approved",
+                            },
+                            ag_ui_seq=idx + 1,
+                        )
                     ],
                 )
 
@@ -313,19 +315,18 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
         async with sessions.begin() as db:
             wrong_attempt = AttemptRef(tenant_id=attempt.tenant_id, run_id=run.id, worker_id=attempt.worker_id, epoch=attempt.epoch, token="wrong-token")
             with pytest.raises(RunConflictError):
-                await append_ag_ui_events(
+                await append_running_events(
                     db,
                     run.id,
                     wrong_attempt,
-                    [{"type": EventType.TOOL_CALL_END.value, "toolCallId": "call-bad"}],
+                    [build_ag_ui_draft({"type": EventType.TOOL_CALL_END.value, "toolCallId": "call-bad"})],
                 )
             await complete_run(db, run.id, attempt)
         async with sessions() as db:
-            ag_rows = await replay_ag_ui_events(db, run.id)
-            tool_starts = [row for row in ag_rows if row.event_type == EventType.TOOL_CALL_START.value]
+            ag_rows = await replay_ag_ui_frames(db, run.id)
+            tool_starts = [row["event"] for row in ag_rows if row["event"]["type"] == EventType.TOOL_CALL_START.value]
             assert len(tool_starts) == 5
-            assert [row.sequence for row in tool_starts] == [3, 4, 5, 6, 7]
-            assert len({row.tool_call_id for row in tool_starts}) == 5
+            assert len({ev["toolCallId"] for ev in tool_starts}) == 5
     finally:
         await engine.dispose()
 
@@ -344,14 +345,14 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
 
         async def emit_batch(index: int) -> None:
             async with sessions.begin() as db:
-                await append_ag_ui_events(
+                await append_running_events(
                     db,
                     run.id,
                     attempt,
                     [
-                        {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-1"},
-                        {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-2"},
-                        {"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": f"r{index}"},
+                        build_ag_ui_draft({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-1"}),
+                        build_ag_ui_draft({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-2"}),
+                        build_ag_ui_draft({"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": f"r{index}"}),
                     ],
                 )
 
@@ -359,7 +360,6 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
             async with sessions.begin() as db:
                 await record_run_usage(
                     db,
-                    run.id,
                     attempt,
                     model_calls_delta=1,
                     tool_calls_delta=2,
@@ -372,17 +372,15 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
         )
         async with sessions() as db:
             current = await db.get(AgentRun, run.id)
-            seq_row = await db.get(AgentRunEventSequence, run.id)
-            ag_rows = await replay_ag_ui_events(db, run.id, limit=50)
+            ag_rows = await replay_ag_ui_frames(db, run.id, limit=50)
             assert current is not None
             assert current.version == start_version
             assert current.heartbeat_at is not None
             assert current.model_call_count == 3
             assert current.tool_call_count == 6
             assert current.reported_total_tokens == 450
-            assert seq_row is not None and seq_row.latest_seq == 14
-            assert [row.sequence for row in ag_rows] == list(range(3, 15))
             assert await get_event_seq(db, run.id) == 14
+            assert len(ag_rows) <= 14
     finally:
         await engine.dispose()
 

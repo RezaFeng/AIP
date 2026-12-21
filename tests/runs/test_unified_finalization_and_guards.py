@@ -359,9 +359,7 @@ async def test_four_fault_points_produce_identical_final_outcome(
                     await db.execute(update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == f"w-{mode}").values(last_seen_at=now - timedelta(seconds=120)))
                 c, r = await reconcile_and_recover_expired_runs(sessions, stale_seconds=30)
                 assert c == 0 and r == 1
-                recovery_model = ScriptedChatModel(
-                    [] if is_after_deliv else [ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）")])]
-                )
+                recovery_model = ScriptedChatModel([] if is_after_deliv else [ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）")])])
                 done = await execute_text_run(sessions, run.id, recovery_model, resolve_tools=_resolve_tools, settings=settings)
                 assert done.state == RunState.COMPLETED
                 assert len(recovery_model.seen_messages) == (0 if is_after_deliv else 1)
@@ -391,13 +389,7 @@ async def test_four_fault_points_produce_identical_final_outcome(
                 final_run = await db.get(AgentRun, run.id)
                 sess = await db.get(AgentSession, sess_id)
                 arts = list(
-                    (
-                        await db.scalars(
-                            select(Artifact)
-                            .where(Artifact.run_id == run.id, Artifact.is_deleted == 0)
-                            .order_by(Artifact.filename.asc())
-                        )
-                    ).all()
+                    (await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.is_deleted == 0).order_by(Artifact.filename.asc()))).all()
                 )
                 pub_events = list(
                     (
@@ -637,8 +629,13 @@ async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_worksp
         await _seed_user_and_session(sessions, session_id="sess-cancel-art", thread_id="th-cancel-art")
         async with sessions.begin() as db:
             r1 = await create_run(
-                db, 1, thread_id="th-cancel-art", session_id="sess-cancel-art",
-                agent_system_prompt="", agent_max_output_tokens=None, input_text="生成后被取消",
+                db,
+                1,
+                thread_id="th-cancel-art",
+                session_id="sess-cancel-art",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="生成后被取消",
             )
         async with sessions() as db:
             r1_row = await db.get(AgentRun, r1.id)
@@ -696,8 +693,13 @@ async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_worksp
         await _seed_user_and_session(sessions, session_id="sess-unrec", thread_id="th-unrec")
         async with sessions.begin() as db:
             r2 = await create_run(
-                db, 1, thread_id="th-unrec", session_id="sess-unrec",
-                agent_system_prompt="", agent_max_output_tokens=None, input_text="临时工作区丢失",
+                db,
+                1,
+                thread_id="th-unrec",
+                session_id="sess-unrec",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="临时工作区丢失",
             )
 
         async def _raise_unrec(*_args, **_kwargs):

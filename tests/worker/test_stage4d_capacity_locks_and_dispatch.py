@@ -151,7 +151,7 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     try:
         async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+            await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     except Exception as exc:
         await admin_engine.dispose()
         pytest.skip(f"PostgreSQL 不可用，跳过 PG 16 屏障并发验证: {exc}")
@@ -360,9 +360,7 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
             assert replayed.deduplicated is True
             assert replayed.dispatch_id == winner_out.dispatch_id  # type: ignore[attr-defined]
             assert replayed.run_id == winner_out.run_id  # type: ignore[attr-defined]
-            total_dispatches = int(
-                await db.scalar(select(func.count(AutomationDispatch.id)).where(AutomationDispatch.automation_id == auto_id)) or 0
-            )
+            total_dispatches = int(await db.scalar(select(func.count(AutomationDispatch.id)).where(AutomationDispatch.automation_id == auto_id)) or 0)
             assert total_dispatches == 1
 
         # 场景 4：Worker 停机租约过期后被接管，旧 Worker 持有旧 AttemptRef 的延迟写入被 1B/1D 围栏严格拒绝
@@ -372,9 +370,7 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
                 w_old = await claim_run(db, winner_run_id, worker_id="w-dying")
                 old_attempt = attempt_from_run(w_old)
                 await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == winner_run_id)
-                    .values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=120))
+                    update(AgentRun).where(AgentRun.id == winner_run_id).values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=120))
                 )
                 await recover_orphaned_run(db, winner_run_id)
                 w_new = await claim_run(db, winner_run_id, worker_id="w-takeover")

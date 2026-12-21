@@ -47,7 +47,6 @@ from app.services.runtime.lifecycle import (
 from app.services.runtime.steps import set_run_execution_phase
 from app.services.runtime.streaming import bus as bus_module
 from app.services.runtime.streaming import sse as sse_module
-from app.services.runtime.attempts import replay_ag_ui_frames
 from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
     register_ag_ui_delivery_hook,
@@ -180,7 +179,7 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             await complete_run(db, run_id, attempt, final_text=expected_text)
 
         async with env.sessions() as db:
-            # 25 个文本增量块仅落库 1 条折叠行，且携带 start + lens 元数据
+            # 25 个文本增量块仅落库 1 条合并行（ag_ui_chunks 列已随简化退役）
             text_rows = list(
                 (
                     await db.scalars(
@@ -197,11 +196,6 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             folded = text_rows[0]
             assert folded.content == expected_text
             assert folded.ag_ui_seq is not None
-            assert isinstance(folded.ag_ui_chunks, dict)
-            lens = folded.ag_ui_chunks["lens"]
-            assert len(lens) >= 20
-            assert sum(lens) == len(expected_text)
-            assert folded.ag_ui_seq == folded.ag_ui_chunks["start"] + len(lens) - 1
 
             # 思考块同样仅落库 1 条折叠行
             reason_rows = list(
@@ -332,9 +326,7 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
         assert [seq for seq, _ in fallback_frames] == list(range(mid_cursor + 1, total_frames + 1))
 
         # 拼接前 mid_cursor 帧 + 续传帧，文本与完整原文完全一致
-        prefix_text = "".join(
-            f["event"]["delta"] for f in full_frames[:mid_cursor] if f["event"].get("type") == "TEXT_MESSAGE_CONTENT"
-        )
+        prefix_text = "".join(f["event"]["delta"] for f in full_frames[:mid_cursor] if f["event"].get("type") == "TEXT_MESSAGE_CONTENT")
         hit_suffix = "".join(ev["delta"] for _, ev in hit_frames if ev.get("type") == "TEXT_MESSAGE_CONTENT")
         fb_suffix = "".join(ev["delta"] for _, ev in fallback_frames if ev.get("type") == "TEXT_MESSAGE_CONTENT")
         assert prefix_text + hit_suffix == expected_text
@@ -434,7 +426,6 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                         content=ev.get("delta"),
                         details=ev,
                         ag_ui_seq=idx + 1,
-                        ag_ui_chunks=None,
                     )
                 )
             # 额外插入一条 ag_ui_seq=None 的历史遗留噪声行，验证单轨查询不再做 NULL 探测兜底
@@ -448,7 +439,6 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                     content="未回填噪声",
                     details={"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-plain", "delta": "未回填噪声", "timestamp": ts},
                     ag_ui_seq=None,
-                    ag_ui_chunks=None,
                 )
             )
 
@@ -463,7 +453,6 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                         state=RunState.RUNNING,
                         details={"type": "RUN_STARTED", "threadId": modern_run.thread_id, "runId": modern_run.id, "timestamp": ts, "protocolVersion": "1.0"},
                         ag_ui_seq=1,
-                        ag_ui_chunks=None,
                     ),
                     AgentRunEvent(
                         run_id=modern_run.id,
@@ -473,7 +462,6 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                         state=RunState.RUNNING,
                         details={"type": "TEXT_MESSAGE_START", "messageId": "m-mod", "role": "assistant", "timestamp": ts},
                         ag_ui_seq=2,
-                        ag_ui_chunks=None,
                     ),
                     AgentRunEvent(
                         run_id=modern_run.id,
@@ -483,8 +471,7 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                         state=RunState.RUNNING,
                         content="新版折叠文本",
                         details={"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-mod", "delta": "新版折叠文本", "timestamp": ts},
-                        ag_ui_seq=5,
-                        ag_ui_chunks={"start": 3, "lens": [2, 2, 2]},
+                        ag_ui_seq=3,
                     ),
                     AgentRunEvent(
                         run_id=modern_run.id,
@@ -493,8 +480,7 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                         event_type="TEXT_MESSAGE_END",
                         state=RunState.RUNNING,
                         details={"type": "TEXT_MESSAGE_END", "messageId": "m-mod", "timestamp": ts},
-                        ag_ui_seq=6,
-                        ag_ui_chunks=None,
+                        ag_ui_seq=4,
                     ),
                 ]
             )
@@ -502,8 +488,8 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
 
         async with env.sessions() as db:
             assert await max_ag_ui_seq(db, plain_id) == 6
-            assert await max_ag_ui_seq(db, modern_id) == 6
-            assert await max_ag_ui_seqs_batch(db, [plain_id, modern_id]) == {plain_id: 6, modern_id: 6}
+            assert await max_ag_ui_seq(db, modern_id) == 4
+            assert await max_ag_ui_seqs_batch(db, [plain_id, modern_id]) == {plain_id: 6, modern_id: 4}
 
             plain_frames = await replay_ag_ui_frames(db, plain_id, after=0, limit=200)
             assert [f["sequence"] for f in plain_frames] == [1, 2, 3, 4, 5, 6]
@@ -513,8 +499,8 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
             assert [f["sequence"] for f in plain_mid] == [4, 5]
 
             modern_frames = await replay_ag_ui_frames(db, modern_id)
-            assert [f["sequence"] for f in modern_frames] == [1, 2, 3, 4, 5, 6]
-            assert [f["event"]["delta"] for f in modern_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["新版", "折叠", "文本"]
+            assert [f["sequence"] for f in modern_frames] == [1, 2, 3, 4]
+            assert [f["event"]["delta"] for f in modern_frames if f["event"]["type"] == "TEXT_MESSAGE_CONTENT"] == ["新版折叠文本"]
 
             by_runs = await load_ag_ui_frames_by_runs(db, [plain_id, modern_id])
             assert by_runs[plain_id] == plain_frames

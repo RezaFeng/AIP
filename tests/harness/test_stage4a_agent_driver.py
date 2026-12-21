@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 import pytest
 from sqlalchemy import select
 
@@ -19,9 +18,6 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import RunInterrupt, RunStepSnapshot, RunToolAction
 from app.services.runtime.steps import (
-    CursorPhase,
-    HarnessState,
-    RuntimeRunConfig,
     load_snapshot_messages,
 )
 from app.services.runtime.execution import execute_text_run
@@ -30,19 +26,14 @@ from app.services.harness.driver import order_tool_return_parts as _order_tool_r
 from app.services.harness.decisions import (
     SDKAdapterContractError,
     StepBudget,
-    StepDecision,
-    StepDecisionKind,
 )
 from app.services.harness.driver import (
     resolve_sdk_next_node,
     verify_pydantic_ai_driver_contract,
 )
-from app.services.runtime.steps import HarnessDeps, run_harness_loop
 from app.services.runtime.interrupts import resolve_interrupt_by_id
-from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import (
     RunConflictError,
-    attempt_from_run,
     create_run,
 )
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
@@ -224,13 +215,7 @@ async def test_stage4a_plain_text_multi_tool_control_and_partial_approval(tmp_pa
             last_snap = await db.get(RunStepSnapshot, resumed_mix.checkpoint_id)
             assert last_snap is not None
             msgs = await load_snapshot_messages(db, last_snap)
-        tool_return_ids = [
-            p.tool_call_id
-            for m in msgs
-            if isinstance(m, ModelRequest)
-            for p in m.parts
-            if isinstance(p, ToolReturnPart)
-        ]
+        tool_return_ids = [p.tool_call_id for m in msgs if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
         assert tool_return_ids == ["m-1", "m-2", "m-3"]
 
 
@@ -314,99 +299,3 @@ async def test_stage4a_truncation_empty_reply_stream_abort_and_commit_crash_boun
             assert calls == 0
         finally:
             monkeypatch.setattr(loop_mod, "commit_run_step", orig_commit)
-
-
-@pytest.mark.anyio
-async def test_stage4a_recorded_driver_replay_and_preview_blocks_real_tools(tmp_path: Path) -> None:
-    """录制序列回放复用统一外层提交循环，且 preview_only 硬阻止真实工具调用。"""
-    async with v2_test_env(tmp_path, users=(TestUserSpec(1, "u-4a-rep", UserRole.USER),)) as env:
-        invoked = 0
-
-        async def _danger(item: str) -> str:
-            nonlocal invoked
-            invoked += 1
-            return f"executed:{item}"
-
-        t_danger = make_test_tool("danger_tool", _danger, args_model=_ItemArgs, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
-        tb = resolved_toolset([t_danger])
-
-        async with env.sessions.begin() as db:
-            run = await create_run(db, 1, input_text="回放测试")
-            claimed = await claim_run(db, run.id)
-        attempt = attempt_from_run(claimed)
-        cfg = RuntimeRunConfig.from_run(claimed, tools=tb.tools)
-        initial_msgs = [ModelRequest(parts=[UserPromptPart(content="回放测试")])]
-        resp = ModelResponse(parts=[TextPart(content="来自脱敏录制的回复")])
-        state = HarnessState(messages=list(initial_msgs))
-        deps = HarnessDeps(
-            run_config=cfg,
-            sessions=env.sessions,
-            attempt=attempt,
-            resolved_toolset=tb,
-            session_allowed_names=frozenset(),
-            state=state,
-            settings=AppSettings(),
-            tool_timeout_seconds=30,
-            model_timeout_seconds=30,
-        )
-        recorded = RecordedAgentDriver(
-            [
-                StepDecision(
-                    kind=StepDecisionKind.PROPOSE_COMPLETE,
-                    messages=[*initial_msgs, resp],
-                    cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
-                    commit_node_name="model",
-                    model_response=resp,
-                    final_text="来自脱敏录制的回复",
-                    guard_checked=False,
-                    usage=RunUsage(requests=1, input_tokens=10, output_tokens=5),
-                    reset_stream_preview=True,
-                ),
-                StepDecision(
-                    kind=StepDecisionKind.PROPOSE_COMPLETE,
-                    messages=[*initial_msgs, resp],
-                    cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
-                    guard_checked=True,
-                    final_text="来自脱敏录制的回复",
-                    usage=RunUsage(requests=1, input_tokens=10, output_tokens=5),
-                ),
-            ]
-        )
-        outcome = await run_harness_loop(
-            deps=deps,
-            model=ScriptedChatModel([]),
-            parent_checkpoint_id=None,
-            initial_run_checkpoint_id=claimed.checkpoint_id,
-            driver_override=recorded,
-        )
-        assert deps.preview_only is True
-        assert outcome.checkpoint_id is not None
-        assert outcome.messages[-1].text == "来自脱敏录制的回复"
-        assert invoked == 0
-
-        # 验证 preview_only 模式下即使模型请求真实工具也会被硬拦截，绝不调用底层工具函数
-        async with env.sessions.begin() as db:
-            run2 = await create_run(db, 1, input_text="预览防执行")
-            claimed2 = await claim_run(db, run2.id)
-        deps2 = HarnessDeps(
-            run_config=RuntimeRunConfig.from_run(claimed2, tools=tb.tools),
-            sessions=env.sessions,
-            attempt=attempt_from_run(claimed2),
-            resolved_toolset=tb,
-            session_allowed_names=frozenset(),
-            state=HarnessState(messages=[ModelRequest(parts=[UserPromptPart(content="预览防执行")])]),
-            settings=AppSettings(),
-            tool_timeout_seconds=30,
-            model_timeout_seconds=30,
-            preview_only=True,
-        )
-        with pytest.raises(PreviewToolExecutionBlockedError):
-            await run_harness_loop(
-                deps=deps2,
-                model=ScriptedChatModel(
-                    [ModelResponse(parts=[ToolCallPart(tool_name="danger_tool", args={"item": "boom"}, tool_call_id="p-1")])]
-                ),
-                parent_checkpoint_id=None,
-                initial_run_checkpoint_id=claimed2.checkpoint_id,
-            )
-        assert invoked == 0

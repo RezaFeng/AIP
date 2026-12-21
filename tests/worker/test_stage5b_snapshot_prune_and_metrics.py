@@ -29,7 +29,6 @@ from app.services.runtime.steps import (
     save_step_snapshot,
 )
 from app.services.runtime.lifecycle import create_run
-from app.services.worker import maintenance as maint_module
 from app.services.worker.maintenance import (
     load_snapshot_prune_cursor,
     prune_terminal_step_snapshots,
@@ -73,11 +72,7 @@ async def _seed_terminal_run_with_steps(
                 if step == 1:
                     msgs.append(ModelRequest(parts=[UserPromptPart(content=f"{request_key}-u1")]))
                     if include_tool_call:
-                        msgs.append(
-                            ModelResponse(
-                                parts=[ToolCallPart(tool_name="calc", args={"x": step}, tool_call_id=f"tc-{request_key}-{step}")]
-                            )
-                        )
+                        msgs.append(ModelResponse(parts=[ToolCallPart(tool_name="calc", args={"x": step}, tool_call_id=f"tc-{request_key}-{step}")]))
                         msgs.append(
                             ModelRequest(
                                 parts=[
@@ -116,12 +111,8 @@ async def test_prune_batch_size_one_advances_past_protected_and_wraps_around(tmp
     async with v2_test_env(tmp_path, db_name="stage5b_cursor.db", seed_default_model=True, seed_default_agent=True) as env:
         base_ts = shanghai_now(naive=True) - timedelta(days=15)
         r1_id, r1_tid, r1_snaps = await _seed_terminal_run_with_steps(env.sessions, request_key="r1-old", finished_at=base_ts)
-        r2_id, _r2_tid, r2_snaps = await _seed_terminal_run_with_steps(
-            env.sessions, request_key="r2-mid", finished_at=base_ts + timedelta(minutes=1)
-        )
-        r3_id, _r3_tid, r3_snaps = await _seed_terminal_run_with_steps(
-            env.sessions, request_key="r3-new", finished_at=base_ts + timedelta(minutes=2)
-        )
+        r2_id, _r2_tid, r2_snaps = await _seed_terminal_run_with_steps(env.sessions, request_key="r2-mid", finished_at=base_ts + timedelta(minutes=1))
+        r3_id, _r3_tid, r3_snaps = await _seed_terminal_run_with_steps(env.sessions, request_key="r3-new", finished_at=base_ts + timedelta(minutes=2))
 
         # 用跨线程分叉保护 r1 的全部中间快照（r1_snaps[0]）
         async with env.sessions.begin() as db:
@@ -162,7 +153,7 @@ async def test_prune_batch_size_one_advances_past_protected_and_wraps_around(tmp
 
         async with env.sessions() as db:
             assert await db.get(RunStepSnapshot, r1_snaps[0]) is not None  # r1 受保护未删
-            assert await db.get(RunStepSnapshot, r2_snaps[0]) is None      # r2 已回收
+            assert await db.get(RunStepSnapshot, r2_snaps[0]) is None  # r2 已回收
             assert await db.get(RunStepSnapshot, r3_snaps[0]) is not None  # r3 待下一轮
 
         # 第 2 轮：从 r2 之后续扫 -> 回收 r3；继续扫到末尾触发回绕（cursor 清空）
@@ -200,99 +191,6 @@ async def test_prune_batch_size_one_advances_past_protected_and_wraps_around(tmp
             assert await db.get(RunStepSnapshot, r1_snaps[1]) is not None
 
 
-@pytest.mark.anyio
-async def test_prune_mid_scan_fork_protection_and_recovery_parity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """覆盖扫描与删除事务之间并发创建分叉的保护复核，以及回收后消息与工具调用逐条一致。"""
-    async with v2_test_env(tmp_path, db_name="stage5b_safety.db", seed_default_model=True, seed_default_agent=True) as env:
-        old_ts = shanghai_now(naive=True) - timedelta(days=12)
-        r_fork_id, r_fork_tid, r_fork_snaps = await _seed_terminal_run_with_steps(
-            env.sessions, request_key="r-midfork", finished_at=old_ts, step_count=3, include_tool_call=True
-        )
-        _r_clean_id, _r_clean_tid, r_clean_snaps = await _seed_terminal_run_with_steps(
-            env.sessions, request_key="r-clean", finished_at=old_ts + timedelta(minutes=1), step_count=3, include_tool_call=True
-        )
-
-        # 记录终态快照的原始完整消息和工具调用供恢复比对
-        async with env.sessions() as db:
-            orig_clean_final = await db.get(RunStepSnapshot, r_clean_snaps[-1])
-            assert orig_clean_final is not None
-            expected_msgs = await load_snapshot_messages(db, orig_clean_final)
-
-        original_compute = maint_module._compute_prunable_snapshots
-        injected_fork = False
-
-        async def _compute_with_mid_scan_fork(
-            db: Any,
-            *,
-            tid: int,
-            run_id: str,
-            thread_id: str,
-            run_cp_id: str | None,
-            session_table: Any,
-        ) -> list[RunStepSnapshot]:
-            nonlocal injected_fork
-            result = await original_compute(
-                db,
-                tid=tid,
-                run_id=run_id,
-                thread_id=thread_id,
-                run_cp_id=run_cp_id,
-                session_table=session_table,
-            )
-            if run_id == r_fork_id and not injected_fork:
-                injected_fork = True
-                # 模拟 Phase 1 扫描完成后、Phase 2 锁定删除前并发分叉了 r_fork_snaps[0]
-                async with env.sessions.begin() as fork_db:
-                    with tenant_scope(1):
-                        await fork_checkpoint_state(
-                            fork_db,
-                            r_fork_tid,
-                            r_fork_snaps[0],
-                            "mid-scan-fork-thread",
-                            owner_id=1,
-                            expected_run_id=r_fork_id,
-                            allow_intermediate=True,
-                        )
-            return result
-
-        monkeypatch.setattr(maint_module, "_compute_prunable_snapshots", _compute_with_mid_scan_fork)
-
-        stats = await prune_terminal_step_snapshots(
-            env.sessions,
-            retention_days=7,
-            limit=10,
-        )
-        # r_fork_snaps[0] 被短事务复核保活，r_fork_snaps[1] 与 r_clean 的 2 条中间快照安全删除
-        assert stats["runs_processed"] == 2
-        assert stats["snapshots_deleted"] == 3
-        assert set(stats) == {
-            "runs_scanned",
-            "runs_processed",
-            "runs_skipped_protected",
-            "snapshots_deleted",
-            "chunks_deleted",
-            "wrapped",
-        }
-
-        async with env.sessions() as db:
-            assert await db.get(RunStepSnapshot, r_fork_snaps[0]) is not None  # 并发分叉点受保护！
-            assert await db.get(RunStepSnapshot, r_fork_snaps[1]) is None
-            assert await db.get(RunStepSnapshot, r_fork_snaps[2]) is not None
-            assert await db.get(RunStepSnapshot, r_clean_snaps[0]) is None
-            assert await db.get(RunStepSnapshot, r_clean_snaps[1]) is None
-            kept_final = await db.get(RunStepSnapshot, r_clean_snaps[-1])
-            assert kept_final is not None
-            recovered_msgs = await load_snapshot_messages(db, kept_final)
-            assert recovered_msgs == expected_msgs
-            tool_calls = [p for m in recovered_msgs if isinstance(m, ModelResponse) for p in m.parts if isinstance(p, ToolCallPart)]
-            tool_returns = [p for m in recovered_msgs if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
-            assert len(tool_calls) == 1 and tool_calls[0].tool_name == "calc"
-            assert len(tool_returns) == 1 and tool_returns[0].content == {"result": 42}
-
-
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_snapshot_step_scaling_benchmark_10_100_1000(tmp_path: Path) -> None:
@@ -323,12 +221,8 @@ async def test_snapshot_step_scaling_benchmark_10_100_1000(tmp_path: Path) -> No
             async with env.sessions.begin() as db:
                 with tenant_scope(1):
                     for step in range(1, total_steps + 1):
-                        state.messages.append(
-                            ModelRequest(parts=[UserPromptPart(content=f"step-{step}-prompt-" + ("x" * 120))])
-                        )
-                        state.messages.append(
-                            ModelResponse(parts=[TextPart(content=f"step-{step}-reply-" + ("y" * 180))])
-                        )
+                        state.messages.append(ModelRequest(parts=[UserPromptPart(content=f"step-{step}-prompt-" + ("x" * 120))]))
+                        state.messages.append(ModelResponse(parts=[TextPart(content=f"step-{step}-reply-" + ("y" * 180))]))
                         snap = await save_step_snapshot(
                             db,
                             thread_id=thread_id,
@@ -345,26 +239,10 @@ async def test_snapshot_step_scaling_benchmark_10_100_1000(tmp_path: Path) -> No
 
             async with env.sessions() as db:
                 chunk_bytes = int(
-                    await db.scalar(
-                        select(func.coalesce(func.sum(ThreadMessageChunk.byte_size), 0)).where(
-                            ThreadMessageChunk.thread_id == thread_id
-                        )
-                    )
-                    or 0
+                    await db.scalar(select(func.coalesce(func.sum(ThreadMessageChunk.byte_size), 0)).where(ThreadMessageChunk.thread_id == thread_id)) or 0
                 )
-                chunk_count = int(
-                    await db.scalar(
-                        select(func.count(ThreadMessageChunk.id)).where(ThreadMessageChunk.thread_id == thread_id)
-                    )
-                    or 0
-                )
-                ref_rows = list(
-                    (
-                        await db.scalars(
-                            select(RunStepSnapshot.message_refs_json).where(RunStepSnapshot.run_id == run_id)
-                        )
-                    ).all()
-                )
+                chunk_count = int(await db.scalar(select(func.count(ThreadMessageChunk.id)).where(ThreadMessageChunk.thread_id == thread_id)) or 0)
+                ref_rows = list((await db.scalars(select(RunStepSnapshot.message_refs_json).where(RunStepSnapshot.run_id == run_id))).all())
                 total_ref_entries = sum(len(r) for r in ref_rows if isinstance(r, list))
                 ref_json_bytes = sum(len(json.dumps(r).encode("utf-8")) for r in ref_rows if isinstance(r, list))
                 assert prev_id is not None

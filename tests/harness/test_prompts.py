@@ -146,7 +146,7 @@ def test_build_system_prompt_keeps_static_prefix_invariant_and_includes_prompt_g
         "# 完整交付与收尾",
         "# 工具使用策略",
         "write_plan",
-        "/workspace/output/",
+        "present_files",
         "search_tools",
         "# 当前运行时模型",
         "# 智能体指令",
@@ -155,7 +155,6 @@ def test_build_system_prompt_keeps_static_prefix_invariant_and_includes_prompt_g
         "规则B。",
         "in_progress",
         "update_task_status",
-        "update_task_statuses",
     ):
         assert expected in prompt_a
     assert "不要调用 write_plan" not in prompt_a
@@ -303,7 +302,7 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
             settings=AppSettings(),
             tool_timeout_seconds=30,
         )
-        deps.managed_tool_names = frozenset({"alpha_tool", "zeta_tool"})
+        assert deps.managed_tool_names == frozenset({"alpha_tool", "zeta_tool"})
 
         ctx = RunContext(deps=deps, model=ScriptedChatModel(responses=[ai_text("ok")]), usage=RunUsage(), messages=[])
         defs = [ToolDefinition(name="zeta_tool", description="z"), ToolDefinition(name="alpha_tool", description="a")]

@@ -86,8 +86,16 @@ async def test_unknown_tool_name_returns_self_healing_error_without_failing_run(
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
             db.add(AgentSession(id="s-unknown", owner_id=1, agent_id=1, thread_id="t-unknown", title="demo"))
             run = await create_run(
-                db, 1, input_text="check sandbox", agent_id=1, session_id="s-unknown", thread_id="t-unknown",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="check sandbox",
+                agent_id=1,
+                session_id="s-unknown",
+                thread_id="t-unknown",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
 
         async def resolve_tools(_db, _active_run: AgentRun):
@@ -133,16 +141,32 @@ async def test_incomplete_multi_step_runs_close_snapshot_and_preserve_tool_histo
 
         async with sessions.begin() as db:
             run1 = await create_run(
-                db, 1, input_text="先检查环境", agent_id=1, session_id="s-tape", thread_id="t-tape",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="先检查环境",
+                agent_id=1,
+                session_id="s-tape",
+                thread_id="t-tape",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         r1 = await execute_text_run(sessions, run1.id, ScriptedChatModel(responses=[ai_text("环境正常")]), resolve_tools=resolve_tools, settings=settings)
         assert r1.state == RunState.COMPLETED
 
         async with sessions.begin() as db:
             run2 = await create_run(
-                db, 1, input_text="写红楼梦大纲并暂存报告", agent_id=1, session_id="s-tape", thread_id="t-tape",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="写红楼梦大纲并暂存报告",
+                agent_id=1,
+                session_id="s-tape",
+                thread_id="t-tape",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_fail = ScriptedChatModel(
             responses=[
@@ -158,15 +182,31 @@ async def test_incomplete_multi_step_runs_close_snapshot_and_preserve_tool_histo
 
         async with sessions.begin() as db:
             run3 = await create_run(
-                db, 1, input_text="误触先停一下", agent_id=1, session_id="s-tape", thread_id="t-tape",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="误触先停一下",
+                agent_id=1,
+                session_id="s-tape",
+                thread_id="t-tape",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             await request_cancel(db, run3.id, 1)
 
         async with sessions.begin() as db:
             run4 = await create_run(
-                db, 1, input_text="继续", agent_id=1, session_id="s-tape", thread_id="t-tape",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="继续",
+                agent_id=1,
+                session_id="s-tape",
+                thread_id="t-tape",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_resume = ScriptedChatModel(responses=[ai_text("已衔接大纲并继续完成")])
         r4 = await execute_text_run(sessions, run4.id, model_resume, resolve_tools=resolve_tools, settings=settings)
@@ -200,15 +240,27 @@ async def test_cancelled_interrupt_dangling_tool_call_heals_cleanly(tmp_path: Pa
                 return f"wrote:{note}"
 
             guarded = make_test_tool(
-                "write_guarded", write_guarded, args_model=_WriteGuardedArgs,
-                requires_approval=True, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL,
+                "write_guarded",
+                write_guarded,
+                args_model=_WriteGuardedArgs,
+                requires_approval=True,
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
             )
             return resolved_toolset([guarded], interrupt_on={"write_guarded": True})
 
         async with sessions.begin() as db:
             run1 = await create_run(
-                db, 1, input_text="请执行审批写入", agent_id=1, session_id="s-hang", thread_id="t-hang",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="请执行审批写入",
+                agent_id=1,
+                session_id="s-hang",
+                thread_id="t-hang",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_wait = ScriptedChatModel(responses=[ai_tool_calls([{"id": "tc-dangling", "name": "write_guarded", "args": {"note": "v1"}}])])
         r1 = await execute_text_run(sessions, run1.id, model_wait, resolve_tools=resolve_tools, settings=settings)
@@ -217,8 +269,16 @@ async def test_cancelled_interrupt_dangling_tool_call_heals_cleanly(tmp_path: Pa
         async with sessions.begin() as db:
             await request_cancel(db, run1.id, 1)
             run2 = await create_run(
-                db, 1, input_text="继续", agent_id=1, session_id="s-hang", thread_id="t-hang",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="继续",
+                agent_id=1,
+                session_id="s-hang",
+                thread_id="t-hang",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
 
         model_next = ScriptedChatModel(responses=[ai_text("已识别上一轮未执行的写入并安全继续")])
@@ -246,8 +306,17 @@ async def test_streamed_run_delivery_exposes_auto_published_artifacts_in_session
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
             db.add(AgentSession(id="s-agui", owner_id=1, agent_id=1, thread_id="t-agui", title="demo"))
             run = await create_run(
-                db, 1, input_text="生成报告文件", agent_id=1, model_id=1, session_id="s-agui", thread_id="t-agui",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="生成报告文件",
+                agent_id=1,
+                model_id=1,
+                session_id="s-agui",
+                thread_id="t-agui",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
                 agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
             )
 
@@ -309,20 +378,42 @@ async def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
             db.add(AgentSession(id="s-pre-in", owner_id=1, agent_id=1, thread_id="t-pre-in", title="in-tape"))
             upload_art = Artifact(
-                id="u-contract-1", owner_id=1, run_id=None, source=ArtifactOrigin.UPLOAD, state="ready",
-                filename="contract.md", media_type="text/markdown", byte_size=len(doc_bytes),
-                sha256=hashlib.sha256(doc_bytes).hexdigest(), storage_key=doc_key, status=1, is_deleted=0,
+                id="u-contract-1",
+                owner_id=1,
+                run_id=None,
+                source=ArtifactOrigin.UPLOAD,
+                state="ready",
+                filename="contract.md",
+                media_type="text/markdown",
+                byte_size=len(doc_bytes),
+                sha256=hashlib.sha256(doc_bytes).hexdigest(),
+                storage_key=doc_key,
+                status=1,
+                is_deleted=0,
             )
             db.add(upload_art)
             run_in = await create_run(
-                db, 1, input_text="请核对违约责任第三条", agent_id=1, session_id="s-pre-in", thread_id="t-pre-in",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="请核对违约责任第三条",
+                agent_id=1,
+                session_id="s-pre-in",
+                thread_id="t-pre-in",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_in.id))
             db.add(
                 AgentMessageAttachment(
-                    message_id=msg_id, artifact_id=upload_art.id, position=0, filename=upload_art.filename,
-                    media_type=upload_art.media_type, byte_size=upload_art.byte_size, included_in_context=True,
+                    message_id=msg_id,
+                    artifact_id=upload_art.id,
+                    position=0,
+                    filename=upload_art.filename,
+                    media_type=upload_art.media_type,
+                    byte_size=upload_art.byte_size,
+                    included_in_context=True,
                 )
             )
 
@@ -336,8 +427,16 @@ async def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_
 
         async with sessions.begin() as db:
             followup = await create_run(
-                db, 1, input_text="继续", agent_id=1, session_id="s-pre-in", thread_id="t-pre-in",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="继续",
+                agent_id=1,
+                session_id="s-pre-in",
+                thread_id="t-pre-in",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_ok = ScriptedChatModel(responses=[ai_text("第三条违约金为合同总额5%。")])
         res = await execute_text_run(sessions, followup.id, model_ok, settings=settings)
@@ -393,16 +492,32 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
         # 1) 多拍第二拍中途断流
         async with sessions.begin() as db:
             run1 = await create_run(
-                db, 1, input_text="请帮我核对并总结配置项", agent_id=1, session_id="s-multi", thread_id="t-multi",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="请帮我核对并总结配置项",
+                agent_id=1,
+                session_id="s-multi",
+                thread_id="t-multi",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         r1 = await execute_text_run(sessions, run1.id, ScriptedChatModel(stream_factory=_multi_beat_stream), resolve_tools=resolve_tools, settings=settings)
         assert r1.state == RunState.FAILED
 
         async with sessions.begin() as db:
             run2 = await create_run(
-                db, 1, input_text="继续", agent_id=1, session_id="s-multi", thread_id="t-multi",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="继续",
+                agent_id=1,
+                session_id="s-multi",
+                thread_id="t-multi",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_ok1 = ScriptedChatModel(responses=[ai_text("第二项存在超时风险，已补齐结论。")])
         r2 = await execute_text_run(sessions, run2.id, model_ok1, resolve_tools=resolve_tools, settings=settings)
@@ -414,19 +529,40 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
         # 2) 流式超时保留前半段正文
         async with sessions.begin() as db:
             run_to = await create_run(
-                db, 1, input_text="请分析季度营收波动", agent_id=1, session_id="s-to", thread_id="t-to",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="请分析季度营收波动",
+                agent_id=1,
+                session_id="s-to",
+                thread_id="t-to",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         r_to = await execute_text_run(
-            sessions, run_to.id, ScriptedChatModel(stream_factory=_hanging_stream),
-            timeout_seconds=0.35, cancel_poll_seconds=0.05, cancel_watcher=make_single_run_cancel_watcher, settings=settings,
+            sessions,
+            run_to.id,
+            ScriptedChatModel(stream_factory=_hanging_stream),
+            timeout_seconds=0.35,
+            cancel_poll_seconds=0.05,
+            cancel_watcher=make_single_run_cancel_watcher,
+            settings=settings,
         )
         assert r_to.state == RunState.TIMED_OUT
 
         async with sessions.begin() as db:
             run_to2 = await create_run(
-                db, 1, input_text="继续", agent_id=1, session_id="s-to", thread_id="t-to",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="继续",
+                agent_id=1,
+                session_id="s-to",
+                thread_id="t-to",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
         model_ok2 = ScriptedChatModel(responses=[ai_text("后半段结论如下")])
         r_to2 = await execute_text_run(sessions, run_to2.id, model_ok2, settings=settings)

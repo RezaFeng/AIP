@@ -250,9 +250,7 @@ async def test_tool_error_allows_self_correction_and_clean_branch_after_failure(
                     raise ModelRetry("参数校验失败: project_id 必须以 p- 开头")
                 return f"project:{project_id}"
 
-            return resolved_toolset(
-                [make_test_tool("fetch_project", fetch_project, args_model=_ProjectIdArgs)]
-            )
+            return resolved_toolset([make_test_tool("fetch_project", fetch_project, args_model=_ProjectIdArgs)])
 
         model1 = ScriptedChatModel(
             responses=[
@@ -387,20 +385,52 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
             for sid, tid in (("s-rec", "t-rec"), ("s-fail", "t-fail"), ("s-ok", "t-ok"), ("s-osc", "t-osc")):
                 db.add(AgentSession(id=sid, owner_id=1, agent_id=1, thread_id=tid, title=sid))
             r_recover = await create_run(
-                db, 1, input_text="loop then recover", agent_id=1, session_id="s-rec", thread_id="t-rec",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="loop then recover",
+                agent_id=1,
+                session_id="s-rec",
+                thread_id="t-rec",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             r_fail = await create_run(
-                db, 1, input_text="ignore warning and fail", agent_id=1, session_id="s-fail", thread_id="t-fail",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="ignore warning and fail",
+                agent_id=1,
+                session_id="s-fail",
+                thread_id="t-fail",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             r_await = await create_run(
-                db, 1, input_text="incremental progress", agent_id=1, session_id="s-ok", thread_id="t-ok",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="incremental progress",
+                agent_id=1,
+                session_id="s-ok",
+                thread_id="t-ok",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             r_osc = await create_run(
-                db, 1, input_text="oscillate AB", agent_id=1, session_id="s-osc", thread_id="t-osc",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="oscillate AB",
+                agent_id=1,
+                session_id="s-osc",
+                thread_id="t-osc",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
 
         counter = {"await": 0}
@@ -447,10 +477,7 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
 
         # 2) 无视警告继续重复调用 -> Strike 2 抛出 LoopDetectedError 终止为 doom_loop_detected
         fail_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": f"f{i}", "name": "probe_tool", "args": {"query": "same"}}])
-                for i in range(1, 7)
-            ],
+            responses=[ai_tool_calls([{"id": f"f{i}", "name": "probe_tool", "args": {"query": "same"}}]) for i in range(1, 7)],
         )
         failed = await execute_text_run(sessions, r_fail.id, fail_model, resolve_tools=resolve_tools)
         assert failed.state == RunState.FAILED
@@ -471,10 +498,7 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
 
         # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected（拉高停滞滑窗以独立验证 DetectLoops）
         osc_model = ScriptedChatModel(
-            responses=[
-                ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}])
-                for i in range(1, 12)
-            ],
+            responses=[ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}]) for i in range(1, 12)],
         )
         osc_settings = AppSettings(run=RunRuntimeSettings(stagnation_window_steps=20, stagnation_strike2_window_steps=20))
         osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
@@ -497,9 +521,7 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
         headers = env.auth("steer-user")
         async with sessions.begin() as db:
             db.add(
-                ProviderConnection(
-                    id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0
-                )
+                ProviderConnection(id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0)
             )
             db.add(
                 ModelCatalog(
@@ -518,18 +540,41 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
             db.add(AgentSession(id="s-steer", owner_id=1, agent_id=1, thread_id="t-steer", title="steer"))
             queued = await create_run(
-                db, 1, input_text="step 1", agent_id=1, model_id=1, session_id="s-steer", thread_id="t-steer",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="step 1",
+                agent_id=1,
+                model_id=1,
+                session_id="s-steer",
+                thread_id="t-steer",
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             done_run = await create_run(
-                db, 1, input_text="finished", agent_id=1, model_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="finished",
+                agent_id=1,
+                model_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             claimed_done = await claim_run(db, done_run.id)
             await complete_run(db, claimed_done.id, attempt_from_run(claimed_done), final_text="done")
             fail_run_row = await create_run(
-                db, 1, input_text="fail with steering", agent_id=1, model_id=1,
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
+                db,
+                1,
+                input_text="fail with steering",
+                agent_id=1,
+                model_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
             )
             _, steer_kept = await enqueue_run_steering(db, fail_run_row.id, 1, "首次引导：模型失败不得丢失")
 
@@ -580,14 +625,8 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
         assert completed.state == RunState.COMPLETED
         assert completed.model_call_count == 2 and completed.tool_call_count == 1 and completed.reported_total_tokens == 150
         assert mid_observed == [[steer2_holder["id"]]]
-        assert any(
-            isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m])
-            for m in model.seen_messages[0]
-        )
-        assert any(
-            isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m])
-            for m in model.seen_messages[1]
-        )
+        assert any(isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) for m in model.seen_messages[0])
+        assert any(isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) for m in model.seen_messages[1])
         async with sessions() as db:
             refreshed = await db.get(AgentRun, queued.id)
             assert refreshed is not None and refreshed.pending_steering_messages == []
@@ -596,10 +635,8 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
             assert snap is not None
             persisted_msgs = await load_snapshot_messages(db, snap)
             assert any(
-                isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
-                for m in persisted_msgs
+                isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) and (m.metadata or {}).get("is_steering") for m in persisted_msgs
             )
             assert any(
-                isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
-                for m in persisted_msgs
+                isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) and (m.metadata or {}).get("is_steering") for m in persisted_msgs
             )

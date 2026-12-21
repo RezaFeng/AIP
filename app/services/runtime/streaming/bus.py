@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """纯 Redis 分布式流式事件总线、Worker 唤醒/控制流与黑板修订号总线。"""
+
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -9,97 +10,116 @@ import json
 import time
 from typing import Any
 import weakref
+
 from redis.exceptions import RedisError
+
 from app.core.lifespan import register_shutdown_hook
 from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.db.redis_client import get_redis_pool
-_REDIS_STREAM_MAXLEN = 4096
-_REDIS_STREAM_ACTIVE_TTL = 3600
-_REDIS_STREAM_TERMINAL_TTL = 300
-_STREAM_NOTIFY_CHANNEL = "yp:stream:notify"
-_HUB_FALLBACK_POLL_SECONDS = 2.0
-WORKER_WAKEUP_STREAM_KEY = "ypoint:worker:wakeup"
-WORKER_CONTROL_STREAM_KEY = "ypoint:worker:control"
-_WAKEUP_STREAM_MAXLEN = 128
-_CONTROL_STREAM_MAXLEN = 256
-_CONTROL_BACKFILL_MS = 60_000
-_CONTROL_BACKFILL_COUNT = 64
+
+_REDIS_STREAM_MAXLEN, _REDIS_STREAM_ACTIVE_TTL, _REDIS_STREAM_TERMINAL_TTL = 4096, 3600, 300
+_STREAM_NOTIFY_CHANNEL, _HUB_FALLBACK_POLL_SECONDS = "yp:stream:notify", 2.0
+WORKER_WAKEUP_STREAM_KEY, WORKER_CONTROL_STREAM_KEY = "ypoint:worker:wakeup", "ypoint:worker:control"
+_WAKEUP_STREAM_MAXLEN, _CONTROL_STREAM_MAXLEN, _CONTROL_BACKFILL_MS, _CONTROL_BACKFILL_COUNT = 128, 256, 60_000, 64
 _BLACKBOARD_REV_TTL_SECONDS = 3600
 ProviderInvalidateCallback = Callable[[int, bool, str, int | None], None]
 BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
 BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
 _BB_GETTER: PluginSlot[BlackboardRevisionGetter] = PluginSlot("runtime.streaming.bus.blackboard_revision_getter")
 _BB_BUMPER: PluginSlot[BlackboardRevisionBumper] = PluginSlot("runtime.streaming.bus.blackboard_revision_bumper")
+
+
 def register_blackboard_revision_hooks(*, getter: BlackboardRevisionGetter, bumper: BlackboardRevisionBumper) -> None:
     assert_plugin_registries_mutable()
     _BB_GETTER.set(getter)
     _BB_BUMPER.set(bumper)
+
+
 def unregister_blackboard_revision_hooks() -> None:
     assert_plugin_registries_mutable()
     _BB_GETTER.clear()
     _BB_BUMPER.clear()
+
+
 def blackboard_scope_keys(session_id: str | None, project_id: str | None) -> tuple[str, ...]:
     return tuple(k for k in (f"session:{session_id}" if session_id else "", f"project:{project_id}" if project_id else "") if k)
+
+
 def run_stream_key(run_id: str) -> str:
     return f"ypoint:run_stream:{run_id}"
+
+
 def run_tail_seq_key(run_id: str) -> str:
     return f"ypoint:run_tail_seq:{run_id}"
+
+
 def _decode_str(raw: bytes | str) -> str:
     return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
 def _decode_field(fields: dict, name: str) -> str | None:
     raw = fields.get(name.encode("ascii")) if name.encode("ascii") in fields else fields.get(name)
     return _decode_str(raw) if raw is not None else None
+
+
 def _decode_entry(fields: dict) -> dict | None:
-    raw = _decode_field(fields, "data")
-    if raw is None:
+    if (raw := _decode_field(fields, "data")) is None:
         return None
     try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
+        return parsed if isinstance(parsed := json.loads(raw), dict) else None
     except (TypeError, ValueError):
         return None
-def _entry_header_meta(fields: dict) -> tuple[str | None, int | None]:
-    kind, seq_raw = _decode_field(fields, "kind"), _decode_field(fields, "seq")
-    seq_int: int | None = None
-    if seq_raw is not None:
-        with suppress(ValueError):
-            seq_int = int(seq_raw)
-    return kind, seq_int
+
+
 async def _xadd_control(stream_key: str, fields: dict[Any, Any], *, maxlen: int) -> None:
-    redis = await get_redis_pool()
-    await asyncio.wait_for(redis.xadd(stream_key, fields, maxlen=maxlen, approximate=True), timeout=0.3)
+    await asyncio.wait_for((await get_redis_pool()).xadd(stream_key, fields, maxlen=maxlen, approximate=True), timeout=0.3)
+
+
 async def notify_worker_wakeup(reason: str = "run_ready") -> None:
     await _xadd_control(WORKER_WAKEUP_STREAM_KEY, {"reason": reason, "ts": str(int(time.time() * 1000))}, maxlen=_WAKEUP_STREAM_MAXLEN)
+
+
 async def notify_run_cancel(run_id: str) -> None:
     if run_id:
-        await _xadd_control(WORKER_CONTROL_STREAM_KEY, {"action": "cancel", "run_id": run_id, "ts": str(int(time.time() * 1000))},
-            maxlen=_CONTROL_STREAM_MAXLEN)
-async def notify_provider_invalidation(*, provider_id: int, abort_active: bool = False, reason: str = "config_changed",
-    revoked_version: int | None = None) -> None:
-    fields: dict[Any, Any] = {"action": "provider_invalidate", "provider_id": str(int(provider_id)), "abort_active": "1" if abort_active else "0",
-        "reason": reason, "ts": str(int(time.time() * 1000))}
+        await _xadd_control(
+            WORKER_CONTROL_STREAM_KEY, {"action": "cancel", "run_id": run_id, "ts": str(int(time.time() * 1000))}, maxlen=_CONTROL_STREAM_MAXLEN
+        )
+
+
+async def notify_provider_invalidation(
+    *, provider_id: int, abort_active: bool = False, reason: str = "config_changed", revoked_version: int | None = None
+) -> None:
+    fields: dict[Any, Any] = {
+        "action": "provider_invalidate",
+        "provider_id": str(int(provider_id)),
+        "abort_active": "1" if abort_active else "0",
+        "reason": reason,
+        "ts": str(int(time.time() * 1000)),
+    }
     if revoked_version is not None:
         fields["revoked_version"] = str(int(revoked_version))
     await _xadd_control(WORKER_CONTROL_STREAM_KEY, fields, maxlen=_CONTROL_STREAM_MAXLEN)
+
+
 class WakeupChannel:
     def __init__(self, sub: "WorkerWakeupSubscription", *, reasons: Collection[str] | None = None, exclude_reasons: Collection[str] = ()) -> None:
-        self._sub = sub
-        self._reasons = frozenset(reasons) if reasons is not None else None
-        self._exclude = frozenset(exclude_reasons)
-        self._event = asyncio.Event()
-        self._seen: dict[str, int] = dict(sub._reason_seqs)
+        self._sub, self._reasons, self._exclude = sub, frozenset(reasons) if reasons is not None else None, frozenset(exclude_reasons)
+        self._event, self._seen = asyncio.Event(), dict(sub._reason_seqs)
+
     def _matches(self, reason: str) -> bool:
         return (reason in self._reasons) if self._reasons is not None else (reason not in self._exclude)
+
     def _notify(self, reason: str) -> None:
         if self._matches(reason):
             self._event.set()
+
     def _consume_pending(self) -> bool:
         changed = False
         for reason, cur in list(self._sub._reason_seqs.items()):
             if self._matches(reason) and cur != self._seen.get(reason, 0):
-                self._seen[reason] = cur
-                changed = True
+                self._seen[reason], changed = cur, True
         return changed
+
     async def wait(self, *, timeout: float) -> bool:
         if timeout <= 0:
             return False
@@ -116,23 +136,23 @@ class WakeupChannel:
                 await asyncio.wait_for(self._event.wait(), timeout=rem)
             except TimeoutError:
                 return self._consume_pending()
+
     def close(self) -> None:
         self._sub._channels.discard(self)
+
+
 class WorkerWakeupSubscription:
     def __init__(
-        self, *, on_cancel: Callable[[str], None] | None = None,
+        self,
+        *,
+        on_cancel: Callable[[str], None] | None = None,
         on_provider_invalidate: ProviderInvalidateCallback | None = None,
         on_control_resync: Callable[[], None] | None = None,
-        reconnect_base_seconds: float = 0.5, reconnect_max_seconds: float = 5.0,
+        reconnect_base_seconds: float = 0.5,
+        reconnect_max_seconds: float = 5.0,
     ) -> None:
-        self._on_cancel = on_cancel
-        self._on_provider_invalidate = on_provider_invalidate
-        self._on_control_resync = on_control_resync
-        self._connected_once = False
-        self._redis: Any = None
-        self._wakeup_cursor = "$"
-        self._control_cursor = "$"
-        self._wakeup_seq = 0
+        self._on_cancel, self._on_provider_invalidate, self._on_control_resync = on_cancel, on_provider_invalidate, on_control_resync
+        self._connected_once, self._redis, self._wakeup_cursor, self._control_cursor, self._wakeup_seq = False, None, "$", "$", 0
         self._reason_seqs: dict[str, int] = {}
         self._channels: set[WakeupChannel] = set()
         self._default_channel = self.channel()
@@ -141,10 +161,12 @@ class WorkerWakeupSubscription:
         self._base_backoff = max(0.01, float(reconnect_base_seconds))
         self._max_backoff = max(self._base_backoff, float(reconnect_max_seconds))
         self._seen_ctrl: OrderedDict[str, None] = OrderedDict()
+
     def channel(self, *, reasons: Collection[str] | None = None, exclude_reasons: Collection[str] = ()) -> WakeupChannel:
         ch = WakeupChannel(self, reasons=reasons, exclude_reasons=exclude_reasons)
         self._channels.add(ch)
         return ch
+
     def _remember_ctrl(self, sid: str) -> bool:
         if sid in self._seen_ctrl:
             return False
@@ -152,6 +174,7 @@ class WorkerWakeupSubscription:
         while len(self._seen_ctrl) > _CONTROL_STREAM_MAXLEN * 2:
             self._seen_ctrl.popitem(last=False)
         return True
+
     def _handle_control(self, entry_id: str, fields: dict) -> None:
         action = _decode_field(fields, "action")
         if action == "cancel" and self._remember_ctrl(entry_id):
@@ -159,15 +182,16 @@ class WorkerWakeupSubscription:
                 with suppress(Exception):
                     self._on_cancel(rid)
         elif action == "provider_invalidate" and self._remember_ctrl(entry_id):
-            raw_pid = _decode_field(fields, "provider_id")
-            if raw_pid and self._on_provider_invalidate is not None:
+            if (raw_pid := _decode_field(fields, "provider_id")) and self._on_provider_invalidate is not None:
                 with suppress(ValueError, Exception):
                     raw_rev = _decode_field(fields, "revoked_version")
                     self._on_provider_invalidate(
-                        int(raw_pid), _decode_field(fields, "abort_active") in ("1", "true", "True"),
+                        int(raw_pid),
+                        _decode_field(fields, "abort_active") in ("1", "true", "True"),
                         _decode_field(fields, "reason") or "config_changed",
                         int(raw_rev) if raw_rev else None,
                     )
+
     async def _connect_and_sync(self) -> None:
         redis = await get_redis_pool()
         tail = await asyncio.wait_for(redis.xrevrange(WORKER_WAKEUP_STREAM_KEY, "+", "-", count=1), timeout=0.3)
@@ -175,12 +199,13 @@ class WorkerWakeupSubscription:
         ctrl = await asyncio.wait_for(redis.xrevrange(WORKER_CONTROL_STREAM_KEY, "+", "-", count=_CONTROL_BACKFILL_COUNT), timeout=0.3)
         is_reconnect, truncated = self._connected_once, False
         if ctrl:
-            self._control_cursor = _decode_str(ctrl[0][0])
-            cutoff = int(time.time() * 1000) - _CONTROL_BACKFILL_MS
-            truncated = len(ctrl) >= _CONTROL_BACKFILL_COUNT
+            self._control_cursor, cutoff, truncated = (
+                _decode_str(ctrl[0][0]),
+                int(time.time() * 1000) - _CONTROL_BACKFILL_MS,
+                len(ctrl) >= _CONTROL_BACKFILL_COUNT,
+            )
             for raw_id, fields in reversed(ctrl):
-                eid = _decode_str(raw_id)
-                raw_ts = _decode_field(fields, "ts")
+                eid, raw_ts = _decode_str(raw_id), _decode_field(fields, "ts")
                 ts_ms = int(raw_ts) if (raw_ts and raw_ts.isdigit()) else (int(eid.split("-", 1)[0]) if eid.split("-", 1)[0].isdigit() else None)
                 if ts_ms is not None and ts_ms < cutoff:
                     truncated = True
@@ -192,6 +217,7 @@ class WorkerWakeupSubscription:
         if (is_reconnect or truncated) and self._on_control_resync is not None:
             with suppress(Exception):
                 self._on_control_resync()
+
     async def _reader_loop(self) -> None:
         backoff = self._base_backoff
         while not self._closed:
@@ -199,11 +225,9 @@ class WorkerWakeupSubscription:
                 if self._redis is None:
                     await self._connect_and_sync()
                     backoff = self._base_backoff
-                redis = self._redis
-                if redis is None:
+                if (redis := self._redis) is None:
                     continue
-                resp = await redis.xread({WORKER_WAKEUP_STREAM_KEY: self._wakeup_cursor, WORKER_CONTROL_STREAM_KEY: self._control_cursor}, count=32,
-                    block=1000)
+                resp = await redis.xread({WORKER_WAKEUP_STREAM_KEY: self._wakeup_cursor, WORKER_CONTROL_STREAM_KEY: self._control_cursor}, count=32, block=1000)
                 backoff = self._base_backoff
                 for raw_key, entries in resp or ():
                     if not entries:
@@ -226,12 +250,14 @@ class WorkerWakeupSubscription:
                 self._redis = None
                 await asyncio.sleep(backoff)
                 backoff = min(self._max_backoff, backoff * 2.0)
+
     async def __aenter__(self) -> "WorkerWakeupSubscription":
         self._closed = False
         with suppress(RedisError, RuntimeError, TimeoutError, OSError):
             await self._connect_and_sync()
         self._reader_task = asyncio.create_task(self._reader_loop())
         return self
+
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._closed = True
         if self._reader_task is not None:
@@ -240,14 +266,15 @@ class WorkerWakeupSubscription:
                 await self._reader_task
             self._reader_task = None
         self._channels.clear()
+
     async def wait(self, *, timeout: float) -> bool:
         return await self._default_channel.wait(timeout=timeout)
+
+
 async def bump_blackboard_revision(scope_key: str) -> int:
-    cleaned = (scope_key or "").strip()
-    if not cleaned:
+    if not (cleaned := (scope_key or "").strip()):
         return 0
-    redis = await get_redis_pool()
-    key = f"ypoint:blackboard:rev:{cleaned}"
+    redis, key = await get_redis_pool(), f"ypoint:blackboard:rev:{cleaned}"
     if callable(pipe_fn := getattr(redis, "pipeline", None)):
         async with pipe_fn(transaction=False) as pipe:
             pipe.incr(key)
@@ -256,15 +283,17 @@ async def bump_blackboard_revision(scope_key: str) -> int:
     val = await asyncio.wait_for(redis.incr(key), timeout=0.3)
     await asyncio.wait_for(redis.expire(key, _BLACKBOARD_REV_TTL_SECONDS), timeout=0.3)
     return int(val or 0)
+
+
 async def get_blackboard_revision(scope_key: str) -> int:
-    cleaned = (scope_key or "").strip()
-    if not cleaned:
+    if not (cleaned := (scope_key or "").strip()):
         return 0
     raw = await asyncio.wait_for((await get_redis_pool()).get(f"ypoint:blackboard:rev:{cleaned}"), timeout=0.3)
     return int(_decode_str(raw)) if raw is not None else 0
+
+
 async def bump_blackboard_scopes(*, session_id: str | None = None, project_id: str | None = None) -> int:
-    keys = blackboard_scope_keys(session_id, project_id)
-    if not keys:
+    if not (keys := blackboard_scope_keys(session_id, project_id)):
         return 0
     if (bumper := _BB_BUMPER.get()) is not None:
         with suppress(Exception):
@@ -273,39 +302,38 @@ async def bump_blackboard_scopes(*, session_id: str | None = None, project_id: s
     for k in keys:
         latest = max(latest, await bump_blackboard_revision(k))
     return latest
+
+
 async def get_blackboard_scopes_revision(*, session_id: str | None = None, project_id: str | None = None) -> int:
-    keys = blackboard_scope_keys(session_id, project_id)
-    if not keys:
+    if not (keys := blackboard_scope_keys(session_id, project_id)):
         return 0
     if (getter := _BB_GETTER.get()) is not None:
         with suppress(Exception):
             if (remote := int(await getter(session_id or "", project_id))) >= 0:
                 return remote
-    total = 0
-    for k in keys:
-        total += await get_blackboard_revision(k)
-    return total
+    return sum([await get_blackboard_revision(k) for k in keys])
+
+
 class _RedisStreamHub:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
-        self._subs: dict[str, set[asyncio.Event]] = {}
-        self._task: asyncio.Task[None] | None = None
-        self._closed = False
+        self._loop, self._subs, self._task, self._closed = loop, {}, None, False
+
     def register(self, stream_key: str, waiter: asyncio.Event) -> None:
         if self._closed:
             return
         self._subs.setdefault(stream_key, set()).add(waiter)
         if self._task is None or self._task.done():
             self._task = self._loop.create_task(self._reader_loop())
+
     def unregister(self, stream_key: str, waiter: asyncio.Event) -> None:
         if (waiters := self._subs.get(stream_key)) is not None:
             waiters.discard(waiter)
             if not waiters:
                 self._subs.pop(stream_key, None)
+
     async def _reader_loop(self) -> None:
         while not self._closed:
-            pubsub = None
-            had_error = False
+            pubsub, had_error = None, False
             try:
                 pubsub = (await get_redis_pool()).pubsub()
                 await asyncio.wait_for(pubsub.subscribe(_STREAM_NOTIFY_CHANNEL), timeout=2.0)
@@ -333,6 +361,7 @@ class _RedisStreamHub:
                 break
             if had_error:
                 await asyncio.sleep(0.5)
+
     async def close(self) -> None:
         self._closed = True
         if self._task is not None and not self._task.done():
@@ -341,7 +370,11 @@ class _RedisStreamHub:
                 await self._task
         self._task = None
         self._subs.clear()
+
+
 _STREAM_HUBS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _RedisStreamHub] = weakref.WeakKeyDictionary()
+
+
 def reset_stream_hub() -> None:
     hubs = list(_STREAM_HUBS.values())
     _STREAM_HUBS.clear()
@@ -352,6 +385,8 @@ def reset_stream_hub() -> None:
                 hub._task.cancel()
         hub._task = None
         hub._subs.clear()
+
+
 async def close_stream_hub() -> None:
     try:
         hub = _STREAM_HUBS.pop(asyncio.get_running_loop(), None)
@@ -360,11 +395,14 @@ async def close_stream_hub() -> None:
         return
     if hub is not None:
         await hub.close()
+
+
 def register_stream_bus_lifecycle() -> None:
     register_shutdown_hook("close_stream_hub", close_stream_hub)
+
+
 async def publish_stream_entry(stream_key: str, entry: dict, *, terminal: bool = False, tail_seq_key: str | None = None) -> str:
-    redis = await get_redis_pool()
-    ttl = _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
+    redis, ttl = await get_redis_pool(), _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
     fields: dict[Any, Any] = {"data": json.dumps(entry, ensure_ascii=False)}
     if isinstance(kind := entry.get("kind"), str) and kind:
         fields["kind"] = kind
@@ -377,51 +415,64 @@ async def publish_stream_entry(stream_key: str, entry: dict, *, terminal: bool =
             pipe.set(tail_seq_key, str(seq), ex=ttl)
         pipe.publish(_STREAM_NOTIFY_CHANNEL, stream_key)
         return _decode_str((await asyncio.wait_for(pipe.execute(), timeout=0.5))[0])
+
+
 async def current_stream_tail(stream_key: str) -> str:
     tail = await asyncio.wait_for((await get_redis_pool()).xrevrange(stream_key, "+", "-", count=1), timeout=0.3)
     return _decode_str(tail[0][0]) if tail else "0-0"
-def _contiguous_frames(entries: list[dict[str, Any]], *, after: int, limit: int) -> list[dict[str, Any]]:
-    by_seq = {int(e["sequence"]): e["event"] for e in entries if e.get("kind") == "ag_ui" and isinstance(e.get("event"), dict) and int(e.get("sequence",
-        0)) > after}
-    out: list[dict[str, Any]] = []
-    expected = after + 1
-    while expected in by_seq and len(out) < limit:
-        out.append({"sequence": expected, "prev_seq": expected - 1, "event": dict(by_seq[expected])})
-        expected += 1
-    return out
+
+
 async def _redis_tail_seq_fast(redis: Any, run_id: str, stream_key: str) -> int:
     if callable(get_fn := getattr(redis, "get", None)):
         with suppress(RedisError, RuntimeError, TimeoutError, OSError, ValueError, TypeError):
             if (raw := await asyncio.wait_for(get_fn(run_tail_seq_key(run_id)), timeout=0.3)) is not None and (v := int(_decode_str(raw))) > 0:
                 return v
     for _, fields in (await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=8), timeout=0.3)) or ():
-        kind, seq_int = _entry_header_meta(fields)
-        if kind == "ag_ui" and seq_int is not None:
-            return seq_int
+        kind, seq_raw = _decode_field(fields, "kind"), _decode_field(fields, "seq")
+        if kind == "ag_ui" and seq_raw is not None:
+            with suppress(ValueError):
+                return int(seq_raw)
         if kind is None and (parsed := _decode_entry(fields)) is not None and parsed.get("kind") == "ag_ui":
             return int(parsed.get("sequence", 0))
     return 0
+
+
 async def buffered_tail_seq(run_id: str) -> int:
     return await _redis_tail_seq_fast(await get_redis_pool(), run_id, run_stream_key(run_id))
+
+
 async def read_buffered_frames_after(run_id: str, after: int = 0, *, limit: int = 500) -> list[dict[str, Any]]:
     if after < 0 or limit < 1:
         raise ValueError("无效的流缓冲游标或数量")
-    stream_key = run_stream_key(run_id)
-    redis = await get_redis_pool()
-    tail_seq = await _redis_tail_seq_fast(redis, run_id, stream_key)
-    if tail_seq > 0 and tail_seq <= after:
+    stream_key, redis = run_stream_key(run_id), await get_redis_pool()
+    if (tail_seq := await _redis_tail_seq_fast(redis, run_id, stream_key)) > 0 and tail_seq <= after:
         return []
     raw_entries = list((await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN), timeout=0.5)) or ())
-    parsed = [p for _, fields in raw_entries if (p := _decode_entry(fields)) is not None and p.get("kind") == "ag_ui" and int(p.get("sequence", 0)) > after]
-    return _contiguous_frames(parsed, after=after, limit=limit)
+    by_seq = {
+        int(p["sequence"]): p["event"]
+        for _, fields in raw_entries
+        if (p := _decode_entry(fields)) is not None and p.get("kind") == "ag_ui" and isinstance(p.get("event"), dict) and int(p.get("sequence", 0)) > after
+    }
+    out, expected = [], after + 1
+    while expected in by_seq and len(out) < limit:
+        out.append({"sequence": expected, "prev_seq": expected - 1, "event": dict(by_seq[expected])})
+        expected += 1
+    return out
+
+
 async def publish_ag_ui_frame(run_id: str, sequence: int, prev_seq: int, event: dict, *, terminal: bool = False) -> None:
     await publish_stream_entry(
         run_stream_key(run_id),
         {"kind": "ag_ui", "sequence": int(sequence), "prev_seq": int(prev_seq), "event": event, "terminal": bool(terminal)},
-        terminal=terminal, tail_seq_key=run_tail_seq_key(run_id),
+        terminal=terminal,
+        tail_seq_key=run_tail_seq_key(run_id),
     )
+
+
 async def notify_run_event(run_id: str, sequence: int | None = None, *, terminal: bool = False) -> None:
     await publish_stream_entry(run_stream_key(run_id), {"kind": "pg", "sequence": int(sequence or 0), "terminal": bool(terminal)}, terminal=terminal)
+
+
 class LiveStreamSubscription:
     def __init__(self, streams: dict[str, str] | None = None, *, subscribe_keys: Sequence[str] = ()) -> None:
         self._streams = dict(streams or {})
@@ -429,47 +480,50 @@ class LiveStreamSubscription:
         self._redis: Any = None
         self._hub: _RedisStreamHub | None = None
         self._waiter = asyncio.Event()
+
     async def __aenter__(self) -> "LiveStreamSubscription":
-        self._redis = await get_redis_pool()
-        loop = asyncio.get_running_loop()
+        self._redis, loop = await get_redis_pool(), asyncio.get_running_loop()
         hub = _STREAM_HUBS.get(loop)
         if hub is None or hub._closed:
-            hub = _RedisStreamHub(loop)
-            _STREAM_HUBS[loop] = hub
+            hub = _STREAM_HUBS[loop] = _RedisStreamHub(loop)
         self._hub = hub
         for k in self._streams:
             hub.register(k, self._waiter)
         for k in self._initial:
             await self.add_stream(k, last_id=None)
         return self
+
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._hub is not None:
             for k in list(self._streams):
                 self._hub.unregister(k, self._waiter)
         self._streams.clear()
         self._hub = None
+
     async def add_stream(self, stream_key: str, *, last_id: str | None = "0-0") -> None:
         if stream_key in self._streams:
             return
         if self._hub is not None:
             self._hub.register(stream_key, self._waiter)
         self._streams[stream_key] = await current_stream_tail(stream_key) if last_id is None else last_id
+
     def remove_stream(self, stream_key: str) -> None:
         self._streams.pop(stream_key, None)
         if self._hub is not None:
             self._hub.unregister(stream_key, self._waiter)
+
     async def _xread_once(self) -> list[tuple[str, dict]]:
         if not self._streams:
             return []
-        resp = await asyncio.wait_for(self._redis.xread(dict(self._streams), count=64), timeout=1.0)
         results: list[tuple[str, dict]] = []
-        for raw_key, entries in resp or ():
+        for raw_key, entries in (await asyncio.wait_for(self._redis.xread(dict(self._streams), count=64), timeout=1.0)) or ():
             key = _decode_str(raw_key)
             for raw_id, fields in entries:
                 self._streams[key] = _decode_str(raw_id)
                 if (parsed := _decode_entry(fields)) is not None:
                     results.append((key, parsed))
         return results
+
     async def read(self, *, timeout: float) -> list[tuple[str, dict]]:
         if not self._streams:
             await asyncio.sleep(min(timeout, 0.2))

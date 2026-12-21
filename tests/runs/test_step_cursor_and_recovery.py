@@ -448,9 +448,7 @@ async def test_p1_05_approval_resume_rejects_unknown_cursor_and_post_approval_cr
             claimed_resume = await resume_interrupted_run(db, r_ok.id, worker_id="w-post-approve-dead")
             assert claimed_resume.state == RunState.RUNNING and claimed_resume.checkpoint_id == wait_cp_id
             now = await db_shanghai_now(db)
-            await db.execute(
-                update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == "w-post-approve-dead").values(last_seen_at=now - timedelta(seconds=120))
-            )
+            await db.execute(update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == "w-post-approve-dead").values(last_seen_at=now - timedelta(seconds=120)))
 
         async with sessions.begin() as db:
             assert await recover_orphaned_run(db, r_ok.id, stale_seconds=30) is True
@@ -572,6 +570,7 @@ async def test_inbox_atomic_ack_on_step_commit_and_preserved_on_model_crash(tmp_
             _RUN_INBOX_ACK_PROVIDERS,
             _RUN_INBOX_DELIVERY_PROVIDERS,
         )
+
         _RUN_INBOX_DELIVERY_PROVIDERS.unregister("test_inbox_atomic")
         _RUN_INBOX_ACK_PROVIDERS.unregister("test_inbox_atomic")
         await engine.dispose()
@@ -658,26 +657,22 @@ async def test_failed_step_cas_skips_finally_usage_flush_and_cumulative_request_
 
 @pytest.mark.anyio
 async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommitted(tmp_path: Path) -> None:
-    """调用链 4b：主会话 committed_checkpoint_id 为空时绝不回退加载未提交步骤快照；0 轮时允许加载 seed 快照。"""
-    from app.models.session import AgentSession
-    from app.services.runtime.steps import load_prior_committed_snapshot
+    """load_latest_thread_snapshot 支持按 node_names 过滤，避免误读非 seed/completed 中间快照。"""
+    from app.services.runtime.steps import load_latest_thread_snapshot
 
     engine = create_test_sqlite_engine(tmp_path / "committed-only.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="u-hist", password="x", role=UserRole.USER, status=1, is_deleted=0))
-            db.add(AgentSession(id="s-uncommitted", owner_id=1, thread_id="t-uncommitted", title="未提交隔离"))
             r1 = await create_run(
                 db,
                 1,
-                session_id="s-uncommitted",
                 thread_id="t-uncommitted",
                 agent_system_prompt="sys",
                 agent_max_output_tokens=1024,
                 input_text="第一轮崩溃",
             )
-            # 写入一条未提交的中间快照（committed_checkpoint_id 仍为 None）
             await save_step_snapshot(
                 db,
                 thread_id="t-uncommitted",
@@ -687,22 +682,8 @@ async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommi
                 step_index=1,
                 state=HarnessState(messages=[ModelRequest(parts=[UserPromptPart(content="敏感未提交内容")])]),
             )
-            await db.execute(update(AgentRun).where(AgentRun.id == r1.id).values(state=RunState.CANCELLED, active_thread_id=None))
-            r2 = await create_run(
-                db,
-                1,
-                session_id="s-uncommitted",
-                thread_id="t-uncommitted",
-                agent_system_prompt="sys",
-                agent_max_output_tokens=1024,
-                input_text="第二轮新开",
-            )
-            cp_id, prior = await load_prior_committed_snapshot(db, r2)
-            assert cp_id is None
-            assert prior is None
+            assert await load_latest_thread_snapshot(db, "t-uncommitted", node_names=("completed", "seed")) is None
 
-            # 分叉/回退至 0 轮时，仅允许加载 node_name == "seed" 快照
-            db.add(AgentSession(id="s-forked", owner_id=1, thread_id="t-forked", title="分叉种子"))
             seed_snap = await save_step_snapshot(
                 db,
                 thread_id="t-forked",
@@ -712,17 +693,7 @@ async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommi
                 step_index=0,
                 state=HarnessState(messages=[ModelRequest(parts=[UserPromptPart(content="分叉前历史")])]),
             )
-            r_fork = await create_run(
-                db,
-                1,
-                session_id="s-forked",
-                thread_id="t-forked",
-                agent_system_prompt="sys",
-                agent_max_output_tokens=1024,
-                input_text="分叉后首轮",
-            )
-            cp_fork, prior_fork = await load_prior_committed_snapshot(db, r_fork)
-            assert cp_fork is None
+            prior_fork = await load_latest_thread_snapshot(db, "t-forked", node_names=("completed", "seed"))
             assert prior_fork is not None and prior_fork.id == seed_snap.id
     finally:
         await engine.dispose()

@@ -11,24 +11,24 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import (
+    CursorPhase,
     InterruptKind,
-    InterruptState,
     RunExecutionMode,
     RunState,
-    ToolActionState,
-    ToolFailureDisposition,
 )
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.auth import Admin
 from app.models.base import shanghai_now
+from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.services.runtime.attempts import claim_run
-from app.services.runtime.finalization import complete_run
+from app.services.runtime.contracts import StepCursor
+from app.services.runtime.finalization import FinalResult, complete_run
 from app.services.runtime.lifecycle import (
+    RunConflictError,
     attempt_from_run,
     bind_terminal_closed_checkpoint,
     create_run,
-    RunConflictError,
 )
+from app.services.runtime.recovery import decide_orphan_recovery
 from app.services.runtime.supervision import (
     bind_run_delivery_target,
     cancel_session_runs_batch,
@@ -37,221 +37,47 @@ from app.services.runtime.supervision import (
     transfer_supervised_runs_on_handoff,
     update_run_wait_dependencies,
 )
-from app.services.runtime.finalization import FinalResult
 from tests.support.v2 import create_test_sqlite_engine
 
 
 def test_decide_recovery_full_matrix() -> None:
-    """零 DB / 零模型验证 decide_recovery 7 类恢复动作全矩阵。"""
-    base_own = ExecutionOwnershipState(
-        has_checkpoint=True,
-        checkpoint_id="cp-1",
-        snapshot_matches_run=True,
-        cursor_valid=True,
-        worker_alive=False,
-        lease_expired=True,
-    )
-    ok_budget = RetryBudget(recovery_attempt=0, max_recovery_attempts=3)
-    no_cancel = CancellationState()
+    """零 DB / 零模型验证 decide_orphan_recovery 恢复决策矩阵。"""
 
-    # 1. CANCEL: 已取消 / 取消中 / 取消宽限超期
-    dec = decide_recovery(RunState.CANCELLED, None, (), base_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.CANCEL
+    def _snap(cp_id: str = "cp-1", *, cursor: dict | None = None, pending: dict | None = None) -> RunStepSnapshot:
+        return RunStepSnapshot(
+            id=cp_id,
+            run_id="r-1",
+            thread_id="t-1",
+            owner_id=1,
+            node_name="model",
+            step_index=1,
+            state_json={"cursor": cursor if cursor is not None else StepCursor(phase=CursorPhase.BEFORE_MODEL).to_dict()},
+            pending_interrupt_json=pending,
+        )
 
-    dec = decide_recovery(
-        RunState.CANCEL_REQUESTED,
-        StepCursor(phase=CursorPhase.BEFORE_MODEL),
-        (),
-        base_own,
-        CancellationState(cancel_requested=True, cancel_deadline_expired=True),
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.CANCEL
-    assert dec.failure_code == "cancel_timeout"
+    def _run(*, state: RunState = RunState.RUNNING, cp_id: str | None = "cp-1", recovery_attempt: int = 0) -> AgentRun:
+        return AgentRun(id="r-1", owner_id=1, thread_id="t-1", state=state, checkpoint_id=cp_id, recovery_attempt=recovery_attempt)
 
-    # 2. FAIL: 终态 / 原执行器仍存活 / 重试耗尽 / 检查点失配 / 游标损坏 / TERMINAL 游标 / 悬空中断失配
-    assert decide_recovery(RunState.COMPLETED, None, (), base_own, no_cancel, ok_budget).action == RecoveryAction.FAIL
+    intr = RunInterrupt(id="i-1", run_id="r-1", owner_id=1, checkpoint_id="cp-1", kind=InterruptKind.TOOL_APPROVAL, payload={})
 
-    alive_own = ExecutionOwnershipState(has_checkpoint=True, checkpoint_id="cp-1", worker_alive=True, lease_expired=False)
-    dec = decide_recovery(RunState.RUNNING, StepCursor(phase=CursorPhase.BEFORE_MODEL), (), alive_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.FAIL and dec.reason == "ownership_active"
+    # 1. CANCEL_REQUESTED -> cancel_timeout
+    assert decide_orphan_recovery(_run(state=RunState.CANCEL_REQUESTED), _snap(), max_recovery_attempts=3) == ("cancel", "cancel_timeout")
 
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.BEFORE_MODEL),
-        (),
-        base_own,
-        no_cancel,
-        RetryBudget(recovery_attempt=3, max_recovery_attempts=3),
-    )
-    assert dec.action == RecoveryAction.FAIL and dec.failure_code == "lease_expired"
+    # 2. Missing snapshot or unsupported cursor -> checkpoint_mismatch
+    assert decide_orphan_recovery(_run(cp_id="cp-missing"), None, max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
+    assert decide_orphan_recovery(_run(), _snap(cursor={"version": 99, "phase": "before_model"}), max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
 
-    dec = decide_recovery(
-        RunState.RUNNING,
-        None,
-        (),
-        ExecutionOwnershipState(has_checkpoint=True, checkpoint_id="cp-bad", snapshot_matches_run=False),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.FAIL and dec.failure_code == "checkpoint_mismatch"
+    # 3. Pending interrupt + interrupt record -> restore_interrupt
+    assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=intr) == ("restore_interrupt", "cp-1")
 
-    dec = decide_recovery(
-        RunState.RUNNING,
-        None,
-        (),
-        ExecutionOwnershipState(has_checkpoint=True, checkpoint_id="cp-v99", cursor_valid=False, cursor_error_code="checkpoint_error"),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.FAIL and dec.failure_code == "checkpoint_error"
+    # 4. Retry budget exhausted -> fail(lease_expired)
+    assert decide_orphan_recovery(_run(recovery_attempt=3), _snap(), max_recovery_attempts=3) == ("fail", "lease_expired")
 
-    dec = decide_recovery(RunState.RUNNING, StepCursor(phase=CursorPhase.TERMINAL), (), base_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.FAIL and dec.failure_code == "lease_expired"
-
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.WAITING),
-        (),
-        ExecutionOwnershipState(has_checkpoint=True, checkpoint_id="cp-1", has_pending_interrupt=True, interrupt_matches_checkpoint=False),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.FAIL and dec.failure_code == "checkpoint_mismatch"
-
-    # 3. WAIT_FOR_APPROVAL: 待审批中断 / WAITING_APPROVAL 工具台账
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.WAITING, wait_interrupt_kind=InterruptKind.TOOL_APPROVAL.value),
-        (),
-        ExecutionOwnershipState(
-            has_checkpoint=True,
-            checkpoint_id="cp-1",
-            has_pending_interrupt=True,
-            interrupt_matches_checkpoint=True,
-            interrupt_state=InterruptState.PENDING,
-            interrupt_kind=InterruptKind.TOOL_APPROVAL,
-        ),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.WAIT_FOR_APPROVAL and dec.checkpoint_id == "cp-1"
-
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.TOOL_PLANNED),
-        [InvocationRecoveryState(action_id="a-wait", state=ToolActionState.WAITING_APPROVAL, effect=ToolEffect.WRITE)],
-        base_own,
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.WAIT_FOR_APPROVAL
-
-    # 4. RESUME: 已决议中断 / 全部计划工具已定态
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.WAITING),
-        (),
-        ExecutionOwnershipState(
-            has_checkpoint=True,
-            checkpoint_id="cp-1",
-            has_pending_interrupt=True,
-            interrupt_matches_checkpoint=True,
-            interrupt_state=InterruptState.RESOLVED,
-        ),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.RESUME and dec.reason == "interrupt_resolved_restore"
-
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.TOOL_PLANNED),
-        [
-            InvocationRecoveryState(action_id="a1", state=ToolActionState.SUCCEEDED),
-            InvocationRecoveryState(action_id="a2", state=ToolActionState.REJECTED),
-            InvocationRecoveryState(
-                action_id="a3",
-                state=ToolActionState.FAILED,
-                failure_disposition=ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE,
-            ),
-            InvocationRecoveryState(action_id="a4", state=ToolActionState.UNKNOWN, reconciled_closed=True),
-        ],
-        base_own,
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.RESUME
-    assert dec.settled_action_ids == ("a1", "a2", "a3", "a4")
-
-    # 5. RETRY_STEP: 无检查点 / BEFORE_MODEL / PREPARED & AUTHORIZED & 窗口内幂等 DISPATCHING
-    dec = decide_recovery(
-        RunState.RUNNING,
-        None,
-        (),
-        ExecutionOwnershipState(has_checkpoint=False, checkpoint_id=None),
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.RETRY_STEP and dec.checkpoint_id is None
-
-    dec = decide_recovery(RunState.RUNNING, StepCursor(phase=CursorPhase.BEFORE_MODEL), (), base_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.RETRY_STEP
-
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.TOOL_PLANNED),
-        [
-            InvocationRecoveryState(action_id="a-prep", state=ToolActionState.PREPARED, effect=ToolEffect.WRITE),
-            InvocationRecoveryState(action_id="a-auth", state=ToolActionState.AUTHORIZED, effect=ToolEffect.WRITE),
-            InvocationRecoveryState(
-                action_id="a-idem",
-                state=ToolActionState.DISPATCHING,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                within_idempotent_window=True,
-            ),
-        ],
-        base_own,
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.RETRY_STEP
-    assert dec.retry_action_ids == ("a-prep", "a-auth", "a-idem")
-
-    # 6. RECONCILE_EFFECT: 不可逆 DISPATCHING / 幂等超窗 / 未闭合 UNKNOWN
-    dec = decide_recovery(
-        RunState.RUNNING,
-        StepCursor(phase=CursorPhase.TOOL_PLANNED),
-        [
-            InvocationRecoveryState(action_id="a-ok", state=ToolActionState.SUCCEEDED),
-            InvocationRecoveryState(
-                action_id="a-manual",
-                state=ToolActionState.DISPATCHING,
-                recovery=RecoveryPolicy.MANUAL,
-                effect=ToolEffect.WRITE,
-            ),
-            InvocationRecoveryState(
-                action_id="a-expired-idem",
-                state=ToolActionState.DISPATCHING,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                within_idempotent_window=False,
-            ),
-            InvocationRecoveryState(action_id="a-unk", state=ToolActionState.UNKNOWN),
-        ],
-        base_own,
-        no_cancel,
-        ok_budget,
-    )
-    assert dec.action == RecoveryAction.RECONCILE_EFFECT
-    assert dec.reconcile_action_ids == ("a-manual", "a-expired-idem", "a-unk")
-    assert dec.settled_action_ids == ("a-ok",)
-
-    # 7. CONTINUE_FINALIZATION: CANDIDATE_OUTPUT / COMPLETED
-    dec = decide_recovery(RunState.RUNNING, StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT), (), base_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.CONTINUE_FINALIZATION and dec.checkpoint_id == "cp-1"
-
-    dec = decide_recovery(RunState.RUNNING, StepCursor(phase=CursorPhase.COMPLETED, guard_checked=True), (), base_own, no_cancel, ok_budget)
-    assert dec.action == RecoveryAction.CONTINUE_FINALIZATION and dec.checkpoint_id == "cp-1"
+    # 5. Normal orphan with remaining attempts -> requeue
+    assert decide_orphan_recovery(_run(cp_id=None), None, max_recovery_attempts=3) == ("requeue", None)
+    assert decide_orphan_recovery(_run(), _snap(), max_recovery_attempts=3) == ("requeue", "cp-1")
+    # Pending interrupt json without RunInterrupt row falls back to requeue
+    assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=None) == ("requeue", "cp-1")
 
 
 @pytest.mark.anyio

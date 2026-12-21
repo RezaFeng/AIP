@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
+from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
@@ -28,6 +29,7 @@ from app.services.runtime.steps import (
     fork_checkpoint_state,
     load_latest_thread_snapshot,
     load_snapshot_messages,
+    load_step_snapshot,
 )
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.lifecycle import AttemptRef, create_run
@@ -196,7 +198,7 @@ async def test_native_ask_user_deferred_zero_replay_resume(tmp_path: Path) -> No
         assert paused.state == RunState.INTERRUPTED, paused.failure_code
 
         async with sessions() as db:
-            snap = await load_latest_thread_snapshot(db, run.thread_id)
+            snap = await load_step_snapshot(db, paused.checkpoint_id or "")
             assert snap is not None and snap.pending_interrupt_json is not None
             assert snap.pending_interrupt_json["kind"] == InterruptKind.USER_QUESTION.value
             interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id))
@@ -335,7 +337,7 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
         assert control_calls == ["phase-1"] and risky_calls == [] and sibling_calls == []
 
         async with sessions() as db:
-            snap = await load_latest_thread_snapshot(db, run.thread_id)
+            snap = await load_step_snapshot(db, paused.checkpoint_id or "")
             assert snap is not None and snap.pending_interrupt_json is not None
             assert snap.pending_interrupt_json["kind"] == InterruptKind.TOOL_APPROVAL.value
             assert snap.pending_interrupt_json["held_call_ids"] == ["call-sib-1"]
@@ -374,6 +376,7 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
             state=HarnessState(),
             settings=AppSettings(),
             tool_timeout_seconds=30,
+            principal=ExecutionPrincipal(tenant_id=1, actor_user_id=1, principal_type="user"),
         )
         from app.services.auth.approvals import build_action_binding_payload
 

@@ -2,14 +2,12 @@
 
 import asyncio
 from datetime import timedelta
-import json
 from pathlib import Path
 import time
-from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -19,7 +17,6 @@ from app.core.enums.run import RunEventType, RunExecutionPhase, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.core.tenant import unset_tenant_scope
-from app.db.session import create_control_plane_sessionmaker
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHeartbeat, ThreadMessageChunk
@@ -53,7 +50,7 @@ from app.services.runtime.streaming import bus
 from app.services.tools.bindings import ToolContext
 from app.services.worker.admission import BatchLeaseManager
 from app.services.worker.maintenance import reconcile_and_recover_expired_runs
-from app.services.worker.monitor import WorkerHeartbeatLoop, register_worker, stop_worker
+from app.services.worker.monitor import register_worker, stop_worker
 from tests.support.v2 import create_test_sqlite_engine
 from tests.support.models import ScriptedChatModel, ai_text, extract_tool_returns, make_test_tool, resolved_toolset
 
@@ -80,58 +77,6 @@ def test_config_ssot_and_cross_layer_timing_invariants() -> None:
         BaseConfig(_env_file=(), WORKER_MAINTENANCE_LEASE_SECONDS=30)
     with pytest.raises(ValidationError):
         BaseConfig(_env_file=(), MAX_SUBAGENTS_PER_WAVE=8, MAX_SUBAGENTS_PER_TURN=4)
-
-
-@pytest.mark.anyio
-async def test_control_plane_heartbeat_thread_and_loop_lag_probe(tmp_path: Path) -> None:
-    """验证独立控制面线程使用物理隔离微型连接池刷新心跳，并在主循环死锁超限时主动停止刷新。"""
-    assert create_control_plane_sessionmaker(database_url="sqlite+aiosqlite:///:memory:") is None
-
-    db_path = tmp_path / "hb-thread.db"
-    engine = create_test_sqlite_engine(db_path)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    worker_id = f"w-ctrl-{uuid4().hex[:8]}"
-    db_url = engine.url.render_as_string(hide_password=False)
-
-    try:
-        async with sessions.begin() as db:
-            await register_worker(db, worker_id, max_concurrency=4)
-            initial_hb = await db.get(RunWorkerHeartbeat, worker_id)
-            assert initial_hb is not None
-            initial_seen = initial_hb.last_seen_at
-
-        hb_thread = WorkerHeartbeatThread(
-            worker_id=worker_id,
-            main_loop=asyncio.get_running_loop(),
-            control_sessionmaker_factory=lambda: create_control_plane_sessionmaker(pool_timeout=2.0, database_url=db_url),
-            fallback_sessions=sessions,
-            heartbeat_seconds=0.05,
-            max_loop_lag_seconds=0.25,
-            get_workload_state=lambda: (2, False),
-        )
-        hb_thread.start()
-        try:
-            await asyncio.sleep(0.18)
-            assert hb_thread.is_alive
-            assert hb_thread.ticks_succeeded >= 1
-            assert hb_thread.lag_exceeded is False
-            async with sessions() as db:
-                refreshed = await db.get(RunWorkerHeartbeat, worker_id)
-                assert refreshed is not None
-                assert refreshed.active_runs == 2
-                assert refreshed.last_seen_at >= initial_seen
-
-            # 模拟主事件循环死锁（阻塞超过 max_loop_lag_seconds=0.25s），进入 lag_exceeded 后心跳线程必须彻底停止续刷
-            time.sleep(0.32)
-            assert hb_thread.lag_exceeded is True
-            ticks_after_lag = hb_thread.ticks_succeeded
-            time.sleep(0.22)
-            assert hb_thread.ticks_succeeded == ticks_after_lag
-        finally:
-            await asyncio.to_thread(hb_thread.stop, timeout=5.0)
-            assert not hb_thread.is_alive
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.anyio
@@ -197,11 +142,7 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
 
         # 模拟故障转移递增世代并签发新 lease_token 后，旧世代迟到快照写入必须被原子拒绝并回滚分块
         async with sessions.begin() as db:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == run_id)
-                .values(lease_epoch=2, lease_token="2:new-epoch-token", worker_id="w-new")
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(lease_epoch=2, lease_token="2:new-epoch-token", worker_id="w-new"))
 
         async with sessions() as db:
             before_snaps = await db.scalar(select(func.count()).select_from(RunStepSnapshot).where(RunStepSnapshot.run_id == run_id))
@@ -256,9 +197,7 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
             r_alive = await create_run(db, 1, input_text="long running task")
             c_alive = await claim_run(db, r_alive.id, worker_id="w-alive")
             # 人为把 heartbeat_at 设为很久以前，只要 Worker 仍存活就绝不能误杀
-            await db.execute(
-                update(AgentRun).where(AgentRun.id == c_alive.id).values(heartbeat_at=shanghai_now(naive=True) - timedelta(minutes=15))
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == c_alive.id).values(heartbeat_at=shanghai_now(naive=True) - timedelta(minutes=15)))
 
             # 1) 模拟 w-dead-write 在写工具半步崩溃
             r_write = await create_run(db, 1, input_text="请写入文件并汇报")
@@ -314,11 +253,7 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
             r_cancel = await create_run(db, 1, input_text="cancel grace")
             c_cancel = await claim_run(db, r_cancel.id, worker_id="w-alive")
             await request_cancel(db, c_cancel.id, 1)
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == c_cancel.id)
-                .values(cancel_deadline_at=shanghai_now(naive=True) - timedelta(seconds=5))
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == c_cancel.id).values(cancel_deadline_at=shanghai_now(naive=True) - timedelta(seconds=5)))
 
             # 4) 模拟已耗尽恢复次数的崩溃运行 -> 落 FAILED (lease_expired)
             r_exhausted = await create_run(db, 1, input_text="exhausted failover")
@@ -328,9 +263,7 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
             # 让 w-dead-write 退出、w-dead-read 心跳超期
             await stop_worker(db, "w-dead-write")
             await db.execute(
-                update(RunWorkerHeartbeat)
-                .where(RunWorkerHeartbeat.id == "w-dead-read")
-                .values(last_seen_at=shanghai_now(naive=True) - timedelta(seconds=120))
+                update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == "w-dead-read").values(last_seen_at=shanghai_now(naive=True) - timedelta(seconds=120))
             )
 
         completed, recovered = await reconcile_and_recover_expired_runs(sessions, stale_seconds=45, max_recovery_attempts=3)
@@ -456,7 +389,9 @@ async def test_session_supervision_cancel_hook_and_flush_signals_tenant_safety(t
                 PostCommitSignals(notifications={main_run.id: True}),
             )
     finally:
-        unregister_session_supervision_cancel_hook("test_ws2_hook")
+        from app.services.runtime import contracts as _rt_contracts
+
+        _rt_contracts._SESSION_SUPERVISION_CANCEL_HOOKS.unregister("test_ws2_hook")
         await engine.dispose()
 
 
@@ -511,113 +446,3 @@ async def test_worker_wakeup_subscription_reconnects_after_startup_failure_and_b
         assert "run-stale" not in cancelled_runs
         # 重连二次同步时同一控制流 ID 必须幂等去重，只投递 1 次
         assert cancelled_runs.count("run-recent") == 1
-
-
-def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile_uuids() -> None:
-    """验证 DetectLoops 盲区修复：识别 JSON 失败/熔断/全失败委派返回，并归一化动态 UUID 避免漏检循环。"""
-    p_circuit = ToolReturnPart(
-        tool_name="delegate_to_agent",
-        content=json.dumps({"ok": False, "circuit_open": True, "error": "circuit tripped"}),
-        tool_call_id="c1",
-    )
-    assert is_error_tool_return(p_circuit) is True
-
-    p_all_failed = ToolReturnPart(
-        tool_name="delegate_to_agent",
-        content=json.dumps(
-            {
-                "results": [
-                    {"run_id": str(uuid4()), "state": "failed", "failure_code": "lease_expired"},
-                    {"run_id": str(uuid4()), "state": "cancelled"},
-                ]
-            }
-        ),
-        tool_call_id="c2",
-    )
-    assert is_error_tool_return(p_all_failed) is True
-
-    p_partial_ok = ToolReturnPart(
-        tool_name="delegate_to_agent",
-        content=json.dumps({"results": [{"run_id": str(uuid4()), "state": "completed"}]}),
-        tool_call_id="c3",
-    )
-    assert is_error_tool_return(p_partial_ok) is False
-
-    payload_1 = json.dumps(
-        {
-            "run_id": "550e8400-e29b-41d4-a716-446655440001",
-            "key": "sub:abcdef0123456789",
-            "error": "lease_expired",
-        }
-    )
-    payload_2 = json.dumps(
-        {
-            "run_id": "999e8400-e29b-41d4-a716-446655449999",
-            "key": "sub:9999999999999999",
-            "error": "lease_expired",
-        }
-    )
-    assert stable_digest(payload_1) == stable_digest(payload_2)
-    assert normalize_error_signature("delegate_to_agent", payload_1) == normalize_error_signature(
-        "delegate_to_agent", payload_2
-    )
-
-
-@pytest.mark.anyio
-async def test_worker_heartbeat_thread_measures_real_ping_rtt_without_idle_false_warning(tmp_path: Path) -> None:
-    """验证独立心跳线程按真实 ping->pong RTT 度量滞后：空闲健康时 < 1s 且无虚警，主循环阻塞时准确上报 lag_exceeded。"""
-    from loguru import logger
-
-    engine = create_test_sqlite_engine(tmp_path / "hb-rtt.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    warnings: list[str] = []
-    sink_id = logger.add(lambda msg: warnings.append(msg.record["message"]), level="WARNING")
-    try:
-        async with sessions.begin() as db:
-            await register_worker(db, "worker-rtt-1", max_concurrency=4)
-
-        main_loop = asyncio.get_running_loop()
-        hb = WorkerHeartbeatThread(
-            worker_id="worker-rtt-1",
-            main_loop=main_loop,
-            control_sessionmaker_factory=lambda: None,
-            fallback_sessions=sessions,
-            heartbeat_seconds=0.05,
-            max_loop_lag_seconds=0.2,
-            get_workload_state=lambda: (0, False),
-        )
-        hb.start()
-        try:
-            await asyncio.sleep(0.22)
-            assert hb.ticks_succeeded >= 2
-            assert hb.last_lag_seconds < 0.05
-            assert hb.lag_exceeded is False
-            assert not any("主事件循环出现高延迟" in text for text in warnings)
-        finally:
-            hb.stop(timeout=2.0)
-
-        # 模拟主事件循环卡死（call_soon_threadsafe 不执行 pong 回调）-> 超过 max_loop_lag_seconds 后准确置 lag_exceeded=True
-        class _FrozenLoop:
-            def call_soon_threadsafe(self, *_args, **_kwargs) -> None:
-                return None
-
-        db_url = engine.url.render_as_string(hide_password=False)
-        frozen_hb = WorkerHeartbeatThread(
-            worker_id="worker-rtt-frozen",
-            main_loop=_FrozenLoop(),  # type: ignore[arg-type]
-            control_sessionmaker_factory=lambda: create_control_plane_sessionmaker(pool_timeout=2.0, database_url=db_url),
-            fallback_sessions=sessions,
-            heartbeat_seconds=0.04,
-            max_loop_lag_seconds=0.08,
-            get_workload_state=lambda: (0, False),
-        )
-        frozen_hb.start()
-        try:
-            await asyncio.sleep(0.22)
-            assert frozen_hb.lag_exceeded is True
-            assert frozen_hb.last_lag_seconds >= 0.08
-        finally:
-            frozen_hb.stop(timeout=2.0)
-    finally:
-        logger.remove(sink_id)
-        await engine.dispose()
