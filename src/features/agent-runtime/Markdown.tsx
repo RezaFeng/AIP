@@ -20,6 +20,7 @@ import {
   CodeBlock,
   CodeBlockDownloadButton,
   defaultComponents,
+  defaultRemarkPlugins,
   Streamdown,
   StreamdownContext,
   useIsCodeFenceIncomplete,
@@ -100,6 +101,20 @@ function useDynamicMarkdownPlugins(text: string): LoadedPlugins {
 const shikiTheme: [string, string] = ['github-light', 'github-light'];
 const controls = { code: true, table: true } as const;
 const linkSafety = { enabled: false } as const;
+
+/** 禁用 GFM 单波浪线删除线（singleTilde: false），避免中文数值区间如 4.5~4.8、2.3万~2.7万 被误判为删除线；标准 ~~删除线~~ 仍正常生效。 */
+const remarkPlugins: NonNullable<StreamdownProps['remarkPlugins']> = Object.entries(
+  defaultRemarkPlugins,
+).map(([key, plugin]) => {
+  if (key !== 'gfm') return plugin;
+  if (Array.isArray(plugin)) {
+    const [fn, opts, ...rest] = plugin;
+    const mergedOpts =
+      opts && typeof opts === 'object' ? { ...opts, singleTilde: false } : { singleTilde: false };
+    return [fn, mergedOpts, ...rest];
+  }
+  return typeof plugin === 'function' ? [plugin, { singleTilde: false }] : plugin;
+});
 
 const streamdownTranslations: Partial<StreamdownTranslations> = {
   close: '关闭',
@@ -221,6 +236,7 @@ export function Markdown({ content, streaming }: Props) {
     <div className="nw-markdown">
       <Streamdown
         plugins={plugins}
+        remarkPlugins={remarkPlugins}
         shikiTheme={shikiTheme}
         controls={controls}
         linkSafety={linkSafety}
@@ -244,6 +260,7 @@ export function ChatMarkdownText() {
       containerClassName="nw-markdown"
       preprocess={preprocessMarkdown}
       plugins={plugins}
+      remarkPlugins={remarkPlugins}
       shikiTheme={shikiTheme}
       controls={controls}
       linkSafety={linkSafety}

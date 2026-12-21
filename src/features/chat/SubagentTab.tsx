@@ -117,11 +117,29 @@ const SubagentSlotContext = createContext<SubagentSlotState>({
 });
 
 function liveSubagentToReply(sub: SubagentReply): Reply {
+  if (sub.steps) {
+    return {
+      runId: sub.id,
+      state: sub.state,
+      failureCode: sub.failureCode,
+      failureMessage: sub.failureMessage,
+      interruptKind: sub.interruptKind,
+      steps: sub.steps,
+      answerId: sub.answerId ?? null,
+      artifacts: sub.artifacts,
+      subagents: [],
+      taskList: sub.taskList,
+      startedAt: sub.startedAt,
+      elapsedMs: sub.elapsedMs,
+      cursor: sub.cursor ?? 0,
+    };
+  }
   const answerStepId = sub.answer ? `live-a-${sub.id}` : null;
   return {
     runId: sub.id,
     state: sub.state,
     failureCode: sub.failureCode,
+    failureMessage: sub.failureMessage,
     interruptKind: sub.interruptKind,
     steps: [
       ...(sub.reasoning
@@ -134,8 +152,9 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
     artifacts: sub.artifacts,
     subagents: [],
     taskList: sub.taskList,
+    startedAt: sub.startedAt,
     elapsedMs: sub.elapsedMs,
-    cursor: 0,
+    cursor: sub.cursor ?? 0,
   };
 }
 
@@ -481,9 +500,16 @@ export function SubagentTab({
 
   const liveOverlay = useMemo<Reply | undefined>(() => {
     if (directReply) return directReply;
-    if (liveSubagent) return liveSubagentToReply(liveSubagent);
-    return undefined;
-  }, [directReply, liveSubagent]);
+    if (!liveSubagent) return undefined;
+    // 子代理已进入终态且后端详情已含对应终态记录时，直接采用权威历史（含完整 frames / answer / artifacts）
+    if (
+      terminalStates.has(liveSubagent.state) &&
+      historicalTurns.some((t) => t.runId === liveSubagent.id && terminalStates.has(t.reply.state))
+    ) {
+      return undefined;
+    }
+    return liveSubagentToReply(liveSubagent);
+  }, [directReply, historicalTurns, liveSubagent]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveOverlay, entryCache),

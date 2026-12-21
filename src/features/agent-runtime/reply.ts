@@ -84,8 +84,13 @@ export interface SubagentReply {
   answer: string;
   reasoning: string;
   calls: CallActivity[];
+  /** 实时多路复用流按 AG-UI 协议帧还原的完整步骤时间线（思考、过程说明、工具调用与最终正文）。 */
+  steps?: Step[];
+  /** 当前作为回答正文展示的文本步骤 ID；工具调用开始后清空，避免中间说明混入正文。 */
+  answerId?: string | null;
   artifacts: FileRef[];
   taskList?: TaskListSnapshot;
+  startedAt?: number;
   elapsedMs?: number;
   cursor?: number;
 }
@@ -637,6 +642,7 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
 export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   const existing = reply.subagents.find((s) => s.id === run.id);
   const nextInterruptKind = resolveRunInterruptKind(run);
+  const resolvedStartedAt = parseIsoMs(run.started_at ?? run.created_at) ?? existing?.startedAt;
   const resolvedElapsedMs =
     run.elapsed_ms ??
     elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
@@ -652,6 +658,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         interruptKind: nextInterruptKind,
         name: run.display_name || existing.name,
         taskList: run.task_list ?? existing.taskList,
+        startedAt: resolvedStartedAt,
         elapsedMs: resolvedElapsedMs,
       }
     : {
@@ -668,8 +675,11 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         answer: '',
         reasoning: '',
         calls: [],
+        steps: [],
+        answerId: null,
         artifacts: [],
         taskList: run.task_list ?? undefined,
+        startedAt: resolvedStartedAt,
         elapsedMs: resolvedElapsedMs,
       };
   return {
@@ -680,44 +690,71 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   };
 }
 
-/** 合并子代理的实时协议帧（思考、正文、工具调用与中断状态）。 */
-export function applySubagentFrame(
-  reply: Reply,
-  childRunId: string,
-  { sequence, event }: RunFrame,
-): Reply {
+/** 合并子代理的实时协议帧：复用 applyFrame 维护完整步骤时间线与 answerId，避免中间过程说明混入最终正文。 */
+export function applySubagentFrame(reply: Reply, childRunId: string, frame: RunFrame): Reply {
   const existing = reply.subagents.find((s) => s.id === childRunId);
   if (!existing) return reply;
-  if (sequence <= (existing.cursor ?? 0)) return reply;
-  let updated: SubagentReply = { ...existing, cursor: sequence };
-  if (event.type === EventType.TEXT_MESSAGE_CONTENT) {
-    updated = { ...updated, answer: updated.answer + event.delta };
-  } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
-    updated = { ...updated, reasoning: updated.reasoning + event.delta };
-  } else if (
-    event.type === EventType.TOOL_CALL_START ||
-    event.type === EventType.TOOL_CALL_RESULT
-  ) {
-    const nextCalls = applyToolCallListEvent(updated.calls, event);
-    if (nextCalls) updated = { ...updated, calls: nextCalls };
-  } else if (event.type === EventType.RUN_FINISHED && event.outcome?.type === 'interrupt') {
-    const [interrupt] = event.outcome.interrupts;
-    const reason = interrupt?.reason;
-    const normalized = normalizeInterruptKind(reason);
-    if (normalized) {
-      updated = {
-        ...updated,
-        state: 'interrupted',
-        interruptKind: normalized,
-      };
-    } else if (reason) {
-      updated = {
-        ...updated,
-        state: 'interrupted',
-        interruptKind: 'tool_approval',
-      };
-    }
-  }
+  if (frame.sequence <= (existing.cursor ?? 0)) return reply;
+
+  const baseSteps: Step[] = existing.steps
+    ? existing.steps
+    : [
+        ...(existing.reasoning
+          ? [{ kind: 'reasoning' as const, id: `r-${existing.id}`, text: existing.reasoning }]
+          : []),
+        ...existing.calls.map((call) => ({ kind: 'call' as const, id: call.toolCallId, call })),
+        ...(existing.answer
+          ? [{ kind: 'text' as const, id: `a-${existing.id}`, text: existing.answer }]
+          : []),
+      ];
+  const baseAnswerId =
+    existing.answerId !== undefined
+      ? existing.answerId
+      : existing.answer
+        ? `a-${existing.id}`
+        : null;
+
+  const subReply: Reply = {
+    runId: existing.id,
+    state: existing.state,
+    failureCode: existing.failureCode,
+    failureMessage: existing.failureMessage,
+    interruptKind: existing.interruptKind,
+    steps: baseSteps,
+    answerId: baseAnswerId,
+    artifacts: existing.artifacts,
+    subagents: [],
+    taskList: existing.taskList,
+    startedAt: existing.startedAt,
+    elapsedMs: existing.elapsedMs,
+    cursor: existing.cursor ?? 0,
+  };
+
+  const nextSub = applyFrame(subReply, frame);
+  const calls = nextSub.steps
+    .filter((s): s is Extract<Step, { kind: 'call' }> => s.kind === 'call')
+    .map((s) => s.call);
+  const reasoning = nextSub.steps
+    .filter((s): s is Extract<Step, { kind: 'reasoning' }> => s.kind === 'reasoning')
+    .map((s) => s.text)
+    .filter(Boolean)
+    .join('\n\n');
+
+  const updated: SubagentReply = {
+    ...existing,
+    state: nextSub.state,
+    failureCode: nextSub.failureCode,
+    failureMessage: nextSub.failureMessage,
+    interruptKind: nextSub.interruptKind,
+    steps: nextSub.steps,
+    answerId: nextSub.answerId,
+    answer: answerOf(nextSub),
+    reasoning,
+    calls,
+    startedAt: nextSub.startedAt ?? existing.startedAt,
+    elapsedMs: nextSub.elapsedMs ?? existing.elapsedMs,
+    cursor: nextSub.cursor,
+  };
   return {
     ...reply,
     subagents: reply.subagents.map((s) => (s.id === childRunId ? updated : s)),
