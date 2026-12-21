@@ -4,7 +4,9 @@
 from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
+import time
 from typing import Literal, Protocol, runtime_checkable
+import app.services.sandbox.mounts as _sm
 from app.services.sandbox.mounts import (
     BackendCapabilities,
     MountPlan,
@@ -19,6 +21,7 @@ from app.services.sandbox.mounts import (
 )
 
 ComputeLanguage = Literal["python", "bash"]
+_State = Literal["running", "stopped", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +51,7 @@ class ComputeExecRequest:
 class ComputeInstanceStatus:
     instance_id: str
     backend_name: str
-    state: Literal["running", "stopped", "unknown"]
+    state: _State
     workspace_readonly: bool = False
     network_deny: bool = False
     provisioning_generation: int | None = None
@@ -57,6 +60,32 @@ class ComputeInstanceStatus:
     cpus: float | None = None
     memory_mib: int | None = None
     skill_mount_hashes: tuple[tuple[str, str], ...] | None = None
+
+
+def build_instance_status(
+    instance_id: str, backend: str, state: _State, ro: bool, net: bool, ident: ProvisioningIdentity | None, plan: MountPlan | None
+) -> ComputeInstanceStatus:
+    gen, marker = (ident.generation, ident.creation_marker) if ident else (None, None)
+    if plan is None:
+        return ComputeInstanceStatus(instance_id, backend, state, ro, net, gen, marker)
+    hashes, spec = tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in plan.skill_mounts)), plan.resource_spec
+    return ComputeInstanceStatus(instance_id, backend, state, ro, net, gen, marker, False, float(spec.cpus), int(spec.memory_mib), hashes)
+
+
+def validate_exec_request(request: ComputeExecRequest) -> None:
+    if request.timeout_seconds <= 0 or not isinstance(request.source, str) or not request.source.strip():
+        raise ValueError("执行参数或待执行代码/命令无效")
+    limits = {"python": (_sm.MAX_CODE_BYTES, "Python 代码不能超过 64 KiB"), "bash": (_sm.MAX_COMMAND_BYTES, "Bash 命令不能超过 16 KiB")}
+    if (lim := limits.get(request.language)) is None:
+        raise ValueError(f"不支持的计算执行语言：{request.language}")
+    if len(request.source.encode("utf-8")) > lim[0]:
+        raise ValueError(lim[1])
+
+
+def make_exec_result(code: int, raw_out: str, raw_err: str, started: float) -> ComputeExecResult:
+    out, out_tr = _sm.truncate_text(raw_out, _sm.MAX_STDOUT_BYTES)
+    err, err_tr = _sm.truncate_text(raw_err, _sm.MAX_STDERR_BYTES)
+    return ComputeExecResult(code, out, err, out_tr, err_tr, max(1, int((time.perf_counter() - started) * 1000)))
 
 
 @runtime_checkable
