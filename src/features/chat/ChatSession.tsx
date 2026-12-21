@@ -496,7 +496,10 @@ function ChatConversation({
   const handleNewMessage = useCallback(
     async (input: ChatInput, files: FileRef[]) => {
       if (effectiveSessionId) {
-        await send(input);
+        const mentioned = employees
+          .filter((e) => (input.mentionedAgentIds ?? []).includes(e.id))
+          .map((e) => ({ id: e.id, name: e.name }));
+        await send(input, files, mentioned);
         if (!unmountedRef.current) {
           setMentionedAgentIds([]);
           setSelectedSkillIds([]);
@@ -505,7 +508,7 @@ function ChatConversation({
         await sendFirst(input, files);
       }
     },
-    [effectiveSessionId, send, sendFirst],
+    [effectiveSessionId, employees, send, sendFirst],
   );
 
   const resend = useCallback(
@@ -554,7 +557,11 @@ function ChatConversation({
         }
 
         try {
-          await send(resendInput(turn, res.session.model_id, text, submittedThinkingMode));
+          await send(
+            resendInput(turn, res.session.model_id, text, submittedThinkingMode),
+            turn.question.attachments,
+            turn.question.mentionedAgents,
+          );
         } catch (error) {
           toast.error(error instanceof Error ? error.message : '重新发送失败，请重试');
         }

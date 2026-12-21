@@ -1,6 +1,6 @@
 import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
 import { Archive, ArrowLeft, Plus } from 'lucide-react';
-import { useState } from 'react';
+import { startTransition, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { spaceApi, type Space } from '@/api/spaces';
@@ -111,7 +111,13 @@ export function SpaceList() {
           size="sm"
           value="team"
           aria-label="对话范围"
-          onChange={(next) => next === 'personal' && void navigate('/chat')}
+          onChange={(next) => {
+            if (next === 'personal') {
+              startTransition(() => {
+                void navigate('/chat');
+              });
+            }
+          }}
           options={[
             { value: 'personal', label: '个人' },
             { value: 'team', label: '协作' },

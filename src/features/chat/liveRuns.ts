@@ -121,7 +121,7 @@ function finishTracking(sessionId: string, abort: AbortController) {
   put(sessionId);
 }
 
-type StreamAction = 'continue' | 'terminal' | 'gap';
+type StreamAction = 'continue' | 'terminal';
 
 function handleStreamEvent(
   sessionId: string,
@@ -130,8 +130,8 @@ function handleStreamEvent(
   callbacks: StreamCallbacks,
 ): { reply: Reply; action: StreamAction } {
   if (event.kind === 'frame') {
+    // 后端 PG 折叠增量帧合法跳号（单调递增），仅按 <= cursor 去重，不再因非连续清空重连
     if (event.frame.sequence <= reply.cursor) return { reply, action: 'continue' };
-    if (event.frame.sequence > reply.cursor + 1) return { reply, action: 'gap' };
     const next = applyFrame(reply, event.frame);
     if (!shouldBatchFrame(event.frame) || next.steps !== reply.steps) {
       put(sessionId, next);
@@ -234,11 +234,6 @@ async function followLive(
         finishTracking(sessionId, abort);
         return;
       }
-      if (result.outcome === 'gap') {
-        reply = emptyReply(runId);
-        shouldHydrate = true;
-        continue;
-      }
     } catch (error) {
       if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
       if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
@@ -300,10 +295,6 @@ export async function trackRun(
       await callbacks.onFinish();
       finishTracking(sessionId, abort);
       return;
-    }
-    if (result.outcome === 'gap') {
-      reply = emptyReply(stream.runId);
-      streamError = true;
     }
   } catch (error) {
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;

@@ -9,7 +9,7 @@ import {
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
-import { lazy, Suspense, useState } from 'react';
+import { startTransition, Suspense, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { useShallow } from 'zustand/react/shallow';
 import type { Session } from '@/api/chat';
@@ -38,10 +38,7 @@ import {
 } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
 import { useConversations, useSession } from './queries';
-
-const SpaceList = lazy(() =>
-  import('@/features/spaces/SpaceList').then((m) => ({ default: m.SpaceList })),
-);
+import { preloadSpaces, SpaceList } from './spaceLazy';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -57,7 +54,19 @@ export function ConversationList() {
   const { pathname } = useLocation();
   if (pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/')) {
     return (
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={
+          <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
+            <Skeleton className="h-9 w-full rounded-md" />
+            <Skeleton className="h-8 w-full rounded-md" />
+            <div className="flex flex-col gap-2 pt-1">
+              {Array.from({ length: 6 }, (_, i) => (
+                <Skeleton key={i} className="h-11 w-full rounded-md" />
+              ))}
+            </div>
+          </aside>
+        }
+      >
         <SpaceList />
       </Suspense>
     );
@@ -210,17 +219,26 @@ function PersonalConversationList() {
           已归档对话
         </Button>
       ) : (
-        <SegmentedControl
-          block
-          size="sm"
-          value="personal"
-          aria-label="对话范围"
-          onChange={(next) => next === 'team' && void navigate('/chat/spaces')}
-          options={[
-            { value: 'personal', label: '个人' },
-            { value: 'team', label: '协作' },
-          ]}
-        />
+        <div onPointerEnter={preloadSpaces} onFocus={preloadSpaces}>
+          <SegmentedControl
+            block
+            size="sm"
+            value="personal"
+            aria-label="对话范围"
+            onChange={(next) => {
+              if (next === 'team') {
+                preloadSpaces();
+                startTransition(() => {
+                  void navigate('/chat/spaces');
+                });
+              }
+            }}
+            options={[
+              { value: 'personal', label: '个人' },
+              { value: 'team', label: '协作' },
+            ]}
+          />
+        </div>
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">

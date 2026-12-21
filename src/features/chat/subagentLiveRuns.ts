@@ -112,7 +112,7 @@ function finishTracking(threadId: string, abort: AbortController) {
 export const isTrackingSubagentRun = (threadId: string, runId: string) =>
   activeRunIds.get(threadId) === runId && controllers.has(threadId);
 
-type StreamOutcome = 'terminal' | 'gap' | 'ended';
+type StreamOutcome = 'terminal' | 'ended';
 
 async function consumeSubagentEvents(
   entry: SubagentLiveEntry,
@@ -130,9 +130,6 @@ async function consumeSubagentEvents(
     }
     if (event.kind === 'frame') {
       if (event.frame.sequence <= current.reply.cursor) continue;
-      if (event.frame.sequence > current.reply.cursor + 1) {
-        return { entry: current, outcome: 'gap' };
-      }
       const nextReply = applyFrame(current.reply, event.frame);
       const changed = nextReply.steps !== current.reply.steps;
       current = { ...current, reply: nextReply };
@@ -208,10 +205,6 @@ async function followSubagentLive(
         await complete();
         return;
       }
-      if (result.outcome === 'gap') {
-        entry = { ...entry, reply: emptyReply(entry.runId) };
-        continue;
-      }
     } catch (error) {
       if (abort.signal.aborted || controllers.get(entry.threadId) !== abort) return;
       if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
@@ -273,9 +266,6 @@ export async function trackSubagentRun(
         finishTracking(threadId, abort);
       }
       return;
-    }
-    if (result.outcome === 'gap') {
-      entry = { ...entry, reply: emptyReply(stream.runId) };
     }
   } catch (error) {
     if (abort.signal.aborted || controllers.get(threadId) !== abort) return;

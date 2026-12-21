@@ -152,7 +152,7 @@ export function subscribeSpaceRunCallbacks(
   };
 }
 
-type StreamOutcome = 'terminal' | 'gap' | 'ended';
+type StreamOutcome = 'terminal' | 'ended';
 
 async function consumeRunEvents(
   spaceId: string,
@@ -174,9 +174,6 @@ async function consumeRunEvents(
 
     if (event.kind === 'frame') {
       if (event.frame.sequence <= reply.cursor) continue;
-      if (event.frame.sequence > reply.cursor + 1) {
-        return { reply, outcome: 'gap' };
-      }
       let next = applyFrame(reply, event.frame);
       if (next.startedAt === undefined && fallbackStartedAt !== undefined) {
         next = { ...next, startedAt: fallbackStartedAt };
@@ -370,10 +367,6 @@ async function runObserverLoop(
       if (result.outcome === 'terminal') {
         await finalizeActive(reply, true);
         return;
-      }
-      if (result.outcome === 'gap') {
-        reply = { ...emptyReply(runId), startedAt: options.initialStartedAt };
-        continue;
       }
     } catch (error) {
       if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;

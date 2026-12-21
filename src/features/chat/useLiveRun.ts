@@ -5,6 +5,8 @@ import {
   sessionApi,
   terminalStates,
   type BlackboardSnapshot,
+  type FileRef,
+  type MentionedAgent,
   type RunState,
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
@@ -81,7 +83,7 @@ export function useLiveRun(
   }, [activeRunId, sessionId, finish, onResource, onSubagentChange, onBlackboard]);
 
   const send = useCallback(
-    (input: ChatInput) => {
+    (input: ChatInput, attachments?: FileRef[], mentionedAgents?: MentionedAgent[]) => {
       if (!sessionId) return Promise.resolve();
       return submitting(sessionId, async () => {
         const active = liveRunOf(sessionId);
@@ -118,7 +120,17 @@ export function useLiveRun(
           }
           throw error;
         }
-        void trackRun(sessionId, emptyReply(stream.runId), stream, {
+        const directAgent =
+          mentionedAgents?.length === 1
+            ? { agentId: mentionedAgents[0].id, agentName: mentionedAgents[0].name }
+            : {};
+        cache.appendSubmittedTurn(sessionId, stream.runId, {
+          content: input.text,
+          attachments,
+          mentionedAgents,
+          ...directAgent,
+        });
+        void trackRun(sessionId, { ...emptyReply(stream.runId), ...directAgent }, stream, {
           onFinish: finish,
           onResource,
           onSubagentChange,

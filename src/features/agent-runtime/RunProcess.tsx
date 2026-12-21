@@ -1,5 +1,4 @@
 import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
-import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number';
 import {
   ArrowUpRight,
   Bot,
@@ -21,7 +20,7 @@ import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { useCallLabel } from '@/hooks/useCatalogQueries';
 import { cn } from '@/lib/utils';
-import { formatDuration, splitDuration } from '@/utils/format';
+import { formatDuration } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { callKindLabels, runStateLabels } from './labels';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
@@ -33,6 +32,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
 } from './subagentStatus';
+import { LiveElapsed } from './ThinkingIndicator';
 
 const kindIcons: Record<CallKind, LucideIcon> = {
   skill: Sparkles,
@@ -421,9 +421,16 @@ export const RunProcess = memo(function RunProcess({
                               <StepIcon icon={Brain} hint="思考" />
                             )}
                             <span className="flex-1">
-                              {step.startedAt && step.finishedAt
-                                ? `已思考 ${formatDuration(step.finishedAt - step.startedAt)}`
-                                : '思考过程'}
+                              {step.startedAt && step.finishedAt ? (
+                                `已思考 ${formatDuration(step.finishedAt - step.startedAt)}`
+                              ) : active ? (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span>思考中</span>
+                                  <LiveElapsed startedAt={step.startedAt ?? reply.startedAt} />
+                                </span>
+                              ) : (
+                                '思考过程'
+                              )}
                             </span>
                             <ChevronDown
                               className={cn(
@@ -702,67 +709,6 @@ function StepIcon({ icon: Icon, hint, failed = false, warning = false, className
       <Icon className="size-3.5" />
     </span>
   );
-}
-
-function LiveElapsed({ startedAt }: { startedAt: number | undefined }) {
-  const totalSeconds = useElapsedSeconds(startedAt, true);
-  const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
-  if (days > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5">
-        <SlidingNumber number={days} />
-        <span>天</span>
-        {hours > 0 && (
-          <>
-            <SlidingNumber number={hours} className="ml-0.5" />
-            <span>小时</span>
-          </>
-        )}
-      </span>
-    );
-  }
-  if (hours > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5">
-        <SlidingNumber number={hours} />
-        <span>小时</span>
-        {minutes > 0 && (
-          <>
-            <SlidingNumber number={minutes} className="ml-0.5" />
-            <span>分</span>
-          </>
-        )}
-      </span>
-    );
-  }
-  if (minutes > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5">
-        <SlidingNumber number={minutes} />
-        <span>分</span>
-        <SlidingNumber number={seconds} className="ml-0.5" />
-        <span>秒</span>
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-0.5">
-      <SlidingNumber number={seconds} />
-      <span>秒</span>
-    </span>
-  );
-}
-
-function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
-  const [mountedAt] = useState(() => Date.now());
-  const [now, setNow] = useState(mountedAt);
-  const start = startedAt ?? mountedAt;
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
-  return Math.max(0, Math.floor((now - start) / 1000));
 }
 
 function ReasoningText({ text, follow }: { text: string; follow: boolean }) {

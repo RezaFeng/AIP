@@ -3,7 +3,10 @@ import { useMemo } from 'react';
 import {
   sessionApi,
   type BlackboardSnapshot,
+  type FileRef,
+  type MentionedAgent,
   type Session,
+  type SessionMessage,
   type SessionMessagesPage,
   type SessionRewindResult,
 } from '@/api/chat';
@@ -185,6 +188,59 @@ export function useChatCache() {
           prev && session.version > prev.session_version
             ? { ...prev, session_version: session.version }
             : prev,
+        );
+      },
+      /** 已有对话提交新轮次后立即写入乐观用户消息，确保实时流与气泡零延迟挂载。 */
+      appendSubmittedTurn: (
+        sessionId: string,
+        runId: string,
+        input: {
+          content: string;
+          attachments?: FileRef[];
+          mentionedAgents?: MentionedAgent[];
+          agentId?: number | null;
+          agentName?: string | null;
+        },
+      ) => {
+        const nowIso = new Date().toISOString();
+        client.setQueryData<SessionMessagesPage>(chatKeys.messages(sessionId), (prev) => {
+          if (!prev) return prev;
+          if (prev.items.some((item) => item.run_id === runId && item.role === 'user')) {
+            return prev;
+          }
+          const optimistic: SessionMessage = {
+            id: `optimistic-${runId}`,
+            run_id: runId,
+            inherited: false,
+            role: 'user',
+            content: input.content,
+            reasoning_content: '',
+            partial_content: '',
+            created_at: nowIso,
+            run_started_at: nowIso,
+            run_state: 'running',
+            agent_id: input.agentId ?? null,
+            agent_name: input.agentName ?? null,
+            attachments: (input.attachments ?? []).map((file) => ({
+              artifact_id: file.artifact_id,
+              filename: file.filename,
+              media_type: file.media_type,
+              byte_size: file.byte_size,
+              available: file.available,
+              included_in_context: file.included_in_context ?? true,
+            })),
+            mentioned_agents: input.mentionedAgents ?? [],
+            artifacts: [],
+            subagents: [],
+          };
+          return {
+            ...prev,
+            items: [...prev.items, optimistic],
+            session_version: prev.session_version + 1,
+          };
+        });
+        client.setQueryData<Session>(chatKeys.session(sessionId), (prev) =>
+          prev ? { ...prev, version: prev.version + 1, updated_at: nowIso } : prev,
         );
       },
       applyRewind: (result: SessionRewindResult) => {

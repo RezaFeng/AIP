@@ -171,7 +171,7 @@ export function SpaceRunReplyBody({
 
       {showQueued && queuedBanner}
 
-      {showThinking && <ThinkingIndicator />}
+      {showThinking && <ThinkingIndicator startedAt={reply.startedAt} />}
 
       {answerText &&
         (wrapMarkdown ? (

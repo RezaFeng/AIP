@@ -9,6 +9,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -20,6 +21,7 @@ import { useLocation, useNavigate } from 'react-router';
 import type { Project } from '@/api/projects';
 import { breakpoints } from '@/app/breakpoints';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
+import { Skeleton } from '@/components/ui/skeleton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
 import {
@@ -30,10 +32,8 @@ import {
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
 import { ConversationList } from './ConversationList';
+import { preloadSpaces, SpaceView } from './spaceLazy';
 
-const SpaceView = lazy(() =>
-  import('@/features/spaces/SpaceView').then((m) => ({ default: m.SpaceView })),
-);
 const ProjectDrawer = lazy(() =>
   import('@/features/projects/ProjectDrawer').then((m) => ({ default: m.ProjectDrawer })),
 );
@@ -81,6 +81,11 @@ export function ChatPage() {
     onSwipeRight: () => setDrawerOpen(true),
   });
 
+  useEffect(() => {
+    const timer = setTimeout(preloadSpaces, 600);
+    return () => clearTimeout(timer);
+  }, []);
+
   const openProjectDrawer = useCallback((options: OpenProjectDrawerOptions = {}) => {
     setProjectDrawerMounted(true);
     setProjectDrawerId(options.projectId);
@@ -116,7 +121,15 @@ export function ChatPage() {
   }
 
   const content = isCollab ? (
-    <Suspense fallback={null}>
+    <Suspense
+      fallback={
+        <div className="flex h-full min-h-0 flex-1 flex-col gap-4 bg-background p-6">
+          <Skeleton className="h-10 w-48 rounded-lg" />
+          <Skeleton className="h-24 w-full max-w-2xl rounded-xl" />
+          <Skeleton className="h-24 w-full max-w-xl rounded-xl" />
+        </div>
+      }
+    >
       <SpaceView />
     </Suspense>
   ) : (

@@ -91,6 +91,21 @@ const sessionChannel =
 
 let sessionGeneration = 0;
 let refreshing: Promise<boolean> | null = null;
+let serverClockOffsetMs = 0;
+
+function syncServerClock(response: Response) {
+  const dateHeader = response.headers.get('date');
+  if (!dateHeader) return;
+  const serverMs = Date.parse(dateHeader);
+  if (Number.isNaN(serverMs)) return;
+  const diff = Date.now() - serverMs;
+  serverClockOffsetMs = Math.abs(diff) > 1500 ? diff : 0;
+}
+
+/** 将服务端毫秒时间戳校准为本机时钟基准，消除前后端时钟偏差导致的计时停滞或跳变。 */
+export function serverTimeToLocalMs(serverMs: number): number {
+  return serverMs + serverClockOffsetMs;
+}
 
 const tenantListeners = new Set<() => void>();
 
@@ -160,7 +175,10 @@ export function refreshSession(): Promise<boolean> {
       method: 'POST',
       credentials: 'include',
     })
-      .then((res) => unwrap<BrowserSessionTokens>(res))
+      .then((res) => {
+        syncServerClock(res);
+        return unwrap<BrowserSessionTokens>(res);
+      })
       .then((tokens) => {
         if (generation !== sessionGeneration) return false;
         if (currentSessionId !== null && currentSessionId !== tokens.session_id) {
@@ -193,6 +211,7 @@ export async function authorizedFetch(
   let response: Response;
   try {
     response = await send(path, options, sentToken);
+    syncServerClock(response);
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new ApiError('无法连接服务端', 0);

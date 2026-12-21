@@ -38,9 +38,11 @@ export function buildChatEntries(
   const entries: ChatEntry[] = [];
   const hasActiveLive = Boolean(liveReply && !terminalStates.has(liveReply.state));
   let hasPriorActive = false;
+  let matchedLive = false;
 
   for (const turn of turns) {
     if (liveReply && turn.runId === liveReply.runId) {
+      matchedLive = true;
       const reply: Reply = {
         ...liveReply,
         agentId: liveReply.agentId ?? turn.reply.agentId,
@@ -83,6 +85,23 @@ export function buildChatEntries(
       { kind: 'assistant', turn, reply: turn.reply, queuedBehindActive },
     );
     hasPriorActive = true;
+  }
+
+  // 兜底：若实时运行已开始但历史列表尚未含该轮（如竞态刷新），仍直接渲染流式回复避免丢失
+  if (liveReply && !matchedLive) {
+    const syntheticTurn: Turn = {
+      runId: liveReply.runId,
+      rewindable: false,
+      question: {
+        id: `live-${liveReply.runId}`,
+        content: '',
+        attachments: [],
+        mentionedAgents: [],
+        createTime: '',
+      },
+      reply: liveReply,
+    };
+    entries.push({ kind: 'assistant', turn: syntheticTurn, reply: liveReply });
   }
   return entries;
 }
