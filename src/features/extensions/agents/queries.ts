@@ -3,7 +3,7 @@ import { useCallback, useMemo } from 'react';
 import { agentApi } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { chatKeys } from '@/features/chat/queries';
+import { catalogKeys } from '@/hooks/useCatalogQueries';
 import { bindingModeOf, connectionApprovalModeOf, visibilityOf } from '../connectors/connector';
 import { useConnectors } from '../connectors/queries';
 import { useSkills } from '../skills/queries';
@@ -40,8 +40,8 @@ export function useRefreshAgents() {
           agentKeys.mine,
           agentKeys.shared,
           agentKeys.allHealth,
-          chatKeys.agents,
-          chatKeys.defaultAgent,
+          catalogKeys.agents,
+          catalogKeys.defaultAgent,
         ].map((queryKey) => client.invalidateQueries({ queryKey })),
       ),
     [client],

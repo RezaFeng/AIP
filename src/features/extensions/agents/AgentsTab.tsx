@@ -5,7 +5,7 @@ import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { usePermissions } from '@/features/auth/permissions';
-import { useAvailableModels, useDefaultAgent } from '@/features/chat/queries';
+import { useAvailableModels, useDefaultAgent } from '@/hooks/useCatalogQueries';
 import {
   PublishGrantDrawer,
   type PublishableAsset,

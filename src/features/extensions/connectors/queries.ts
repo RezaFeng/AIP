@@ -7,7 +7,7 @@ import {
   type McpUserBindingStartInput,
   type McpUserSecretUpdateInput,
 } from '@/api/extensions';
-import { chatKeys } from '@/features/chat/queries';
+import { catalogKeys } from '@/hooks/useCatalogQueries';
 import {
   connectionCreateInput,
   connectionUpdateInput,
@@ -35,7 +35,7 @@ export function useRefreshConnectors() {
     () =>
       Promise.all([
         client.invalidateQueries({ queryKey: connectorKeys.all }),
-        client.invalidateQueries({ queryKey: chatKeys.catalog }),
+        client.invalidateQueries({ queryKey: catalogKeys.catalog }),
       ]),
     [client],
   );
@@ -68,7 +68,7 @@ export function useSaveUserSecret(connectionId: number) {
     onSuccess: (status) => {
       client.setQueryData(connectorKeys.binding(connectionId), status);
       void client.invalidateQueries({ queryKey: connectorKeys.all });
-      void client.invalidateQueries({ queryKey: chatKeys.catalog });
+      void client.invalidateQueries({ queryKey: catalogKeys.catalog });
     },
   });
 }
@@ -81,7 +81,7 @@ export function useUnbindConnector(connectionId: number) {
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: connectorKeys.binding(connectionId) });
       void client.invalidateQueries({ queryKey: connectorKeys.all });
-      void client.invalidateQueries({ queryKey: chatKeys.catalog });
+      void client.invalidateQueries({ queryKey: catalogKeys.catalog });
     },
   });
 }

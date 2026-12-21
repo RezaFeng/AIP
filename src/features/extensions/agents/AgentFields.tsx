@@ -22,7 +22,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { THINKING_MODES, thinkingModeLabels } from '@/features/chat/reasoning';
+import { THINKING_MODES, thinkingModeLabels } from '@/utils/thinkingMode';
 import { FieldHint } from '@/components/FieldLabel';
 import {
   AGENT_APPROVAL_MODE_LABELS,

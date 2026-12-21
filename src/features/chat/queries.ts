@@ -9,13 +9,20 @@ import {
   type SessionRewindResult,
 } from '@/api/chat';
 import { connectionApi, skillApi, type McpConnection } from '@/api/extensions';
+import {
+  catalogKeys,
+  useAvailableModels,
+  useConnectionCatalog,
+  useDefaultAgent,
+} from '@/hooks/useCatalogQueries';
 import { builtinCallLabel } from './labels';
 import { buildTurnsFromMessages } from './reply';
 
+export { useAvailableModels, useConnectionCatalog, useDefaultAgent };
+
 export const chatKeys = {
-  defaultAgent: ['default-agent'],
+  ...catalogKeys,
   runtimeLimits: ['platform-runtime-limits'] as const,
-  agents: ['chat-agents'],
   /** 全部对话列表（含已归档），刷新时使用。 */
   allConversations: ['conversations'],
   conversations: (archived: boolean, scope: 'unassigned' | 'all' = 'all') => [
@@ -34,18 +41,7 @@ export const chatKeys = {
     threadId,
   ],
   models: ['session-models'],
-  skills: ['skills'],
-  /** 有权使用的 MCP 连接及其工具（连接器页、AI员工页、对话页共用）。 */
-  catalog: ['mcp-catalog'],
 };
-
-/** 系统默认主控助手配置（取代 ADR 0001 前端自建“南枢助手”）。 */
-export const useDefaultAgent = () =>
-  useQuery({
-    queryKey: chatKeys.defaultAgent,
-    queryFn: agentApi.defaultAgent,
-    staleTime: 5 * 60_000,
-  });
 
 /** 当前用户可用于 @ 指定的专职 AI员工列表（含我创建的与获共享的，仅已启用的）。 */
 export const useChatAgents = () =>
@@ -175,12 +171,6 @@ export const useSessionModels = () =>
     staleTime: 60_000,
   });
 
-export const useAvailableModels = () =>
-  useQuery({
-    queryKey: ['available-models'],
-    queryFn: agentApi.availableModels,
-  });
-
 export function useChatCache() {
   const client = useQueryClient();
   return useMemo(
@@ -251,14 +241,6 @@ export function useChatCache() {
     [client],
   );
 }
-
-/** 有权使用的 MCP 连接及其已同步工具。 */
-export const useConnectionCatalog = (enabled = true) =>
-  useQuery({
-    queryKey: chatKeys.catalog,
-    queryFn: () => connectionApi.list('all'),
-    enabled,
-  });
 
 const EMPTY_CALL_LABEL_RESOLVER = (name: string) => builtinCallLabel(name) ?? name;
 

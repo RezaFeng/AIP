@@ -8,10 +8,12 @@ import type {
   McpConnectionTool,
   McpConnectionUpdateInput,
   McpUserBindingMode,
-  ToolEffect,
   Visibility,
 } from '@/api/extensions';
 import type { AssetOwnerScope } from '@/api/governance';
+import { APPROVAL_MODE_LABELS } from '@/utils/mcpPolicy';
+
+export { APPROVAL_MODE_LABELS, USER_BINDING_MODE_LABELS, toolEffectOf } from '@/utils/mcpPolicy';
 
 /** 工具列表每页条数（远端工具可能多达上百个）。 */
 export const TOOL_PAGE_SIZE = 10;
@@ -20,20 +22,6 @@ export const TOOL_PAGE_SIZE = 10;
 export const MAX_HEADERS = 16;
 
 const DEFAULT_API_KEY_HEADER = 'X-API-Key';
-
-export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
-  none: '免绑定',
-  pairing_code: '配对码',
-  oauth_redirect: 'OAuth 授权',
-  user_secret: '个人密钥',
-  upstream_4a_token: '4A 令牌透传',
-};
-
-export const APPROVAL_MODE_LABELS: Record<ConnectionApprovalMode, string> = {
-  read_only: '只读',
-  controlled_write: '人工审批',
-  auto_approve: '自动审批',
-};
 
 export const AGENT_APPROVAL_MODE_LABELS: Record<ApprovalMode, string> = {
   inherit: '继承连接器',
@@ -445,10 +433,6 @@ export function connectionChanged(
     (canIdentity && input.propagate_user_identity !== Boolean(connection.propagate_user_identity))
   );
 }
-
-/** 安全解析工具副作用枚举。 */
-export const toolEffectOf = (tool: McpConnectionTool): ToolEffect =>
-  tool.effect === 'read' ? 'read' : 'write';
 
 /** 安全解析工具可调用状态。 */
 export function callabilityOf(tool: McpConnectionTool): Callability | null {

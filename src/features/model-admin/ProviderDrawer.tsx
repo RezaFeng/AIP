@@ -36,7 +36,7 @@ import {
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
 import { usePermissions } from '@/features/auth/permissions';
-import { OwnerScopeBadge } from '@/features/governance/labels';
+import { OwnerScopeBadge } from '@/components/ResourceBadges';
 import { authTypeLabels, failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
 import { TestStatus } from './TestStatus';

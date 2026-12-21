@@ -1,13 +1,10 @@
 import type { ApprovalMode, McpConnectionTool } from '@/api/extensions';
 import type { GranteeType, ResourceType } from '@/api/governance';
-import type { OrgUnit } from '@/api/tenants';
-import {
-  APPROVAL_MODE_LABELS,
-  toolEffectOf,
-  USER_BINDING_MODE_LABELS,
-} from '@/features/extensions/connectors/connector';
+import { APPROVAL_MODE_LABELS, toolEffectOf, USER_BINDING_MODE_LABELS } from '@/utils/mcpPolicy';
 import { GRANTEE_TYPE_LABELS } from '../labels';
 import type { McpGrantPolicyState, PublishableAsset, PublishLayer, StagedGrant } from './types';
+
+export { flattenOrgTreeWithDepth as flattenOrgTree } from '@/utils/orgTree';
 
 export const PLATFORM_GRANTEE_TYPES: readonly GranteeType[] = ['platform_all', 'tenant'];
 
@@ -134,33 +131,4 @@ export function partitionMcpTools(tools: readonly McpConnectionTool[] = []): {
     }
   }
   return { enabledTools, readTools, writeTools };
-}
-
-export function flattenOrgTree(orgs: OrgUnit[]): { org: OrgUnit; depth: number }[] {
-  const byParent = new Map<number | null, OrgUnit[]>();
-  for (const org of orgs) {
-    const key = org.parent_id ?? null;
-    const list = byParent.get(key) ?? [];
-    list.push(org);
-    byParent.set(key, list);
-  }
-  for (const list of byParent.values()) {
-    list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  }
-  const result: { org: OrgUnit; depth: number }[] = [];
-  const visit = (parentId: number | null, depth: number) => {
-    const children = byParent.get(parentId) ?? [];
-    for (const child of children) {
-      result.push({ org: child, depth });
-      visit(child.id, depth + 1);
-    }
-  };
-  visit(null, 0);
-  if (result.length < orgs.length) {
-    const seen = new Set(result.map((r) => r.org.id));
-    for (const org of orgs) {
-      if (!seen.has(org.id)) result.push({ org, depth: 0 });
-    }
-  }
-  return result;
 }

@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { usePermissions } from '@/features/auth/permissions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import {
   PublishGrantDrawer,
   type PublishableAsset,

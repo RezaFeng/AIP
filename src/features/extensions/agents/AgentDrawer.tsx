@@ -23,8 +23,8 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
-import { useAvailableModels } from '@/features/chat/queries';
-import { OwnerScopeBadge, PublishStatusBadge } from '@/features/governance/labels';
+import { OwnerScopeBadge, PublishStatusBadge } from '@/components/ResourceBadges';
+import { useAvailableModels } from '@/hooks/useCatalogQueries';
 import { useAction } from '@/hooks/useAction';
 import { cn } from '@/lib/utils';
 import { BasicFields, CapabilityFields } from './AgentFields';

@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { APPROVAL_MODE_LABELS } from '@/features/extensions/connectors/connector';
+import { APPROVAL_MODE_LABELS } from '@/utils/mcpPolicy';
 import { cn } from '@/lib/utils';
 import {
   isBroadShareTarget,
