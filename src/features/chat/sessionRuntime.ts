@@ -33,6 +33,7 @@ export {
 interface Options {
   sessionId: string | undefined;
   turns: Turn[];
+  hiddenRunIds?: ReadonlySet<string>;
   isLoading: boolean;
   running: boolean;
   sendDisabled?: boolean;
@@ -50,6 +51,7 @@ interface Options {
 export function useSessionRuntime({
   sessionId,
   turns,
+  hiddenRunIds,
   isLoading,
   running,
   sendDisabled = false,
@@ -84,8 +86,8 @@ export function useSessionRuntime({
   }, [modelId, mentionedAgentIds, skillIds, thinkingMode, onNew]);
 
   const messages = useMemo(
-    () => buildChatEntries(turns, liveReply, entryCache),
-    [turns, liveReply, entryCache],
+    () => buildChatEntries(turns, liveReply, entryCache, hiddenRunIds),
+    [turns, liveReply, entryCache, hiddenRunIds],
   );
 
   return useExternalStoreRuntime<ChatEntry>({

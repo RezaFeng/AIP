@@ -26,6 +26,18 @@ export interface QueuedPartData {
   isHandoff: boolean;
 }
 
+function isUnstartedCancelledTurn(turn: Turn): boolean {
+  const { reply } = turn;
+  return (
+    reply.state === 'cancelled' &&
+    reply.startedAt === undefined &&
+    processSteps(reply).length === 0 &&
+    !answerOf(reply).trim() &&
+    reply.artifacts.length === 0 &&
+    reply.subagents.length === 0
+  );
+}
+
 /**
  * 构建供 assistant-ui 消费的扁平消息序列：
  * 已完成的历史轮次通过 WeakMap 按 Turn 引用缓存，流式 50ms 刷新时只重算正在生成的那一轮。
@@ -34,6 +46,7 @@ export function buildChatEntries(
   turns: Turn[],
   liveReply: Reply | undefined,
   cache?: WeakMap<Turn, readonly [ChatEntry, ChatEntry]>,
+  hiddenRunIds?: ReadonlySet<string>,
 ): ChatEntry[] {
   const entries: ChatEntry[] = [];
   const hasActiveLive = Boolean(liveReply && !terminalStates.has(liveReply.state));
@@ -61,6 +74,10 @@ export function buildChatEntries(
       if (!terminalStates.has(reply.state)) {
         hasPriorActive = true;
       }
+      continue;
+    }
+
+    if (hiddenRunIds?.has(turn.runId) || isUnstartedCancelledTurn(turn)) {
       continue;
     }
 

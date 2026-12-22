@@ -5,6 +5,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import {
+  runApi,
   sessionApi,
   terminalStates,
   type FileRef,
@@ -21,10 +22,13 @@ import { blackboardIndicatorTone } from '@/features/agent-runtime/BlackboardPane
 import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
 import { downloadFile } from '@/features/agent-runtime/download';
 import type { ModelOption } from '@/features/agent-runtime/ModelPicker';
+import type { QueuedDockItem } from '@/features/agent-runtime/QueuedMessagesDock';
 import {
+  answerOf,
   canRewindTurn,
   emptyReply,
   fileRefOf,
+  processSteps,
   uniqueFiles,
   type Turn,
 } from '@/features/agent-runtime/reply';
@@ -53,7 +57,7 @@ import {
   type ChatComposerTopState,
 } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
-import { isBusy, trackRun, useLiveRuns, useRunning } from './liveRuns';
+import { isBusy, liveRunOf, trackRun, useLiveRuns, useRunning } from './liveRuns';
 import {
   useChatAgents,
   useChatCache,
@@ -311,6 +315,116 @@ function ChatConversation({
       ? last.taskList
       : undefined;
   const running = liveRunning || Boolean(activeDraft && !activeDraft.session);
+
+  const activeRunningRunId =
+    liveSlice.runId && liveSlice.state && !terminalStates.has(liveSlice.state)
+      ? liveSlice.runId
+      : activeTurn?.runId;
+  const activeRunState =
+    liveSlice.runId && liveSlice.state && !terminalStates.has(liveSlice.state)
+      ? liveSlice.state
+      : activeTurn?.reply.state;
+  const canSteerActive = Boolean(
+    activeRunningRunId &&
+    activeRunState &&
+    !terminalStates.has(activeRunState) &&
+    activeRunState !== 'cancel_requested',
+  );
+
+  const dockedQueuedTurns = useMemo(
+    () =>
+      history.filter(
+        (t) =>
+          t.reply.state === 'queued' &&
+          t.runId !== activeRunningRunId &&
+          !t.question.handoffFromRunId &&
+          !t.reply.handoffFromRunId &&
+          processSteps(t.reply).length === 0 &&
+          !answerOf(t.reply).trim(),
+      ),
+    [activeRunningRunId, history],
+  );
+  const hiddenQueuedRunIds = useMemo(
+    () =>
+      dockedQueuedTurns.length > 0 ? new Set(dockedQueuedTurns.map((t) => t.runId)) : EMPTY_RUN_IDS,
+    [dockedQueuedTurns],
+  );
+  const queuedDockItems = useMemo<QueuedDockItem[]>(
+    () =>
+      dockedQueuedTurns.map((t) => {
+        const hasAttachments = t.question.attachments.length > 0;
+        return {
+          id: t.runId,
+          text: t.question.content,
+          version: t.reply.version,
+          attachmentCount: t.question.attachments.length,
+          canEdit: true,
+          canSendNow: canSteerActive && !hasAttachments,
+          sendNowDisabledReason: hasAttachments
+            ? '含附件的排队消息暂不支持插话立即发送'
+            : '当前轮次状态不支持插话，稍后将自动开始',
+        };
+      }),
+    [canSteerActive, dockedQueuedTurns],
+  );
+
+  const handleRefreshQueued = useCallback(
+    () =>
+      effectiveSessionId
+        ? Promise.all([cache.refreshSession(effectiveSessionId), cache.refreshConversations()])
+        : Promise.resolve(),
+    [cache, effectiveSessionId],
+  );
+
+  const handleCancelQueued = useCallback(
+    async (item: QueuedDockItem) => {
+      if (!effectiveSessionId) return;
+      try {
+        await runApi.cancel(item.id);
+        await handleRefreshQueued();
+        toast.success('已取消排队');
+      } catch (error) {
+        await handleRefreshQueued();
+        toast.error(error instanceof Error ? error.message : '取消排队失败');
+      }
+    },
+    [effectiveSessionId, handleRefreshQueued],
+  );
+
+  const handleSendQueuedNow = useCallback(
+    async (item: QueuedDockItem) => {
+      if (!effectiveSessionId) return;
+      const current = liveRunOf(effectiveSessionId);
+      const targetRunId =
+        current && !terminalStates.has(current.state) && current.state !== 'cancel_requested'
+          ? current.runId
+          : activeTurn &&
+              !terminalStates.has(activeTurn.reply.state) &&
+              activeTurn.reply.state !== 'cancel_requested' &&
+              activeTurn.runId !== item.id
+            ? activeTurn.runId
+            : null;
+      if (!targetRunId) {
+        await handleRefreshQueued();
+        toast.info('当前轮次已结束，排队消息将自动开始');
+        return;
+      }
+      try {
+        await runApi.steer(targetRunId, item.text, 'asap');
+        try {
+          await runApi.cancel(item.id);
+        } catch {
+          // 排队运行若已抢先启动则忽略取消错误，交由刷新同步状态
+        }
+        await handleRefreshQueued();
+        toast.success('已立即插话发送');
+      } catch (error) {
+        await handleRefreshQueued();
+        toast.error(error instanceof Error ? error.message : '立即发送失败');
+      }
+    },
+    [activeTurn, effectiveSessionId, handleRefreshQueued],
+  );
 
   const mergedSubagents = useMemo(
     () => mergeLiveSubagents(subagentsQuery.data ?? [], liveSubagents ?? []),
@@ -575,6 +689,7 @@ function ChatConversation({
   const runtime = useSessionRuntime({
     sessionId: effectiveSessionId,
     turns: history,
+    hiddenRunIds: hiddenQueuedRunIds,
     isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,
     running: effectiveSessionId ? false : running,
     sendDisabled:
@@ -676,6 +791,10 @@ function ChatConversation({
       activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
       onOpenSubagent: tabs.openSubagent,
       onOpenSubagentList: tabs.openSubagents,
+      queuedItems: queuedDockItems,
+      onSendQueuedNow: handleSendQueuedNow,
+      onCancelQueued: handleCancelQueued,
+      onQueuedUpdated: handleRefreshQueued,
     }),
     [
       pendingApproval,
@@ -685,6 +804,10 @@ function ChatConversation({
       tabs.activeSubagentThreadId,
       tabs.openSubagent,
       tabs.openSubagents,
+      queuedDockItems,
+      handleSendQueuedNow,
+      handleCancelQueued,
+      handleRefreshQueued,
     ],
   );
 
@@ -765,7 +888,9 @@ function ChatConversation({
                 : canContinueWhileDelegating
                   ? '协作成员正在执行，可直接发送消息继续对话…'
                   : running
-                    ? '当前回答生成中，输入新问题可自动排队等待执行…'
+                    ? queuedDockItems.length > 0
+                      ? '继续输入将追加到排队列表，或点击上方「立即发送」插话引导…'
+                      : '当前回答生成中，输入新问题可自动排队等待执行…'
                     : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}

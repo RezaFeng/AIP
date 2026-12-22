@@ -46,6 +46,10 @@ import {
 import { useComposerFilePicker } from '@/features/agent-runtime/Composer';
 import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
 import {
+  QueuedMessagesDock,
+  type QueuedDockItem,
+} from '@/features/agent-runtime/QueuedMessagesDock';
+import {
   answerOf,
   approvalFromInterrupt,
   emptyReply,
@@ -103,6 +107,7 @@ interface SubagentSlotState {
   pendingApproval?: Approval;
   taskList?: TaskListSnapshot;
   queued: QueuedMessage | null;
+  onUpdateQueue: (text: string) => void;
   onClearQueue: () => void;
   onDecideInterrupt: (decision: ApprovalDecision) => Promise<void>;
 }
@@ -112,6 +117,7 @@ const SubagentSlotContext = createContext<SubagentSlotState>({
   canSteer: false,
   disabled: false,
   queued: null,
+  onUpdateQueue: () => undefined,
   onClearQueue: () => undefined,
   onDecideInterrupt: async () => undefined,
 });
@@ -193,8 +199,26 @@ function SubagentScrollToBottom() {
 }
 
 function SubagentComposerTop() {
-  const { pendingApproval, taskList, queued, onClearQueue, onDecideInterrupt } =
+  const { pendingApproval, taskList, queued, onUpdateQueue, onClearQueue, onDecideInterrupt } =
     useContext(SubagentSlotContext);
+
+  const queuedItems = useMemo<QueuedDockItem[]>(
+    () =>
+      queued
+        ? [
+            {
+              id: 'subagent-local-queue',
+              text: queued.text,
+              attachmentCount: queued.attachments.length,
+              canEdit: true,
+              canSendNow: false,
+              sendNowDisabledReason: '共享工作区需等待主控本轮完成后自动发送',
+              localOnly: true,
+            },
+          ]
+        : [],
+    [queued],
+  );
 
   return (
     <>
@@ -206,24 +230,12 @@ function SubagentComposerTop() {
 
       {taskList?.items?.length ? <PinnedTaskList taskList={taskList} className="mx-0" /> : null}
 
-      {queued && (
-        <div
-          role="status"
-          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-3 py-2 text-xs text-[var(--nw-type-accent)]"
-        >
-          <span className="min-w-0 flex-1 truncate" title={queued.text}>
-            已排队，待主控本轮汇总完成后自动发送：{queued.text}
-          </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={onClearQueue}
-            className="shrink-0"
-          >
-            取消
-          </Button>
-        </div>
+      {queuedItems.length > 0 && (
+        <QueuedMessagesDock
+          items={queuedItems}
+          onCancel={onClearQueue}
+          onEditSave={(_, text) => onUpdateQueue(text)}
+        />
       )}
     </>
   );
@@ -598,6 +610,7 @@ export function SubagentTab({
       pendingApproval,
       taskList: activeTaskList,
       queued,
+      onUpdateQueue: (text: string) => setQueued((prev) => (prev ? { ...prev, text } : null)),
       onClearQueue: () => setQueued(null),
       onDecideInterrupt: handleDecideInterrupt,
     }),

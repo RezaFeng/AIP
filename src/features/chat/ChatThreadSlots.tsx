@@ -10,6 +10,10 @@ import { ComposerStartControls } from '@/features/agent-runtime/Composer';
 import { ComposerMentionInput } from '@/features/agent-runtime/MentionInput';
 import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
 import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
+import {
+  QueuedMessagesDock,
+  type QueuedDockItem,
+} from '@/features/agent-runtime/QueuedMessagesDock';
 import type { Approval } from '@/features/agent-runtime/reply';
 import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import type { SubagentThreadView } from '@/features/agent-runtime/subagentStatus';
@@ -28,6 +32,10 @@ export interface ChatComposerTopState {
   activeSubagentThreadId?: string;
   onOpenSubagent?: (target: SubagentTabTarget) => void;
   onOpenSubagentList?: () => void;
+  queuedItems?: QueuedDockItem[];
+  onSendQueuedNow?: (item: QueuedDockItem) => Promise<void> | void;
+  onCancelQueued?: (item: QueuedDockItem) => Promise<void> | void;
+  onQueuedUpdated?: () => Promise<unknown> | void;
 }
 
 export interface ChatComposerState {
@@ -104,6 +112,10 @@ function SessionComposerTop() {
     activeSubagentThreadId,
     onOpenSubagent,
     onOpenSubagentList,
+    queuedItems,
+    onSendQueuedNow,
+    onCancelQueued,
+    onQueuedUpdated,
   } = useContext(ChatComposerTopContext);
 
   return (
@@ -123,6 +135,16 @@ function SessionComposerTop() {
           activeSubagentThreadId={activeSubagentThreadId}
           onOpenSubagent={onOpenSubagent}
           onOpenSubagentList={onOpenSubagentList}
+        />
+      )}
+
+      {queuedItems && queuedItems.length > 0 && (
+        <QueuedMessagesDock
+          items={queuedItems}
+          onSendNow={onSendQueuedNow}
+          onCancel={onCancelQueued}
+          onEditSaved={onQueuedUpdated}
+          onEditErrorRefresh={onQueuedUpdated}
         />
       )}
     </>

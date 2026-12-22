@@ -20,11 +20,13 @@ interface Props {
   initialText: string;
   title?: string;
   description?: string;
+  /** 本地排队（未落库）时自定义保存逻辑；省略时调用后端 updateQueued 接口。 */
+  onSave?: (text: string) => Promise<unknown> | void;
   onSaved?: (text: string) => Promise<unknown> | void;
   onErrorRefresh?: () => Promise<unknown> | void;
 }
 
-/** 共用的「编辑排队指令」弹窗，供个人对话消息栏与协作群任务列表/任务页复用。 */
+/** 共用的「编辑排队指令」弹窗，供个人对话排队托盘、子智能体队列与协作群任务列表复用。 */
 export function EditQueuedRunDialog({
   open,
   onOpenChange,
@@ -33,6 +35,7 @@ export function EditQueuedRunDialog({
   initialText,
   title = '编辑排队指令',
   description = '修改尚未开始执行的指令内容，保存后将按新指令自动排队执行。',
+  onSave,
   onSaved,
   onErrorRefresh,
 }: Props) {
@@ -47,7 +50,11 @@ export function EditQueuedRunDialog({
     }
     setSaving(true);
     try {
-      await runApi.updateQueued(runId, trimmed, version);
+      if (onSave) {
+        await onSave(trimmed);
+      } else {
+        await runApi.updateQueued(runId, trimmed, version);
+      }
       await onSaved?.(trimmed);
       onOpenChange(false);
       toast.success('已更新排队指令');
