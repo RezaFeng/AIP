@@ -5,17 +5,19 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path, PurePosixPath
+import re
 import tempfile
 from typing import Any, Literal
 from uuid import uuid4
 from loguru import logger
+from opentelemetry import trace
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
-from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset, Replacement
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import app.core.enums.tool as _et
@@ -642,16 +644,60 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
     )
 
 
-class _AutoParentFileSystemToolset(FileSystemToolset[Any]):
+_HAN_RUN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         tools = await super().get_tools(ctx)
         if (wt := tools.get("write_file")) is not None and wt.tool_def.description and "missing parent" not in wt.tool_def.description.lower():
             first, sep, rest = wt.tool_def.description.partition("\n")
             desc = f"{first.rstrip('.')} (missing parent directories are created automatically).{sep}{rest}"
-            return {**tools, "write_file": replace(wt, tool_def=replace(wt.tool_def, description=desc))}
+            tools["write_file"] = replace(wt, tool_def=replace(wt.tool_def, description=desc))
+        if edit := tools.get("edit_file"):
+            # 出站只展示 SDK 的有序批量形式，保留原生校验器以恢复已规划的单次替换。
+            schema = edit.tool_def.parameters_json_schema
+            props = schema["properties"]
+            array = next(option for option in props["replacements"]["anyOf"] if option.get("type") == "array")
+            batch = {
+                **schema,
+                "properties": {"path": props["path"], "replacements": {**array, "minItems": 1}},
+                "required": ["path", "replacements"],
+            }
+            definition = replace(
+                edit.tool_def,
+                parameters_json_schema=batch,
+                description="Apply one or more exact replacements to a file in order. Each old_text must match exactly once. All replacements commit together.",
+            )
+            tools["edit_file"] = replace(edit, tool_def=definition)
         return tools
 
     async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
+        if name not in ("write_file", "edit_file"):
+            return await super().call_tool(name, tool_args, ctx, tool)
+        written: list[bytes] = []
+        with _sw.observe_text_write(written.append):
+            result = await self._write_with_parents(name, tool_args, ctx, tool)
+        if not written:
+            return result
+        text = written[-1].decode("utf-8", errors="replace")
+        han = sum(match.end() - match.start() for match in _HAN_RUN.finditer(text))
+        span = trace.get_current_span()
+        span.set_attributes({"yp.file.chars": len(text), "yp.file.han_chars": han, "yp.file.bytes": len(written[-1])})
+        if name == "edit_file":
+            edits = tool_args.get("replacements") or [Replacement(old_text=tool_args["old_text"], new_text=tool_args["new_text"])]
+            new_chars = sum(len(edit.new_text) for edit in edits)
+            span.set_attributes(
+                {
+                    "yp.file.replacements": len(edits),
+                    "yp.file.new_chars": new_chars,
+                    "yp.file.delta_chars": new_chars - sum(len(edit.old_text) for edit in edits),
+                }
+            )
+            result = f"{result} File total: {len(text)} chars."
+        return f"{result} {han} Han characters (U+4E00–U+9FFF)."
+
+    async def _write_with_parents(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
         try:
             return await super().call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
@@ -677,7 +723,7 @@ class _AutoParentFileSystemToolset(FileSystemToolset[Any]):
 @dataclass
 class _WorkspaceFileSystem(FileSystem[Any]):
     def _file_system_toolset(self) -> FileSystemToolset[Any]:
-        (ts := super()._file_system_toolset()).__class__ = _AutoParentFileSystemToolset
+        (ts := super()._file_system_toolset()).__class__ = _WorkspaceFileSystemToolset
         return ts
 
 

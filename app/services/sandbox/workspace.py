@@ -57,6 +57,19 @@ _VROOTS = (
 register_skill_authority_loader = _SKILL_AUTHORITY_LOADER.set
 
 
+_TEXT_WRITE: ContextVar[Callable[[bytes], None] | None] = ContextVar("text_write", default=None)
+
+
+@contextmanager
+def observe_text_write(callback: Callable[[bytes], None]) -> Generator[None]:
+    """仅当前 SDK 工具调用接收写入成功的字节，避免并行 Run 共享最后一次写入。"""
+    token = _TEXT_WRITE.set(callback)
+    try:
+        yield
+    finally:
+        _TEXT_WRITE.reset(token)
+
+
 _COMMAND_INPUTS: ContextVar[tuple[str, ...]] = ContextVar("command_inputs", default=())
 
 
@@ -809,6 +822,14 @@ class SandboxWorkspaceBackend(
         return self._merge_dirs(ch, rel) if root == "workspace" else [ch[k] for k in sorted(ch)]
 
     async def read_bytes(self, path: str) -> bytes:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root == "workspace":
+            if not rel:
+                raise IsADirectoryError(path)
+            if not await self._has_ws():
+                raise FileNotFoundError(path)
+            handle = await self._acquire_handle(hydrate=False)
+            return await handle.storage.read_bytes(rel)
         async with self.open_readable_file(path) as local_p:
             return await asyncio.to_thread(local_p.read_bytes)
 
@@ -860,6 +881,8 @@ class SandboxWorkspaceBackend(
             raise ValueError(f"写入文件超出容量上限：{path}")
         await (await self._acquire_handle(hydrate=False)).storage.write_bytes(rel, data, append=False)
         self._track_ws_write(rel)
+        if observe := _TEXT_WRITE.get():
+            observe(data)
 
     async def make_dir(self, path: str) -> None:
         if rel := self._parse_writable(path, "创建目录"):

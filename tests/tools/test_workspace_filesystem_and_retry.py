@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunCallFailure, RunState, ToolActionState, ToolFailureDisposition
+from app.core.enums.run import RunCallFailure, RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.execution import attempt_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
@@ -28,6 +28,7 @@ from app.services.runtime.lifecycle import create_run
 from app.services.runtime.steps import commit_run_step, save_step_snapshot
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
 from app.services.sandbox.lifecycle import SandboxSessionManager
+from app.services.sandbox.storage import LocalPosixWorkspaceStorage
 from app.services.sandbox.workspace import SandboxWorkspaceBackend
 from app.services.tools.bindings import WorkerToolResolver
 from app.services.tools.builtin.workspace import WorkspaceToolSource
@@ -155,6 +156,8 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_normal_run(t
 
         assert result.state == RunState.COMPLETED
         assert [outcome for outcome, _ in observed_returns] == ["success", "success"]
+        assert "15 Han characters" in observed_returns[0][1]
+        assert "10 Han characters" in observed_returns[1][1]
         assert observed_write_desc and "parent" in observed_write_desc[0].lower()
 
         ws = _make_ws(manager, env.sessions, result, settings)
@@ -243,8 +246,7 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
 
         def on_model(messages, _model_settings, _params):
             returns = extract_tool_returns(messages)
-            if not returns:
-                return ai_tool_calls([{"name": "write_file", "args": call_args, "id": "c-rec-write-retry"}])
+            assert [part.tool_call_id for part in returns] == ["c-rec-write"]
             for part in returns:
                 recovered_returns.append((part.outcome, str(part.content)))
             return ai_text("恢复完成")
@@ -268,10 +270,8 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
 
         async with env.sessions() as db:
             acts = list((await db.scalars(select(RunToolAction).where(RunToolAction.run_id == run.id))).all())
-        by_call = {a.tool_call_id: a for a in acts}
-        assert by_call["c-rec-write-retry"].state == ToolActionState.SUCCEEDED.value
-        assert by_call["c-rec-write"].state == ToolActionState.FAILED.value
-        assert by_call["c-rec-write"].failure_disposition == ToolFailureDisposition.NOT_SENT.value
+        assert [(a.tool_call_id, a.state) for a in acts] == [("c-rec-write", ToolActionState.SUCCEEDED.value)]
+        assert "13 Han characters" in recovered_returns[0][1]
 
 
 @pytest.mark.anyio
@@ -345,7 +345,7 @@ async def test_workspace_write_file_protected_and_colliding_paths_have_zero_part
 
 
 @pytest.mark.anyio
-async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recovers(tmp_path: Path) -> None:
+async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """edit_file 片段未命中时保持原文件原子不变，向模型返回 invalid_arguments + retryable=True，并在下一轮纠偏成功。"""
     settings, manager = _build_sandbox_settings_and_manager(tmp_path)
     async with v2_test_env(
@@ -373,11 +373,27 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         await ws.write_bytes("/workspace/1.6_清单.md", initial_text.encode("utf-8"))
         await ws.commit()
         mismatch_feedback: dict[str, Any] = {}
+        writes = []
+        original_write = LocalPosixWorkspaceStorage.write_bytes
 
-        def on_model(messages, _model_settings, _params):
+        async def record_write(storage, path, data, **kwargs):
+            written = await original_write(storage, path, data, **kwargs)
+            writes.append(path)
+            return written
+
+        async def unexpected_copy(*args, **kwargs):
+            pytest.fail("工作区文本编辑不应中转到临时文件")
+
+        monkeypatch.setattr(LocalPosixWorkspaceStorage, "write_bytes", record_write)
+        monkeypatch.setattr(LocalPosixWorkspaceStorage, "copy_file_to_local", unexpected_copy)
+
+        def on_model(messages, _model_settings, params):
             returns = extract_tool_returns(messages)
             step = len(returns)
             if step == 0:
+                schema = next(t.parameters_json_schema for t in params.function_tools if t.name == "edit_file")
+                assert set(schema["properties"]) == set(schema["required"]) == {"path", "replacements"}
+                assert schema["properties"]["replacements"]["minItems"] == 1
                 # 第 2 处 replacement 来自错误文件，模拟真实会话中的串文件替换失败
                 return ai_tool_calls(
                     [
@@ -411,6 +427,25 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                         }
                     ]
                 )
+            if step == 2:
+                assert "13 Han characters" in str(returns[-1].content)
+                return ai_tool_calls(
+                    [
+                        {
+                            "id": "e-batch",
+                            "name": "edit_file",
+                            "args": {
+                                "path": "1.6_清单.md",
+                                "replacements": [
+                                    {"old_text": "新描述", "new_text": "新描述附录"},
+                                    {"old_text": "附录", "new_text": "附录😊甲乙丙"},
+                                ],
+                            },
+                        }
+                    ]
+                )
+            assert len(returns) == 3
+            assert "18 Han characters" in str(returns[-1].content)
             return ai_text("编辑纠偏完成")
 
         result = await execute_text_run(
@@ -425,7 +460,8 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         )
 
         assert result.state == RunState.COMPLETED
+        assert writes == ["1.6_清单.md", "1.6_清单.md"]
         assert mismatch_feedback["error"] == RunCallFailure.INVALID_ARGUMENTS.value
         assert mismatch_feedback["retryable"] is True
         assert "replacement 2 not found" in mismatch_feedback["message"]
-        assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述\n- 条目B：保持不变\n"
+        assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述附录😊甲乙丙\n- 条目B：保持不变\n"
