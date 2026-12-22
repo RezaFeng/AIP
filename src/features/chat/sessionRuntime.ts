@@ -1,5 +1,5 @@
-import { useExternalStoreRuntime } from '@assistant-ui/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react';
+import { createElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import type { FileRef, ThinkingMode } from '@/api/chat';
 import {
@@ -47,7 +47,18 @@ interface Options {
   onCancel: () => Promise<void> | void;
 }
 
-/** 将 y-point 历史与 liveRuns 实时状态桥接为 assistant-ui ExternalStoreRuntime。 */
+/**
+ * 独立包裹 AssistantRuntimeProvider：
+ * 把高频变化的 useSessionReply 订阅隔离在 Provider 边界内，流式增量只驱动 assistant-ui
+ * 内部单条在跑消息刷新，避免整个 ChatSession（顶栏、任务清单、工作区、输入框）逐帧重渲染。
+ */
+export function SessionRuntimeProvider({
+  children,
+  ...options
+}: Options & { children: ReactNode }) {
+  const runtime = useSessionRuntime(options);
+  return createElement(AssistantRuntimeProvider, { runtime }, children);
+}
 export function useSessionRuntime({
   sessionId,
   turns,

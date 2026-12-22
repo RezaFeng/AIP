@@ -1,58 +1,23 @@
-import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
-import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number';
 import { useEffect, useState } from 'react';
 import { serverTimeToLocalMs } from '@/api/client';
 import { LoadingDots } from '@/components/LoadingDots';
 import { splitDuration } from '@/utils/format';
 
-/** 实时递增耗时展示：自动按服务端时钟校准起点，避免前后端时钟偏差导致卡在 0 秒或跳变。 */
+/** 实时递增耗时展示：纯文本 tabular-nums 按秒刷新，避免数字弹簧动画在低配与云桌面环境空转 CPU。 */
 export function LiveElapsed({ startedAt }: { startedAt: number | undefined }) {
   const totalSeconds = useElapsedSeconds(startedAt, true);
   const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
+  let label: string;
   if (days > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5 tabular-nums">
-        <SlidingNumber number={days} />
-        <span>天</span>
-        {hours > 0 && (
-          <>
-            <SlidingNumber number={hours} className="ml-0.5" />
-            <span>小时</span>
-          </>
-        )}
-      </span>
-    );
+    label = hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  } else if (hours > 0) {
+    label = minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  } else if (minutes > 0) {
+    label = `${minutes} 分 ${seconds} 秒`;
+  } else {
+    label = `${seconds} 秒`;
   }
-  if (hours > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5 tabular-nums">
-        <SlidingNumber number={hours} />
-        <span>小时</span>
-        {minutes > 0 && (
-          <>
-            <SlidingNumber number={minutes} className="ml-0.5" />
-            <span>分</span>
-          </>
-        )}
-      </span>
-    );
-  }
-  if (minutes > 0) {
-    return (
-      <span className="inline-flex items-center gap-0.5 tabular-nums">
-        <SlidingNumber number={minutes} />
-        <span>分</span>
-        <SlidingNumber number={seconds} className="ml-0.5" />
-        <span>秒</span>
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-0.5 tabular-nums">
-      <SlidingNumber number={seconds} />
-      <span>秒</span>
-    </span>
-  );
+  return <span className="tabular-nums">{label}</span>;
 }
 
 function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
@@ -72,13 +37,7 @@ function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
 export function ThinkingIndicator({ startedAt }: { startedAt?: number }) {
   return (
     <span className="inline-flex items-center gap-2 text-sm" role="status">
-      <ShimmeringText
-        text="正在思考"
-        className="text-sm font-medium"
-        color="var(--muted-foreground)"
-        shimmeringColor="var(--primary)"
-        duration={1.4}
-      />
+      <span className="text-sm font-medium text-muted-foreground">正在思考</span>
       <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
         <LiveElapsed startedAt={startedAt} />
         <LoadingDots />

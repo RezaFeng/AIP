@@ -1,4 +1,3 @@
-import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
@@ -123,60 +122,58 @@ function PersonalConversationList() {
 
     return (
       <ContextMenu key={session.id}>
-        <HighlightItem value={session.id}>
-          <ContextMenuTrigger
-            render={
-              <div
-                className={cn(
-                  'group relative flex items-center gap-1 rounded-md transition-colors',
-                  active
-                    ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                    : 'text-foreground',
-                )}
-              />
-            }
-          >
-            <button
-              type="button"
-              title={session.title}
-              onClick={() => open(session)}
+        <ContextMenuTrigger
+          render={
+            <div
               className={cn(
-                'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
+                'group relative flex items-center gap-1 rounded-md transition-colors',
+                active
+                  ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                  : 'text-foreground hover:bg-accent/80',
               )}
-            >
-              <ConversationIcon sessionId={session.id} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate">{session.title}</span>
-                {showProjectTag && session.project_name && (
-                  <span className="mt-0.5 flex items-center gap-1 truncate text-xs font-normal text-[var(--nw-text-tertiary)]">
-                    <Folder className="size-3 shrink-0" />
-                    <span className="truncate">{session.project_name}</span>
-                  </span>
-                )}
-              </span>
-            </button>
+            />
+          }
+        >
+          <button
+            type="button"
+            title={session.title}
+            onClick={() => open(session)}
+            className={cn(
+              'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
+            )}
+          >
+            <ConversationIcon sessionId={session.id} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{session.title}</span>
+              {showProjectTag && session.project_name && (
+                <span className="mt-0.5 flex items-center gap-1 truncate text-xs font-normal text-[var(--nw-text-tertiary)]">
+                  <Folder className="size-3 shrink-0" />
+                  <span className="truncate">{session.project_name}</span>
+                </span>
+              )}
+            </span>
+          </button>
 
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={`${session.title} 更多操作`}
-                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
-                  />
-                }
-              >
-                <Ellipsis className="size-3.5" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <ConversationDropdownItems items={menuItems} />
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </ContextMenuTrigger>
-        </HighlightItem>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`${session.title} 更多操作`}
+                  className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
+                />
+              }
+            >
+              <Ellipsis className="size-3.5" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <ConversationDropdownItems items={menuItems} />
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </ContextMenuTrigger>
         <ContextMenuContent>
           <ConversationContextItems items={menuItems} />
         </ContextMenuContent>
@@ -270,27 +267,16 @@ function PersonalConversationList() {
               ))}
             </div>
           ) : groups.length > 0 ? (
-            <Highlight
-              mode="parent"
-              hover
-              click={false}
-              controlledItems
-              exitDelay={0}
-              className="rounded-lg bg-accent"
-            >
-              <div className="flex flex-col gap-3">
-                {groups.map((group) => (
-                  <section key={group.label} className="flex flex-col gap-1">
-                    <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
-                      {group.label}
-                    </div>
-                    {group.items.map((session) =>
-                      renderSessionRow(session, archived || isSearching),
-                    )}
-                  </section>
-                ))}
-              </div>
-            </Highlight>
+            <div className="flex flex-col gap-3">
+              {groups.map((group) => (
+                <section key={group.label} className="flex flex-col gap-1">
+                  <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
+                    {group.label}
+                  </div>
+                  {group.items.map((session) => renderSessionRow(session, archived || isSearching))}
+                </section>
+              ))}
+            </div>
           ) : (
             <EmptyState
               compact

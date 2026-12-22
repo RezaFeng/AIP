@@ -1,12 +1,10 @@
-import { Button as AnimateButton } from '@animate-ui/react/primitives/buttons/button';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { LoaderCircle } from 'lucide-react';
-import type { HTMLMotionProps } from 'motion/react';
 import * as React from 'react';
 import { cn } from '@/lib/utils';
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg text-sm font-medium whitespace-nowrap transition-[color,background-color,border-color,transform] duration-100 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 enabled:active:scale-[0.97] motion-reduce:enabled:active:scale-100 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
@@ -37,14 +35,12 @@ const buttonVariants = cva(
   },
 );
 
-type ButtonProps = Omit<HTMLMotionProps<'button'>, 'children'> &
+type ButtonProps = React.ComponentProps<'button'> &
   VariantProps<typeof buttonVariants> & {
     loading?: boolean;
-    hoverScale?: number;
-    tapScale?: number;
-    children?: React.ReactNode;
   };
 
+/** 平台统一按钮原语：采用原生 button + Tailwind 轻量化按压缩放（0.97），避免百级按钮实例化 Motion 引擎。 */
 function Button({
   className,
   variant = 'default',
@@ -52,20 +48,16 @@ function Button({
   loading = false,
   disabled,
   children,
-  hoverScale = 1,
-  tapScale,
   ...props
 }: ButtonProps) {
   const isDisabled = Boolean(disabled || loading);
 
   return (
-    <AnimateButton
+    <button
       data-slot="button"
       data-variant={variant}
       data-size={size}
       disabled={isDisabled}
-      hoverScale={hoverScale}
-      tapScale={tapScale ?? (isDisabled ? 1 : 0.97)}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     >
@@ -76,7 +68,7 @@ function Button({
         />
       )}
       {children}
-    </AnimateButton>
+    </button>
   );
 }
 

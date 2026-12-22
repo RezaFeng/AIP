@@ -83,10 +83,7 @@ function SheetOverlay({ className, ...props }: SheetPrimitive.Backdrop.Props) {
   return (
     <SheetPrimitive.Backdrop
       data-slot="sheet-overlay"
-      className={cn(
-        'fixed inset-0 z-40 bg-black/10 supports-backdrop-filter:backdrop-blur-xs',
-        className,
-      )}
+      className={cn('fixed inset-0 z-40 bg-black/20', className)}
       {...props}
     />
   );

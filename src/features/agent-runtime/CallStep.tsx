@@ -8,6 +8,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
+import { memo } from 'react';
 import type { CallKind } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -135,7 +136,13 @@ interface CallStepProps {
 }
 
 /** 单条能力调用行：展示语义摘要、单行元信息，并在具备 diff/内容/命令时支持折叠预览。 */
-export function CallStep({ call, finished, callLabel, open, onOpenChange }: CallStepProps) {
+export const CallStep = memo(function CallStep({
+  call,
+  finished,
+  callLabel,
+  open,
+  onOpenChange,
+}: CallStepProps) {
   const isFailed = call.status === 'failed';
   const isWaiting = call.status === 'interrupted' && !finished;
   const isRunning = call.status === 'running' || isWaiting;
@@ -225,4 +232,4 @@ export function CallStep({ call, finished, callLabel, open, onOpenChange }: Call
       </CollapsibleContent>
     </Collapsible>
   );
-}
+});

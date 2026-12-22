@@ -204,7 +204,9 @@ export function ChatPage() {
           containerRef={containerRef}
           onWidthCommit={(next) => resizeChatPanel('conversations', next)}
         />
-        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">{content}</div>
+        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden contain-layout contain-style">
+          {content}
+        </div>
       </div>
       {projectOverlays}
     </ChatLayoutContext.Provider>

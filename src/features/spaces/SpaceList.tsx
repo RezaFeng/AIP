@@ -1,4 +1,3 @@
-import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
 import { Archive, ArrowLeft, Plus } from 'lucide-react';
 import { startTransition, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -133,139 +132,128 @@ export function SpaceList() {
             ))}
           </div>
         ) : visible.length > 0 ? (
-          <Highlight
-            mode="parent"
-            hover
-            click={false}
-            controlledItems
-            exitDelay={0}
-            className="rounded-lg bg-accent"
-          >
-            <section className="flex flex-col gap-1">
-              <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
-                {archived ? '已归档' : '最近'}
-              </div>
-              {visible.map((space) => {
-                const active = space.id === spaceId;
-                const canManage =
-                  space.current_user_role === 'owner' || space.current_user_role === 'admin';
-                const isOwner = space.current_user_role === 'owner';
-                const showUnread = !active && space.unread_count > 0;
-                const showMention = !active && space.has_mention_me;
-                const showSecondRow =
-                  Boolean(space.last_message_preview) || showUnread || showMention;
+          <section className="flex flex-col gap-1">
+            <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
+              {archived ? '已归档' : '最近'}
+            </div>
+            {visible.map((space) => {
+              const active = space.id === spaceId;
+              const canManage =
+                space.current_user_role === 'owner' || space.current_user_role === 'admin';
+              const isOwner = space.current_user_role === 'owner';
+              const showUnread = !active && space.unread_count > 0;
+              const showMention = !active && space.has_mention_me;
+              const showSecondRow =
+                Boolean(space.last_message_preview) || showUnread || showMention;
 
-                return (
-                  <ContextMenu key={space.id} disabled={!canManage}>
-                    <HighlightItem value={space.id}>
-                      <ContextMenuTrigger
-                        render={
-                          <div
-                            data-space-item={space.id}
-                            className={cn(
-                              'group relative flex items-start rounded-lg transition-colors',
-                              active
-                                ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                                : 'text-foreground',
-                            )}
-                          />
-                        }
-                      >
-                        <button
-                          type="button"
-                          onClick={() => void navigate(`/chat/spaces/${space.id}`)}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          <GroupAvatar
-                            title={space.title}
-                            memberCount={space.member_count}
-                            agentCount={space.agent_count}
-                            size="md"
-                          />
-                          <div className="flex min-w-0 flex-1 flex-col gap-1">
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <span
-                                className={cn(
-                                  'min-w-0 flex-1 truncate text-ui leading-5',
-                                  active
-                                    ? 'font-semibold text-[var(--nw-type-accent)]'
-                                    : 'font-medium text-foreground',
-                                )}
-                              >
-                                {space.title}
-                              </span>
-                              {space.last_message_at && (
-                                <span
-                                  data-space-time={space.id}
-                                  className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
-                                >
-                                  {formatListTime(space.last_message_at)}
-                                </span>
-                              )}
-                            </div>
-
-                            {showSecondRow && (
-                              <div className="flex w-full items-center justify-between gap-2">
-                                <div className="flex min-w-0 flex-1 items-center gap-1">
-                                  {showMention && (
-                                    <Badge
-                                      variant="outline"
-                                      data-space-mention={space.id}
-                                      className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
-                                    >
-                                      @我
-                                    </Badge>
-                                  )}
-                                  <span
-                                    data-space-preview={space.id}
-                                    className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
-                                  >
-                                    {space.last_message_preview || '\u00A0'}
-                                  </span>
-                                </div>
-                                {showUnread && (
-                                  <span
-                                    data-space-unread={space.id}
-                                    className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
-                                  >
-                                    {space.unread_count >= 100 ? '99+' : space.unread_count}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-
-                            <SpaceStatusTags space={space} />
-                          </div>
-                        </button>
-                      </ContextMenuTrigger>
-                    </HighlightItem>
-
-                    {canManage && (
-                      <ContextMenuContent>
-                        <ContextMenuItem onClick={() => void renameSpace(space)}>
-                          重命名
-                        </ContextMenuItem>
-                        <ContextMenuItem onClick={() => void toggleArchive(space)}>
-                          {space.archived ? '取消归档' : '归档'}
-                        </ContextMenuItem>
-                        {isOwner && (
-                          <>
-                            <ContextMenuSeparator />
-                            <ContextMenuItem
-                              variant="destructive"
-                              onClick={() => void deleteSpace(space)}
-                            >
-                              解散协作群
-                            </ContextMenuItem>
-                          </>
+              return (
+                <ContextMenu key={space.id} disabled={!canManage}>
+                  <ContextMenuTrigger
+                    render={
+                      <div
+                        data-space-item={space.id}
+                        className={cn(
+                          'group relative flex items-start rounded-lg transition-colors',
+                          active
+                            ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                            : 'text-foreground hover:bg-accent/80',
                         )}
-                      </ContextMenuContent>
-                    )}
-                  </ContextMenu>
-                );
-              })}
-            </section>
-          </Highlight>
+                      />
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void navigate(`/chat/spaces/${space.id}`)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <GroupAvatar
+                        title={space.title}
+                        memberCount={space.member_count}
+                        agentCount={space.agent_count}
+                        size="md"
+                      />
+                      <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span
+                            className={cn(
+                              'min-w-0 flex-1 truncate text-ui leading-5',
+                              active
+                                ? 'font-semibold text-[var(--nw-type-accent)]'
+                                : 'font-medium text-foreground',
+                            )}
+                          >
+                            {space.title}
+                          </span>
+                          {space.last_message_at && (
+                            <span
+                              data-space-time={space.id}
+                              className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
+                            >
+                              {formatListTime(space.last_message_at)}
+                            </span>
+                          )}
+                        </div>
+
+                        {showSecondRow && (
+                          <div className="flex w-full items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-1">
+                              {showMention && (
+                                <Badge
+                                  variant="outline"
+                                  data-space-mention={space.id}
+                                  className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+                                >
+                                  @我
+                                </Badge>
+                              )}
+                              <span
+                                data-space-preview={space.id}
+                                className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
+                              >
+                                {space.last_message_preview || '\u00A0'}
+                              </span>
+                            </div>
+                            {showUnread && (
+                              <span
+                                data-space-unread={space.id}
+                                className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
+                              >
+                                {space.unread_count >= 100 ? '99+' : space.unread_count}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        <SpaceStatusTags space={space} />
+                      </div>
+                    </button>
+                  </ContextMenuTrigger>
+
+                  {canManage && (
+                    <ContextMenuContent>
+                      <ContextMenuItem onClick={() => void renameSpace(space)}>
+                        重命名
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => void toggleArchive(space)}>
+                        {space.archived ? '取消归档' : '归档'}
+                      </ContextMenuItem>
+                      {isOwner && (
+                        <>
+                          <ContextMenuSeparator />
+                          <ContextMenuItem
+                            variant="destructive"
+                            onClick={() => void deleteSpace(space)}
+                          >
+                            解散协作群
+                          </ContextMenuItem>
+                        </>
+                      )}
+                    </ContextMenuContent>
+                  )}
+                </ContextMenu>
+              );
+            })}
+          </section>
         ) : (
           <EmptyState
             compact

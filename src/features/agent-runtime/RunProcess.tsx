@@ -1,4 +1,3 @@
-import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
 import {
   Bot,
   Brain,
@@ -325,13 +324,7 @@ export const RunProcess = memo(function RunProcess({
                 <span className="min-w-0 truncate">{phase.full}</span>
               ) : (
                 <>
-                  <ShimmeringText
-                    text={phase.status}
-                    color="var(--foreground)"
-                    shimmeringColor="var(--primary)"
-                    duration={1.4}
-                    className="shrink-0 whitespace-nowrap"
-                  />
+                  <span className="shrink-0 whitespace-nowrap text-foreground">{phase.status}</span>
                   {phase.subject && (
                     <span className="min-w-0 truncate">
                       {phase.separator}
@@ -419,11 +412,12 @@ export const RunProcess = memo(function RunProcess({
             {steps.length > 0 && (
               <ul className="flex flex-col gap-2">
                 {steps.map((step) => {
+                  const stepOpen = expandedSet.has(step.id);
+                  const skipOffscreenStep = steps.length > 16 && !stepOpen;
                   if (step.kind === 'reasoning') {
                     const active = thinking && step === last;
-                    const stepOpen = expandedSet.has(step.id);
                     return (
-                      <li key={step.id}>
+                      <li key={step.id} className={skipOffscreenStep ? 'nw-cv-step' : undefined}>
                         <Collapsible
                           open={stepOpen}
                           onOpenChange={(next) => toggleStep(step.id, next)}
@@ -469,9 +463,8 @@ export const RunProcess = memo(function RunProcess({
                   }
 
                   if (step.kind === 'text') {
-                    const stepOpen = expandedSet.has(step.id);
                     return (
-                      <li key={step.id}>
+                      <li key={step.id} className={skipOffscreenStep ? 'nw-cv-step' : undefined}>
                         <Collapsible
                           open={stepOpen}
                           onOpenChange={(next) => toggleStep(step.id, next)}
@@ -504,12 +497,12 @@ export const RunProcess = memo(function RunProcess({
                   }
 
                   return (
-                    <li key={step.id}>
+                    <li key={step.id} className={skipOffscreenStep ? 'nw-cv-step' : undefined}>
                       <CallStep
                         call={step.call}
                         finished={finished}
                         callLabel={callLabel}
-                        open={expandedSet.has(step.id)}
+                        open={stepOpen}
                         onOpenChange={(next) => toggleStep(step.id, next)}
                       />
                     </li>

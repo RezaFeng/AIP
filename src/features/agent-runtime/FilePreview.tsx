@@ -13,7 +13,7 @@ const FileViewerStage = lazy(() =>
   import('./FileViewerStage').then((m) => ({ default: m.FileViewerStage })),
 );
 
-const DOCK_SURFACE = 'bg-background/92 shadow-[var(--nw-floating-shadow)] backdrop-blur-md';
+const DOCK_SURFACE = 'bg-background/95 shadow-[var(--nw-floating-shadow)]';
 
 interface Props {
   file: FileRef;

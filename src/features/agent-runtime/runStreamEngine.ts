@@ -43,17 +43,37 @@ export function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** VSync 对齐的批处理器：每帧最多触发一次 store 写与订阅通知。 */
-export function createRafBatcher<T>(applyBatch: (batch: Map<string, T | undefined>) => void) {
-  const pending = new Map<string, T | undefined>();
-  let rafId = 0;
+const DEFAULT_STREAM_FLUSH_MS = 50;
 
-  const flush = () => {
+/**
+ * 节流批处理器：将高频流式文本/思考增量合并为约 20fps（50ms）批量提交，
+ * 大幅降低低配设备与云桌面的 React/Markdown 重算与帧编码开销；
+ * 状态切换、审批、终态等关键事件仍通过 flush() 立即生效。
+ */
+export function createRafBatcher<T>(
+  applyBatch: (batch: Map<string, T | undefined>) => void,
+  minIntervalMs = DEFAULT_STREAM_FLUSH_MS,
+) {
+  const pending = new Map<string, T | undefined>();
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let rafId = 0;
+  let lastFlushAt = 0;
+
+  const cancelScheduled = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+  };
+
+  const flush = () => {
+    cancelScheduled();
     if (pending.size === 0) return;
+    lastFlushAt = performance.now();
     const snapshot = new Map(pending);
     pending.clear();
     applyBatch(snapshot);
@@ -61,14 +81,20 @@ export function createRafBatcher<T>(applyBatch: (batch: Map<string, T | undefine
 
   const put = (key: string, value?: T) => {
     pending.set(key, value);
-    if (!rafId) rafId = requestAnimationFrame(flush);
+    if (timerId !== null || rafId) return;
+    const elapsed = performance.now() - lastFlushAt;
+    if (elapsed >= minIntervalMs) {
+      rafId = requestAnimationFrame(flush);
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        rafId = requestAnimationFrame(flush);
+      }, minIntervalMs - elapsed);
+    }
   };
 
   const clearPending = () => {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
+    cancelScheduled();
     pending.clear();
   };
 

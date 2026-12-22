@@ -1,4 +1,3 @@
-import { Highlight } from '@animate-ui/react/primitives/effects/highlight';
 import {
   Archive,
   ChevronDown,
@@ -353,18 +352,9 @@ function ProjectFolderItem({
           ) : sessions.length === 0 ? (
             <div className="px-2 py-1 text-xs text-[var(--nw-text-tertiary)]">暂无对话</div>
           ) : (
-            <Highlight
-              mode="parent"
-              hover
-              click={false}
-              controlledItems
-              exitDelay={0}
-              className="rounded-md bg-accent"
-            >
-              <div className="flex flex-col gap-0.5">
-                {sessions.map((session) => renderSessionRow(session))}
-              </div>
-            </Highlight>
+            <div className="flex flex-col gap-0.5">
+              {sessions.map((session) => renderSessionRow(session))}
+            </div>
           )}
         </div>
       )}

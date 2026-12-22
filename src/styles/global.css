@@ -308,3 +308,8 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 160px;
 }
+
+.nw-cv-step {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
+}

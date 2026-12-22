@@ -1,4 +1,3 @@
-import { AssistantRuntimeProvider } from '@assistant-ui/react';
 import { MessageSquareOff } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
@@ -78,7 +77,7 @@ import {
   useSessionSubagents,
   useTurns,
 } from './queries';
-import { useSessionRuntime } from './sessionRuntime';
+import { SessionRuntimeProvider } from './sessionRuntime';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
@@ -701,25 +700,45 @@ function ChatConversation({
     [cache, effectiveSession, refreshProjectFiles, send, submittedThinkingMode],
   );
 
-  const runtime = useSessionRuntime({
-    sessionId: effectiveSessionId,
-    turns: history,
-    hiddenRunIds: hiddenQueuedRunIds,
-    isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,
-    running: effectiveSessionId ? false : running,
-    sendDisabled:
-      Boolean(effectiveSession?.archived) ||
-      Boolean(routeSessionId && !effectiveSession) ||
+  const runtimeOptions = useMemo(
+    () => ({
+      sessionId: effectiveSessionId,
+      turns: history,
+      hiddenRunIds: hiddenQueuedRunIds,
+      isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,
+      running: effectiveSessionId ? false : running,
+      sendDisabled:
+        Boolean(effectiveSession?.archived) ||
+        Boolean(routeSessionId && !effectiveSession) ||
+        liveSubmitting,
+      modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
+      mentionedAgentIds,
+      skillIds: selectedSkillIds,
+      thinkingMode: submittedThinkingMode,
+      onNew: handleNewMessage,
+      onEdit: resend,
+      onReload: (turn: Turn) => resend(turn),
+      onCancel: cancel,
+    }),
+    [
+      activeDraft,
+      cancel,
+      draftSelectedModel,
+      effectiveSession,
+      effectiveSessionId,
+      handleNewMessage,
+      hiddenQueuedRunIds,
+      history,
       liveSubmitting,
-    modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
-    mentionedAgentIds,
-    skillIds: selectedSkillIds,
-    thinkingMode: submittedThinkingMode,
-    onNew: handleNewMessage,
-    onEdit: resend,
-    onReload: (turn) => resend(turn),
-    onCancel: cancel,
-  });
+      mentionedAgentIds,
+      resend,
+      routeSessionId,
+      running,
+      selectedSkillIds,
+      submittedThinkingMode,
+      turns.isPending,
+    ],
+  );
 
   const lastTurnId = history.at(-1)?.runId;
   const prevLastTurnRef = useRef<string | undefined>(lastTurnId);
@@ -987,7 +1006,7 @@ function ChatConversation({
   );
 
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
+    <SessionRuntimeProvider {...runtimeOptions}>
       <ChatActionsContext.Provider value={actions}>
         <ChatComposerContext.Provider value={composerState}>
           <ChatComposerTopContext.Provider value={composerTopState}>
@@ -1006,7 +1025,7 @@ function ChatConversation({
           </ChatComposerTopContext.Provider>
         </ChatComposerContext.Provider>
       </ChatActionsContext.Provider>
-    </AssistantRuntimeProvider>
+    </SessionRuntimeProvider>
   );
 }
 

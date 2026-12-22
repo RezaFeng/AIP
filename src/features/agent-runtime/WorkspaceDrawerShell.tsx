@@ -460,7 +460,9 @@ export function WorkspaceSplitLayout({
   if (isDesktop) {
     return (
       <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
-        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">{main}</div>
+        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden contain-layout contain-style">
+          {main}
+        </div>
         <DesktopWorkspaceDrawer
           open={open}
           storedWidth={width}

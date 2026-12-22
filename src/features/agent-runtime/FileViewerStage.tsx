@@ -62,8 +62,7 @@ const viewerOptions: ViewerOptions = {
   image: { rotation: false },
 };
 
-export const PREVIEW_DOCK_SURFACE =
-  'bg-background/92 shadow-[var(--nw-floating-shadow)] backdrop-blur-md';
+export const PREVIEW_DOCK_SURFACE = 'bg-background/95 shadow-[var(--nw-floating-shadow)]';
 
 interface FileViewerStageProps {
   source: Blob;
