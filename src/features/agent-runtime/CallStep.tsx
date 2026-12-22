@@ -9,13 +9,18 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { CallKind } from '@/api/chat';
+import { CopyActionButton } from '@/components/CopyActionButton';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
 import { formatDuration } from '@/utils/format';
 import { callKindLabels } from './labels';
-import { Markdown } from './Markdown';
 import type { CallActivity } from './reply';
-import { activityDetail, activityMeta, activityTitle } from './toolActivity';
+import {
+  activityDetail,
+  activityMeta,
+  activityTitle,
+  type ToolActivityDetail,
+} from './toolActivity';
 
 const kindIcons: Record<CallKind, LucideIcon> = {
   skill: Sparkles,
@@ -58,11 +63,67 @@ const formatStepElapsed = (from: number, to: number) => {
   return ms < 60_000 ? `${(ms / 1000).toFixed(1)} 秒` : formatDuration(ms);
 };
 
-function wrapCodeFence(code: string, language: string): string {
-  const matches = code.match(/`+/g);
-  const longest = matches ? Math.max(...matches.map((m) => m.length)) : 0;
-  const fence = '`'.repeat(Math.max(3, longest + 1));
-  return `${fence}${language}\n${code}\n${fence}`;
+function detailHeaderLabel(detail: ToolActivityDetail): string {
+  if (detail.kind === 'command') return '命令';
+  if (detail.kind === 'diff') return '变更差异';
+  return detail.language !== 'text' ? detail.language : '内容';
+}
+
+function diffLineClass(line: string): string | undefined {
+  if (line.startsWith('@@')) {
+    return 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]';
+  }
+  if (line.startsWith('+') && !line.startsWith('+++')) {
+    return 'bg-[var(--nw-success-bg)] text-[var(--nw-success)]';
+  }
+  if (line.startsWith('-') && !line.startsWith('---')) {
+    return 'bg-[var(--nw-error-bg)] text-[var(--nw-error)]';
+  }
+  return undefined;
+}
+
+/** 轻量级工具执行详情面板：与运行过程 12px 密度协调一致，避免嵌套厚重的 Markdown 代码块外框。 */
+function CallDetailPanel({ detail }: { detail: ToolActivityDetail }) {
+  const copyLabel = detail.kind === 'command' ? '复制命令' : '复制内容';
+
+  return (
+    <div className="overflow-hidden rounded-md border border-border/80 bg-background">
+      <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5 py-1">
+        <span className="font-mono text-xs text-[var(--nw-text-tertiary)]">
+          {detailHeaderLabel(detail)}
+        </span>
+        <CopyActionButton text={detail.code} label={copyLabel} className="size-5.5" />
+      </div>
+
+      {detail.kind === 'diff' ? (
+        <div className="max-h-60 overflow-auto py-1 font-mono text-xs leading-5">
+          {detail.code.split('\n').map((line, index) => (
+            <div
+              key={`${index}-${line.slice(0, 16)}`}
+              className={cn('px-2.5 whitespace-pre', diffLineClass(line) ?? 'text-foreground')}
+            >
+              {line || ' '}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <pre
+          className={cn(
+            'm-0 max-h-60 overflow-auto px-2.5 py-2 font-mono text-xs leading-5 text-foreground',
+            detail.kind === 'command' ? 'break-all whitespace-pre-wrap' : 'whitespace-pre',
+          )}
+        >
+          <code>{detail.code}</code>
+        </pre>
+      )}
+
+      {detail.truncatedNote && (
+        <div className="border-t border-border/60 bg-muted/30 px-2.5 py-1 text-xs text-[var(--nw-text-tertiary)]">
+          {detail.truncatedNote}
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface CallStepProps {
@@ -127,12 +188,12 @@ export function CallStep({ call, finished, callLabel, open, onOpenChange }: Call
   const subLines = (
     <>
       {meta && (
-        <p title={meta} className="truncate pl-5 text-xs text-[var(--nw-text-tertiary)]">
+        <p title={meta} className="truncate pl-5.5 text-xs text-[var(--nw-text-tertiary)]">
           {meta}
         </p>
       )}
       {call.failureReason && (
-        <p className="pl-5 text-xs text-[var(--nw-error)]">{call.failureReason}</p>
+        <p className="pl-5.5 text-xs text-[var(--nw-error)]">{call.failureReason}</p>
       )}
     </>
   );
@@ -159,13 +220,8 @@ export function CallStep({ call, finished, callLabel, open, onOpenChange }: Call
         {rowInner}
       </CollapsibleTrigger>
       {subLines}
-      <CollapsibleContent className="pt-1.5 pl-5">
-        <div className="max-h-64 overflow-y-auto rounded-md">
-          <Markdown content={wrapCodeFence(detail.code, detail.language)} streaming={false} />
-        </div>
-        {detail.truncatedNote && (
-          <p className="pt-1 text-xs text-[var(--nw-text-tertiary)]">{detail.truncatedNote}</p>
-        )}
+      <CollapsibleContent className="pt-1.5 pl-5.5">
+        <CallDetailPanel detail={detail} />
       </CollapsibleContent>
     </Collapsible>
   );

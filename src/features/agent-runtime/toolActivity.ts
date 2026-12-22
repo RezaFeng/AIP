@@ -152,13 +152,19 @@ export function activityMeta(a: ToolActivity | undefined): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
-/** 提取可展开查看的代码详情（统一复用 Markdown/Shiki 渲染 diff、写入内容或命令）。 */
-export function activityDetail(
-  a: ToolActivity | undefined,
-): { language: string; code: string; truncatedNote?: string } | undefined {
+export interface ToolActivityDetail {
+  kind: 'diff' | 'content' | 'command';
+  language: string;
+  code: string;
+  truncatedNote?: string;
+}
+
+/** 提取可展开查看的执行详情（变更差异、写入内容或执行命令）。 */
+export function activityDetail(a: ToolActivity | undefined): ToolActivityDetail | undefined {
   if (!a) return undefined;
   if (a.diff) {
     return {
+      kind: 'diff',
       language: 'diff',
       code: a.diff,
       truncatedNote: a.diffTruncated ? '差异过长，仅显示前 8KB' : undefined,
@@ -166,13 +172,14 @@ export function activityDetail(
   }
   if (a.content) {
     return {
+      kind: 'content',
       language: languageFromPath(a.path),
       code: a.content,
       truncatedNote: a.contentTruncated ? '内容过长，仅显示前 8KB' : undefined,
     };
   }
   if (a.command) {
-    return { language: 'bash', code: a.command };
+    return { kind: 'command', language: 'bash', code: a.command };
   }
   return undefined;
 }
