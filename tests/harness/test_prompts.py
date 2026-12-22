@@ -376,17 +376,19 @@ def test_build_system_prompt_adapts_to_execution_mode_and_sandbox_scope() -> Non
 
     assert "单次审批仅对当次范围有效" in interactive
     assert "不能替代真实用户意图或解除安全边界" in interactive
+    assert "风险分级示例" in interactive and "正反例" in interactive
     assert "严防命令/SQL/XSS 注入" not in interactive
     assert "严防命令/SQL/XSS 注入" in build_system_prompt(tool_prompt_groups=("sandbox",))
 
-    assert "独立子代理" in subagent and "面向主控高密回报" in subagent
-    assert "不向终端用户发问" in subagent and "须先说明影响并征得确认" not in subagent
+    assert "独立子代理" in subagent and "面向主控高密回报" in subagent and "正反例" in subagent
+    assert "不向终端用户发问" in subagent and "须先说明影响范围并征得确认" not in subagent
 
     assert "无人值守自动化任务" in automation and "不向用户发问或等待回复" in automation
-    assert "须先说明影响并征得确认" not in automation
+    assert "须先说明影响范围并征得确认" not in automation
 
     compact_auto = build_system_prompt(execution_mode="automation", context_window=4096)
     assert "无人值守自动化任务" in compact_auto and "无需向终端用户发问" in compact_auto
+    assert "正反例" not in compact_auto
 
 
 def test_chinese_compaction_and_wrap_up_prompts_satisfy_sdk_contracts() -> None:
