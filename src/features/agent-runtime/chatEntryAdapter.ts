@@ -144,7 +144,7 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   if (
     processSteps(reply).length > 0 ||
     reply.subagents.length > 0 ||
-    (finished && reply.elapsedMs !== undefined)
+    (finished && (reply.elapsedMs !== undefined || Boolean(reply.replayable)))
   ) {
     parts.push({
       type: 'data-turn-process',

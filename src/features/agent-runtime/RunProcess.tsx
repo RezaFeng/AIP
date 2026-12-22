@@ -5,24 +5,21 @@ import {
   Brain,
   ChevronDown,
   CircleAlert,
-  ListChecks,
   LoaderCircle,
   MessageSquareText,
-  Plug,
-  Sparkles,
-  Wrench,
-  type LucideIcon,
 } from 'lucide-react';
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { terminalStates, type CallKind } from '@/api/chat';
+import { terminalStates } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { useCallLabel } from '@/hooks/useCatalogQueries';
 import { cn } from '@/lib/utils';
 import { formatDuration } from '@/utils/format';
+import { CallStep, StepIcon } from './CallStep';
 import { useChatActions } from './chatContext';
 import { callKindLabels, runStateLabels } from './labels';
+import { useRunReplay } from './queries';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
 import {
   isHumanInterrupt,
@@ -33,13 +30,7 @@ import {
   TONE_DOT_CLASS,
 } from './subagentStatus';
 import { LiveElapsed } from './ThinkingIndicator';
-
-const kindIcons: Record<CallKind, LucideIcon> = {
-  skill: Sparkles,
-  tool: Wrench,
-  mcp: Plug,
-  plan: ListChecks,
-};
+import { activityTitle } from './toolActivity';
 
 interface PhaseInfo {
   status: string;
@@ -190,11 +181,6 @@ function liveStatusLine(
   return '正在分析并执行中…';
 }
 
-const formatStepElapsed = (from: number, to: number) => {
-  const ms = Math.max(0, to - from);
-  return ms < 60_000 ? `${(ms / 1000).toFixed(1)} 秒` : formatDuration(ms);
-};
-
 /**
  * 运行过程：默认折叠并在执行中展示动态单行状态小字，展开后按实际顺序列出思考、说明、能力调用及协作成员卡片。
  */
@@ -209,14 +195,17 @@ export const RunProcess = memo(function RunProcess({
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
   const [userKeys, setUserKeys] = useState<string[]>();
-  const steps = processSteps(reply);
+  const open = expanded ?? defaultOpen;
+  const needsReplay =
+    finished && Boolean(reply.replayable) && !reply.steps.some((s) => s.kind === 'call');
+  const replay = useRunReplay(reply.runId, needsReplay && open);
+  const steps = replay.data?.length ? replay.data : processSteps(reply);
   const hasSubagents = reply.subagents.length > 0;
   const last = steps.at(-1);
   const thinking =
     !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(reply);
-  const open = expanded ?? defaultOpen;
 
-  const expandable = steps.length > 0 || hasSubagents;
+  const expandable = steps.length > 0 || hasSubagents || needsReplay;
   if (!expandable && (!finished || reply.elapsedMs === undefined)) return null;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
@@ -395,6 +384,31 @@ export const RunProcess = memo(function RunProcess({
       {expandable && (
         <CollapsibleContent>
           <div className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5">
+            {needsReplay && replay.isPending && open && (
+              <p className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground">
+                <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
+                正在加载运行过程…
+              </p>
+            )}
+            {needsReplay && replay.isError && (
+              <p className="flex items-center gap-2 py-0.5 text-xs text-[var(--nw-error)]">
+                <span>运行过程加载失败</span>
+                <button
+                  type="button"
+                  onClick={() => void replay.refetch()}
+                  className="cursor-pointer font-medium text-primary hover:underline"
+                >
+                  重试
+                </button>
+              </p>
+            )}
+            {needsReplay &&
+              !replay.isPending &&
+              !replay.isError &&
+              steps.length === 0 &&
+              !hasSubagents && (
+                <p className="py-0.5 text-xs text-muted-foreground">未记录过程步骤</p>
+              )}
             {steps.length > 0 && (
               <ul className="flex flex-col gap-2">
                 {steps.map((step) => {
@@ -482,45 +496,15 @@ export const RunProcess = memo(function RunProcess({
                     );
                   }
 
-                  const { call } = step;
-                  const isFailed = call.status === 'failed';
-                  const isWaiting = call.status === 'interrupted' && !finished;
-                  const isRunning = call.status === 'running' || isWaiting;
-                  const isMutedInterrupted =
-                    call.status === 'interrupted' &&
-                    finished &&
-                    !call.name.toLowerCase().includes('delegate');
                   return (
-                    <li key={step.id} className="flex flex-col gap-0.5 py-0.5 text-xs">
-                      <div className="flex items-center gap-2">
-                        {isRunning ? (
-                          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
-                        ) : isFailed ? (
-                          <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
-                        ) : (
-                          <StepIcon icon={kindIcons[call.kind]} hint={callKindLabels[call.kind]} />
-                        )}
-                        <span
-                          className={cn(
-                            'min-w-0 flex-1 truncate',
-                            isFailed
-                              ? 'text-[var(--nw-error)]'
-                              : isMutedInterrupted
-                                ? 'text-muted-foreground'
-                                : 'text-foreground',
-                          )}
-                        >
-                          {callLabel(call.name)}
-                        </span>
-                        {call.finishedAt && (
-                          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums whitespace-nowrap">
-                            {formatStepElapsed(call.startedAt, call.finishedAt)}
-                          </span>
-                        )}
-                      </div>
-                      {call.failureReason && (
-                        <p className="pl-5 text-xs text-[var(--nw-error)]">{call.failureReason}</p>
-                      )}
+                    <li key={step.id}>
+                      <CallStep
+                        call={step.call}
+                        finished={finished}
+                        callLabel={callLabel}
+                        open={expandedSet.has(step.id)}
+                        onOpenChange={(next) => toggleStep(step.id, next)}
+                      />
                     </li>
                   );
                 })}
@@ -557,7 +541,8 @@ function areRunProcessPropsEqual(
     a.startedAt !== b.startedAt ||
     a.elapsedMs !== b.elapsedMs ||
     a.subagents !== b.subagents ||
-    a.taskList !== b.taskList
+    a.taskList !== b.taskList ||
+    a.replayable !== b.replayable
   ) {
     return false;
   }
@@ -672,7 +657,7 @@ function SubagentCard({
             <ul className="flex flex-col gap-1 text-muted-foreground">
               {subagent.calls.map((c) => (
                 <li key={c.toolCallId} className="truncate">
-                  · {callLabel(c.name)}
+                  · {activityTitle(c.activity) ?? callLabel(c.name)}
                 </li>
               ))}
             </ul>
@@ -685,29 +670,6 @@ function SubagentCard({
         </CollapsibleContent>
       )}
     </Collapsible>
-  );
-}
-
-interface StepIconProps {
-  icon: LucideIcon;
-  hint: string;
-  failed?: boolean;
-  warning?: boolean;
-  className?: string;
-}
-
-function StepIcon({ icon: Icon, hint, failed = false, warning = false, className }: StepIconProps) {
-  return (
-    <span
-      className={cn(
-        'inline-flex shrink-0 items-center',
-        failed ? 'text-[var(--nw-error)]' : warning ? 'text-[var(--nw-warning)]' : 'text-primary',
-        className,
-      )}
-      title={hint}
-    >
-      <Icon className="size-3.5" />
-    </span>
   );
 }
 

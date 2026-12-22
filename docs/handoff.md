@@ -1,8 +1,19 @@
-# 交接记录（2026-12-13 更新）
+# 交接记录（2026-12-22 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-12-13：个人对话项目工作区联调接入）
+## 〇、当前状态（2026-12-22：工具活动详情与历史运行过程按需回放）
+
+已完成前端消费 `ACTIVITY_SNAPSHOT(activityType="yp.tool_activity")` 与历史轮次按需回放运行过程（对齐 y-point `f5084514`、`689973ca`，通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 1440px/390px 截图验证，**待用户验收**）：
+
+- **工具活动解析与单行元信息**：新增 `src/features/agent-runtime/toolActivity.ts`，校验 `yp.tool_activity` 负载（兼容 camelCase 可选字段），按操作类型生成单行灰色元信息（路径、增删行数、匹配数、条目数、退出码/行数）并提取可展开代码详情（`diff`、写入 `content` 或命令文本）。
+- **调用行折叠预览**：新增 `src/features/agent-runtime/CallStep.tsx`，从 `RunProcess.tsx` 抽离调用行渲染并共享 `StepIcon`；复用现有 `Markdown` / Shiki 渲染带高亮的 unified diff、写入内容与命令（限高 `max-h-64` 可滚动，超长提示 8KB 截断）。
+- **历史轮次按需回放**：新增 `src/features/agent-runtime/queries.ts`（`useRunReplay`），在 `reply.ts` 扩展 `CallActivity.activity`、`Reply.replayable` 与 `EventType.ACTIVITY_SNAPSHOT` 分支，在 `chatEntryAdapter.ts` 放行 `replayable` 历史轮次；展开“运行过程”时懒调用 `GET /runs/{id}/stream?after=0&include_children=false` 回放并缓存（不重拉，群聊历史未接入回放）。
+- **回归脚本**：`/tmp/pw/tool-activity-e2e.py`（断言展开前不请求、展开触发 1 次回放、标题/元信息/着色 diff 展开与折叠再展开缓存复用，附 1440px/390px 截图 `/tmp/pw/tool-activity-1440.png`、`/tmp/pw/tool-activity-390.png`）。
+
+---
+
+### 2026-12-13：个人对话项目工作区联调接入
 
 已完成单人项目工作区（Projects）前端接入（对齐 y-point `f36a9bf9` `/api/v2/projects*` 与 `/api/v2/sessions?project_id=...` / `unassigned=true`，通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 端到端及视觉截图校验，**待用户验收**）：
 

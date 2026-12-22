@@ -20,6 +20,7 @@ import type {
   WorkspaceMode,
 } from '@/api/chat';
 import { HUMAN_INTERRUPT_KINDS, SYSTEM_WAIT_INTERRUPT_KINDS } from './subagentStatus';
+import { parseToolActivity, TOOL_ACTIVITY_TYPE, type ToolActivity } from './toolActivity';
 
 /** 标准 AG-UI 1.0 TOOL_CALL_* 投影出的能力调用状态。 */
 export interface CallActivity {
@@ -30,6 +31,7 @@ export interface CallActivity {
   startedAt: number;
   finishedAt?: number;
   failureReason?: string;
+  activity?: ToolActivity;
 }
 
 /** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明与能力调用。 */
@@ -132,6 +134,8 @@ export interface Reply {
   handoffReason?: string | null;
   /** 已处理的协议线游标，用于去重与续传。 */
   cursor: number;
+  /** 历史轮次可按需回放运行过程帧（来自真实 run_id）。 */
+  replayable?: boolean;
 }
 
 export interface Question {
@@ -320,6 +324,7 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
           ...emptyReply(runId),
           state: msg.run_state ?? 'completed',
           failureCode: msg.failure_code ?? null,
+          replayable: Boolean(msg.run_id),
         },
         msg,
         false,
@@ -858,6 +863,21 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.TOOL_CALL_START:
     case EventType.TOOL_CALL_RESULT:
       return applyToolCallStepEvent(next, event);
+    case EventType.ACTIVITY_SNAPSHOT: {
+      if (event.activityType !== TOOL_ACTIVITY_TYPE) return next;
+      const parsed = parseToolActivity(event.content);
+      if (!parsed || !next.steps.some((s) => s.kind === 'call' && s.id === parsed.toolCallId)) {
+        return next;
+      }
+      return {
+        ...next,
+        steps: next.steps.map((s) =>
+          s.kind === 'call' && s.id === parsed.toolCallId
+            ? { ...s, call: { ...s.call, activity: parsed.activity } }
+            : s,
+        ),
+      };
+    }
     case EventType.TOOL_CALL_ARGS:
     case EventType.TOOL_CALL_END:
       return next;
