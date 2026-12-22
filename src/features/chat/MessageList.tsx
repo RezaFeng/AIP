@@ -14,7 +14,6 @@ import { memo, useState } from 'react';
 import { toast } from 'sonner';
 import { runApi, terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
-import { MemberAvatar } from '@/components/EntityAvatar';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -28,9 +27,14 @@ import type {
 } from '@/features/agent-runtime/chatEntryAdapter';
 import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
 import { FileChips } from '@/features/agent-runtime/FileChip';
-import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
 import { failureLabel } from '@/features/agent-runtime/labels';
 import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
+import {
+  AgentMessageHeader,
+  MESSAGE_ACTION_BUTTON_CLASS,
+  MESSAGE_HOVER_BAR_CLASS,
+  UserMessageBubble,
+} from '@/features/agent-runtime/MessagePrimitives';
 import { answerOf, canRewindTurn, type Reply, type Turn } from '@/features/agent-runtime/reply';
 import { RunProcess } from '@/features/agent-runtime/RunProcess';
 import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
@@ -136,7 +140,7 @@ export const UserTurnMessage = memo(function UserTurnMessage() {
           <FileChips files={turn.question.attachments} align="end" />
         </div>
       )}
-      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
+      <UserMessageBubble variant="self" className="max-w-[88%] md:max-w-[80%]">
         <div className={cn(isLongDelegation && !expanded && 'line-clamp-3')}>
           <MessagePrimitive.Parts />
         </div>
@@ -150,7 +154,7 @@ export const UserTurnMessage = memo(function UserTurnMessage() {
             {expanded ? '收起委派指令' : '展开完整委派指令'}
           </button>
         )}
-      </div>
+      </UserMessageBubble>
       {turn && <QuestionActions turn={turn} />}
     </MessagePrimitive.Root>
   );
@@ -304,26 +308,19 @@ const AnswerHeader = memo(function AnswerHeader({ reply, turn }: { reply?: Reply
   const isHandoff = Boolean(reply?.handoffFromRunId || reply?.handoffFromAgentName);
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <MemberAvatar
-        name={responderName}
-        kind="agent"
-        size="sm"
-        showAgentCornerBadge={false}
-        className="size-7 rounded-lg"
-      />
-      <span className="text-ui font-semibold text-foreground">{responderName}</span>
-      {isHandoff && (
-        <HandoffBadge
-          fromName={reply?.handoffFromAgentName || '专职 AI员工'}
-          reason={reply?.handoffReason || undefined}
-        />
-      )}
-    </div>
+    <AgentMessageHeader
+      name={responderName}
+      handoff={
+        isHandoff
+          ? {
+              fromName: reply?.handoffFromAgentName || '专职 AI员工',
+              reason: reply?.handoffReason || undefined,
+            }
+          : null
+      }
+    />
   );
 });
-
-const ACTION_BUTTON_CLASS = 'size-7 text-muted-foreground hover:text-foreground';
 
 /** 提问的操作：发送时间、复制、编辑后重新发送。 */
 const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) {
@@ -331,10 +328,7 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
   const rewindable = canRewindTurn(turn);
 
   return (
-    <ActionBarPrimitive.Root
-      hideWhenRunning
-      className="flex min-h-7 items-center gap-2 opacity-0 transition-opacity group-last:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
-    >
+    <ActionBarPrimitive.Root hideWhenRunning className={MESSAGE_HOVER_BAR_CLASS}>
       {turn.question.createTime && (
         <time className="text-xs text-[var(--nw-text-tertiary)]">
           {formatTime(turn.question.createTime)}
@@ -353,7 +347,7 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
                       variant="ghost"
                       size="icon-xs"
                       aria-label="编辑后重新发送"
-                      className={ACTION_BUTTON_CLASS}
+                      className={MESSAGE_ACTION_BUTTON_CLASS}
                     />
                   }
                 >
@@ -373,7 +367,7 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
                   size="icon-xs"
                   disabled
                   aria-label="分叉继承的历史消息不支持编辑重发"
-                  className={ACTION_BUTTON_CLASS}
+                  className={MESSAGE_ACTION_BUTTON_CLASS}
                 >
                   <PencilLine className="size-3.5" />
                 </Button>
@@ -392,10 +386,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
   const feedback = () => toast.info('回答反馈暂未开放');
 
   return (
-    <ActionBarPrimitive.Root
-      hideWhenRunning
-      className="flex min-h-7 flex-wrap items-center gap-3 opacity-0 transition-opacity group-last:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
-    >
+    <ActionBarPrimitive.Root hideWhenRunning className={cn(MESSAGE_HOVER_BAR_CLASS, 'gap-3')}>
       <div className="flex items-center gap-1">
         <CopyActionButton text={answerOf(reply)} />
         {canReload &&
@@ -409,7 +400,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
                       variant="ghost"
                       size="icon-xs"
                       aria-label="重新生成"
-                      className={ACTION_BUTTON_CLASS}
+                      className={MESSAGE_ACTION_BUTTON_CLASS}
                     />
                   }
                 >
@@ -429,7 +420,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
                   size="icon-xs"
                   disabled
                   aria-label="分叉继承的历史消息不支持重新生成"
-                  className={ACTION_BUTTON_CLASS}
+                  className={MESSAGE_ACTION_BUTTON_CLASS}
                 >
                   <RotateCw className="size-3.5" />
                 </Button>
@@ -446,7 +437,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
                 size="icon-xs"
                 aria-label="有帮助"
                 onClick={feedback}
-                className={ACTION_BUTTON_CLASS}
+                className={MESSAGE_ACTION_BUTTON_CLASS}
               />
             }
           >
@@ -463,7 +454,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
                 size="icon-xs"
                 aria-label="待改进"
                 onClick={feedback}
-                className={ACTION_BUTTON_CLASS}
+                className={MESSAGE_ACTION_BUTTON_CLASS}
               />
             }
           >

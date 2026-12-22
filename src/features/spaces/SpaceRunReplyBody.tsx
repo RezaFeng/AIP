@@ -139,11 +139,10 @@ export interface SpaceRunReplyBodyProps {
   isFailed: boolean;
   failure: { title: string; detail?: string };
   queuedBanner?: ReactNode;
-  wrapMarkdown?: boolean;
   artifacts?: FileRef[];
 }
 
-/** 协作群运行回复体（群聊实时条目与右侧任务详情页共用）。 */
+/** 协作群运行回复体（群聊实时条目与右侧任务详情页共用），与个人对话保持统一的无气泡流式排版。 */
 export function SpaceRunReplyBody({
   reply,
   runProcessKey,
@@ -155,7 +154,6 @@ export function SpaceRunReplyBody({
   isFailed,
   failure,
   queuedBanner,
-  wrapMarkdown = false,
   artifacts,
 }: SpaceRunReplyBodyProps) {
   const hasTaskList = Boolean(reply.taskList?.items?.length);
@@ -173,14 +171,7 @@ export function SpaceRunReplyBody({
 
       {showThinking && <ThinkingIndicator startedAt={reply.startedAt} />}
 
-      {answerText &&
-        (wrapMarkdown ? (
-          <div className="min-w-0 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3">
-            <Markdown content={answerText} streaming={streaming} />
-          </div>
-        ) : (
-          <Markdown content={answerText} streaming={streaming} />
-        ))}
+      {answerText && <Markdown content={answerText} streaming={streaming} />}
 
       {isFailed && (
         <Alert

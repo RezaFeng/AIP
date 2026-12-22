@@ -20,6 +20,7 @@ import { createContext, memo, useContext, useMemo } from 'react';
 import { toast } from 'sonner';
 import { terminalStates, type FileRef } from '@/api/chat';
 import type { SpaceMessage, SpaceRole, SpaceRunSummary } from '@/api/spaces';
+import { CopyActionButton } from '@/components/CopyActionButton';
 import { MemberAvatar } from '@/components/EntityAvatar';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -33,8 +34,13 @@ import {
 } from '@/components/ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { FileChips } from '@/features/agent-runtime/FileChip';
-import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
 import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
+import {
+  AgentMessageHeader,
+  MESSAGE_ACTION_BUTTON_CLASS,
+  MESSAGE_HOVER_BAR_CLASS,
+  UserMessageBubble,
+} from '@/features/agent-runtime/MessagePrimitives';
 import {
   answerOf,
   emptyReply,
@@ -305,7 +311,7 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
         render={
           <div
             className={cn(
-              'flex max-w-[85%] flex-col gap-1.5',
+              'flex max-w-[88%] flex-col gap-2 md:max-w-[80%]',
               isSelf ? 'items-end' : 'items-start',
             )}
           />
@@ -338,23 +344,18 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
                   <TooltipContent>{optimistic.errorMessage || '消息发送失败'}</TooltipContent>
                 </Tooltip>
               )}
-              <div
+              <UserMessageBubble
+                variant="self"
                 data-space-bubble="self"
-                className={cn(
-                  'w-fit max-w-full rounded-2xl rounded-br-xs bg-primary px-4 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs',
-                  isSending && 'opacity-85',
-                )}
+                className={cn(isSending && 'opacity-85')}
               >
                 {msg.content}
-              </div>
+              </UserMessageBubble>
             </div>
           ) : (
-            <div
-              data-space-bubble="peer"
-              className="w-fit max-w-full rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground"
-            >
+            <UserMessageBubble variant="peer" data-space-bubble="peer">
               {msg.content}
-            </div>
+            </UserMessageBubble>
           ))}
       </ContextMenuTrigger>
 
@@ -393,48 +394,46 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
   );
 
   if (isSelf) {
+    const showTopMeta = Boolean(replyPill || fallbackMentions.length > 0 || isSending || isFailed);
     return (
       <MessagePrimitive.Root
         data-space-seq={isOptimistic ? undefined : msg.seq}
         data-space-optimistic={optimistic?.status}
         data-highlighted={isHighlighted ? 'true' : undefined}
         className={cn(
-          'group flex scroll-mt-6 flex-col items-end gap-1 transition-colors',
+          'group flex scroll-mt-6 flex-col items-end gap-2 transition-colors',
           isHighlighted &&
             '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
         )}
       >
-        <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5">
-          {replyPill}
-          {fallbackMentions.map((item) => (
-            <Badge
-              key={`${item.type}-${item.id ?? item.name}`}
-              variant="outline"
-              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-            >
-              @{item.name}
-            </Badge>
-          ))}
-          {isSending ? (
-            <span className="inline-flex items-center gap-1 text-xs text-[var(--nw-text-tertiary)]">
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3 animate-spin text-[var(--nw-text-tertiary)] motion-reduce:animate-none"
-              />
-              我 · 发送中
-            </span>
-          ) : isFailed ? (
-            <span className="text-xs text-destructive">我 · 发送失败</span>
-          ) : (
-            <span className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-              我 · {formatTime(msg.created_at)}
-            </span>
-          )}
-        </div>
+        {showTopMeta && (
+          <div className="flex max-w-[88%] flex-wrap items-center justify-end gap-1.5 md:max-w-[80%]">
+            {replyPill}
+            {fallbackMentions.map((item) => (
+              <Badge
+                key={`${item.type}-${item.id ?? item.name}`}
+                variant="outline"
+                className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-primary"
+              >
+                @{item.name}
+              </Badge>
+            ))}
+            {isSending && (
+              <span className="inline-flex items-center gap-1 text-xs text-[var(--nw-text-tertiary)]">
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-3 animate-spin text-[var(--nw-text-tertiary)] motion-reduce:animate-none"
+                />
+                发送中
+              </span>
+            )}
+            {isFailed && <span className="text-xs text-destructive">发送失败</span>}
+          </div>
+        )}
 
         {bubbleBody}
 
-        {isFailed && optimistic && (
+        {isFailed && optimistic ? (
           <div className="flex items-center gap-1 pt-0.5">
             <Button
               type="button"
@@ -457,6 +456,17 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
               移除
             </Button>
           </div>
+        ) : (
+          !isSending && (
+            <div className={MESSAGE_HOVER_BAR_CLASS}>
+              {msg.created_at && (
+                <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+                  {formatTime(msg.created_at)}
+                </time>
+              )}
+              {msg.content && <CopyActionButton text={msg.content} />}
+            </div>
+          )
         )}
       </MessagePrimitive.Root>
     );
@@ -673,69 +683,70 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRun
   return (
     <MessagePrimitive.Root
       data-space-live-run={run.run_id}
-      className="group flex scroll-mt-6 items-start gap-2.5"
+      className="group flex min-w-0 scroll-mt-6 flex-col gap-3"
     >
-      <MemberAvatar
+      <AgentMessageHeader
         name={run.agent_name}
         kind={run.is_space_assistant ? 'assistant' : 'agent'}
-        size="sm"
         showAgentCornerBadge
         warningDot={needsApproval}
-        className="mt-0.5"
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-ui font-semibold text-foreground">{run.agent_name}</span>
-          {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
-          {isAutoSensed && (
-            <Badge
-              variant="outline"
-              data-auto-sensed="true"
-              className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
-            >
-              <Sparkles className="size-3" />
-              智能感知
-            </Badge>
-          )}
-          {isQueued && (
-            <Badge
-              variant="outline"
-              data-run-queued="true"
-              className="gap-1 border-border bg-muted font-normal text-muted-foreground"
-            >
-              <Timer className="size-3" />
-              排队中
-            </Badge>
-          )}
-          {needsApproval && (
-            <Badge
-              variant="outline"
-              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-            >
-              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
-              {run.can_current_user_approve ? '待你审批' : '待审批'}
-            </Badge>
-          )}
-          {pendingChild && (
-            <Badge
-              variant="outline"
-              data-space-child-approval={pendingChild.run_id}
-              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-            >
-              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
-              {pendingChild.agent_name} 待审批
-            </Badge>
-          )}
+        handoff={handoff}
+        badges={
+          <>
+            {isAutoSensed && (
+              <Badge
+                variant="outline"
+                data-auto-sensed="true"
+                className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+              >
+                <Sparkles className="size-3" />
+                智能感知
+              </Badge>
+            )}
+            {isQueued && (
+              <Badge
+                variant="outline"
+                data-run-queued="true"
+                className="gap-1 border-border bg-muted font-normal text-muted-foreground"
+              >
+                <Timer className="size-3" />
+                排队中
+              </Badge>
+            )}
+            {needsApproval && (
+              <Badge
+                variant="outline"
+                className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+              >
+                <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+                {run.can_current_user_approve ? '待你审批' : '待审批'}
+              </Badge>
+            )}
+            {pendingChild && (
+              <Badge
+                variant="outline"
+                data-space-child-approval={pendingChild.run_id}
+                className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+              >
+                <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+                {pendingChild.agent_name} 待审批
+              </Badge>
+            )}
+          </>
+        }
+        trailing={
           <button
             type="button"
             onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
-            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >
             {needsApproval && run.can_current_user_approve ? '进入审批' : '查看对话'}
             <ArrowUpRight className="size-3.5" />
           </button>
-        </div>
+        }
+      />
 
+      <div className="flex min-w-0 flex-col gap-3">
         {triggerSeq !== null && triggerSeq !== undefined && (
           <SpaceReplyQuote
             seq={triggerSeq}
@@ -755,7 +766,6 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRun
           showThinking={showThinking}
           isFailed={isFailed}
           failure={failure}
-          wrapMarkdown
           queuedBanner={
             <div
               data-space-queued-banner={run.run_id}
@@ -829,48 +839,46 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
       data-space-seq={msg.seq}
       data-highlighted={isHighlighted ? 'true' : undefined}
       className={cn(
-        'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
+        'group flex min-w-0 scroll-mt-6 flex-col gap-3 transition-colors',
         isHighlighted &&
           '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
       )}
     >
-      <MemberAvatar
+      <AgentMessageHeader
         name={msg.sender_name}
         kind={isAssistant ? 'assistant' : 'agent'}
-        size="sm"
         showAgentCornerBadge
         warningDot={needsApproval}
-        className="mt-0.5"
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
-          {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
-          <AutoSensedBadge msg={msg} />
-          {needsApproval && run && (
-            <Badge
-              variant="outline"
-              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-            >
-              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
-              {run.can_current_user_approve ? '待你审批' : '待审批'}
-            </Badge>
-          )}
-          <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-            {formatTime(msg.created_at)}
-          </time>
-          {msg.run_id && (
+        handoff={handoff}
+        badges={
+          <>
+            <AutoSensedBadge msg={msg} />
+            {needsApproval && run && (
+              <Badge
+                variant="outline"
+                className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+              >
+                <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+                {run.can_current_user_approve ? '待你审批' : '待审批'}
+              </Badge>
+            )}
+          </>
+        }
+        trailing={
+          msg.run_id ? (
             <button
               type="button"
               onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
-              className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
             >
               查看对话
               <ArrowUpRight className="size-3.5" />
             </button>
-          )}
-        </div>
+          ) : undefined
+        }
+      />
 
+      <div className="flex min-w-0 flex-col gap-3">
         {replySeq !== null && (
           <SpaceReplyQuote
             seq={replySeq}
@@ -914,12 +922,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
         {(msg.content || files.length > 0) && (
           <ContextMenu>
             <ContextMenuTrigger
-              render={
-                <div
-                  data-space-bubble="agent"
-                  className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3"
-                />
-              }
+              render={<div data-space-bubble="agent" className="flex min-w-0 flex-col gap-3" />}
             >
               {msg.content && (
                 <div className="min-w-0">
@@ -954,6 +957,34 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
               )}
             </ContextMenuContent>
           </ContextMenu>
+        )}
+      </div>
+
+      <div className={cn(MESSAGE_HOVER_BAR_CLASS, 'gap-3')}>
+        <div className="flex items-center gap-1">
+          {msg.content && <CopyActionButton text={msg.content} />}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="基于此追问"
+                  onClick={() => actions.onQuoteFollowUp(msg)}
+                  className={MESSAGE_ACTION_BUTTON_CLASS}
+                />
+              }
+            >
+              <MessageSquare className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>基于此追问</TooltipContent>
+          </Tooltip>
+        </div>
+        {msg.created_at && (
+          <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+            {formatTime(msg.created_at)}
+          </time>
         )}
       </div>
     </MessagePrimitive.Root>
