@@ -27,7 +27,17 @@ from ag_ui.core import (
 )
 from pydantic import TypeAdapter
 from pydantic_ai.exceptions import RunCancelled
-from pydantic_ai.messages import PartDeltaEvent, PartEndEvent, PartStartEvent, TextPart, TextPartDelta, ThinkingPart, ThinkingPartDelta
+from pydantic_ai.messages import (
+    CapabilityEvent,
+    PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+)
 from pydantic_ai.ui import NativeEvent
 from pydantic_ai.ui.ag_ui import AGUIEventStream
 from sqlalchemy import select
@@ -53,6 +63,7 @@ from app.services.runtime.attempts import (
 from app.services.runtime.contracts import register_run_state_listener
 from app.services.runtime.interrupts import interrupt_output
 from app.services.runtime.streaming.bus import buffered_tail_seq, publish_ag_ui_frame
+from app.services.runtime.streaming.tool_activity import ToolActivityTracker
 
 EVENT_ADAPTER = TypeAdapter(Event)
 _COALESCE_EVENT_TYPES = frozenset({EventType.TEXT_MESSAGE_CONTENT.value, EventType.REASONING_MESSAGE_CONTENT.value, EventType.TOOL_CALL_ARGS.value})
@@ -109,6 +120,7 @@ class _ManagedAGUIEventStream(AGUIEventStream[Any, Any]):
     def __init__(self, *args: Any, suppress_run_started: bool = False, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._suppress_run_started = suppress_run_started
+        self._activity = ToolActivityTracker()
 
     async def before_stream(self) -> AsyncIterator[BaseEvent]:
         if not self._suppress_run_started:
@@ -123,6 +135,16 @@ class _ManagedAGUIEventStream(AGUIEventStream[Any, Any]):
         self._error = True
         return
         yield
+
+    async def handle_tool_call_end(self, part: ToolCallPart) -> AsyncIterator[BaseEvent]:
+        async for ev in super().handle_tool_call_end(part):
+            yield ev
+        if (snapshot := self._activity.on_call_end(part)) is not None:
+            yield snapshot
+
+    async def handle_capability_event(self, event: CapabilityEvent) -> AsyncIterator[BaseEvent]:
+        if (snapshot := self._activity.on_capability(event)) is not None:
+            yield snapshot
 
 
 class AGUIEventBridge:

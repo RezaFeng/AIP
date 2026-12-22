@@ -86,3 +86,20 @@ Worker 通过数据库租约认领和续租，队列按 `handoff > P0 > P1 > P2`
 | `AgentRun.root_budget_state` JSON 与 `UNKNOWN` 人工核销列 | 已由迁移 `021` / `024` 收敛为根运行核心整型计数（无内存影子账本与人工核销流） |
 | `yp_workspace_merge_intent` 与 `DELIVERY_COMPLETED` 双写合并投影 | 已由迁移 `024` 移除，统一为不可变 `Artifact` + 无冲突子路径交付 |
 | `yp_agent_run_event_seq` 与 `ag_ui_chunks` 字符切片 | 已由迁移 `024` 移除，实时流走 Redis Stream，PG 落盘结构边界事件 |
+
+## 工具活动事件
+
+后端通过标准 AG-UI 1.0 `ACTIVITY_SNAPSHOT` 事件输出工具语义摘要与执行详情（不改变既有 `TOOL_CALL_*` 事件，旧前端会忽略未知事件类型）。
+
+- 协议信封：`type="ACTIVITY_SNAPSHOT"`、`activityType="yp.tool_activity"`、`messageId="tool-activity:{toolCallId}"`、`replace=True`；每次快照携带按 `toolCallId` 合并后的完整 `content`（驼峰键名），并经脱敏处理。
+- 触发时机：`_ManagedAGUIEventStream.handle_tool_call_end` 先发出 `TOOL_CALL_END`，再发出包含摘要与基础字段的初始快照；`handle_capability_event` 按白名单接收 harness `FileSystem` / `Shell` 的 `CapabilityEvent`（忽略 `CommandOutputEvent` 及无 `tool_call_id` 的事件），合并详情后覆盖推送同一 `messageId`。
+- 字段约定：
+  - 基础字段：`toolCallId`、`toolName`、`summary`（复用 `summarize_tool_call_activity`）、`operation`（`read` / `write` / `edit` / `list` / `search` / `mkdir` / `delete` / `move` / `command` / `other`）。
+  - `FileReadEvent` / `FileWrittenEvent` / `DirectoryCreatedEvent`：`path`。
+  - `FileEditedEvent`：`path`、`diff`（harness 上限 8KB）、`diffTruncated`、`additions`、`deletions`。
+  - `write_file`（含别名 `write_workspace_file`）：从调用参数补充 `path`、`content`（同样 8KB 截断）与 `contentTruncated`，不产生 unified diff。
+  - `FilesSearchedEvent`：`path`、`pattern`、`searchKind`、`matchCount`、`truncated`。
+  - `DirectoryListedEvent`：`path`、`entryCount`。
+  - `CommandStartedEvent` / `run_command` / `start_command`：`command`；`CommandFinishedEvent`：`exitCode`、`lineCount`、`truncated`。
+- 不暴露沙箱内部字段（`root_dir`、`content_hash`、`pid`、`output_path`、`status_path`）。
+- 持久化与重放：`ACTIVITY_SNAPSHOT` 不参与文本分片合并，与其它结构边界事件一致写入 PG `yp_agent_run_event` 并经 Redis Stream 推送。

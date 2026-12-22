@@ -185,12 +185,16 @@ _SUMMARY_RULES: dict[str, tuple[str, tuple[str, ...], int, str, str]] = {
 }
 
 
+def canonical_tool_name(tool_name: str) -> str:
+    return _SUMMARY_ALIAS.get(tool_name, tool_name)
+
+
 def summarize_tool_call_activity(
     tool_name: str, display_name: str | None, redacted_args: Mapping[str, Any] | None, *, call_kind: _er.RunCallKind | None = None
 ) -> str:
     if tool_name in _SUMMARY_STATIC:
         return _SUMMARY_STATIC[tool_name]
-    args, canon = redacted_args if isinstance(redacted_args, Mapping) else {}, _SUMMARY_ALIAS.get(tool_name, tool_name)
+    args, canon = redacted_args if isinstance(redacted_args, Mapping) else {}, canonical_tool_name(tool_name)
     if (rule := _SUMMARY_RULES.get(canon)) is not None:
         mode, keys, limit, tmpl, fallback = rule
         raw = _arg(args, keys)
