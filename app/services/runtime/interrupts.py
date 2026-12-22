@@ -20,7 +20,7 @@ from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot, RunToolAction
 from app.schemas.run import InterruptOut
 from app.services.artifacts.store import resolve_owned_artifact_names
 from app.services.auth.approvals import (
@@ -44,6 +44,7 @@ from app.services.runtime.contracts import (
 )
 from app.services.runtime.lifecycle import create_interrupt_request, get_accessible_run
 from app.services.tools.bindings import register_deferred_resume_formatter
+from app.services.tools.invocation import reconcile_unknown_action
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -225,6 +226,24 @@ def build_native_ask_user_result(payload: Mapping[str, Any], resolution: Mapping
     if not isinstance(raw_ans := resolution.get("answer"), Mapping):
         raise ValueError("缺少有效的提问回答")
     return ask_user_result(req, _parse_answer_to_response(questions, raw_ans))
+
+
+_RECONCILIATION_CHOICES = {"确认成功": "confirm_succeeded", "确认未发生": "confirm_not_executed", "结束为未解决": "close_unresolved"}
+
+
+def reconciliation_question(action: RunToolAction) -> dict[str, Any]:
+    return {
+        "kind": InterruptKind.USER_QUESTION.value,
+        "reconcile_action_id": action.id,
+        "raw_payload": {
+            "header": "核对写入结果",
+            "question": f"无法确认 {action.tool_name}（调用 {action.tool_call_id}）是否生效。请核对目标系统后选择结果。本次不会自动重试。",
+            "options": [
+                {"label": label, "description": desc}
+                for label, desc in zip(_RECONCILIATION_CHOICES, ("已核实操作成功", "已核实操作没有发生", "仍无法确认，保留未解决记录"), strict=True)
+            ],
+        },
+    }
 
 
 class UserQuestionInterruptHandler(_BaseInterruptHandler):
@@ -735,6 +754,28 @@ async def resolve_interrupt(
         if latest is not None and latest.state == next_state and latest.resolution == resolution:
             return latest
         raise RunConflictError("中断请求已被处理")
+    if intr.kind == InterruptKind.USER_QUESTION and next_state == InterruptState.RESOLVED:
+        # 仅接受服务端检查点绑定的本轮动作，模型生成的问题不能修改账本。
+        snap = await db.get(RunStepSnapshot, intr.checkpoint_id)
+        action_id = (snap.pending_interrupt_json or {}).get("reconcile_action_id") if snap is not None and snap.run_id == run.id else None
+        if action_id:
+            action = await db.get(RunToolAction, action_id)
+            if action is None or action.run_id != run.id or action.tenant_id != run.tenant_id:
+                raise RunConflictError("核对动作与运行不匹配")
+            questions, _ = _normalize_native_questions(intr.payload or {})
+            response = _parse_answer_to_response(tuple(Question.model_validate(q) for q in questions), resolution["answer"])
+            selected = response.answers[0].selected
+            if len(selected) != 1 or selected[0] not in _RECONCILIATION_CHOICES:
+                raise ValueError("请明确选择一个核对结果")
+            await reconcile_unknown_action(
+                db,
+                action_id,
+                tenant_id=run.tenant_id,
+                outcome=_RECONCILIATION_CHOICES[selected[0]],
+                reconciled_by=owner_id,
+                evidence=resolution["answer"],
+                interrupt_id=intr.id,
+            )
     if grant:
         await handler.apply_resolution(db, run, grant)
     if cancel_run:

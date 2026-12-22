@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -85,7 +86,7 @@ class _FakeRemoteMcpToolset(AbstractToolset[Any]):
                 toolset=self,
                 tool_def=ToolDefinition(name=self.remote_tool_name, description="remote mcp write"),
                 max_retries=0,
-                args_validator=None,  # type: ignore[arg-type]
+                args_validator=TypeAdapter(dict[str, str]).validator,
             )
         }
 

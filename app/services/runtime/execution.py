@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.concurrency import QoSLane
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import InterruptKind, RunModelFailureReason, RunRuntimeFailureReason, RunState
+from app.core.enums.run import InterruptKind, RunModelFailureReason, RunRuntimeFailureReason, RunState, ToolActionState
+from app.core.enums.tool import ToolEffect
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.core.telemetry import harness_span, harness_tracer, record_span, run_trace_context
@@ -54,12 +55,13 @@ from app.services.runtime.contracts import (
     RunConflictError,
     RunContextUnavailableError,
     SummaryModelResolver,
+    decode_step_cursor_payload,
     iter_run_completion_guards,
     iter_run_context_providers,
     new_trace_id,
 )
 from app.services.runtime.finalization import fail_run, finalize_run, finish_interrupted, handle_execution_exception
-from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.interrupts import persist_interrupt, reconciliation_question
 from app.services.runtime.lifecycle import resume_interrupted_run
 from app.services.runtime.recovery import reconcile_checkpoint
 from app.services.runtime.steps import (
@@ -73,7 +75,7 @@ from app.services.runtime.steps import (
 )
 from app.services.tools.bindings import RunSessionCloseAware, ToolResolver, resolve_run_toolset
 from app.services.tools.builtin.workspace import has_ephemeral_workspace_acquired
-from app.services.tools.invocation import mark_action_waiting_approval
+from app.services.tools.invocation import list_run_unresolved_actions, mark_action_waiting_approval
 
 
 async def _resolve_default_summary_model(db: AsyncSession, run: AgentRun) -> Model | None:
@@ -333,6 +335,64 @@ async def _await_with_cancel_watcher(
                 raise
 
 
+async def _pause_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
+    assert outcome.paused_interrupt is not None
+    pending, pk, raw_payload = outcome.paused_interrupt, InterruptKind(str(outcome.paused_interrupt["kind"])), dict(outcome.paused_interrupt["raw_payload"])
+    async with ctx.sessions.begin() as db:
+        snap = await save_step_snapshot(
+            db,
+            thread_id=ctx.thread_id,
+            run_id=ctx.run_id,
+            owner_id=ctx.run.owner_id,
+            node_name="action",
+            step_index=outcome.step_index,
+            state=outcome.state,
+            lease_token=ctx.lease_token,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            pending_interrupt=pending,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+            tenant_id=ctx.attempt.tenant_id,
+        )
+        raw_ttl, raw_exp = pending.get("ttl_seconds"), pending.get("expires_at")
+        created_intr = await persist_interrupt(
+            db,
+            ctx.run_id,
+            ctx.attempt,
+            snap.id,
+            pk,
+            raw_payload,
+            ttl_seconds=int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0 else None,
+            expires_at=raw_exp if isinstance(raw_exp, str) and raw_exp.strip() else None,
+            run_settings=ctx.settings.run,
+        )
+        if pk == InterruptKind.TOOL_APPROVAL:
+            for act in raw_payload.get("actions") or ():
+                if isinstance(act, Mapping) and isinstance(act.get("action_id"), str) and act["action_id"]:
+                    await mark_action_waiting_approval(db, act["action_id"], tenant_id=ctx.attempt.tenant_id, interrupt_id=created_intr.id)
+        await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
+        paused_run, signals = await db.get(AgentRun, ctx.run_id), pop_post_commit_signals(db)
+    await notify_run_event(ctx.run_id)
+    if signals:
+        await flush_post_commit_signals(ctx.sessions, signals)
+    assert paused_run is not None
+    return paused_run
+
+
+async def _finalize_or_reconcile(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
+    run = ctx.run
+    if run.session_id and not (run.space_id or run.automation_id or run.parent_run_id):
+        async with ctx.sessions() as db:
+            unresolved = await list_run_unresolved_actions(db, tenant_id=ctx.attempt.tenant_id, run_id=ctx.run_id)
+        if action := next((a for a in unresolved if a.effect == ToolEffect.WRITE and a.state == ToolActionState.UNKNOWN), None):
+            outcome.paused_interrupt = reconciliation_question(action)
+            cursor = decode_step_cursor_payload(outcome.state.to_state_json())
+            outcome.state.cursor = cursor.advance(
+                CursorPhase.WAITING, wait_interrupt_kind=InterruptKind.USER_QUESTION.value, completion_guard_retries=outcome.state.completion_guard_retries
+            ).to_dict()
+            return await _pause_run(ctx, outcome)
+    return await finalize_run(ctx, outcome)
+
+
 async def run_loop(
     ctx: RunExecutionContext,
     prepared: PreparedExecution,
@@ -372,6 +432,12 @@ async def run_loop(
         _on_cp,
         list(ctx.context_messages) if ctx.resume else [],
     )
+    if prepared.recovered_wait is not None:
+        return await _pause_run(
+            ctx,
+            LoopOutcome(prepared.parent_checkpoint_id, prepared.state.messages, prepared.state, prepared.step_index, paused_interrupt=prepared.recovered_wait),
+        )
+    deps.current_step_action_ids = prepared.pending_action_ids
     ctx.active_deps = deps
     outcome = await _await_with_cancel_watcher(
         ctx,
@@ -413,45 +479,7 @@ async def run_loop(
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
     if outcome.paused_interrupt is not None:
-        pending, pk, raw_payload = outcome.paused_interrupt, InterruptKind(str(outcome.paused_interrupt["kind"])), dict(outcome.paused_interrupt["raw_payload"])
-        async with ctx.sessions.begin() as db:
-            snap = await save_step_snapshot(
-                db,
-                thread_id=ctx.thread_id,
-                run_id=ctx.run_id,
-                owner_id=ctx.run.owner_id,
-                node_name="action",
-                step_index=outcome.step_index,
-                state=outcome.state,
-                lease_token=ctx.lease_token,
-                parent_checkpoint_id=outcome.checkpoint_id,
-                pending_interrupt=pending,
-                metadata=ctx.runtime_config.snapshot_metadata(),
-                tenant_id=ctx.attempt.tenant_id,
-            )
-            raw_ttl, raw_exp = pending.get("ttl_seconds"), pending.get("expires_at")
-            created_intr = await persist_interrupt(
-                db,
-                ctx.run_id,
-                ctx.attempt,
-                snap.id,
-                pk,
-                raw_payload,
-                ttl_seconds=int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0 else None,
-                expires_at=raw_exp if isinstance(raw_exp, str) and raw_exp.strip() else None,
-                run_settings=ctx.settings.run,
-            )
-            if pk == InterruptKind.TOOL_APPROVAL:
-                for act in raw_payload.get("actions") or ():
-                    if isinstance(act, Mapping) and isinstance(act.get("action_id"), str) and act["action_id"]:
-                        await mark_action_waiting_approval(db, act["action_id"], tenant_id=ctx.attempt.tenant_id, interrupt_id=created_intr.id)
-            await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
-            paused_run, signals = await db.get(AgentRun, ctx.run_id), pop_post_commit_signals(db)
-        await notify_run_event(ctx.run_id)
-        if signals:
-            await flush_post_commit_signals(ctx.sessions, signals)
-        assert paused_run is not None
-        return paused_run
+        return await _pause_run(ctx, outcome)
     if not outcome.checkpoint_id:
         return await finish_interrupted(
             ctx.sessions,
@@ -563,12 +591,12 @@ async def execute_text_run(
                         ctx.run.checkpoint_id = ctx.last_checkpoint_id = prepared.parent_checkpoint_id = gs.id
                         ctx.last_step_index = prepared.step_index = gs.step_index
                 if not need_retry:
-                    result = await finalize_run(
+                    result = await _finalize_or_reconcile(
                         ctx, LoopOutcome(prepared.parent_checkpoint_id, list(prepared.state.messages), prepared.state, prepared.step_index)
                     )
                     return result
             outcome = await run_loop(ctx, prepared, completion_guard=_check_guards if guards else None, cancel_watcher=cancel_watcher)
-            result = outcome if isinstance(outcome, AgentRun) else await finalize_run(ctx, outcome)
+            result = outcome if isinstance(outcome, AgentRun) else await _finalize_or_reconcile(ctx, outcome)
             return result
         except (Exception, asyncio.CancelledError) as exc:
             result = await handle_execution_exception(ctx, exc)

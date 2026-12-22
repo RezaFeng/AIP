@@ -33,6 +33,7 @@ from app.core.enums.run import (
     RunTimeoutReason,
     ToolActionState,
 )
+from app.core.enums.tool import ToolEffect
 from app.core.execution import RootBudgetExceededError
 from app.core.settings import ArtifactStorageSettings
 from app.core.telemetry import harness_span
@@ -71,7 +72,7 @@ from app.services.runtime.steps import RunExecutionContext, persist_closed_inter
 import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, publish_workspace_output_deliverables
 from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
-from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item
+from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item, list_run_non_settled_actions
 
 _ALLOWED_FAILURE_CODES = frozenset(
     {
@@ -110,6 +111,8 @@ async def complete_run(
         raise RunConflictError("存在未确认的外部副作用，拒绝直接完成运行")
     if (run := await db.get(AgentRun, run_id)) is None:
         raise RunNotFoundError("运行不存在")
+    if any(a.state != ToolActionState.UNKNOWN for a in await list_run_non_settled_actions(db, tenant_id=attempt.tenant_id, run_id=run_id)):
+        raise RunConflictError("运行存在未结算工具操作，拒绝完成")
     expected_cp: str | None | EllipsisType = ...
     if eff_cp is not None:
         if (
@@ -395,6 +398,9 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
             .with_for_update()
         )
         if active is None:
+            current = await db.get(AgentRun, ctx.run_id)
+            if current is not None and current.state == RunState.CANCEL_REQUESTED:
+                return await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
             raise RunConflictError("最终交付前执行租约或检查点已失效")
         if outcome.checkpoint_id and cursor.phase == CursorPhase.CANDIDATE_OUTPUT:
             cursor = cursor.advance(CursorPhase.FINALIZING, completion_guard_retries=outcome.state.completion_guard_retries)
@@ -483,6 +489,15 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                 await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
                 blocked_all = True
             else:
+                uncertain = [a.tool_name for a in all_actions if a.state == ToolActionState.UNKNOWN and a.effect == ToolEffect.WRITE]
+                not_sent = [a.tool_name for a in all_actions if (a.result_ref or {}).get("outcome") == "confirm_not_executed"]
+                if uncertain or not_sent:
+                    notes = []
+                    if uncertain:
+                        notes.append(f"以下操作结果未确认，请先核对目标系统：{'、'.join(uncertain)}。")
+                    if not_sent:
+                        notes.append(f"已核实以下操作未发生：{'、'.join(not_sent)}。")
+                    final_text = "\n".join(notes) + "\n\n以下为核对前生成的内容，操作结果以上述记录为准。\n\n" + final_text
                 if total_rej > 0 and "根任务累计操作配额已耗尽" not in final_text:
                     final_text = f"{final_text.rstrip()}\n\n> ⚠️ 根任务累计操作配额已耗尽：本运行共 {total_rej} 次受限工具调用被拒。"
                 if outcome.checkpoint_id:
@@ -494,7 +509,7 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                         await db.execute(
                             update(RunStepSnapshot)
                             .where(RunStepSnapshot.id == outcome.checkpoint_id, RunStepSnapshot.run_id == ctx.run_id, RunStepSnapshot.is_deleted == 0)
-                            .values(node_name="completed", state_json=done_state)
+                            .values(node_name="completed", state_json=done_state, pending_interrupt_json=None)
                             .execution_options(synchronize_session=False)
                         )
                     ).rowcount != 1:

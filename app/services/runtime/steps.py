@@ -199,6 +199,8 @@ class PreparedExecution:
     resume_interrupt: tuple[RunInterrupt, Mapping[str, Any]] | None = None
     resumed_from_drain: bool = False
     resumed_cursor: StepCursor | None = None
+    pending_action_ids: dict[str, str] = field(default_factory=dict)
+    recovered_wait: dict[str, Any] | None = None
 
 
 def _usage_deltas(mc: int, tc: int, tot: int, inp: int, cached: int, out: int, reas: int) -> dict[str, Any]:
@@ -1193,6 +1195,17 @@ async def run_harness_loop(
         else [summarizer, sliding]
     )
     allowed_names, capability_builtins = frozenset(cfg.tool_names), frozenset({"compact_context", "search_tools", "read_tool_result", ASK_USER_TOOL_NAME})
+    recovering = frozenset(deps.current_step_action_ids.values())
+
+    def prepare_tools(_ctx: AgentRunContext[HarnessDeps], defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        # 当前已提交的调用由 SDK 续跑，下一次推理恢复正常的延迟加载策略。
+        names = {c.get("name") for c in (state.cursor or {}).get("pending_tool_calls", []) if deps.current_step_action_ids.get(c.get("call_id")) in recovering}
+        return [
+            replace(d, defer_loading=False) if d.name in names and d.defer_loading else d
+            for d in defs
+            if not allowed_names or d.name in allowed_names or d.name in capability_builtins
+        ]
+
     capabilities: list[AbstractCapability[Any]] = [
         *tuple(getattr(tb, "capabilities", ()) or ()),
         RetryOnModelErrors(retry_on=(*TRANSIENT_MODEL_ERRORS, _is_retryable_pre_emit_timeout)),
@@ -1209,7 +1222,7 @@ async def run_harness_loop(
         ),
         DetectLoops(),
         WrapUpAtLimits(prompt=WRAP_UP_AT_LIMITS_PROMPT),
-        PrepareTools(lambda _ctx, defs: [d for d in defs if d.name in allowed_names or d.name in capability_builtins] if allowed_names else defs),
+        PrepareTools(prepare_tools),
         _EnqueuedEventsCapability(),
         _InboxTailCapability(),
         ToolGovernanceCapability(),
@@ -1360,7 +1373,7 @@ async def run_harness_loop(
                                             RunToolAction.tenant_id == deps.attempt.tenant_id,
                                             RunToolAction.run_id == cfg.run_id,
                                             RunToolAction.id.in_(stale_ids),
-                                            RunToolAction.state == ToolActionState.PREPARED.value,
+                                            RunToolAction.state.in_((ToolActionState.PREPARED.value, ToolActionState.AUTHORIZED.value)),
                                             RunToolAction.is_deleted == 0,
                                         )
                                     )
@@ -1374,7 +1387,7 @@ async def run_harness_loop(
                                     attempt=deps.attempt,
                                     outcome=ToolActionState.FAILED,
                                     auth_ref="sdk:validation_rejected",
-                                    result_ref={"error": "sdk_rejected_before_dispatch"},
+                                    result_ref={"error": "tool_unavailable" if stale_act.id in recovering else "sdk_rejected_before_dispatch"},
                                     release_budget=False,
                                 )
                             deps.current_step_action_ids = {}

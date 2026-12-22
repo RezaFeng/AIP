@@ -16,7 +16,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums.common import UserRole
+from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.mcp import McpAuthType, McpTransport
 from app.core.enums.run import RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, SessionApprovalScope, ToolEffect
@@ -26,9 +26,10 @@ from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpUserCredential, RunMcpTool
-from app.models.run import AgentRun, RunInterrupt, RunToolAction
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.steps import (
     CursorPhase,
     HarnessState,
@@ -69,14 +70,26 @@ class _WriteArgs(BaseModel):
 
 @pytest.mark.slow
 @pytest.mark.anyio
-async def test_2_p1_01_live_timeout_enters_tool_reconciliation_blocks_duplicate_and_resolves(tmp_path: Path) -> None:
+@pytest.mark.parametrize("choice", [None, "确认成功", "确认未发生", "结束为未解决"])
+async def test_2_p1_01_live_timeout_enters_tool_reconciliation_blocks_duplicate_and_resolves(tmp_path: Path, choice: str | None) -> None:
     """2-P1-01 + S-04：受控写工具普通超时后立即挂起 TOOL_RECONCILIATION，禁止模型换 call_id 重发或直接 COMPLETED；核对决议后正常完成且支持取消竞争。"""
     engine = create_test_sqlite_engine(tmp_path / "stage2-p1-01.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="s2-u1", password="x", role=UserRole.ADMIN))
-            run = await create_run(db, 1, input_text="提交外部写入")
+            if choice:
+                db.add(AgentSession(id="verify", thread_id="verify", owner_id=1, title="核对"))
+                await db.flush()
+            run = await create_run(
+                db,
+                1,
+                input_text="提交外部写入",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                session_id="verify" if choice else None,
+                thread_id="verify" if choice else None,
+            )
             run_id = run.id
 
         executed_payloads: list[str] = []
@@ -106,8 +119,24 @@ async def test_2_p1_01_live_timeout_enters_tool_reconciliation_blocks_duplicate_
             ]
         )
 
-        # Wave-2：受控写工具超时不再挂起 TOOL_RECONCILIATION，而是落 UNKNOWN 并阻断同参数重发，允许模型说明后收敛
         done = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
+        if choice:
+            assert done.state == RunState.INTERRUPTED, done.failure_code
+            async with sessions.begin() as db:
+                await resolve_interrupt(db, run_id, 1, "answer", answer={"selected": [choice]})
+            done = await execute_text_run(sessions, run_id, ScriptedChatModel([]), resolve_tools=resolve_tools, resume=True)
+            assert done.state == RunState.COMPLETED, done.failure_code
+            assert executed_payloads == ["ord-1"]
+            async with sessions() as db:
+                assert not await list_run_unresolved_actions(db, tenant_id=1, run_id=run_id)
+                answer = (
+                    await db.scalars(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT))
+                ).one()
+                if choice == "确认成功":
+                    assert answer == "已完成"
+                else:
+                    assert "send_order" in answer and "核对前" in answer
+            return
         assert done.state == RunState.COMPLETED
         assert executed_payloads == ["ord-1"]
 

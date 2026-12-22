@@ -1084,6 +1084,8 @@ async def test_finalization_calls_isolated_workspace_commit_only_after_completed
                     resume=False,
                     resolve_tools=None,
                     settings=AppSettings(),
+                    cancel_poll_seconds=None,
+                    timeout_seconds=None,
                 )
 
             # 1) 取消分支：绝对不调用 commit_completed_isolated_workspace_outputs
