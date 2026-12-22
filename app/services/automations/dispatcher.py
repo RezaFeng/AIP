@@ -45,7 +45,7 @@ from app.schemas.agent_session import SessionRunCreateIn
 from app.schemas.automation import AutomationDispatchOut, WebhookTriggerAcceptedOut
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.auth.approvals import register_approval_policy_store, register_approval_preview_provider
-from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider, register_run_execution_policy
 from app.services.auth.hooks import register_member_lifecycle_listener
 import app.services.automations.service as asvc
 import app.services.automations.spec as spec
@@ -1113,7 +1113,7 @@ def register_automation_plugins(*, settings: AutomationSettings | None = None) -
     rt_c.register_interrupt_persisted_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_persisted)
     rt_c.register_interrupt_resolved_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_resolved)
     rt_c.register_run_context_provider(AUTOMATION_PLUGIN_NAME, _automation_run_context_provider)
-    rt_c.register_run_execution_policy(AUTOMATION_PLUGIN_NAME, _automation_run_execution_policy)
+    register_run_execution_policy(AUTOMATION_PLUGIN_NAME, _automation_run_execution_policy)
     register_run_execution_fact_provider(AUTOMATION_PLUGIN_NAME, _automation_run_execution_fact_provider)
     register_tool_source(AUTOMATION_PLUGIN_NAME, ats.AutomationToolSource())
     for entry in (ats.CREATE_AUTOMATION_ENTRY, ats.UPDATE_AUTOMATION_ENTRY, ats.TOGGLE_AUTOMATION_ENTRY, ats.DELETE_AUTOMATION_ENTRY):

@@ -150,7 +150,6 @@ RunCompletionGuard = Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
 RunSourceExtractionListener = Callable[[AsyncSession, AgentRun | None, Sequence[Mapping[str, Any]]], Awaitable[None]]
 RunInboxAckProvider = Callable[[AsyncSession, AgentRun, Sequence[str]], Awaitable[int]]
 RunBlackboardProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[dict[str, Any] | None]]
-RunExecutionPolicy = Callable[[AsyncSession, AgentRun], Awaitable[bool | None]]
 
 
 class CancelWatcher(Protocol):
@@ -271,12 +270,10 @@ _RUN_INBOX_ACK_PROVIDERS: PluginRegistry[str, RunInboxAckProvider] = PluginRegis
 _RUN_BLACKBOARD_PROVIDERS: PluginRegistry[str, RunBlackboardProvider] = PluginRegistry("runtime.contracts.run_blackboard_providers")
 _CHECKPOINT_POINTER_STORES: PluginRegistry[str, CheckpointPointerStore] = PluginRegistry("runtime.contracts.checkpoint_pointer_stores")
 _RUN_ACCESS_POLICIES: PluginRegistry[str, RunAccessPolicy] = PluginRegistry("runtime.contracts.run_access_policies")
-_RUN_EXECUTION_POLICIES: PluginRegistry[str, RunExecutionPolicy] = PluginRegistry("runtime.contracts.run_execution_policies")
 _SESSION_SUPERVISION_CANCEL_HOOKS: PluginRegistry[str, SessionSupervisionCancelHook] = PluginRegistry("runtime.contracts.session_supervision_cancel_hooks")
 _DELEGATION_DELIVERIES_BUILDER: PluginSlot[DelegationDeliveriesBuilder] = PluginSlot("runtime.contracts.delegation_deliveries_builder")
 
 register_run_access_policy, unregister_run_access_policy = _RUN_ACCESS_POLICIES.register, _RUN_ACCESS_POLICIES.unregister
-register_run_execution_policy, unregister_run_execution_policy = _RUN_EXECUTION_POLICIES.register, _RUN_EXECUTION_POLICIES.unregister
 register_session_supervision_cancel_hook, register_run_claim_guard = _SESSION_SUPERVISION_CANCEL_HOOKS.register, _RUN_CLAIM_GUARDS.register
 register_run_state_listener, unregister_run_state_listener = _RUN_STATE_LISTENERS.register, _RUN_STATE_LISTENERS.unregister
 register_queued_run_updated_listener, register_run_dispatch_filter = _QUEUED_RUN_UPDATED_LISTENERS.register, _RUN_DISPATCH_FILTERS.register
@@ -313,15 +310,6 @@ async def evaluate_run_access(db: AsyncSession, run: AgentRun, actor_id: int) ->
         if (decision := await policy(db, run, actor_id)) is not None:
             return decision
     return None
-
-
-async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> bool | None:
-    allowed_seen = False
-    for policy in _RUN_EXECUTION_POLICIES.values():
-        if (verdict := await policy(db, run)) is False:
-            return False
-        allowed_seen = allowed_seen or verdict is True
-    return True if allowed_seen else None
 
 
 async def invoke_session_supervision_cancel_hooks(db: AsyncSession, session_id: str, *, actor_id: int, trigger_run_id: str | None = None) -> int:

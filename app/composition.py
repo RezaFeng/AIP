@@ -23,7 +23,7 @@ from app.core.registry import (
     unfreeze_plugin_registries as unfreeze_plugin_registries,
 )
 from app.core.settings import AppSettings
-from app.services.agents.service import register_agent_governance_plugins
+from app.services.agents.service import register_agent_deleted_listener, register_agent_governance_plugins
 from app.services.artifacts.store import promote_pending_run_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
@@ -52,7 +52,7 @@ from app.services.runtime.attempts import (
 )
 from app.services.runtime.contracts import register_run_completion_hook
 from app.services.runtime.interrupts import register_builtin_interrupt_handlers
-from app.services.runtime.lifecycle import request_cancel_by_system
+from app.services.runtime.lifecycle import cancel_deleted_agent_runs, request_cancel_by_system
 from app.services.runtime.steps import register_harness_run_state_listeners
 from app.services.runtime.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.runtime.streaming.bus import (
@@ -223,6 +223,7 @@ def assemble_plugins(
     register_space_routing_plugins()
     registered.append("space_routing")
     register_agent_governance_plugins()
+    register_agent_deleted_listener("runtime", cancel_deleted_agent_runs)
     registered.append("agent_governance")
     register_provider_governance_plugins()
     register_provider_invalidation_broadcaster(notify_provider_invalidation)

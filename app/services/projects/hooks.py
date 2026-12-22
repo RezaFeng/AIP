@@ -32,7 +32,7 @@ from app.services.artifacts.store import (
     register_artifact_retention_provider,
 )
 from app.services.auth.approvals import register_approval_preview_provider
-from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider, register_run_execution_policy
 from app.services.auth.identity import audit
 from app.services.projects.files import (
     archive_artifact_to_project,
@@ -54,7 +54,6 @@ from app.services.runtime.contracts import (
     RunContextContribution,
     register_run_completion_hook,
     register_run_context_provider,
-    register_run_execution_policy,
 )
 from app.services.runtime.lifecycle import TERMINAL_STATES, queue_blackboard_revision
 from app.services.runtime.supervision import list_child_runs

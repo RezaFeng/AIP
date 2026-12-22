@@ -32,13 +32,11 @@ from app.models.run import AgentRun
 import app.schemas.agent as asc
 import app.services.auth.grants as gr
 from app.services.auth.approvals import list_approval_tickets
-from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.auth.authorization import DomainExecutionFact, evaluate_run_execution_allowed, register_run_execution_fact_provider
 from app.services.auth.hooks import AssetPublicationMeta, register_asset_publication_adapter, register_grant_target_validator
 from app.services.auth.identity import audit
 import app.services.mcp.bindings as mcp_b
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runtime.contracts import evaluate_run_execution_allowed
-from app.services.runtime.lifecycle import TERMINAL_STATES, request_cancel
 import app.services.skills.bindings as sk_b
 
 SYSTEM_DEFAULT_AGENT_NAME = "Leader Agent"
@@ -894,10 +892,6 @@ async def delete_agent_config(db: AsyncSession, agent_id: int, actor_id: int, *,
             db, agent_id, expected_version, {"is_deleted": 1, "enabled": False, "published_version": None, "published_snapshot": None}, owner_id=actor_id
         )
         await gr.revoke_all_grants_for_resource(db, resource_type=ResourceType.AGENT, resource_id=agent_id)
-        for rid, roid in (
-            await db.execute(select(AgentRun.id, AgentRun.owner_id).where(AgentRun.agent_id == agent_id, AgentRun.state.not_in(TERMINAL_STATES)))
-        ).all():
-            await request_cancel(db, rid, roid)
         for listener in tuple(_AGENT_DELETED_LISTENERS.values()):
             await listener(db, agent_id)
         audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id, tenant_id=cur_tid)

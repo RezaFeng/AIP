@@ -611,6 +611,13 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, worker_id: st
     return resumed
 
 
+async def cancel_deleted_agent_runs(db: AsyncSession, agent_id: int) -> None:
+    for rid, roid in (
+        await db.execute(select(AgentRun.id, AgentRun.owner_id).where(AgentRun.agent_id == agent_id, AgentRun.state.not_in(TERMINAL_STATES)))
+    ).all():
+        await request_cancel(db, rid, roid)
+
+
 async def request_cancel_by_system(db: AsyncSession, run_id: str, *, cancel_grace_seconds: int | None = None) -> AgentRun:
     if (run := await db.get(AgentRun, run_id)) is None:
         raise RunNotFoundError("运行不存在")

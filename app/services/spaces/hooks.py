@@ -1137,7 +1137,7 @@ def register_space_plugins(*, max_input_bytes: int | None = None) -> None:
     auth_h.register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     auth_h.register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
     rt_c.register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
-    rt_c.register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
+    auth_az.register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     rt_c.register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)
     rt_c.register_run_context_provider(SPACE_PLUGIN_NAME, _space_run_context_provider)
     rt_c.register_run_completion_hook(SPACE_PLUGIN_NAME, _space_run_completion_hook)

@@ -130,6 +130,20 @@ register_resource_fact_resolver = _RESOURCE_FACT_RESOLVERS.register
 get_resource_fact_resolver = _RESOURCE_FACT_RESOLVERS.get
 
 
+RunExecutionPolicy = Callable[[AsyncSession, AgentRun], Awaitable[bool | None]]
+_RUN_EXECUTION_POLICIES: PluginRegistry[str, RunExecutionPolicy] = PluginRegistry("auth.authorization.run_execution_policies")
+register_run_execution_policy, unregister_run_execution_policy = _RUN_EXECUTION_POLICIES.register, _RUN_EXECUTION_POLICIES.unregister
+
+
+async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> bool | None:
+    allowed_seen = False
+    for policy in _RUN_EXECUTION_POLICIES.values():
+        if (verdict := await policy(db, run)) is False:
+            return False
+        allowed_seen = allowed_seen or verdict is True
+    return True if allowed_seen else None
+
+
 async def check_run_agent_execution_allowed(db: AsyncSession, run: AgentRun) -> bool:
     provider = _RUN_EXECUTION_FACT_PROVIDERS.get("agent_access")
     return True if provider is None or (fact := await provider(db, run)) is None else bool(fact.allowed)
