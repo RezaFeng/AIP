@@ -120,20 +120,33 @@ export function ChatPage() {
     setDrawerOpen(false);
   }
 
-  const content = isCollab ? (
-    <Suspense
-      fallback={
-        <div className="flex h-full min-h-0 flex-1 flex-col gap-4 bg-background p-6">
-          <Skeleton className="h-10 w-48 rounded-lg" />
-          <Skeleton className="h-24 w-full max-w-2xl rounded-xl" />
-          <Skeleton className="h-24 w-full max-w-xl rounded-xl" />
-        </div>
-      }
+  const reduce = useShouldReduceMotion();
+  const mainFade = useTempoTransition(motionTransition.fade);
+
+  const content = (
+    <motion.div
+      key={isCollab ? 'team' : 'personal'}
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={reduce ? motionTransition.instant : mainFade}
+      className="h-full min-h-0 w-full"
     >
-      <SpaceView />
-    </Suspense>
-  ) : (
-    <ChatWorkspace />
+      {isCollab ? (
+        <Suspense
+          fallback={
+            <div className="flex h-full min-h-0 flex-1 flex-col gap-4 bg-background p-6">
+              <Skeleton className="h-10 w-48 rounded-lg" />
+              <Skeleton className="h-24 w-full max-w-2xl rounded-xl" />
+              <Skeleton className="h-24 w-full max-w-xl rounded-xl" />
+            </div>
+          }
+        >
+          <SpaceView />
+        </Suspense>
+      ) : (
+        <ChatWorkspace />
+      )}
+    </motion.div>
   );
 
   const projectOverlays = (

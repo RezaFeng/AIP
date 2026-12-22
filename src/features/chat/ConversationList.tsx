@@ -1,3 +1,8 @@
+import {
+  transition as motionTransition,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
@@ -6,9 +11,11 @@ import {
   Folder,
   LoaderCircle,
   MessageSquare,
+  Plus,
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { startTransition, Suspense, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { useShallow } from 'zustand/react/shallow';
@@ -54,36 +61,181 @@ function timeGroup(updateTime: string) {
 }
 
 export function ConversationList() {
-  const { pathname } = useLocation();
-  if (pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/')) {
-    return (
-      <Suspense
-        fallback={
-          <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
-            <Skeleton className="h-9 w-full rounded-md" />
-            <Skeleton className="h-8 w-full rounded-md" />
-            <div className="flex flex-col gap-2 pt-1">
-              {Array.from({ length: 6 }, (_, i) => (
-                <Skeleton key={i} className="h-11 w-full rounded-md" />
-              ))}
-            </div>
-          </aside>
-        }
-      >
-        <SpaceList />
-      </Suspense>
-    );
-  }
-  return <PersonalConversationList />;
-}
-
-function PersonalConversationList() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { pathname } = useLocation();
+  const isCollab = pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/');
+
+  const [teamMounted, setTeamMounted] = useState(isCollab);
+  const [personalKeyword, setPersonalKeyword] = useState('');
+  const [spaceKeyword, setSpaceKeyword] = useState('');
+  const [personalArchived, setPersonalArchived] = useState(false);
+  const [spaceArchived, setSpaceArchived] = useState(false);
+  const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
+  const [lastPersonalPath, setLastPersonalPath] = useState<string>(isCollab ? '/chat' : pathname);
+  const [lastSpacePath, setLastSpacePath] = useState<string | undefined>(
+    isCollab && pathname !== '/chat/spaces' ? pathname : undefined,
+  );
+
+  if (isCollab && !teamMounted) {
+    setTeamMounted(true);
+  }
+  if (!isCollab && pathname !== lastPersonalPath) {
+    setLastPersonalPath(pathname);
+  }
+  if (isCollab && pathname !== '/chat/spaces' && pathname !== lastSpacePath) {
+    setLastSpacePath(pathname);
+  }
+
+  const reduce = useShouldReduceMotion();
+  const trackTransition = useTempoTransition(motionTransition.sheet);
+
+  const scope = isCollab ? 'team' : 'personal';
+  const activeArchived = isCollab ? spaceArchived : personalArchived;
+
+  const handleScopeChange = (next: 'personal' | 'team') => {
+    if (next === scope) return;
+    if (next === 'team') {
+      preloadSpaces();
+      setTeamMounted(true);
+      const firstSpaceId = queryClient.getQueryData<Space[]>(spaceKeys.list(false))?.[0]?.id;
+      const target =
+        lastSpacePath ?? (firstSpaceId ? `/chat/spaces/${firstSpaceId}` : '/chat/spaces');
+      startTransition(() => {
+        void navigate(target);
+      });
+      return;
+    }
+    startTransition(() => {
+      void navigate(lastPersonalPath || '/chat');
+    });
+  };
+
+  return (
+    <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
+      <div className="flex items-center gap-2">
+        <SearchInput
+          value={isCollab ? spaceKeyword : personalKeyword}
+          onChange={isCollab ? setSpaceKeyword : setPersonalKeyword}
+          placeholder={isCollab ? '搜索协作群' : '搜索对话'}
+          className="flex-1"
+        />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={() => {
+                  if (isCollab) {
+                    setTeamMounted(true);
+                    setCreateSpaceOpen(true);
+                  } else {
+                    void navigate('/chat');
+                  }
+                }}
+                aria-label={isCollab ? '新建协作群' : '新建对话'}
+                className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]/80 hover:text-[var(--nw-type-accent)]"
+              />
+            }
+          >
+            {isCollab ? <Plus className="size-4" /> : <SquarePen className="size-4" />}
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{isCollab ? '新建协作群' : '新建对话'}</TooltipContent>
+        </Tooltip>
+      </div>
+
+      {activeArchived ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => (isCollab ? setSpaceArchived(false) : setPersonalArchived(false))}
+          className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft className="size-4" />
+          {isCollab ? '已归档协作群' : '已归档对话'}
+        </Button>
+      ) : (
+        <div onPointerEnter={preloadSpaces} onFocus={preloadSpaces}>
+          <SegmentedControl
+            block
+            size="sm"
+            value={scope}
+            aria-label="对话范围"
+            onChange={handleScopeChange}
+            options={[
+              { value: 'personal', label: '个人' },
+              { value: 'team', label: '协作' },
+            ]}
+          />
+        </div>
+      )}
+
+      {/* 双列表保活 + 横向轨道滑切：来回切换个人与协作保留各自滚动位置与展开态，仅动 transform 适配云桌面 */}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <motion.div
+          initial={false}
+          animate={{ x: isCollab ? '-50%' : '0%' }}
+          transition={reduce ? motionTransition.instant : trackTransition}
+          className="flex h-full w-[200%] will-change-transform"
+        >
+          <div
+            aria-hidden={isCollab || undefined}
+            inert={isCollab || undefined}
+            className="flex h-full min-h-0 w-1/2 shrink-0 flex-col gap-3"
+          >
+            <PersonalConversationPane
+              keyword={personalKeyword}
+              archived={personalArchived}
+              onOpenArchived={() => setPersonalArchived(true)}
+            />
+          </div>
+
+          <div
+            aria-hidden={!isCollab || undefined}
+            inert={!isCollab || undefined}
+            className="flex h-full min-h-0 w-1/2 shrink-0 flex-col gap-3"
+          >
+            {teamMounted && (
+              <Suspense
+                fallback={
+                  <div className="flex flex-col gap-2 px-1 py-2">
+                    {Array.from({ length: 5 }, (_, i) => (
+                      <Skeleton key={i} className="h-14 w-full rounded-md" />
+                    ))}
+                  </div>
+                }
+              >
+                <SpaceList
+                  keyword={spaceKeyword}
+                  archived={spaceArchived}
+                  onOpenArchived={() => setSpaceArchived(true)}
+                  createOpen={createSpaceOpen}
+                  onCreateOpenChange={setCreateSpaceOpen}
+                />
+              </Suspense>
+            )}
+          </div>
+        </motion.div>
+      </div>
+    </aside>
+  );
+}
+
+function PersonalConversationPane({
+  keyword,
+  archived,
+  onOpenArchived,
+}: {
+  keyword: string;
+  archived: boolean;
+  onOpenArchived: () => void;
+}) {
+  const navigate = useNavigate();
   const { sessionId } = useParams();
   const { openProjectDrawer, requestDeleteProject } = useChatLayout();
-  const [archived, setArchived] = useState(false);
-  const [keyword, setKeyword] = useState('');
 
   const isSearching = Boolean(keyword.trim());
   const listScope = !archived && !isSearching ? 'unassigned' : 'all';
@@ -182,69 +334,7 @@ function PersonalConversationList() {
   };
 
   return (
-    <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
-      <div className="flex items-center gap-2">
-        <SearchInput
-          value={keyword}
-          onChange={setKeyword}
-          placeholder="搜索对话"
-          className="flex-1"
-        />
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                onClick={() => navigate('/chat')}
-                aria-label="新建对话"
-                className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]/80 hover:text-[var(--nw-type-accent)]"
-              />
-            }
-          >
-            <SquarePen className="size-4" />
-          </TooltipTrigger>
-          <TooltipContent side="bottom">新建对话</TooltipContent>
-        </Tooltip>
-      </div>
-
-      {archived ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={() => setArchived(false)}
-          className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
-        >
-          <ArrowLeft className="size-4" />
-          已归档对话
-        </Button>
-      ) : (
-        <div onPointerEnter={preloadSpaces} onFocus={preloadSpaces}>
-          <SegmentedControl
-            block
-            size="sm"
-            value="personal"
-            aria-label="对话范围"
-            onChange={(next) => {
-              if (next === 'team') {
-                preloadSpaces();
-                const firstSpaceId = queryClient.getQueryData<Space[]>(spaceKeys.list(false))?.[0]
-                  ?.id;
-                startTransition(() => {
-                  void navigate(firstSpaceId ? `/chat/spaces/${firstSpaceId}` : '/chat/spaces');
-                });
-              }
-            }}
-            options={[
-              { value: 'personal', label: '个人' },
-              { value: 'team', label: '协作' },
-            ]}
-          />
-        </div>
-      )}
-
+    <>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex flex-col gap-3">
           {!archived && !isSearching && (
@@ -297,14 +387,14 @@ function PersonalConversationList() {
           type="button"
           variant="ghost"
           size="sm"
-          onClick={() => setArchived(true)}
+          onClick={onOpenArchived}
           className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
         >
           <Archive className="size-3.5" />
           已归档对话
         </Button>
       )}
-    </aside>
+    </>
   );
 }
 

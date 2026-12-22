@@ -1,13 +1,10 @@
-import { Archive, ArrowLeft, Plus } from 'lucide-react';
-import { startTransition, useState } from 'react';
+import { Archive } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { spaceApi, type Space } from '@/api/spaces';
 import { promptDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { GroupAvatar } from '@/components/EntityAvatar';
-import { SearchInput } from '@/components/SearchInput';
-import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -18,7 +15,6 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatListTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
@@ -26,14 +22,25 @@ import { CreateSpaceDialog } from './CreateSpaceDialog';
 import { useSpaceCache, useSpaces } from './queries';
 import { useSpaceLifecycleActions } from './useSpaceLifecycleActions';
 
-/** 左侧协作群列表：复用个人对话侧栏骨架与分段切换，突出待审批/@我/运行中/自动异常等聚合状态。 */
-export function SpaceList() {
+export interface SpaceListProps {
+  keyword: string;
+  archived: boolean;
+  onOpenArchived: () => void;
+  createOpen: boolean;
+  onCreateOpenChange: (open: boolean) => void;
+}
+
+/** 左侧协作群列表面板：挂载在 ConversationList 双列表轨道右侧，保留滚动位置并突出聚合状态。 */
+export function SpaceList({
+  keyword,
+  archived,
+  onOpenArchived,
+  createOpen,
+  onCreateOpenChange,
+}: SpaceListProps) {
   const navigate = useNavigate();
   const { spaceId } = useParams<{ spaceId?: string }>();
   const cache = useSpaceCache();
-  const [archived, setArchived] = useState(false);
-  const [keyword, setKeyword] = useState('');
-  const [createOpen, setCreateOpen] = useState(false);
   const { data = [], isPending } = useSpaces(archived);
 
   const visible = data.filter((item) => matchesKeyword(keyword, item.title));
@@ -66,64 +73,7 @@ export function SpaceList() {
     });
 
   return (
-    <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
-      <div className="flex items-center gap-2">
-        <SearchInput
-          value={keyword}
-          onChange={setKeyword}
-          placeholder="搜索协作群"
-          className="flex-1"
-        />
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                onClick={() => setCreateOpen(true)}
-                aria-label="新建协作群"
-                className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]/80 hover:text-[var(--nw-type-accent)]"
-              />
-            }
-          >
-            <Plus className="size-4" />
-          </TooltipTrigger>
-          <TooltipContent side="bottom">新建协作群</TooltipContent>
-        </Tooltip>
-      </div>
-
-      {archived ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={() => setArchived(false)}
-          className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
-        >
-          <ArrowLeft className="size-4" />
-          已归档协作群
-        </Button>
-      ) : (
-        <SegmentedControl
-          block
-          size="sm"
-          value="team"
-          aria-label="对话范围"
-          onChange={(next) => {
-            if (next === 'personal') {
-              startTransition(() => {
-                void navigate('/chat');
-              });
-            }
-          }}
-          options={[
-            { value: 'personal', label: '个人' },
-            { value: 'team', label: '协作' },
-          ]}
-        />
-      )}
-
+    <>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {isPending ? (
           <div className="flex flex-col gap-2 px-1 py-2">
@@ -269,7 +219,7 @@ export function SpaceList() {
           type="button"
           variant="ghost"
           size="sm"
-          onClick={() => setArchived(true)}
+          onClick={onOpenArchived}
           className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
         >
           <Archive className="size-3.5" />
@@ -277,8 +227,8 @@ export function SpaceList() {
         </Button>
       )}
 
-      <CreateSpaceDialog open={createOpen} onOpenChange={setCreateOpen} />
-    </aside>
+      <CreateSpaceDialog open={createOpen} onOpenChange={onCreateOpenChange} />
+    </>
   );
 }
 
