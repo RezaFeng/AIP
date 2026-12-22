@@ -19,15 +19,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.concurrency import QoSLane
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import InterruptKind, RunModelFailureReason, RunRuntimeFailureReason, RunState, ToolActionState
+from app.core.enums.run import InterruptKind, RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, ToolActionState
 from app.core.enums.tool import ToolEffect
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.core.telemetry import harness_span, harness_tracer, record_span, run_trace_context
 from app.models.agent import AgentConfig
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
 from app.services.artifacts.context import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
 from app.services.auth.approvals import allowed_session_tools
@@ -138,6 +138,7 @@ async def prepare_run_context(
     input_text: str | None = None
     drain_snapshot: RunStepSnapshot | None = None
     interrupt: RunInterrupt | None = None
+    traceparent = None
     prepare_marks: list[tuple[str, int, int]] = []
     t_claim_0 = time.time_ns()
     async with sessions.begin() as db:
@@ -179,6 +180,18 @@ async def prepare_run_context(
                 interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
                 if interrupt is None:
                     early_failed = await fail_run(db, run_id, attempt, "checkpoint_mismatch")
+        if active_settings.telemetry.otlp_endpoint and (resume or run.parent_run_id or run.handoff_from_run_id):
+            details = await db.scalar(
+                select(AgentRunEvent.details)
+                .where(
+                    AgentRunEvent.run_id == run_id,
+                    AgentRunEvent.event_type == RunEventType.STATE,
+                    AgentRunEvent.state == RunState.INTERRUPTED if resume else AgentRunEvent.sequence == 1,
+                )
+                .order_by(AgentRunEvent.sequence.desc())
+                .limit(1)
+            )
+            traceparent = (details or {}).get("traceparent")
         claim_signals = pop_post_commit_signals(db)
     prepare_marks.append(("yp.run.prepare.claim", t_claim_0, time.time_ns()))
     await notify_run_event(run_id, terminal=(early_failed is not None))
@@ -309,6 +322,7 @@ async def prepare_run_context(
         input_message_id,
         drain_snapshot,
         prepare_marks=prepare_marks,
+        traceparent=traceparent,
     )
 
 
@@ -535,13 +549,36 @@ async def execute_text_run(
         "yp.agent_id": ctx.run.agent_id,
         "yp.parent_run_id": ctx.run.parent_run_id,
         "yp.resume": ctx.resume,
+        "yp.attempt.epoch": ctx.attempt.epoch,
+        "yp.model_id": ctx.run.model_id,
+        "session.id": ctx.run.session_id,
+        "yp.context_window": ctx.runtime_config.context_window,
     }
+    if not ctx.resume and ctx.run.started_at and ctx.run.create_time:
+        root_attrs["yp.run.queue_ms"] = max(0, round((ctx.run.started_at - ctx.run.create_time).total_seconds() * 1000))
     if ctx.resume and ctx.interrupt is not None:
         root_attrs["yp.resume.interrupt_kind"] = str(ctx.interrupt.kind)
         if ctx.interrupt.create_time is not None:
             root_attrs["yp.resume.wait_ms"] = max(0, round((shanghai_now(naive=True) - ctx.interrupt.create_time).total_seconds() * 1000))
-    with run_trace_context(ctx.run.trace_id, ctx.run.parent_run_id), harness_span("yp.run.execute", start_time=t0, attributes=root_attrs) as root_span:
-        prep_span = harness_tracer().start_span("yp.run.prepare", start_time=t0, attributes={"yp.run_id": ctx.run_id})
+    with run_trace_context(ctx.run.trace_id, ctx.traceparent):
+        if ctx.resume and ctx.interrupt is not None and ctx.traceparent:
+            started = shanghai_datetime(ctx.interrupt.create_time)
+            resolved = shanghai_datetime(ctx.interrupt.resolved_at)
+            if started and resolved and resolved >= started:
+                record_span(
+                    "yp.run.wait",
+                    int(started.timestamp() * 1e9),
+                    int(resolved.timestamp() * 1e9),
+                    attributes={"yp.run_id": ctx.run_id, "yp.interrupt.kind": str(ctx.interrupt.kind)},
+                )
+        return await _execute_attempt(ctx, t0, t_ready, root_attrs, cancel_watcher)
+
+
+async def _execute_attempt(
+    ctx: RunExecutionContext, t0: int, t_ready: int, root_attrs: dict[str, Any], cancel_watcher: CancelWatcher | None
+) -> AgentRun:
+    with harness_span("yp.run.execute", start_time=t0, attributes=root_attrs) as root_span:
+        prep_span = harness_tracer().start_span("yp.run.prepare", start_time=t0, attributes={"yp.run_id": ctx.run_id, "openinference.span.kind": "CHAIN"})
         prep_ctx = trace.set_span_in_context(prep_span)
         for mark_name, m_start, m_end in ctx.prepare_marks:
             record_span(mark_name, m_start, m_end, context=prep_ctx, attributes={"yp.run_id": ctx.run_id})

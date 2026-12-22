@@ -23,6 +23,7 @@ from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunExecutionMode, RunExecutionPhase, RunState, RunTriggerSource
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND, RunRuntimeSettings, WorkerSettings
+from app.core.telemetry import current_traceparent
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.runtime.attempts import (
@@ -343,6 +344,9 @@ async def create_run(
         root_max_total_tokens=max(1, int(eff_tokens)) if (is_root and eff_tokens is not None) else None,
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
+    details = dict(initial_event_details or {})
+    if (parent_run_id or handoff_from_run_id) and (parent := current_traceparent()):
+        details["traceparent"] = parent
     db.add_all(
         [
             run,
@@ -352,7 +356,7 @@ async def create_run(
                 protocol_version=1,
                 event_type=RunEventType.STATE,
                 state=RunState.QUEUED,
-                details=dict(initial_event_details) if initial_event_details is not None else None,
+                details=details or None,
             ),
         ]
     )
@@ -552,11 +556,14 @@ async def create_interrupt_request(
         ev := await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == await get_event_seq(db, run_id)))
     ) is not None:
         exp_iso = interrupt.expires_at.isoformat() if interrupt.expires_at is not None else None
-        ev.details = (
+        details = (
             event_details_builder(interrupt.id, payload, exp_iso)
             if event_details_builder
             else {"version": 1, "kind": str(kind), "interrupt_id": interrupt.id, "expires_at": exp_iso}
         )
+        if parent := current_traceparent():
+            details["traceparent"] = parent
+        ev.details = details
     await db.flush()
     for listener in iter_run_state_listeners():
         await listener(db, paused, RunState.INTERRUPTED, now)

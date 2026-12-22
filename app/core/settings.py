@@ -170,6 +170,7 @@ class AutomationSettings:
 class TelemetrySettings:
     otlp_endpoint: str = ""
     otlp_headers: str = ""
+    content_run_ids: str = ""
     service_name: str = "y-point"
     timeout_seconds: int = 10  # noqa: E702
 

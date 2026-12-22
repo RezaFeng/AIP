@@ -73,6 +73,7 @@ _SETTINGS_MAP: dict[str, tuple[type[Any], str, dict[str, str]]] = {
         {
             "otlp_endpoint": "OTEL_EXPORTER_OTLP_ENDPOINT",
             "otlp_headers": "OTEL_EXPORTER_OTLP_HEADERS",
+            "content_run_ids": "OTEL_CONTENT_RUN_IDS",
             "service_name": "OTEL_SERVICE_NAME",
             "timeout_seconds": "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS",
         },

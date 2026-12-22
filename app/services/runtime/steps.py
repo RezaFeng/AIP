@@ -57,7 +57,7 @@ from app.core.context_budget import DEFAULT_COMPACTION_POLICY
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState, RunTriggerSource, ToolActionState
 from app.core.enums.tool import ToolAuthOutcome, ToolAuthReason
-from app.core.telemetry import harness_span
+from app.core.telemetry import diagnostic_instrumentation, harness_span
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
@@ -181,6 +181,7 @@ class RunExecutionContext:
     active_state: HarnessState | None = None
     last_checkpoint_id: str | None = None
     last_step_index: int = 0
+    traceparent: str | None = None
     prepare_marks: list[tuple[str, int, int]] = field(default_factory=list)
     run_id = property(lambda self: self.run.id)
     thread_id = property(lambda self: self.run.thread_id)
@@ -1258,6 +1259,8 @@ async def run_harness_loop(
         ToolGovernanceCapability(),
         *([ToolSearch(strategy=make_cjk_tool_search(tb.tool_specs), max_results=10)] if tb.deferred_tool_names else []),
     ]
+    if instrumentation := diagnostic_instrumentation(deps.settings.telemetry, cfg.run_id):
+        capabilities.insert(0, instrumentation)
     agent = Agent(
         model,
         deps_type=HarnessDeps,
@@ -1311,7 +1314,7 @@ async def run_harness_loop(
         ),
         deferred_results=deferred_results,
         run_timeout_seconds=run_timeout_seconds,
-        trace_metadata=snapshot_meta,
+        trace_metadata={**snapshot_meta, "session_id": cfg.session_id, "agent_id": cfg.agent_id},
         on_model_step=on_model_step,
         drain_event=drain_event,
         can_yield_for_drain=can_yield_for_drain,

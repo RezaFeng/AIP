@@ -57,8 +57,14 @@ def test_configure_telemetry_enables_native_pydantic_ai_instrumentation_and_shut
         inst = Agent._instrument_default
         assert inst is not False
         assert inst.version == 5
-        assert inst.include_content is True
+        assert inst.include_content is False
         assert inst.include_binary_content is False
+        assert inst.include_model_request_parameters is False
+        assert inst.include_message_history is False
+        settings = TelemetrySettings(content_run_ids="r1, r2")
+        diagnostic = telemetry_mod.diagnostic_instrumentation(settings, "r2")
+        assert diagnostic is not None and diagnostic.settings.include_content
+        assert telemetry_mod.diagnostic_instrumentation(settings, "r3") is None
         assert inst.use_aggregated_usage_attribute_names is True
         assert tuple(inst.span_metadata_keys) == SPAN_METADATA_KEYS
     finally:
@@ -66,27 +72,21 @@ def test_configure_telemetry_enables_native_pydantic_ai_instrumentation_and_shut
     assert Agent._instrument_default is False
 
 
-def test_run_trace_context_attaches_shared_w3c_trace_id_for_parent_and_child() -> None:
+def test_run_trace_context_attaches_shared_w3c_trace_id_for_parent_and_child(span_exporter: InMemorySpanExporter) -> None:
     trace_hex = "0123456789abcdef0123456789abcdef"
-    expected_int = int(trace_hex, 16)
-
-    with run_trace_context(trace_hex, parent_run_id=None):
-        parent_ctx = trace.get_current_span().get_span_context()
-        assert parent_ctx.trace_id == expected_int
-        assert parent_ctx.is_remote is True
-        assert parent_ctx.trace_flags.sampled is True
-
-    with run_trace_context(trace_hex, parent_run_id="run-parent-1"):
-        child_ctx = trace.get_current_span().get_span_context()
-        assert child_ctx.trace_id == expected_int
-        assert child_ctx.span_id != parent_ctx.span_id
-        assert child_ctx.is_remote is True
-
-    # 非法或空 trace_id 静默透传不抛错
-    with run_trace_context("not-a-trace-id"):
-        assert trace.get_current_span().get_span_context().trace_id != expected_int
-    with run_trace_context(None):
-        assert trace.get_current_span().get_span_context().trace_id != expected_int
+    with run_trace_context(trace_hex), harness_span("parent") as parent:
+        assert parent.get_span_context().trace_id == int(trace_hex, 16)
+        carrier = telemetry_mod.current_traceparent()
+        assert carrier
+    with run_trace_context(trace_hex, carrier), harness_span("child"):
+        pass
+    with run_trace_context("b" * 32, carrier), harness_span("unrelated"):
+        pass
+    root, child, unrelated = span_exporter.get_finished_spans()
+    assert root.parent is None and unrelated.parent is None
+    assert child.parent and child.parent.span_id == root.context.span_id and child.parent.is_remote
+    assert child.context.trace_id == root.context.trace_id != unrelated.context.trace_id
+    assert telemetry_mod.current_traceparent() is None
 
 
 @pytest.mark.anyio
@@ -259,7 +259,7 @@ async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
 @pytest.fixture
 def span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
     exporter = InMemorySpanExporter()
-    provider = TracerProvider()
+    provider = TracerProvider(id_generator=telemetry_mod.RunIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(telemetry_mod, "_active_tracer_provider", provider)
     try:
@@ -304,7 +304,7 @@ def test_record_span_explicit_timestamps_and_parent_context(span_exporter: InMem
 
 def test_run_trace_context_shared_by_execute_root_span(span_exporter: InMemorySpanExporter) -> None:
     trace_hex = "abcdef0123456789abcdef0123456789"
-    with run_trace_context(trace_hex, parent_run_id="p-1"), harness_span("yp.run.execute", attributes={"yp.run_id": "c-1"}):
+    with run_trace_context(trace_hex, traceparent="invalid"), harness_span("yp.run.execute", attributes={"yp.run_id": "c-1"}):
         pass
     finished = span_exporter.get_finished_spans()
     assert len(finished) == 1

@@ -249,9 +249,9 @@ services:
 
   phoenix:
     profiles: [ "observability" ]
-    image: ${YPOINT_PHOENIX_IMAGE:-arizephoenix/phoenix:latest}
+    image: ${YPOINT_PHOENIX_IMAGE:-arizephoenix/phoenix:23.2.0}
     ports:
-      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_PHOENIX_PORT:-6006}:6006"
+      - "${YPOINT_PHOENIX_BIND_IP:-127.0.0.1}:${YPOINT_PHOENIX_PORT:-6006}:6006"
     environment:
       PHOENIX_WORKING_DIR: /phoenix
     volumes:

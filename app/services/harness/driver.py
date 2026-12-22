@@ -139,6 +139,8 @@ class AgentDriver:
             "timeout": self._run_timeout_seconds,
             "metadata": self._trace_metadata,
         }
+        if session_id := self._deps.run_config.session_id:
+            kw["conversation_id"] = session_id
         if self._workspace is not None:
             kw["workspace"] = self._workspace
         self._agent_run = await self._stack.enter_async_context(self._agent.iter(None, **kw))
