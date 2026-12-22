@@ -393,6 +393,15 @@ def _extract_pptx(content: bytes, *, limit: int) -> ExtractedDocument:
     return _single_doc(text, "PPTX 正文", outline, PPTX_MEDIA_TYPE, truncated=trunc, warnings=w, extra=ex)
 
 
+def pdf_pages(path: Path) -> int:
+    try:
+        with pymupdf.open(path, filetype="pdf") as doc:
+            _req(not doc.needs_pass and doc.page_count >= 1, "PDF 无可读页面")
+            return doc.page_count
+    except pymupdf.FileDataError as exc:
+        raise ArtifactValidationError("PDF 文件损坏或无法解析") from exc
+
+
 def _extract_pdf(content: bytes, *, limit: int) -> ExtractedDocument:
     try:
         doc = pymupdf.open(stream=content, filetype="pdf")

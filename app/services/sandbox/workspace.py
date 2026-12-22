@@ -980,6 +980,31 @@ def wrap_run_workspace(
     return _pw.ReadOnlyWorkspace(ws) if readonly else ws
 
 
+# 沙箱中从固定副本渲染，核对摘要以防工作区在取件后发生变化。
+_RENDER = """
+import hashlib, os, pathlib, shutil, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    source = root / 'source.docx'
+    shutil.copyfile(sys.argv[1], source)
+    with source.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != sys.argv[2]:
+            sys.exit(2)
+    subprocess.run(['libreoffice', '-env:UserInstallation=' + (root / 'profile').as_uri(),
+                    '--headless', '--convert-to', 'pdf', '--outdir', tmp, str(source)],
+                   check=True, stdout=subprocess.DEVNULL)
+    info = subprocess.check_output(['pdfinfo', str(source.with_suffix('.pdf'))], env=dict(os.environ, LC_ALL='C'))
+    print(next(int(line.split()[1]) for line in info.splitlines() if line.startswith(b'Pages:')))
+"""
+
+
+async def render_docx_pages(ws: _pw.Workspace, source: str, digest: str) -> int:
+    result = await ws.run(["python3", "-I", "-c", _RENDER, source, digest])
+    if result.exit_code:
+        raise ValueError("渲染失败或文件版本已变化")
+    return int(result.stdout.strip())
+
+
 class SandboxWorkspaceCapability(AbstractCapability[Any]):
     def __init__(self, workspace: _pw.Workspace, *, backend: SandboxWorkspaceBackend | None = None) -> None:
         self.workspace, self._backend = workspace, backend

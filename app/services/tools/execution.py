@@ -192,6 +192,11 @@ def _patch_ctx(base: Mapping[str, Any], kw: Mapping[str, Any]) -> dict[str, Any]
         **({"evidence": list(ev)} if ev is not None else {}),
     }
     merged = _tl.merge_task_ledger_context(base, patch)
+    if (checks := kw.get("delivery_checks")) is not None:
+        if checks:
+            merged["delivery_checks"] = [check.model_dump(exclude_none=True) for check in checks]
+        else:
+            merged.pop("delivery_checks", None)
     for k in ("constraints", "acceptance_criteria"):
         if k in patch and not patch[k]:
             merged.pop(k, None)
@@ -454,6 +459,9 @@ class _UpdateTaskContextArgs(BaseModel):
     objective: str | None = Field(default=None, max_length=800, description="长期任务最终业务目标")
     constraints: list[str] | None = Field(default=None, max_length=16, description="必须持续遵守的业务约束列表")
     acceptance_criteria: list[str] | None = Field(default=None, max_length=16, description="长期任务验收条件列表")
+    delivery_checks: list[_tl.DeliveryCheck] | None = Field(
+        default=None, max_length=20, description="记录用户要求的最终文件实测范围，页数用 DOCX/PDF 渲染页数，汉字数用 UTF-8 文本。更新时提供完整列表。"
+    )
     decisions: list[str] | None = Field(default=None, max_length=16, description="新增或已确认的关键决策")
     evidence: list[_TaskEvidenceEntryIn] | None = Field(default=None, max_length=16, description="新增的关键证据与交付物引用")
     resume_task_id: str | None = Field(default=None, min_length=1, max_length=128, description="显式恢复本会话任务档案中指定 task_id 的历史任务")
@@ -478,7 +486,7 @@ def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
         )
         raw_ev = args.get("evidence")
         ev = [it.model_dump(exclude_none=True) if isinstance(it, BaseModel) else dict(it) for it in raw_ev] if isinstance(raw_ev, list) else None
-        kw = {k: args.get(k) for k in ("objective", "constraints", "acceptance_criteria", "decisions")} | {"evidence": ev}
+        kw = {k: args.get(k) for k in ("objective", "constraints", "acceptance_criteria", "delivery_checks", "decisions")} | {"evidence": ev}
         if resume_id is not None:
             if archived is None or (resumed := _tl.prepare_resumed_task_list(archived)) is None:
                 raise ModelRetry(f"未在当前会话任务档案中找到可恢复的历史任务 task_id={resume_id!r}")

@@ -3,9 +3,9 @@
 from collections import deque
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.core.enums.run import RunState, TaskItemStatus
 
@@ -125,6 +125,21 @@ class TaskListItemOut(BaseModel):
     deliverable_artifact_ids: list[str] = Field(default_factory=list, description="关联交付物 ID 列表", examples=[["550e8400-e29b-41d4-a716-446655440010"], []])
 
 
+class DeliveryCheck(BaseModel, extra="forbid"):
+    path: str = Field(min_length=1, max_length=1024, description="最终交付文件的 /workspace 绝对路径", examples=["/workspace/output/report.pdf"])
+    metric: Literal["rendered_pages", "han_characters", "bytes"] = Field(description="实测指标", examples=["rendered_pages"])
+    minimum: int = Field(ge=1, description="用户要求的下限，精确值时与 maximum 相同", examples=[10])
+    maximum: int | None = Field(default=None, ge=1, description="验收上限", examples=[12])
+
+    @model_validator(mode="after")
+    def validate_range(self) -> Self:
+        if self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("验收下限不能超过上限")
+        if not self.path.startswith("/workspace/") or any(part in {"", ".", ".."} for part in self.path.split("/")[2:]):
+            raise ValueError("请提供 /workspace 下的规范文件路径")
+        return self
+
+
 class TaskListSnapshotOut(BaseModel):
     version: int = Field(default=1, description="任务清单结构版本", examples=[1])
     revision: int = Field(..., ge=1, description="单调递增修订序号", examples=[2])
@@ -136,6 +151,7 @@ class TaskListSnapshotOut(BaseModel):
     objective: str | None = Field(default=None, description="长期任务业务目标", examples=["完成跨季度成本归因调研并输出报告", None])
     constraints: list[str] = Field(default_factory=list, description="长期任务业务约束列表", examples=[["仅采用近 12 个月审计口径"], []])
     acceptance_criteria: list[str] = Field(default_factory=list, description="长期任务验收条件列表", examples=[["结论均关联可追溯证据"], []])
+    delivery_checks: list[DeliveryCheck] = Field(default_factory=list, description="按交付文件实测的量化验收条件", examples=[[]])
     decisions: list[str] = Field(default_factory=list, description="已确认关键决策列表", examples=[["按含税口径归集跨境物流费用"], []])
     evidence: list[TaskEvidenceItemOut] = Field(default_factory=list, description="已核实证据引用列表", examples=[[{"summary": "Q3 成本上升 12%"}], []])
 
@@ -176,6 +192,8 @@ def extract_task_ledger_context(snapshot: Mapping[str, Any] | None) -> dict[str,
             result[key] = vals
     if ev := _clean_evidence_list(snapshot.get("evidence")):
         result["evidence"] = ev
+    if checks := snapshot.get("delivery_checks"):
+        result["delivery_checks"] = checks
     return result
 
 
@@ -185,7 +203,7 @@ def merge_task_ledger_context(base_context: Mapping[str, Any] | None, override_c
     merged: dict[str, Any] = {}
     if obj := over.get("objective") or base.get("objective"):
         merged["objective"] = obj
-    for key in ("constraints", "acceptance_criteria"):
+    for key in ("constraints", "acceptance_criteria", "delivery_checks"):
         if vals := (over.get(key) if key in over else base.get(key)):
             merged[key] = list(vals)
     if decisions := _clean_str_list([*(base.get("decisions") or ()), *(over.get("decisions") or ())]):

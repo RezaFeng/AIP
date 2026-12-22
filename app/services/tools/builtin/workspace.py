@@ -13,13 +13,13 @@ from uuid import uuid4
 from loguru import logger
 from opentelemetry import trace
 from pydantic import BaseModel, Field, ValidationError
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, OutputContext, WrapOutputProcessHandler
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition as SDKToolDefinition
 from pydantic_ai.toolsets import ToolsetTool
-from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
+from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset, Replacement
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -29,8 +29,10 @@ from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.model import ModelCapability
 from app.core.execution import AttemptRef
 from app.core.settings import AppSettings
+from app.core.telemetry import harness_span
 from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
+from app.schemas.task_list import DeliveryCheck
 import app.services.artifacts.codecs as _ac
 import app.services.artifacts.store as _as
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
@@ -81,8 +83,116 @@ _FS_ENTRIES = tuple(
 _NATIVE_FS_TOOL_NAMES = tuple(e.model_name for e in _FS_ENTRIES[:8])
 
 
+HAN_RUN = re.compile(r"[一-鿿]+")
+
+
+def _han_count(path: Path) -> int:
+    with path.open(encoding="utf-8") as stream:
+        return sum(len(match[0]) for line in stream for match in HAN_RUN.finditer(line))
+
+
+def check_values(checks: list[DeliveryCheck], facts: dict[str, int]) -> list[str]:
+    failures = []
+    for check in checks:
+        value = facts.get(check.metric)
+        if value is None:
+            failures.append(f"{check.metric} 未能实测")
+        elif value < check.minimum or (check.maximum is not None and value > check.maximum):
+            target = f"{check.minimum}～{check.maximum}" if check.maximum is not None else f"至少 {check.minimum}"
+            failures.append(f"{check.metric} 要求 {target}，实测 {value}")
+    return failures
+
+
+class DeliveryVerifier:
+    def __init__(self) -> None:
+        self.pages: dict[tuple[str, str], int] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self.published: dict[str, dict[str, int]] = {}
+        self.failures: dict[str, str] = {}
+
+    async def _measure_pages(self, ws: Workspace, source: str, local: Path, digest: str, *, sandbox: bool) -> int:
+        suffix = Path(source).suffix.lower()
+        key = (suffix, digest)
+        # 同一 Run 的并行发布按内容串行测量，失败可重试，其他版本互不阻塞。
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if key in self.pages:
+                return self.pages[key]
+            if suffix == ".pdf":
+                count = await asyncio.to_thread(_ac.pdf_pages, local)
+            elif suffix == ".docx" and sandbox:
+                count = await _sw.render_docx_pages(ws, source, digest)
+            else:
+                raise ValueError("缺少文档渲染能力")
+            if count < 1:
+                raise ValueError("无可读页面")
+            self.pages[key] = count
+            return count
+
+    async def measure(self, ws: Workspace, source: str, local: Path, stat: tuple[int, str], checks: list[DeliveryCheck], *, sandbox: bool) -> dict[str, int]:
+        facts = {"bytes": stat[0]}
+        suffix = Path(source).suffix.lower()
+        with harness_span("yp.delivery.verify", attributes={"yp.delivery.format": suffix}) as span:
+            if suffix in {".docx", ".pdf"}:
+                try:
+                    facts["rendered_pages"] = await self._measure_pages(ws, source, local, stat[1], sandbox=sandbox)
+                except (WorkspaceError, _sm.SandboxExecutionError, OSError, ValueError):
+                    span.set_attribute("yp.delivery.pages_unverified", True)
+            if suffix in {".txt", ".md", ".markdown"} or any(c.metric == "han_characters" for c in checks):
+                try:
+                    facts["han_characters"] = await asyncio.to_thread(_han_count, local)
+                except UnicodeDecodeError:
+                    pass
+            span.set_attributes({f"yp.delivery.{name}": value for name, value in facts.items()})
+            errors = check_values(checks, facts)
+            span.set_attribute("yp.delivery.status", "failed" if errors else "passed" if checks else "measured")
+            if errors:
+                self.failures[source] = "；".join(errors)
+                raise ValueError(self.failures[source])
+            return facts
+
+    def pending(self, snapshot: dict[str, Any] | None) -> list[str]:
+        if snapshot and snapshot.get("inherited_from_run_id") and not (self.published or self.failures):
+            return []
+        missing = []
+        for raw in (snapshot or {}).get("delivery_checks", []):
+            check = DeliveryCheck.model_validate(raw)
+            if check.path not in self.published:
+                detail = self.failures.get(check.path, "尚未通过 present_files 发布验收")
+                missing.append(f"{check.path} {detail}")
+            elif errors := check_values([check], self.published[check.path]):
+                missing.append(f"{check.path} {errors[0]}")
+        return list(dict.fromkeys(missing))
+
+
+class _DeliveryWorkspace(_sw.SandboxWorkspaceCapability):
+    def __init__(self, workspace: Workspace, *, backend: _sw.SandboxWorkspaceBackend, sessions: async_sessionmaker[AsyncSession], run_id: str) -> None:
+        super().__init__(workspace, backend=backend)
+        self.verifier = DeliveryVerifier()
+        self.sessions = sessions
+        self.run_id = run_id
+
+    async def wrap_output_process(self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any, handler: WrapOutputProcessHandler) -> Any:
+        if isinstance(output, str) and output.strip() and not ctx.partial_output and not ctx.retry and self.is_writable:
+            async with self.sessions() as db:
+                snapshot = await db.scalar(select(AgentRun.task_list).where(AgentRun.id == self.run_id))
+            if pending := self.verifier.pending(snapshot):
+                raise ModelRetry("交付验收尚未完成，请修复后调用 present_files，无法修复时说明差距。" + "；".join(pending))
+        return await handler(output)
+
+
 class UnrecoverableWorkspaceDeliverableError(RuntimeError):
     pass
+
+
+def delivery_report(capabilities: Sequence[AbstractCapability[Any]], snapshot: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    cap = _extract_ws_cap(capabilities)
+    verifier = cap.verifier if isinstance(cap, _DeliveryWorkspace) else DeliveryVerifier()
+    pages = []
+    for path, facts in verifier.published.items():
+        if Path(path).suffix.lower() in {".pdf", ".docx"}:
+            count = facts.get("rendered_pages")
+            pages.append(f"{Path(path).name} 实测 {count} 页" if count else f"{Path(path).name} 页数未能实测")
+    return verifier.pending(snapshot), pages
 
 
 def is_readonly_workspace_run(run: AgentRun, *, delegation_workspace_mode: str | None = None) -> bool:
@@ -308,6 +418,7 @@ async def _try_publish_file(
     session_ready: dict[tuple[str, str], dict[str, Any]] | None = None,
     reuse_on_drift: bool = True,
     catch_unexpected: bool = False,
+    verifier: DeliveryVerifier | None = None,
 ) -> tuple[dict[str, Any] | None, bool, str | None, str | None]:
     try:
         if not _ac.is_generated_filename_allowed(fname := PurePosixPath(ws_path).name) or (known_size is not None and known_size <= 0):
@@ -318,14 +429,24 @@ async def _try_publish_file(
         by_src = {sp: m for (sp, _), m in (same_run_ready or {}).items()}
         sess_srcs = {sp for sp, _ in (session_ready or {})}
         async with _open_publishable_file(ws, cap, ws_path, max_bytes=max_b) as readable:
-            stat: tuple[int, str] | None = None
+            checks = [DeliveryCheck.model_validate(raw) for raw in (run.task_list or {}).get("delivery_checks", []) if raw["path"] == ws_path]
+            stat = await asyncio.to_thread(_as.hash_local_file, readable)
+            verifier = verifier or DeliveryVerifier()
+            facts = await verifier.measure(ws, ws_path, readable, stat, checks, sandbox=cap is not None and cap.manager is not None)
+
+            def verified(item: dict[str, Any]) -> dict[str, Any]:
+                verifier.failures.pop(ws_path, None)
+                verifier.published[ws_path] = facts
+                return {**item, "sha256": stat[1], "measurements": facts}
+
             if (prior_sources and prior_digests and source_path in prior_sources) or source_path in by_src or source_path in sess_srcs:
-                stat = await asyncio.to_thread(_as.hash_local_file, readable)
                 if same_run_ready and (source_path, stat[1]) in same_run_ready:
-                    return dict(same_run_ready[(source_path, stat[1])]), True, stat[1], None
+                    return verified(same_run_ready[(source_path, stat[1])]), True, stat[1], None
                 if session_ready and (source_path, stat[1]) in session_ready:
-                    return dict(session_ready[(source_path, stat[1])]), True, stat[1], None
+                    return verified(session_ready[(source_path, stat[1])]), True, stat[1], None
                 if reuse_on_drift and source_path in by_src:
+                    if checks:
+                        raise ValueError("已发布版本与当前文件不一致，无法复用验收结果")
                     return dict(by_src[source_path]), True, None, None
                 if prior_digests and (source_path, stat[1]) in prior_digests:
                     return None, False, stat[1], None
@@ -352,7 +473,7 @@ async def _try_publish_file(
             "visibility": art.visibility or ArtifactVisibility.DELIVERABLE.value,
             "source_path": art.source_path,
         }
-        return meta, False, art.sha256, None
+        return verified(meta), False, art.sha256, None
     except (_ac.ArtifactValidationError, _ac.ArtifactQuotaExceededError, ValueError) as exc:
         r = str(exc)
         if not reuse_on_drift and "同名生成文件内容冲突" in r:
@@ -478,6 +599,7 @@ async def publish_workspace_output_deliverables(
                 prior_digests=prior_digests,
                 same_run_ready=same_run_ready,
                 catch_unexpected=True,
+                verifier=cap.verifier if isinstance(cap, _DeliveryWorkspace) else None,
             )
             if err is not None and skipped_out is not None:
                 skipped_out.append({"path": e.path, "filename": e.name, "byte_size": int(e.size or 0), "reason": err, "classification": "skippable"})
@@ -578,11 +700,17 @@ def move_workspace_file_tool(context: _tb.ToolContext, *, shared_capability: _sw
     )
 
 
-def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
+def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.SandboxWorkspaceCapability | None = None) -> Tool[Any]:
     mgr = context.require_sandbox_manager()
+    verifier = shared_capability.verifier if isinstance(shared_capability, _DeliveryWorkspace) else DeliveryVerifier()
 
     async def present_files(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
-        run, ws, cap = await _acquire_workspace_ctx(ctx, ctx.sandbox_manager or mgr)
+        if shared_capability is None:
+            run, ws, cap = await _acquire_workspace_ctx(ctx, ctx.sandbox_manager or mgr)
+        else:
+            async with ctx.sessions() as db:
+                run = await ctx.require_active(db, enabled=lambda cur: cur.id == ctx.run_id)
+            ws, cap = shared_capability.workspace, shared_capability
         if is_readonly_workspace_run(run):
             raise ModelRetry("当前工作区为只读模式，无法发布交付文件")
         ready, limits = await _load_publish_state(ctx.sessions, run, ctx.settings, authorized_invocation=ctx.runtime.authorized_invocation)
@@ -627,6 +755,7 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
                 same_run_ready=ready,
                 session_ready=session_ready,
                 reuse_on_drift=False,
+                verifier=verifier,
             )
             if err is not None:
                 failed.append({"path": ws_path, "reason": err})
@@ -636,18 +765,19 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
                 published.append({**item, "workspace_path": ws_path})
         if not published and failed:
             raise ModelRetry("交付文件发布失败：" + "；".join(f"{it['path']}: {it['reason']}" for it in failed))
-        return json.dumps({"published": published, "failed": failed}, ensure_ascii=False)
+        result: dict[str, Any] = {"published": published, "failed": failed}
+        counts = [item["measurements"]["han_characters"] for item in published if "han_characters" in item["measurements"]]
+        if counts:
+            result["text_totals"] = {"files": len(counts), "han_characters": sum(counts)}
+        return json.dumps(result, ensure_ascii=False)
 
     return _tb.make_native_tool(
         name="present_files",
-        description="将 /workspace 中指定的一个或多个最终成果文件立即发布为用户可下载交付物（同一轮重复发布自动幂等去重）。",
+        description="按任务 delivery_checks 验收并发布 /workspace 最终文件。返回实测页数或文本汉字数，缺少页数时不可用字数估算代替实测。",
         handler=present_files,
         args_model=_PresentFilesArgs,
         base_context=context,
     )
-
-
-_HAN_RUN = re.compile(r"[\u4e00-\u9fff]+")
 
 
 def _edit_failure_hint(message: str, args: dict[str, Any], raw: bytes) -> str:
@@ -712,7 +842,7 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
         if not data:
             return result
         text = data[-1].decode("utf-8", errors="replace")
-        han = sum(match.end() - match.start() for match in _HAN_RUN.finditer(text))
+        han = sum(match.end() - match.start() for match in HAN_RUN.finditer(text))
         span = trace.get_current_span()
         span.set_attributes({"yp.file.chars": len(text), "yp.file.han_chars": han, "yp.file.bytes": len(data[-1])})
         if name == "edit_file":
@@ -823,7 +953,7 @@ class WorkspaceToolSource:
             wrapped = _sw.wrap_run_workspace(
                 backend, readonly=plan.workspace_mount.read_only, skill_path_authority=await _sw.resolve_run_skill_path_authority(db, run)
             )
-            cap = _sw.SandboxWorkspaceCapability(wrapped, backend=backend)
+            cap = _DeliveryWorkspace(wrapped, backend=backend, sessions=context.sessions, run_id=run.id)
         context.cache[key] = (plan, cap)
         return plan, cap
 
@@ -888,6 +1018,12 @@ class WorkspaceToolSource:
                 *(_spec(e, w_eff, req=False) for e in _FS_ENTRIES[5:8]),
                 _spec(_FS_ENTRIES[8], w_eff, lambda ctx, _c=ws_cap: delete_workspace_file_tool(ctx, shared_capability=_c)),
                 _spec(_FS_ENTRIES[9], w_eff, lambda ctx, _c=ws_cap: move_workspace_file_tool(ctx, shared_capability=_c)),
-                _spec(_FS_ENTRIES[10], w_eff, present_files_tool, "artifact", artifact_capability(_et.CapabilityOperation.PUBLISH)),
+                _spec(
+                    _FS_ENTRIES[10],
+                    w_eff,
+                    lambda ctx: present_files_tool(ctx, shared_capability=ws_cap),
+                    "artifact",
+                    artifact_capability(_et.CapabilityOperation.PUBLISH),
+                ),
             )
         )

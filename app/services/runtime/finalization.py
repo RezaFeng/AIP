@@ -70,7 +70,7 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import acknowledge_cancel, request_cancel
 from app.services.runtime.steps import RunExecutionContext, persist_closed_interrupted_snapshot, set_run_execution_phase
 import app.services.tools.builtin.workspace as workspace_tools
-from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, publish_workspace_output_deliverables
+from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, delivery_report, publish_workspace_output_deliverables
 from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
 from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item, list_run_non_settled_actions
 
@@ -388,7 +388,7 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
     async with ctx.sessions.begin() as db:
         # 锁只覆盖交付资格检查和游标提交，外部文件发布在事务结束后执行。
         active = await db.scalar(
-            select(AgentRun.id)
+            select(AgentRun)
             .where(
                 *attempt_where_clauses(ctx.attempt),
                 AgentRun.state == RunState.RUNNING,
@@ -427,7 +427,7 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
         with harness_span("yp.run.finalize.publish", attributes={"yp.run_id": ctx.run_id}):
             staged = await publish_workspace_output_deliverables(
                 ctx.sessions,
-                ctx.run,
+                active,
                 ctx.lease_token,
                 ctx.resolved_toolset.capabilities,
                 settings=ctx.settings,
@@ -451,6 +451,11 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
             step_index=outcome.step_index,
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
+    outstanding, pages = delivery_report(ctx.resolved_toolset.capabilities, active.task_list)
+    if outstanding:
+        final_text = "交付验收未通过。\n\n" + "\n".join(f"- {reason}" for reason in outstanding)
+    if pages:
+        final_text = f"{final_text.rstrip()}\n\n" + "\n".join(f"> {page}" for page in pages)
     if skipped:
         final_text = f"{final_text.rstrip()}\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布：\n" + "\n".join(
             f"> - `{i.get('filename', '')}`：{i.get('reason', '校验未通过')}" for i in skipped

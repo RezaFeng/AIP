@@ -431,15 +431,19 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
             if step == 2:
                 assert "13 Han characters" in str(returns[-1].content)
                 assert "hash:" in str(returns[-1].content)
-                return ai_tool_calls([{
-                    "id": "stale",
-                    "name": "edit_file",
-                    "args": {
-                        "path": "1.6_清单.md",
-                        "expected_hash": "000000000000",
-                        "replacements": [{"old_text": "新描述", "new_text": "过期写入"}],
-                    },
-                }])
+                return ai_tool_calls(
+                    [
+                        {
+                            "id": "stale",
+                            "name": "edit_file",
+                            "args": {
+                                "path": "1.6_清单.md",
+                                "expected_hash": "000000000000",
+                                "replacements": [{"old_text": "新描述", "new_text": "过期写入"}],
+                            },
+                        }
+                    ]
+                )
             if step == 3:
                 assert "Conflict:" in str(returns[-1].content)
                 return ai_tool_calls(
@@ -479,3 +483,80 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         assert "replacement 2 not found" in mismatch_feedback["message"]
         assert "Original hash:" in mismatch_feedback["message"]
         assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述附录😊甲乙丙\n- 条目B：保持不变\n"
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+@pytest.mark.parametrize("repair", [True, False])
+async def test_delivery_check_on_explicit_and_automatic_publish(tmp_path: Path, repair: bool) -> None:
+    from app.models.run import AgentRunMessage
+    from app.services.tools.execution import _NativePlanningToolSource
+
+    settings, manager = _build_sandbox_settings_and_manager(tmp_path)
+    async with v2_test_env(
+        tmp_path, db_name="delivery-check.db", users=(TestUserSpec(id=1, username="writer", role=UserRole.USER),), login_users=False, seed_default_model=True
+    ) as env:
+        async with env.sessions.begin() as db:
+            run = await _create_session_run(db, input_text="生成至少十个汉字的报告", session_id="sess-delivery")
+        resolver = WorkerToolResolver(env.sessions, sources=(WorkspaceToolSource(), _NativePlanningToolSource()), sandbox_manager=manager, settings=settings)
+        path = "/workspace/output/report.md"
+        calls = [
+            ("update_task_context", {"delivery_checks": [{"path": path, "metric": "han_characters", "minimum": 10}]}),
+            ("write_file", {"path": path, "content": "报告"}),
+            ("present_files", {"paths": [path]}),
+        ]
+        responses = 0
+
+        def on_model(messages, _model_settings, params):
+            nonlocal responses
+            if calls:
+                name, args = calls.pop(0)
+                return ai_tool_calls([{"id": name, "name": name, "args": args}])
+            responses += 1
+            if responses == 1:
+                assert "实测 2" in str(extract_tool_returns(messages)[-1].content)
+            if repair and responses == 2:
+                calls.append(("present_files", {"paths": [path]}))
+                return ai_tool_calls([{"id": "correct", "name": "write_file", "args": {"path": path, "content": "这是一份完整的研究报告"}}])
+            return ai_text("全部完成")
+
+        result = await execute_text_run(
+            env.sessions,
+            run.id,
+            ScriptedChatModel(handler=on_model),
+            resolve_tools=resolver,
+            settings=settings,
+            timeout_seconds=20,
+            cancel_poll_seconds=0.1,
+            cancel_watcher=make_single_run_cancel_watcher,
+        )
+        assert result.state == RunState.COMPLETED
+        assert responses == (3 if repair else 2)
+        async with env.sessions() as db:
+            answer = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "assistant"))
+            if repair:
+                assert answer == "全部完成"
+            else:
+                assert answer and "实测 2" in answer and "全部完成" not in answer
+        await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_docx_checks_reuse_render_only_for_same_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+    from pydantic_ai.workspaces import Workspace
+    from app.schemas.task_list import DeliveryCheck
+    from app.services.tools.builtin.workspace import DeliveryVerifier
+
+    render = AsyncMock(side_effect=[496, 993])
+    monkeypatch.setattr("app.services.sandbox.workspace.render_docx_pages", render)
+    verifier = DeliveryVerifier()
+    ws = AsyncMock(spec=Workspace)
+    check = DeliveryCheck(path="/workspace/book.docx", metric="rendered_pages", minimum=950, maximum=1050)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="实测 496"):
+            await verifier.measure(ws, check.path, tmp_path, (1, "original"), [check], sandbox=True)
+    assert render.await_count == 1
+    facts = await verifier.measure(ws, check.path, tmp_path, (1, "revised"), [check], sandbox=True)
+    assert facts["rendered_pages"] == 993
+    assert render.await_count == 2
