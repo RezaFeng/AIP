@@ -57,17 +57,20 @@ _VROOTS = (
 register_skill_authority_loader = _SKILL_AUTHORITY_LOADER.set
 
 
+_FILE_READ: ContextVar[Callable[[bytes], None] | None] = ContextVar("file_read", default=None)
 _TEXT_WRITE: ContextVar[Callable[[bytes], None] | None] = ContextVar("text_write", default=None)
 
 
 @contextmanager
-def observe_text_write(callback: Callable[[bytes], None]) -> Generator[None]:
-    """仅当前 SDK 工具调用接收写入成功的字节，避免并行 Run 共享最后一次写入。"""
+def observe_file_io(read: Callable[[bytes], None], callback: Callable[[bytes], None]) -> Generator[None]:
+    """仅观察当前 SDK 调用已读取和成功写入的字节。"""
+    read_token = _FILE_READ.set(read)
     token = _TEXT_WRITE.set(callback)
     try:
         yield
     finally:
         _TEXT_WRITE.reset(token)
+        _FILE_READ.reset(read_token)
 
 
 _COMMAND_INPUTS: ContextVar[tuple[str, ...]] = ContextVar("command_inputs", default=())
@@ -829,7 +832,10 @@ class SandboxWorkspaceBackend(
             if not await self._has_ws():
                 raise FileNotFoundError(path)
             handle = await self._acquire_handle(hydrate=False)
-            return await handle.storage.read_bytes(rel)
+            data = await handle.storage.read_bytes(rel)
+            if observe := _FILE_READ.get():
+                observe(data)
+            return data
         async with self.open_readable_file(path) as local_p:
             return await asyncio.to_thread(local_p.read_bytes)
 

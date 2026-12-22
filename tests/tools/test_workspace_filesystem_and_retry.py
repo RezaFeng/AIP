@@ -392,7 +392,8 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
             step = len(returns)
             if step == 0:
                 schema = next(t.parameters_json_schema for t in params.function_tools if t.name == "edit_file")
-                assert set(schema["properties"]) == set(schema["required"]) == {"path", "replacements"}
+                assert set(schema["properties"]) == {"path", "replacements", "expected_hash"}
+                assert set(schema["required"]) == {"path", "replacements"}
                 assert schema["properties"]["replacements"]["minItems"] == 1
                 # 第 2 处 replacement 来自错误文件，模拟真实会话中的串文件替换失败
                 return ai_tool_calls(
@@ -429,6 +430,18 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                 )
             if step == 2:
                 assert "13 Han characters" in str(returns[-1].content)
+                assert "hash:" in str(returns[-1].content)
+                return ai_tool_calls([{
+                    "id": "stale",
+                    "name": "edit_file",
+                    "args": {
+                        "path": "1.6_清单.md",
+                        "expected_hash": "000000000000",
+                        "replacements": [{"old_text": "新描述", "new_text": "过期写入"}],
+                    },
+                }])
+            if step == 3:
+                assert "Conflict:" in str(returns[-1].content)
                 return ai_tool_calls(
                     [
                         {
@@ -444,7 +457,7 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                         }
                     ]
                 )
-            assert len(returns) == 3
+            assert len(returns) == 4
             assert "18 Han characters" in str(returns[-1].content)
             return ai_text("编辑纠偏完成")
 
@@ -464,4 +477,5 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         assert mismatch_feedback["error"] == RunCallFailure.INVALID_ARGUMENTS.value
         assert mismatch_feedback["retryable"] is True
         assert "replacement 2 not found" in mismatch_feedback["message"]
+        assert "Original hash:" in mismatch_feedback["message"]
         assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述附录😊甲乙丙\n- 条目B：保持不变\n"

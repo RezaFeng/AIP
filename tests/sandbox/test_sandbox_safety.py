@@ -297,7 +297,7 @@ async def test_workspace_and_shell_alignment_and_read_file_passthrough(tmp_path:
                 assert isinstance(ws_caps[0], SandboxWorkspaceCapability)
                 fs = ws_caps[1]
                 assert isinstance(fs, FileSystem)
-                assert fs.content_hashes is False
+                assert fs.content_hashes is True
                 assert fs.max_read_lines == 2000
                 assert fs.max_read_chars == 32_000
                 assert fs.max_line_chars == 2000

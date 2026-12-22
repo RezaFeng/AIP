@@ -3,6 +3,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -11,10 +12,12 @@ from typing import Any, Literal
 from uuid import uuid4
 from loguru import logger
 from opentelemetry import trace
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.tools import RunContext, Tool
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition as SDKToolDefinition
 from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
 from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset, Replacement
@@ -51,7 +54,7 @@ from app.services.sandbox.workspace import (
     reconcile_pending_isolated_workspace_commits as reconcile_pending_isolated_workspace_commits,
 )
 import app.services.tools.bindings as _tb
-from app.services.tools.definitions import AuthorizedInvocation
+from app.services.tools.definitions import AuthorizedInvocation, format_pydantic_validation_error
 
 _C = _sm.SandboxExecutionConstraints
 READONLY_INPUT_ERROR = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
@@ -647,6 +650,27 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
 _HAN_RUN = re.compile(r"[\u4e00-\u9fff]+")
 
 
+def _edit_failure_hint(message: str, args: dict[str, Any], raw: bytes) -> str:
+    match = re.match(r"(?:replacement (\d+)|old_text) (?:not found|found \d+ times) in ", message)
+    if not match:
+        return ""
+    index = int(match[1] or 1)
+    edits = args.get("replacements")
+    old = edits[index - 1].old_text if edits else args["old_text"]
+    version = hashlib.sha256(raw).hexdigest()[:12]
+    trace.get_current_span().set_attributes({"yp.file.failed_replacement": index, "yp.file.hash": version})
+    # 仅返回原文件定位信息，正文读取仍走 read_file 的授权路径。
+    anchors = [line.strip()[:60] for line in old.splitlines() if line.strip()][:3]
+    hits = []
+    for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+        if any(anchor in line for anchor in anchors):
+            hits.append(number)
+            if len(hits) == 3:
+                break
+    location = f" Candidate original lines: {hits}." if hits else ""
+    return f" Failed replacement {index}. Original hash:{version}.{location} Read the affected range before retrying."
+
+
 class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         tools = await super().get_tools(ctx)
@@ -661,7 +685,7 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
             array = next(option for option in props["replacements"]["anyOf"] if option.get("type") == "array")
             batch = {
                 **schema,
-                "properties": {"path": props["path"], "replacements": {**array, "minItems": 1}},
+                "properties": {"path": props["path"], "expected_hash": props["expected_hash"], "replacements": {**array, "minItems": 1}},
                 "required": ["path", "replacements"],
             }
             definition = replace(
@@ -673,17 +697,24 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
         return tools
 
     async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
-        if name not in ("write_file", "edit_file"):
+        if name not in ("write_file", "edit_file", "file_info"):
             return await super().call_tool(name, tool_args, ctx, tool)
+        reads: list[bytes] = []
         written: list[bytes] = []
-        with _sw.observe_text_write(written.append):
-            result = await self._write_with_parents(name, tool_args, ctx, tool)
-        if not written:
+        with _sw.observe_file_io(reads.append, written.append):
+            try:
+                result = await self._write_with_parents(name, tool_args, ctx, tool)
+            except ModelRetry as exc:
+                if name == "edit_file" and reads and (hint := _edit_failure_hint(exc.message, tool_args, reads[0])):
+                    raise ModelRetry(exc.message + hint) from exc.__cause__
+                raise
+        data = reads if name == "file_info" and "binary: False" in result else written
+        if not data:
             return result
-        text = written[-1].decode("utf-8", errors="replace")
+        text = data[-1].decode("utf-8", errors="replace")
         han = sum(match.end() - match.start() for match in _HAN_RUN.finditer(text))
         span = trace.get_current_span()
-        span.set_attributes({"yp.file.chars": len(text), "yp.file.han_chars": han, "yp.file.bytes": len(written[-1])})
+        span.set_attributes({"yp.file.chars": len(text), "yp.file.han_chars": han, "yp.file.bytes": len(data[-1])})
         if name == "edit_file":
             edits = tool_args.get("replacements") or [Replacement(old_text=tool_args["old_text"], new_text=tool_args["new_text"])]
             new_chars = sum(len(edit.new_text) for edit in edits)
@@ -694,6 +725,9 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
                     "yp.file.delta_chars": new_chars - sum(len(edit.old_text) for edit in edits),
                 }
             )
+            span.set_attribute("yp.file.args_format", "batch" if tool_args.get("replacements") else "legacy")
+            result = f"{result} Replacements: {len(edits)}."
+        if name in ("edit_file", "file_info"):
             result = f"{result} File total: {len(text)} chars."
         return f"{result} {han} Han characters (U+4E00–U+9FFF)."
 
@@ -722,6 +756,21 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
 
 @dataclass
 class _WorkspaceFileSystem(FileSystem[Any]):
+    async def before_model_request(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        for tool in request_context.model_request_parameters.function_tools:
+            if tool.name == "edit_file":
+                schema = tool.parameters_json_schema
+                digest = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+                trace.get_current_span().set_attributes({"yp.edit.schema_sha256": digest, "yp.edit.fields": sorted(schema["properties"])})
+        return request_context
+
+    async def on_tool_validate_error(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: SDKToolDefinition, args: str | dict[str, Any], error: ValidationError | ModelRetry
+    ) -> dict[str, Any]:
+        if call.tool_name in ("edit_file", "write_file") and isinstance(error, ValidationError):
+            raise format_pydantic_validation_error(error) from error
+        raise error
+
     def _file_system_toolset(self) -> FileSystemToolset[Any]:
         (ts := super()._file_system_toolset()).__class__ = _WorkspaceFileSystemToolset
         return ts
@@ -788,7 +837,7 @@ class WorkspaceToolSource:
             "allowed_patterns": _WORKSPACE_ALLOWED_PATTERNS,
             "read_only_patterns": _WORKSPACE_READONLY_PATTERNS,
             "read_only": res[0].workspace_mount.read_only,
-            "content_hashes": False,
+            "content_hashes": True,
             "max_read_lines": 2000,
             "max_read_chars": 32_000,
             "max_line_chars": 2000,
