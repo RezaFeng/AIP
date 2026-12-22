@@ -62,6 +62,7 @@ import {
   type MentionSpaceAssistant,
 } from '@/features/agent-runtime/MentionInput';
 import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { useRunObservations } from '@/features/agent-runtime/runObserver';
 import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import { subagentStateTone, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
 import { resolveInterrupt } from '@/features/agent-runtime/submit';
@@ -99,7 +100,6 @@ import {
   ensureSpaceRunObserved,
   stopSpaceLiveRuns,
   subscribeSpaceRunCallbacks,
-  useSpaceLiveRuns,
 } from './spaceLiveRuns';
 import { SpaceLookupProvider } from './spaceLookupContext';
 import {
@@ -747,9 +747,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   );
 
   // 仅订阅正在落库交接中的 runId 列表，避免流式逐字增量触发整棵时间线重渲染
-  const settlingRunKey = useSpaceLiveRuns((s) =>
+  const groupKey = `space:${spaceId}`;
+  const settlingRunKey = useRunObservations((s) =>
     Object.values(s.entries)
-      .filter((entry) => entry.spaceId === spaceId && entry.settling)
+      .filter((entry) => entry.group === groupKey && entry.phase === 'settling')
       .map((entry) => entry.runId)
       .sort()
       .join(','),

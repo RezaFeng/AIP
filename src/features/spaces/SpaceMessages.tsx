@@ -41,6 +41,7 @@ import {
   processSteps,
   type Reply as ChatReply,
 } from '@/features/agent-runtime/reply';
+import { useRunObservation } from '@/features/agent-runtime/runObserver';
 import { RunProcess } from '@/features/agent-runtime/RunProcess';
 import {
   isHumanInterrupt,
@@ -53,7 +54,6 @@ import {
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 import { formatDuration, formatTime } from '@/utils/format';
-import { useSpaceLiveRuns } from './spaceLiveRuns';
 import {
   useIsSpaceSeqHighlighted,
   useSpaceAutomationById,
@@ -628,13 +628,17 @@ const SpaceAutomationMessage = memo(function SpaceAutomationMessage({
 /** 活跃中的 @AI员工 实时进度条目：仅订阅单条 runId，流式更新不触发整棵时间线重渲染。 */
 const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRunSummary }) {
   const actions = useContext(SpaceMessageActionsContext);
-  const liveEntry = useSpaceLiveRuns((s) => s.entries[run.run_id]);
+  const liveEntry = useRunObservation(run.run_id);
   const triggerSeq = run.trigger_message_seq;
   const triggerMsg = useSpaceMessageBySeq(triggerSeq);
   const aheadTotal = useSpaceQueuedAheadCount(run);
 
   const effectiveReply = useMemo<ChatReply>(
-    () => resolveEffectiveSpaceReply(run, liveEntry),
+    () =>
+      resolveEffectiveSpaceReply(
+        run,
+        liveEntry ? { reply: liveEntry.reply, settled: liveEntry.phase === 'settled' } : undefined,
+      ),
     [liveEntry, run],
   );
 
@@ -781,7 +785,7 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRun
 /** 持久化 AI员工回复消息：若本会话有缓存过程则展示可折叠 RunProcess，否则展示一键跳转摘要条。 */
 const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceMessage }) {
   const actions = useContext(SpaceMessageActionsContext);
-  const cachedLive = useSpaceLiveRuns((s) => (msg.run_id ? s.entries[msg.run_id] : undefined));
+  const cachedLive = useRunObservation(msg.run_id);
   const run = useSpaceRunById(msg.run_id);
   const files = useSpaceFileRefs(msg.artifact_ids);
   const needsApproval = Boolean(run && isHumanInterrupt(run.state, run.interrupt_kind));

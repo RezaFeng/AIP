@@ -8,10 +8,11 @@ import { Button } from '@/components/ui/button';
 import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
 import { approvalFromInterrupt } from '@/features/agent-runtime/reply';
+import { useRunObservation } from '@/features/agent-runtime/runObserver';
 import { isHumanInterrupt, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
 import { useSpaceCache } from './queries';
-import { ensureSpaceRunObserved, useSpaceLiveRuns } from './spaceLiveRuns';
+import { ensureSpaceRunObserved } from './spaceLiveRuns';
 
 interface Props {
   spaceId: string;
@@ -67,9 +68,7 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
   const activeRun = activeIndex >= 0 ? pendingRuns[activeIndex] : undefined;
   const activeRunId = activeRun?.run_id;
 
-  const liveApproval = useSpaceLiveRuns((s) =>
-    activeRunId ? s.entries[activeRunId]?.reply.approval : undefined,
-  );
+  const liveApproval = useRunObservation(activeRunId)?.reply.approval;
 
   const interruptsQuery = useQuery({
     queryKey: ['space-run-interrupts', activeRunId ?? ''],

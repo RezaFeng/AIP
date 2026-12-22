@@ -19,8 +19,8 @@ import { formatDuration } from '@/utils/format';
 import { CallStep, StepIcon } from './CallStep';
 import { useChatActions } from './chatContext';
 import { callKindLabels, runStateLabels } from './labels';
-import { useRunReplay } from './queries';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
+import { useRunReplay } from './runObserver';
 import {
   isHumanInterrupt,
   isSystemWaitInterrupt,

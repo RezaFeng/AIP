@@ -38,13 +38,13 @@ import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
 import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
-import { useRunReplay } from '@/features/agent-runtime/queries';
 import {
   answerOf,
   approvalFromInterrupt,
   processSteps,
   type Reply,
 } from '@/features/agent-runtime/reply';
+import { stopRun, useRunObservation } from '@/features/agent-runtime/runObserver';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -57,11 +57,7 @@ import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/upl
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { useSpaceCache } from './queries';
-import {
-  ensureSpaceRunObserved,
-  subscribeSpaceRunCallbacks,
-  useSpaceLiveRuns,
-} from './spaceLiveRuns';
+import { ensureSpaceRunObserved, subscribeSpaceRunCallbacks } from './spaceLiveRuns';
 import {
   resolveEffectiveSpaceReply,
   resolveSpaceRunFailure,
@@ -125,7 +121,7 @@ export function SpaceTaskTab({
   const [queuedEditOpen, setQueuedEditOpen] = useState(false);
   const [queuedDraft, setQueuedDraft] = useState('');
   const [queuedEditedText, setQueuedEditedText] = useState<string | null>(null);
-  const liveEntry = useSpaceLiveRuns((s) => s.entries[runId]);
+  const liveEntry = useRunObservation(runId);
 
   const runQuery = useQuery({
     queryKey: ['space-run-v2', runId],
@@ -191,20 +187,17 @@ export function SpaceTaskTab({
     });
     ensureSpaceRunObserved(spaceId, runId, {
       priority: true,
+      replay: true,
       initialStartedAt,
     });
     return unsub;
   }, [cache, initialStartedAt, queryClient, runId, spaceId]);
 
   const run = runQuery.data;
-  const runState = run?.state ?? runSummary?.state;
-  const coldTerminal = Boolean(
-    runState && terminalStates.has(runState) && !(liveEntry && liveEntry.reply.cursor > 0),
-  );
-  const replay = useRunReplay(runId, coldTerminal);
   const effectiveLive = useMemo<SpaceLiveRunSnapshot | undefined>(
-    () => (coldTerminal && replay.data ? { reply: replay.data, settled: true } : liveEntry),
-    [coldTerminal, liveEntry, replay.data],
+    () =>
+      liveEntry ? { reply: liveEntry.reply, settled: liveEntry.phase === 'settled' } : undefined,
+    [liveEntry],
   );
   const effectiveReply = useMemo<Reply>(
     () => resolveEffectiveSpaceReply(runSummary, effectiveLive, { runId, run, initialStartedAt }),
@@ -300,6 +293,7 @@ export function SpaceTaskTab({
     await resolveInterrupt(runId, approval.id, decision);
     ensureSpaceRunObserved(spaceId, runId, {
       priority: true,
+      replay: true,
       initialStartedAt,
     });
     await Promise.all([
@@ -483,12 +477,19 @@ export function SpaceTaskTab({
               )}
             </div>
 
-            {coldTerminal && replay.isError && (
+            {liveEntry?.failed && (
               <p className="flex items-center gap-2 py-0.5 text-xs text-[var(--nw-error)]">
                 <span>运行过程加载失败</span>
                 <button
                   type="button"
-                  onClick={() => void replay.refetch()}
+                  onClick={() => {
+                    stopRun(runId, { keepEntry: false });
+                    ensureSpaceRunObserved(spaceId, runId, {
+                      priority: true,
+                      replay: true,
+                      initialStartedAt,
+                    });
+                  }}
                   className="cursor-pointer font-medium text-primary hover:underline"
                 >
                   重试
