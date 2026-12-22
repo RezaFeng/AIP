@@ -1,4 +1,11 @@
+import {
+  transition as motionTransition,
+  ReducedMotionConfig,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
 import { X } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   lazy,
   Suspense,
@@ -7,13 +14,15 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
+  type PointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import type { FileRef } from '@/api/chat';
 import { breakpoints } from '@/app/breakpoints';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -268,7 +277,155 @@ export function WorkspacePreviewPane({
   );
 }
 
-/** 桌面端可拖拽双栏 + 平板/窄屏右侧 Sheet 抽屉外壳，供个人对话与协作群共用。 */
+const MIN_DRAWER_WIDTH = 360;
+const MIN_MAIN_WIDTH = 480;
+const MAX_DRAWER_WIDTH = 860;
+const KEYBOARD_STEP = 24;
+
+function clampDrawerWidth(value: number, containerWidth?: number): number {
+  const maxByContainer = containerWidth
+    ? Math.max(MIN_DRAWER_WIDTH, containerWidth - MIN_MAIN_WIDTH)
+    : MAX_DRAWER_WIDTH;
+  const max = Math.min(MAX_DRAWER_WIDTH, maxByContainer);
+  return Math.round(Math.min(max, Math.max(MIN_DRAWER_WIDTH, value)));
+}
+
+interface DesktopWorkspaceDrawerProps {
+  open: boolean;
+  storedWidth: number;
+  containerRef: RefObject<HTMLDivElement | null>;
+  panelId: string;
+  onWidthCommit: (width: number) => void;
+  renderDrawer: () => ReactNode;
+}
+
+function DesktopWorkspaceDrawer(props: DesktopWorkspaceDrawerProps) {
+  return (
+    <ReducedMotionConfig remount>
+      <DesktopWorkspaceDrawerInner {...props} />
+    </ReducedMotionConfig>
+  );
+}
+
+/**
+ * 桌面端右侧工作区滑出抽屉：与左侧对话列表抽屉保持一致的滑出/收回动效；
+ * 外层平滑裁剪宽度，内层保持固定宽度平移，避免动画期间抽屉内文本反复折行重排。
+ */
+function DesktopWorkspaceDrawerInner({
+  open,
+  storedWidth,
+  containerRef,
+  panelId,
+  onWidthCommit,
+  renderDrawer,
+}: DesktopWorkspaceDrawerProps) {
+  const [width, setWidth] = useState(() => clampDrawerWidth(storedWidth));
+  const [prevStoredWidth, setPrevStoredWidth] = useState(storedWidth);
+  if (prevStoredWidth !== storedWidth) {
+    setPrevStoredWidth(storedWidth);
+    setWidth(clampDrawerWidth(storedWidth));
+  }
+  const [dragging, setDragging] = useState(false);
+  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const latestWidthRef = useRef(width);
+
+  const reduce = useShouldReduceMotion();
+  const enter = useTempoTransition(motionTransition.sheet);
+  const leave = useTempoTransition(motionTransition.dismiss);
+  const fade = useTempoTransition(motionTransition.fade);
+  const instant = motionTransition.instant;
+
+  const shownTransform = 'translateX(0%)';
+  const hiddenTransform = reduce ? shownTransform : 'translateX(100%)';
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragStateRef.current = { startX: event.clientX, startWidth: width };
+    latestWidthRef.current = width;
+    setDragging(true);
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const state = dragStateRef.current;
+    if (!state) return;
+    const next = clampDrawerWidth(
+      state.startWidth - (event.clientX - state.startX),
+      containerRef.current?.clientWidth,
+    );
+    latestWidthRef.current = next;
+    setWidth(next);
+  };
+
+  const finishDrag = () => {
+    if (!dragStateRef.current) return;
+    dragStateRef.current = null;
+    setDragging(false);
+    onWidthCommit(latestWidthRef.current);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const delta = event.key === 'ArrowLeft' ? KEYBOARD_STEP : -KEYBOARD_STEP;
+    const next = clampDrawerWidth(width + delta, containerRef.current?.clientWidth);
+    latestWidthRef.current = next;
+    setWidth(next);
+    onWidthCommit(next);
+  };
+
+  return (
+    <AnimatePresence initial={false}>
+      {open && (
+        <motion.div
+          key={panelId}
+          data-slot="workspace-drawer-panel"
+          initial={{ width: reduce ? width : 0 }}
+          animate={{ width }}
+          exit={{
+            width: reduce ? width : 0,
+            transition: dragging || reduce ? instant : leave,
+          }}
+          transition={dragging || reduce ? instant : enter}
+          className="relative flex h-full shrink-0 overflow-hidden border-l border-border bg-background"
+        >
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整工作区宽度"
+            aria-valuemin={MIN_DRAWER_WIDTH}
+            aria-valuemax={MAX_DRAWER_WIDTH}
+            aria-valuenow={width}
+            tabIndex={0}
+            data-dragging={dragging || undefined}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            onKeyDown={handleKeyDown}
+            className="absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize outline-none select-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1 after:w-px after:bg-transparent after:transition-colors hover:after:bg-[var(--nw-primary-border)] focus-visible:after:bg-primary data-[dragging=true]:after:bg-primary"
+          />
+          <motion.div
+            style={{ width }}
+            initial={{ opacity: 0, transform: hiddenTransform }}
+            animate={{ opacity: 1, transform: shownTransform }}
+            exit={{
+              opacity: 0,
+              transform: hiddenTransform,
+              transition: reduce ? fade : leave,
+            }}
+            transition={dragging ? instant : reduce ? fade : enter}
+            className="h-full shrink-0 overflow-hidden"
+          >
+            {renderDrawer()}
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+/** 桌面端可拖拽滑出双栏 + 平板/窄屏右侧 Sheet 抽屉外壳，供个人对话与协作群共用。 */
 export function WorkspaceSplitLayout({
   open,
   onCollapse,
@@ -294,7 +451,7 @@ export function WorkspaceSplitLayout({
 }) {
   const isDesktop = useMinWidth(breakpoints.desktop);
   const isTablet = useMinWidth(breakpoints.tablet);
-  const widthRef = useRef(width);
+  const containerRef = useRef<HTMLDivElement>(null);
   const swipeHandlers = useTouchHorizontalSwipe({
     enabled: !open && Boolean(onExpand),
     onSwipeLeft: onExpand,
@@ -302,33 +459,17 @@ export function WorkspaceSplitLayout({
 
   if (isDesktop) {
     return (
-      <ResizablePanelGroup
-        orientation="horizontal"
-        className="h-full min-h-0"
-        onLayoutChanged={() => {
-          if (open) onWidthCommit(widthRef.current);
-        }}
-      >
-        <ResizablePanel id={`${panelId}-main`} minSize={480} style={{ overflow: 'hidden' }}>
-          {main}
-        </ResizablePanel>
-        {open && (
-          <>
-            <ResizableHandle />
-            <ResizablePanel
-              id={panelId}
-              defaultSize={width}
-              minSize={360}
-              style={{ overflow: 'hidden' }}
-              onResize={(size) => {
-                widthRef.current = size.inPixels;
-              }}
-            >
-              {renderDrawer()}
-            </ResizablePanel>
-          </>
-        )}
-      </ResizablePanelGroup>
+      <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
+        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">{main}</div>
+        <DesktopWorkspaceDrawer
+          open={open}
+          storedWidth={width}
+          containerRef={containerRef}
+          panelId={panelId}
+          onWidthCommit={onWidthCommit}
+          renderDrawer={renderDrawer}
+        />
+      </div>
     );
   }
 

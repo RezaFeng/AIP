@@ -274,6 +274,9 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
   const replied = useSpaceMessageBySeq(msg.reply_to_seq);
   const member = useSpaceMember(isSelf ? null : msg.sender_user_id);
   const isHighlighted = useIsSpaceSeqHighlighted(isOptimistic ? null : msg.seq);
+  const index = useAuiState((s) => s.message.index);
+  const totalMessages = useAuiState((s) => s.thread.messages.length);
+  const skipOffscreen = !isOptimistic && !isHighlighted && index < totalMessages - 8;
   const attachments = useSpaceFileRefs(msg.artifact_ids, isSelf);
 
   if (msg.withdrawn) {
@@ -402,6 +405,7 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
         data-highlighted={isHighlighted ? 'true' : undefined}
         className={cn(
           'group flex scroll-mt-6 flex-col items-end gap-2 transition-colors',
+          skipOffscreen && 'nw-cv-turn',
           isHighlighted &&
             '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
         )}
@@ -478,6 +482,7 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
       data-highlighted={isHighlighted ? 'true' : undefined}
       className={cn(
         'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
+        skipOffscreen && 'nw-cv-turn',
         isHighlighted &&
           '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
       )}
@@ -803,6 +808,9 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
   const replied = useSpaceMessageBySeq(replySeq);
   const taskTitle = run ? deriveTitleFromTrigger(run, replied) : msg.sender_name;
   const isHighlighted = useIsSpaceSeqHighlighted(msg.seq);
+  const index = useAuiState((s) => s.message.index);
+  const totalMessages = useAuiState((s) => s.thread.messages.length);
+  const skipOffscreen = !isHighlighted && !needsApproval && index < totalMessages - 8;
   const isAssistant = msg.sender_agent_id === null || msg.sender_agent_id === undefined;
   const msgPayload = msg.payload as Record<string, unknown> | null | undefined;
   const handoff = resolveHandoffMeta(run, msgPayload);
@@ -839,6 +847,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
       data-highlighted={isHighlighted ? 'true' : undefined}
       className={cn(
         'group flex min-w-0 scroll-mt-6 flex-col gap-3 transition-colors',
+        skipOffscreen && 'nw-cv-turn',
         isHighlighted &&
           '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
       )}

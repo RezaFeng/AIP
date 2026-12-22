@@ -297,24 +297,33 @@ function ChatConversation({
 
   const liveRunning = useRunning(effectiveSessionId);
   const liveSubmitting = useSessionSubmitting(effectiveSessionId);
-  // 仅订阅粗粒度运行状态切片，避免回答正文流式增量触发整页重渲染
+  // 仅订阅粗粒度运行状态切片，避免主回答与并行 AI员工流式逐字增量触发整页重渲染
   const liveSlice = useRunObservations(
     useShallow((s) => {
       const reply = effectiveSessionId ? readSessionReply(s, effectiveSessionId) : undefined;
+      let subagentsMetaKey = '';
+      if (reply?.subagents.length) {
+        for (const sub of reply.subagents) {
+          subagentsMetaKey += `${sub.id}|${sub.threadId}|${sub.state}|${sub.interruptKind ?? ''}|${sub.failureCode ?? ''}|${sub.name}|${sub.calls.length}|${sub.workspaceMode}|${sub.executionMode ?? ''};`;
+        }
+      }
       return {
         runId: reply?.runId,
         state: reply?.state,
         interruptKind: reply?.interruptKind,
         approval: reply?.approval,
         taskList: reply?.taskList,
-        subagents: reply?.subagents,
+        subagentsMetaKey,
       };
     }),
   );
   const liveRunId = liveSlice.runId;
   const pendingApproval = liveSlice.approval;
   const liveTaskList = liveSlice.taskList;
-  const liveSubagents = liveSlice.subagents;
+  const liveSubagents = useMemo(() => {
+    if (!effectiveSessionId || !liveSlice.subagentsMetaKey) return undefined;
+    return readSessionReply(useRunObservations.getState(), effectiveSessionId)?.subagents;
+  }, [effectiveSessionId, liveSlice.subagentsMetaKey]);
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length
@@ -968,7 +977,6 @@ function ChatConversation({
               sessionArchived={Boolean(effectiveSession?.archived)}
               mainRunActive={running}
               summary={subagentsByThreadId.get(threadId)}
-              liveSubagent={(liveSubagents ?? []).find((s) => s.threadId === threadId)}
               onBack={tabs.openSubagents}
             />
           </Suspense>

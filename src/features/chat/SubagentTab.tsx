@@ -60,6 +60,7 @@ import {
   type SubagentReply,
   type Turn,
 } from '@/features/agent-runtime/reply';
+import { useRunObservations } from '@/features/agent-runtime/runObserver';
 import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import {
   isHumanInterrupt,
@@ -73,6 +74,7 @@ import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtim
 import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
+import { readSessionReply } from './liveRuns';
 import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
@@ -91,7 +93,6 @@ interface Props {
   sessionArchived: boolean;
   mainRunActive: boolean;
   summary?: SubagentThreadView;
-  liveSubagent?: SubagentReply;
   onBack: () => void;
 }
 
@@ -284,13 +285,15 @@ export function SubagentTab({
   sessionArchived,
   mainRunActive,
   summary,
-  liveSubagent,
   onBack,
 }: Props) {
   const parentActions = useChatActions();
   const cache = useChatCache();
   const detailQuery = useSubagentDetail(sessionId, threadId, true);
   const detail = detailQuery.data;
+  const liveSubagent = useRunObservations((s) =>
+    readSessionReply(s, sessionId)?.subagents.find((item) => item.threadId === threadId),
+  );
 
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
