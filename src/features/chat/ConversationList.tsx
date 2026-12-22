@@ -1,4 +1,5 @@
 import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
   ArrowLeft,
@@ -14,6 +15,7 @@ import { useLocation, useNavigate, useParams } from 'react-router';
 import { useShallow } from 'zustand/react/shallow';
 import type { Session } from '@/api/chat';
 import type { Project } from '@/api/projects';
+import type { Space } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -29,6 +31,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useRunObservations } from '@/features/agent-runtime/runObserver';
 import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import { ProjectSidebarSection } from '@/features/projects/ProjectSidebarSection';
+import { spaceKeys } from '@/features/spaces/queries';
 import { useChatLayout } from '@/layouts/chatLayoutContext';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
@@ -77,6 +80,7 @@ export function ConversationList() {
 
 function PersonalConversationList() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { sessionId } = useParams();
   const { openProjectDrawer, requestDeleteProject } = useChatLayout();
   const [archived, setArchived] = useState(false);
@@ -229,8 +233,10 @@ function PersonalConversationList() {
             onChange={(next) => {
               if (next === 'team') {
                 preloadSpaces();
+                const firstSpaceId = queryClient.getQueryData<Space[]>(spaceKeys.list(false))?.[0]
+                  ?.id;
                 startTransition(() => {
-                  void navigate('/chat/spaces');
+                  void navigate(firstSpaceId ? `/chat/spaces/${firstSpaceId}` : '/chat/spaces');
                 });
               }
             }}

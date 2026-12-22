@@ -26,7 +26,7 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { useNavigate, useParams } from 'react-router';
+import { Navigate, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import type { Agent, ThinkingMode } from '@/api/agents';
 import { terminalStates, type FileRef } from '@/api/chat';
@@ -88,6 +88,7 @@ import {
   useSpaceFiles,
   useSpaceMembers,
   useSpaceRuns,
+  useSpaces,
   useSpaceSessions,
 } from './queries';
 import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
@@ -558,30 +559,51 @@ const SPACE_THREAD_COMPONENTS: ThreadComponents = {
   ComposerActionEnd: SpaceComposerEnd,
 };
 
-/** 协作群聊主容器：未选中群时展示空态与快捷建群入口，选中后渲染群聊与右侧四标签统一工作区。 */
+/** 协作群聊主容器：未指定群时默认进入列表中的第一个协作群，仅在暂无协作群时展示空态与快捷建群入口。 */
 export function SpaceView() {
   const { spaceId } = useParams<{ spaceId?: string }>();
-  const [createOpen, setCreateOpen] = useState(false);
 
   if (!spaceId) {
+    return <SpaceDefaultLanding />;
+  }
+
+  return <SpaceConversation key={spaceId} spaceId={spaceId} />;
+}
+
+function SpaceDefaultLanding() {
+  const { data: spaces = [], isPending } = useSpaces(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const firstSpaceId = spaces[0]?.id;
+
+  if (firstSpaceId) {
+    return <Navigate to={`/chat/spaces/${firstSpaceId}`} replace />;
+  }
+
+  if (isPending) {
     return (
-      <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
-        <EmptyState
-          title="选择一个协作群或新建协作群"
-          description="支持多位同事与多位 AI员工并发协作、共享群文件版本与全状态自动任务播报"
-          action={
-            <Button type="button" onClick={() => setCreateOpen(true)} className="gap-2">
-              <Users className="size-4" />
-              新建协作群
-            </Button>
-          }
-        />
-        <CreateSpaceDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <div className="flex h-full min-h-0 flex-1 flex-col gap-4 bg-background p-6">
+        <Skeleton className="h-10 w-48 rounded-lg" />
+        <Skeleton className="h-24 w-full max-w-2xl rounded-xl" />
+        <Skeleton className="h-24 w-full max-w-xl rounded-xl" />
       </div>
     );
   }
 
-  return <SpaceConversation key={spaceId} spaceId={spaceId} />;
+  return (
+    <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
+      <EmptyState
+        title="暂无协作群"
+        description="新建一个协作群，支持多位同事与多位 AI员工并发协作、共享群文件版本与全状态自动任务播报"
+        action={
+          <Button type="button" onClick={() => setCreateOpen(true)} className="gap-2">
+            <Users className="size-4" />
+            新建协作群
+          </Button>
+        }
+      />
+      <CreateSpaceDialog open={createOpen} onOpenChange={setCreateOpen} />
+    </div>
+  );
 }
 
 function SpaceConversation({ spaceId }: { spaceId: string }) {
