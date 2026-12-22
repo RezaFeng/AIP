@@ -1,9 +1,12 @@
 import { runApi, terminalStates, type RunFrame, type RunSummary } from '@/api/chat';
 import { useAuthStore } from '@/features/auth/authStore';
 import {
+  applyFrame,
   applyRunState,
+  applySubagentFrame,
   applySubagentState,
   approvalFromInterrupt,
+  emptyReply,
   isDelta,
   parseIsoMs,
   type Reply,
@@ -115,6 +118,27 @@ export async function hydrateRunSnapshot(
     }
   }
   return { reply, run };
+}
+
+/** 回放已结束运行的历史 AG-UI 事件帧及子代理帧（个人对话与协作群聊共用的单一底座）。 */
+export async function replayFinishedRun(runId: string, signal: AbortSignal): Promise<Reply> {
+  const { reply: hydrated, run } = await hydrateRunSnapshot(runId, emptyReply(runId), signal, {
+    includeChildren: true,
+  });
+  let reply = hydrated;
+  // 排空直至服务端关闭流：终态帧之后可能仍附带子代理尾帧
+  for await (const ev of runApi.observe(runId, 0, signal, true)) {
+    if (ev.kind === 'frame') {
+      if (ev.frame.sequence > reply.cursor) reply = applyFrame(reply, ev.frame);
+    } else if (ev.kind === 'run-state') {
+      reply = mergeRunMeta(reply, ev.run);
+    } else if (ev.kind === 'subagent-state') {
+      reply = applySubagentState(reply, ev.run);
+    } else if (ev.kind === 'subagent-frame') {
+      reply = applySubagentFrame(reply, ev.runId, ev.frame);
+    }
+  }
+  return mergeRunMeta(reply, run);
 }
 
 /** 判断协议帧是否仅更新游标而无 UI 可见变化（如流式工具 JSON 参数）。 */

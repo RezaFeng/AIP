@@ -35,7 +35,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { FileChips } from '@/features/agent-runtime/FileChip';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
 import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
-import { answerOf, processSteps, type Reply as ChatReply } from '@/features/agent-runtime/reply';
+import {
+  answerOf,
+  emptyReply,
+  processSteps,
+  type Reply as ChatReply,
+} from '@/features/agent-runtime/reply';
 import { RunProcess } from '@/features/agent-runtime/RunProcess';
 import {
   isHumanInterrupt,
@@ -790,17 +795,30 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
   const handoff = resolveHandoffMeta(run, msgPayload);
 
   const cachedReply = useMemo<ChatReply | undefined>(() => {
-    if (!cachedLive) return undefined;
-    const base = cachedLive.reply;
-    if (processSteps(base).length === 0 && base.subagents.length === 0) return undefined;
-    return {
-      ...base,
-      state: run?.state ?? (terminalStates.has(base.state) ? base.state : 'completed'),
-      failureCode: run?.failure_code ?? base.failureCode,
-      interruptKind: run?.interrupt_kind ?? base.interruptKind ?? null,
-      elapsedMs: run?.elapsed_ms ?? base.elapsedMs,
-    };
-  }, [cachedLive, run?.elapsed_ms, run?.failure_code, run?.interrupt_kind, run?.state]);
+    if (cachedLive) {
+      const base = cachedLive.reply;
+      if (processSteps(base).length > 0 || base.subagents.length > 0) {
+        return {
+          ...base,
+          state: run?.state ?? (terminalStates.has(base.state) ? base.state : 'completed'),
+          failureCode: run?.failure_code ?? base.failureCode,
+          interruptKind: run?.interrupt_kind ?? base.interruptKind ?? null,
+          elapsedMs: run?.elapsed_ms ?? base.elapsedMs,
+        };
+      }
+    }
+    if (msg.run_id && run && terminalStates.has(run.state)) {
+      return {
+        ...emptyReply(msg.run_id),
+        state: run.state,
+        failureCode: run.failure_code ?? null,
+        interruptKind: run.interrupt_kind ?? null,
+        elapsedMs: run.elapsed_ms ?? undefined,
+        replayable: true,
+      };
+    }
+    return undefined;
+  }, [cachedLive, msg.run_id, run]);
 
   return (
     <MessagePrimitive.Root

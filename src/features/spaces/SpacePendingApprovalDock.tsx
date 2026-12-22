@@ -99,7 +99,6 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
     await resolveInterrupt(activeRun.run_id, approval.id, decision);
     const startedMs = Date.parse(activeRun.started_at ?? activeRun.created_at);
     ensureSpaceRunObserved(spaceId, activeRun.run_id, {
-      allowTerminalReplay: true,
       priority: true,
       initialStartedAt: Number.isFinite(startedMs) ? startedMs : undefined,
     });

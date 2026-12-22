@@ -38,6 +38,7 @@ import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
 import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { useRunReplay } from '@/features/agent-runtime/queries';
 import {
   answerOf,
   approvalFromInterrupt,
@@ -65,6 +66,7 @@ import {
   resolveEffectiveSpaceReply,
   resolveSpaceRunFailure,
   SpaceRunReplyBody,
+  type SpaceLiveRunSnapshot,
 } from './SpaceRunReplyBody';
 
 interface Props {
@@ -188,7 +190,6 @@ export function SpaceTaskTab({
       },
     });
     ensureSpaceRunObserved(spaceId, runId, {
-      allowTerminalReplay: true,
       priority: true,
       initialStartedAt,
     });
@@ -196,9 +197,18 @@ export function SpaceTaskTab({
   }, [cache, initialStartedAt, queryClient, runId, spaceId]);
 
   const run = runQuery.data;
+  const runState = run?.state ?? runSummary?.state;
+  const coldTerminal = Boolean(
+    runState && terminalStates.has(runState) && !(liveEntry && liveEntry.reply.cursor > 0),
+  );
+  const replay = useRunReplay(runId, coldTerminal);
+  const effectiveLive = useMemo<SpaceLiveRunSnapshot | undefined>(
+    () => (coldTerminal && replay.data ? { reply: replay.data, settled: true } : liveEntry),
+    [coldTerminal, liveEntry, replay.data],
+  );
   const effectiveReply = useMemo<Reply>(
-    () => resolveEffectiveSpaceReply(runSummary, liveEntry, { runId, run, initialStartedAt }),
-    [initialStartedAt, liveEntry, run, runId, runSummary],
+    () => resolveEffectiveSpaceReply(runSummary, effectiveLive, { runId, run, initialStartedAt }),
+    [effectiveLive, initialStartedAt, run, runId, runSummary],
   );
 
   const pendingInterrupt = useMemo(
@@ -289,7 +299,6 @@ export function SpaceTaskTab({
     if (!approval || !canApprove) return;
     await resolveInterrupt(runId, approval.id, decision);
     ensureSpaceRunObserved(spaceId, runId, {
-      allowTerminalReplay: true,
       priority: true,
       initialStartedAt,
     });
@@ -474,6 +483,18 @@ export function SpaceTaskTab({
               )}
             </div>
 
+            {coldTerminal && replay.isError && (
+              <p className="flex items-center gap-2 py-0.5 text-xs text-[var(--nw-error)]">
+                <span>运行过程加载失败</span>
+                <button
+                  type="button"
+                  onClick={() => void replay.refetch()}
+                  className="cursor-pointer font-medium text-primary hover:underline"
+                >
+                  重试
+                </button>
+              </p>
+            )}
             <SpaceRunReplyBody
               reply={effectiveReply}
               answerText={answerText}

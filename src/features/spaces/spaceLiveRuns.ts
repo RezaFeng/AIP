@@ -48,8 +48,6 @@ interface SpaceLiveRunCallbacks {
 }
 
 interface EnsureSpaceRunOptions {
-  /** 打开历史已结束任务页时允许单次回放历史 AG-UI 帧。 */
-  allowTerminalReplay?: boolean;
   /** 显式打开任务标签页时设为 true，不受自动观测数量上限约束（超出总上限时淘汰最老非优先流）。 */
   priority?: boolean;
   /** 服务端 Run 创建时间戳（ms），避免刷新后计时器从 0 秒重算。 */
@@ -58,7 +56,7 @@ interface EnsureSpaceRunOptions {
 
 /**
  * 协作群任务实时运行与终态快照仓库（按 runId）。
- * 主群聊时间线与右侧 SpaceTaskTab 共享同一条 AG-UI 多路复用流，零重复建连且切页不丢流式内容。
+ * 主群聊时间线与右侧 SpaceTaskTab 共享同一条活跃 AG-UI 流；已结束历史运行的冷回放统一交由 agent-runtime 的 useRunReplay 处理。
  */
 export const useSpaceLiveRuns = create<{
   entries: Record<string, SpaceLiveRunEntry>;
@@ -311,7 +309,7 @@ async function runObserverLoop(
 
       if (terminalStates.has(hydrated.run.state)) {
         const alreadyDrained = Boolean(currentEntryOf(runId)?.fullyDrained);
-        if ((options.allowTerminalReplay || reply.cursor > 0) && !alreadyDrained) {
+        if (reply.cursor > 0 && !alreadyDrained) {
           put(runId, {
             spaceId,
             runId,
@@ -330,21 +328,6 @@ async function runObserverLoop(
             true,
           );
           reply = mergeRunMeta(replayed.reply, hydrated.run, options.initialStartedAt);
-          if (options.allowTerminalReplay && initialReply.cursor === 0) {
-            if (controllers.get(runId)?.abort === abort) {
-              releaseController(runId, abort);
-              put(runId, {
-                spaceId,
-                runId,
-                reply,
-                settling: false,
-                settled: true,
-                fullyDrained: true,
-              });
-              batcher.flush();
-            }
-            return;
-          }
           await finalizeActive(reply, true);
           return;
         }
@@ -398,7 +381,7 @@ async function runObserverLoop(
 
 /**
  * 确保指定协作任务正在被单一共享 AG-UI 流观测。
- * 若该 runId 已在活跃观测，或已完成观测且无需历史回放，直接复用现有连接/快照。
+ * 若该 runId 已在活跃观测或已结算，直接复用现有连接/快照。
  */
 export function ensureSpaceRunObserved(
   spaceId: string,
@@ -409,7 +392,7 @@ export function ensureSpaceRunObserved(
   if (controllers.has(runId)) return;
 
   const existing = currentEntryOf(runId);
-  if (existing?.settled && (!options.allowTerminalReplay || existing.fullyDrained)) {
+  if (existing?.settled) {
     return;
   }
 

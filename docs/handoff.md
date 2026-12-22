@@ -8,8 +8,8 @@
 
 - **工具活动解析与单行元信息**：新增 `src/features/agent-runtime/toolActivity.ts`，校验 `yp.tool_activity` 负载（兼容 camelCase 可选字段），按操作类型生成单行灰色元信息（路径、增删行数、匹配数、条目数、退出码/行数）并提取可展开代码详情（`diff`、写入 `content` 或命令文本）。
 - **调用行折叠预览**：新增 `src/features/agent-runtime/CallStep.tsx`，从 `RunProcess.tsx` 抽离调用行渲染并共享 `StepIcon`；复用现有 `Markdown` / Shiki 渲染带高亮的 unified diff、写入内容与命令（限高 `max-h-64` 可滚动，超长提示 8KB 截断）。
-- **历史轮次按需回放**：新增 `src/features/agent-runtime/queries.ts`（`useRunReplay`），在 `reply.ts` 扩展 `CallActivity.activity`、`Reply.replayable` 与 `EventType.ACTIVITY_SNAPSHOT` 分支，在 `chatEntryAdapter.ts` 放行 `replayable` 历史轮次；展开“运行过程”时懒调用 `GET /runs/{id}/stream?after=0&include_children=false` 回放并缓存（不重拉，群聊历史未接入回放）。
-- **回归脚本**：`/tmp/pw/tool-activity-e2e.py`（断言展开前不请求、展开触发 1 次回放、标题/元信息/着色 diff 展开与折叠再展开缓存复用，附 1440px/390px 截图 `/tmp/pw/tool-activity-1440.png`、`/tmp/pw/tool-activity-390.png`）。
+- **统一历史运行回放底座**：在 `src/features/agent-runtime/runStreamEngine.ts` 新增共享原语 `replayFinishedRun(runId, signal)`（先水合运行与子代理，再排空回放流直至 EOF），`src/features/agent-runtime/queries.ts`（`useRunReplay`）统一以 `['runs', runId, 'replay']` 缓存完整 `Reply`；个人对话 `RunProcess.tsx`、协作群聊内联卡片 `SpaceMessages.tsx`（终态历史消息设置 `replayable: true`）与群聊任务标签页 `SpaceTaskTab.tsx`（冷终态复用缓存，不再重复建连）共用同一套回放底座。移除 `spaceLiveRuns.ts` 中的 `allowTerminalReplay` 冷回放分支（该 store 仅保留活跃流观测与尾帧排空），同步清理 `SpacePendingApprovalDock.tsx`。
+- **回归脚本**：`/tmp/pw/tool-activity-e2e.py`（个人对话：展开前不请求、展开触发 1 次回放、标题/元信息/diff 展开与折叠再展开缓存复用，附 1440px/390px 截图 `/tmp/pw/tool-activity-1440.png`、`/tmp/pw/tool-activity-390.png`）；`/tmp/pw/space-replay-e2e.py`（协作群聊：内联展开触发 1 次回放，打开“查看对话”任务页共享缓存不发第二次 stream 请求，附 `/tmp/pw/space-replay-1440.png`）。
 
 ---
 

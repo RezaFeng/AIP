@@ -199,14 +199,22 @@ export const RunProcess = memo(function RunProcess({
   const needsReplay =
     finished && Boolean(reply.replayable) && !reply.steps.some((s) => s.kind === 'call');
   const replay = useRunReplay(reply.runId, needsReplay && open);
-  const steps = replay.data?.length ? replay.data : processSteps(reply);
-  const hasSubagents = reply.subagents.length > 0;
+  const shown: Reply = replay.data
+    ? {
+        ...reply,
+        steps: replay.data.steps,
+        answerId: replay.data.answerId,
+        subagents: reply.subagents.length > 0 ? reply.subagents : replay.data.subagents,
+      }
+    : reply;
+  const steps = processSteps(shown);
+  const hasSubagents = shown.subagents.length > 0;
   const last = steps.at(-1);
   const thinking =
-    !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(reply);
+    !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(shown);
 
   const expandable = steps.length > 0 || hasSubagents || needsReplay;
-  if (!expandable && (!finished || reply.elapsedMs === undefined)) return null;
+  if (!expandable && (!finished || shown.elapsedMs === undefined)) return null;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
   const failed = calls.filter((c) => c.status === 'failed').length;
@@ -219,9 +227,9 @@ export const RunProcess = memo(function RunProcess({
     setUserKeys([...next]);
   };
 
-  const phase = phaseInfo(reply, steps, callLabel, thinking);
-  const liveHint = !open ? liveStatusLine(reply, steps, callLabel, thinking) : null;
-  const isWaitingInterrupt = isHumanInterrupt(reply.state, reply.interruptKind);
+  const phase = phaseInfo(shown, steps, callLabel, thinking);
+  const liveHint = !open ? liveStatusLine(shown, steps, callLabel, thinking) : null;
+  const isWaitingInterrupt = isHumanInterrupt(shown.state, shown.interruptKind);
   const metaItems: Array<{ key: string; node: ReactNode }> = [];
   if (calls.length > 0) {
     metaItems.push({
@@ -236,7 +244,7 @@ export const RunProcess = memo(function RunProcess({
   if (hasSubagents) {
     metaItems.push({
       key: 'subagents',
-      node: <>委派 {reply.subagents.length} 位 AI员工</>,
+      node: <>委派 {shown.subagents.length} 位 AI员工</>,
     });
   }
   if (!finished) {
@@ -513,7 +521,7 @@ export const RunProcess = memo(function RunProcess({
 
             {hasSubagents && (
               <div className="flex flex-col gap-2">
-                {reply.subagents.map((sub) => (
+                {shown.subagents.map((sub) => (
                   <SubagentCard key={sub.id} subagent={sub} callLabel={callLabel} />
                 ))}
               </div>

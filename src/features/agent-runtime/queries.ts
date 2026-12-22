@@ -1,26 +1,17 @@
 import { useQuery } from '@tanstack/react-query';
-import { runApi } from '@/api/chat';
-import { applyFrame, emptyReply, isTerminalFrame, processSteps } from './reply';
+import { replayFinishedRun } from './runStreamEngine';
 
 export const runtimeKeys = {
   replay: (runId: string) => ['runs', runId, 'replay'] as const,
 };
 
-/** 历史轮次展开“运行过程”时按需回放已持久化的 AG-UI 事件帧。 */
+/** 历史已结束运行按需回放完整 Reply（含步骤时间线、工具活动详情与子代理），个人与群聊共用缓存。 */
 export function useRunReplay(runId: string, enabled: boolean) {
   return useQuery({
     queryKey: runtimeKeys.replay(runId),
-    enabled,
+    enabled: enabled && Boolean(runId),
     staleTime: Infinity,
     retry: false,
-    queryFn: async ({ signal }) => {
-      let reply = emptyReply(runId);
-      for await (const ev of runApi.observe(runId, 0, signal, false)) {
-        if (ev.kind !== 'frame') continue;
-        reply = applyFrame(reply, ev.frame);
-        if (isTerminalFrame(ev.frame)) break;
-      }
-      return processSteps(reply);
-    },
+    queryFn: ({ signal }) => replayFinishedRun(runId, signal),
   });
 }
