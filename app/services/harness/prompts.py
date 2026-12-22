@@ -141,7 +141,7 @@ COMMUNICATING_AND_REPORTING_SECTION = f"# 结果汇报与沟通风格\n{_REPORTI
 PROMPT_GROUP_POLICIES: dict[str, str] = {
     "task_list": (
         "- 结构化任务清单（write_plan / update_task_status）：3 步及以上任务优先建立清单，同时仅保持 1 步为 in_progress；"
-        "每步完成并验证后立即标记 completed，勿积压批改。"
+        "每步完成并验证后立即标记 completed。仅追问时保留进度，实际推进时才更新步骤；切换到独立任务时先用 update_task_context(start_new_task=true)。"
     ),
     "delegation": (
         "- 子代理委派克制：几步工具调用可完成的检索、局部修改或单次校验直接在当前上下文完成；"

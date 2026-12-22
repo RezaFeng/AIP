@@ -55,7 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import DEFAULT_COMPACTION_POLICY
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState, ToolActionState
+from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState, RunTriggerSource, ToolActionState
 from app.core.enums.tool import ToolAuthOutcome, ToolAuthReason
 from app.core.telemetry import harness_span
 from app.core.execution import RootBudgetExceededError
@@ -65,7 +65,7 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.db.session import tx_advisory_lock
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -660,6 +660,36 @@ async def fork_checkpoint_state(
         active_skill_state=dict((snap.state_json or {}).get("active_skill_state") or {}),
         cursor=StepCursor(phase=CursorPhase.COMPLETED, guard_checked=True).to_dict(),
     )
+    seed_metadata: dict[str, Any] = {"forked_from_thread_id": source_thread_id}
+    source = await db.get(AgentRun, snap.run_id)
+    if (
+        source is not None
+        and source.is_deleted == 0
+        and source.owner_id == (owner_id if owner_id is not None else snap.owner_id)
+        and source.tenant_id == snap.tenant_id
+        and source.thread_id == source_thread_id
+        and source.trigger_source == RunTriggerSource.USER
+        and not source.parent_run_id
+        and not source.space_id
+        and not source.automation_id
+    ):
+        if source.checkpoint_id == snap.id and source.finished_at is not None:
+            plan = source.task_list
+        else:
+            # 中途分叉只能读取该检查点之前已提交的计划，不能回填主线未来的进度。
+            plan = await db.scalar(
+                select(AgentRunEvent.details)
+                .where(
+                    AgentRunEvent.run_id == snap.run_id,
+                    AgentRunEvent.event_type == RunEventType.TASK_LIST_UPDATED,
+                    AgentRunEvent.create_time <= snap.create_time,
+                    AgentRunEvent.is_deleted == 0,
+                )
+                .order_by(AgentRunEvent.sequence.desc())
+                .limit(1)
+            )
+        if plan:
+            seed_metadata["task_list"] = plan
     seeded = await save_step_snapshot(
         db,
         thread_id=new_thread_id,
@@ -669,7 +699,7 @@ async def fork_checkpoint_state(
         step_index=0,
         state=cloned,
         parent_checkpoint_id=source_checkpoint_id,
-        metadata={"forked_from_thread_id": source_thread_id},
+        metadata=seed_metadata,
         tenant_id=snap.tenant_id,
     )
     return seeded.id, messages

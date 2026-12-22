@@ -16,14 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
 from app.core.concurrency import RootBudgetSnapshot
-from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState, ToolActionState, ToolFailureDisposition
+from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState, RunTriggerSource, ToolActionState, ToolFailureDisposition
 from app.core.execution import TERMINAL_STATES, AttemptRef, attempt_fencing_predicates, attempt_from_run as attempt_from_run
 from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.db.session import is_postgres_session, tx_advisory_lock
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunToolAction, RunWorkerHeartbeat
-from app.schemas.task_list import reconcile_task_list_for_terminal_state
+from app.schemas.agent_session import CanonicalTaskIntent
+from app.schemas.task_list import prepare_inherited_task_list, prepare_resumed_task_list, reconcile_task_list_for_terminal_state
 from app.services.runtime.contracts import (
     RootBudgetExceededError,
     RunConflictError,
@@ -328,6 +329,10 @@ async def transition_run_state(
         values["recovery_attempt"] = int(run.recovery_attempt or 0) + 1
     if not isinstance(queue_expires_at, EllipsisType):
         values["queue_expires_at"] = queue_expires_at
+    # 与首次认领共用版本围栏，排队期间读取前轮最终计划，重领时保留本轮修改。
+    if state == RunState.RUNNING and run.state == RunState.QUEUED and run.started_at is None and run.checkpoint_id is None:
+        if (plan := await _previous_task(db, run)) is not None:
+            values["task_list"] = plan
     if state in TERMINAL_STATES and run.task_list is not None:
         reconciled, changed = reconcile_task_list_for_terminal_state(run.task_list, state)
         if changed:
@@ -398,6 +403,70 @@ async def transition_run_state(
         for listener in iter_run_state_listeners():
             await listener(db, run, state, now)
     return run
+
+
+async def _previous_task(db: AsyncSession, run: AgentRun) -> dict[str, Any] | None:
+    if not run.session_id or run.parent_run_id or run.space_id or run.automation_id or run.trigger_source != RunTriggerSource.USER:
+        return None
+    resume_id = None
+    if run.task_list is not None:
+        if run.active_thread_id is not None:
+            return None
+        details = await db.scalar(select(AgentRunEvent.details).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == 1))
+        intent = CanonicalTaskIntent.from_event_dict((details or {}).get("submitted_task_intent"))
+        if intent is None or not intent.resume_task_id:
+            return None
+        resume_id = intent.resume_task_id
+    stmt = (
+        select(AgentRun.id, AgentRun.task_list, AgentRun.state)
+        .where(
+            AgentRun.tenant_id == run.tenant_id,
+            AgentRun.owner_id == run.owner_id,
+            AgentRun.session_id == run.session_id,
+            AgentRun.thread_id == run.thread_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.space_id.is_(None),
+            AgentRun.automation_id.is_(None),
+            AgentRun.trigger_source == RunTriggerSource.USER,
+            AgentRun.is_deleted == 0,
+            AgentRun.started_at.is_not(None),
+            AgentRun.state.in_(TERMINAL_STATES),
+        )
+        .order_by(AgentRun.finished_at.desc(), AgentRun.started_at.desc(), AgentRun.create_time.desc(), AgentRun.id.desc())
+        .limit(1)
+    )
+    if resume_id:
+        stmt = stmt.where(AgentRun.task_list["task_id"].as_string() == resume_id)
+    previous = (await db.execute(stmt)).first()
+    if resume_id:
+        return prepare_resumed_task_list(previous.task_list) if previous else None
+    if previous is None:
+        seed = (
+            await db.execute(
+                select(RunStepSnapshot.run_id, RunStepSnapshot.metadata_json)
+                .where(
+                    RunStepSnapshot.thread_id == run.thread_id,
+                    RunStepSnapshot.tenant_id == run.tenant_id,
+                    RunStepSnapshot.owner_id == run.owner_id,
+                    RunStepSnapshot.node_name == "seed",
+                    RunStepSnapshot.is_deleted == 0,
+                )
+                .order_by(RunStepSnapshot.create_time.desc())
+                .limit(1)
+            )
+        ).first()
+        if seed is None:
+            return None
+        source_id = seed.run_id
+        plan = prepare_inherited_task_list((seed.metadata_json or {}).get("task_list"))
+    else:
+        source_id = previous.id
+        plan = prepare_inherited_task_list(previous.task_list, previous.state)
+    if plan is None:
+        return None
+    plan.setdefault("task_id", f"task-{source_id}")
+    plan["inherited_from_run_id"] = source_id
+    return plan
 
 
 async def claim_run(db: AsyncSession, run_id: str, *, worker_id: str | None = None, lease_seconds: int | None = None) -> AgentRun:

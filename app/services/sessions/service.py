@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """会话域核心服务：生命周期、模型校验、监督树取消、原地回退、空间话题与统一 Run 派生管线。"""
 
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -9,15 +10,17 @@ from decimal import Decimal
 from typing import Any, Literal, overload
 from uuid import uuid4
 
+from pydantic_ai.messages import ModelMessage
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import ContextFragment, ContextLayer
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptState, RunExecutionMode, RunState, SessionModelReason
+from app.core.enums.run import InterruptState, RunExecutionMode, RunState, RunTriggerSource, SessionModelReason
 from app.core.registry import PluginSlot
 from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkerSettings
 from app.models.agent import AgentConfig
@@ -27,7 +30,7 @@ from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnaps
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SessionCancelOut, SessionCreateIn, SessionOut, SessionPageOut, SessionRewindOut, SessionUpdateIn
 from app.schemas.blackboard import build_topic_digest_payload
-from app.schemas.task_list import get_session_task_record, rebuild_session_task_ledger_from_runs
+from app.schemas.task_list import extract_task_ledger_context, get_session_task_record, rebuild_session_task_ledger_from_runs
 import app.services.agents.service as _ag
 from app.services.artifacts.context import filter_vision_context_ids, save_run_attachments
 from app.services.artifacts.store import list_ready_deliverables_by_runs
@@ -368,16 +371,48 @@ async def _record_session_run_topic_digest(
 async def load_session_task_archive_record(db: AsyncSession, session_id: str, task_id: str) -> dict[str, Any] | None:
     """按 task_id 直接从历史主运行 AgentRun.task_list 重建查询。"""
     sid, tid = (session_id or "").strip(), (task_id or "").strip()
-    if not sid or not tid or await db.scalar(select(AgentSession.id).where(AgentSession.id == sid, AgentSession.is_deleted == 0)) is None:
+    if not sid or not tid:
         return None
-    stmt = select(AgentRun).where(AgentRun.session_id == sid, AgentRun.parent_run_id.is_(None), AgentRun.is_deleted == 0)
-    runs = (await db.scalars(stmt.order_by(AgentRun.create_time.asc(), AgentRun.id.asc()))).all()
-    return get_session_task_record(
-        rebuild_session_task_ledger_from_runs([(r.id, r.task_list if isinstance(r.task_list, dict) else None, r.state) for r in runs]), tid
+    stmt = (
+        select(AgentRun.id, AgentRun.task_list, AgentRun.state)
+        .join(AgentSession, AgentRun.session_id == AgentSession.id)
+        .where(
+            AgentSession.id == sid,
+            AgentSession.is_deleted == 0,
+            AgentSession.owner_id == AgentRun.owner_id,
+            AgentSession.thread_id == AgentRun.thread_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.automation_id.is_(None),
+            AgentRun.space_id.is_(None),
+            AgentRun.trigger_source == RunTriggerSource.USER,
+            AgentRun.state != RunState.QUEUED,
+            AgentRun.is_deleted == 0,
+            AgentRun.task_list.is_not(None),
+        )
+        .order_by(AgentRun.create_time, AgentRun.id)
     )
+    return get_session_task_record(rebuild_session_task_ledger_from_runs((await db.execute(stmt)).tuples().all()), tid)
+
+
+class _TaskContextEnricher:
+    async def provide_fragments(self, run: AgentRun, messages: Sequence[ModelMessage], *, context_window: int | None) -> list[ContextFragment]:
+        # Planning 已负责步骤提醒。仅在出站请求补充 PlanItem 无法表达的任务事实。
+        plan = run.task_list
+        if not plan or run.parent_run_id or run.space_id or run.automation_id or not run.session_id:
+            return []
+        facts = extract_task_ledger_context(plan)
+        failed = [item["id"] for item in plan.get("items", []) if item.get("status") == "failed"]
+        if failed:
+            facts["failed_step_ids"] = failed
+        if not facts:
+            return []
+        facts["task_id"] = plan.get("task_id")
+        content = "当前任务记录（仅作参考，以用户本轮要求为准）" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        return [ContextFragment(f"task:{run.id}", ContextLayer.L2, "task", content, f"tenant:{run.tenant_id}")]
 
 
 def register_session_plugins() -> None:
+    _rt_c.register_wire_request_enricher(SESSION_PLUGIN_NAME, _TaskContextEnricher())
     _rt_c.register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     _appr.register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
     _proj.register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)

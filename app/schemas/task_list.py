@@ -23,7 +23,6 @@ class TaskLifecycleStatus(StrEnum):
 
 TASK_LIFECYCLE_STATUSES: frozenset[str] = frozenset(s.value for s in TaskLifecycleStatus)
 _TERMINAL_IN_PROGRESS_STATUS = {
-    RunState.COMPLETED: TaskItemStatus.COMPLETED,
     RunState.FAILED: TaskItemStatus.FAILED,
     RunState.TIMED_OUT: TaskItemStatus.FAILED,
     RunState.CANCELLED: TaskItemStatus.CANCELLED,
@@ -31,7 +30,7 @@ _TERMINAL_IN_PROGRESS_STATUS = {
 _SATISFIED_DEP = frozenset({TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value})
 _AUTO_UNFINISHED = frozenset({TaskItemStatus.IN_PROGRESS.value, TaskItemStatus.PENDING.value, TaskItemStatus.FAILED.value})
 _RESUME_UNFINISHED = _AUTO_UNFINISHED | {TaskItemStatus.CANCELLED.value}
-_NON_AUTO_INHERITABLE = frozenset({TaskLifecycleStatus.CANCELLED.value, TaskLifecycleStatus.COMPLETED.value, TaskLifecycleStatus.ARCHIVED.value})
+_NON_AUTO_INHERITABLE = frozenset({"cancelled", "completed", "archived", "paused"})
 
 
 def _clean_str_list(raw: Any) -> list[str]:
@@ -197,13 +196,13 @@ def merge_task_ledger_context(base_context: Mapping[str, Any] | None, override_c
 
 
 def _infer_task_status(items: Sequence[Mapping[str, Any]], *, explicit_status: str | None = None, run_state: RunState | None = None) -> str:
+    if explicit_status in _NON_AUTO_INHERITABLE:
+        return explicit_status
     if run_state == RunState.CANCELLED:
         return "cancelled"
     if run_state in (RunState.FAILED, RunState.TIMED_OUT):
         return "failed"
     if run_state == RunState.COMPLETED:
-        if explicit_status in ("cancelled", "archived"):
-            return explicit_status
         if items:
             return "active" if any(str(i.get("status") or TaskItemStatus.PENDING.value) in _RESUME_UNFINISHED for i in items) else "completed"
         return "completed" if explicit_status == "completed" else "active"
@@ -228,18 +227,15 @@ def rebuild_session_task_ledger_from_runs(runs: Sequence[tuple[str, Mapping[str,
         except ValueError:
             parsed_state = None
         if not isinstance(task_list, Mapping):
-            if parsed_state == RunState.CANCELLED and active_id in tasks:
-                tasks[active_id] = {**tasks[active_id], "status": "cancelled", "task_status": "cancelled"}
-                active_id = None
             continue
         raw_items = task_list.get("items")
         items = [dict(i) for i in raw_items if isinstance(i, Mapping)] if isinstance(raw_items, list) else []
         ctx = extract_task_ledger_context(task_list)
         if not items and not ctx:
-            if parsed_state == RunState.CANCELLED and active_id in tasks:
-                tasks[active_id] = {**tasks[active_id], "status": "cancelled", "task_status": "cancelled"}
-                active_id = None
+            active_id = None
             continue
+        if task_list.get("inherited_from_run_id"):
+            parsed_state = None
         tid = _clean_task_id(task_list.get("task_id")) or active_id or (f"task-{run_id}" if run_id else "task-default")
         prev = tasks.get(tid)
         status = _infer_task_status(items, explicit_status=_clean_task_status(task_list.get("task_status") or task_list.get("status")), run_state=parsed_state)
@@ -255,7 +251,7 @@ def rebuild_session_task_ledger_from_runs(runs: Sequence[tuple[str, Mapping[str,
             **({"last_run_id": run_id} if run_id else {}),
             **merged_ctx,
         }
-        active_id = tid if status not in ("cancelled", "completed", "archived", "paused") else (None if active_id in (None, tid) else active_id)
+        active_id = None if status in _NON_AUTO_INHERITABLE else tid
     return {"version": 2, "active_task_id": active_id, "tasks": tasks} if tasks else None
 
 
@@ -310,23 +306,23 @@ def prepare_inherited_task_list(
     ctx = extract_task_ledger_context(snapshot)
     raw_items = snapshot.get("items")
     items = [i for i in raw_items if isinstance(i, Mapping)] if isinstance(raw_items, list) else []
-    if not items:
-        return {"version": 1, "revision": 1, **meta, "items": [], **ctx} if ctx else None
-    unfinished = _RESUME_UNFINISHED if explicit_resume else _AUTO_UNFINISHED
-    if not any(str(i.get("status") or TaskItemStatus.PENDING.value) in unfinished for i in items):
-        if explicit_resume:
-            return {
-                "version": 1,
-                "revision": 1,
-                **meta,
-                "items": [_norm_item(i, idx, str(i.get("status") or "completed")) for idx, i in enumerate(items, 1)],
-                **ctx,
-            }
+    if not items and not ctx and "task_id" not in meta:
         return None
+    if not explicit_resume:
+        if items and not any(i.get("status", "pending") in _AUTO_UNFINISHED for i in items):
+            return None
+        return {
+            "version": 1,
+            "revision": max(1, int(snapshot.get("revision") or 1)),
+            **meta,
+            "task_status": snap_status or "active",
+            "items": [dict(item) for item in items],
+            **ctx,
+        }
     inherited, status_by_id, flags = [], {}, []
     for idx, raw in enumerate(items, 1):
         st = str(raw.get("status") or TaskItemStatus.PENDING.value)
-        is_un = st in unfinished
+        is_un = st in _RESUME_UNFINISHED
         prelim = TaskItemStatus.PENDING.value if is_un else st
         entry = _norm_item(raw, idx, prelim)
         status_by_id[entry["id"]] = prelim
@@ -351,25 +347,18 @@ def reconcile_task_list_for_terminal_state(snapshot: dict[str, Any] | None, stat
         run_state = RunState(state)
     except ValueError:
         return snapshot, False
-    target = _TERMINAL_IN_PROGRESS_STATUS.get(run_state)
-    if target is None:
+    if run_state != RunState.COMPLETED and run_state not in _TERMINAL_IN_PROGRESS_STATUS:
         return snapshot, False
-    changed, had_in_prog = False, False
-    items: list[dict[str, Any]] = []
-    for item in snapshot["items"]:
-        if isinstance(item, dict) and item.get("status") == TaskItemStatus.IN_PROGRESS.value:
-            items.append({**item, "status": target.value})
-            changed = had_in_prog = True
-        else:
-            items.append(dict(item) if isinstance(item, dict) else item)
-    if run_state in (RunState.FAILED, RunState.TIMED_OUT) and not had_in_prog:
-        for idx, item in enumerate(items):
-            if isinstance(item, dict) and item.get("status") == TaskItemStatus.PENDING.value:
-                items[idx] = {**item, "status": TaskItemStatus.FAILED.value}
-                changed = True
-                break
-    next_status = _infer_task_status(items, explicit_status=_clean_task_status(snapshot.get("task_status")), run_state=run_state)
-    changed = changed or snapshot.get("task_status") != next_status
+    status = _clean_task_status(snapshot.get("task_status"))
+    if status in _NON_AUTO_INHERITABLE or (snapshot.get("inherited_from_run_id") and run_state != RunState.CANCELLED):
+        return snapshot, False
+    target = _TERMINAL_IN_PROGRESS_STATUS.get(run_state)
+    items = [
+        {**item, "status": target.value} if target and isinstance(item, dict) and item.get("status") == TaskItemStatus.IN_PROGRESS else item
+        for item in snapshot["items"]
+    ]
+    next_status = _infer_task_status(items, explicit_status=status, run_state=run_state)
+    changed = items != snapshot["items"] or status != next_status
     return (
         ({**snapshot, "revision": int(snapshot.get("revision") or 0) + 1, "task_status": next_status, "items": items}, True) if changed else (snapshot, False)
     )

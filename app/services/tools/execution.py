@@ -122,8 +122,10 @@ def _merge_item_links(items: list[dict[str, Any]], item_id: str, runs: Sequence[
 async def _load_archived_task_record(db: AsyncSession, run: AgentRun, task_id: str) -> dict[str, Any] | None:
     if not (tid := (task_id or "").strip()):
         return None
-    if (loader := _SESSION_TASK_ARCHIVE_LOADER.get()) is not None and run.session_id and (hit := await loader(db, run.session_id, tid)) is not None:
-        return hit
+    if run.parent_run_id or run.space_id or run.automation_id:
+        return None
+    if (loader := _SESSION_TASK_ARCHIVE_LOADER.get()) is not None and run.session_id:
+        return await loader(db, run.session_id, tid)
     cond = AgentRun.session_id == run.session_id if run.session_id else AgentRun.thread_id == run.thread_id
     stmt = select(AgentRun).where(AgentRun.is_deleted == 0, AgentRun.parent_run_id.is_(None), cond).order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
     rows = [(r.id, r.task_list if isinstance(r.task_list, dict) else None, r.state) for r in (await db.scalars(stmt)).all()]
@@ -274,7 +276,7 @@ class RunPlanStore:
             changed, res = fn(cur, meta)
             if changed:
                 self._validate(cur)
-                return {**s, "items": _dump_items(cur, meta, reset_preserved=reset)}, res
+                return {**s, "task_status": "active", "items": _dump_items(cur, meta, reset_preserved=reset)}, res
             return None, res
 
         return await self._write(_op)
@@ -288,7 +290,7 @@ class RunPlanStore:
     async def set_items(self, items: list[PlanItem]) -> None:
         cands = [x.model_copy(deep=True) for x in items]
         self._validate(cands)
-        await self._write(lambda s: ({**s, "items": _dump_items(cands, _meta_map(s), reset_preserved=True)}, None))
+        await self._write(lambda s: ({**s, "task_status": "active", "items": _dump_items(cands, _meta_map(s), reset_preserved=True)}, None))
 
     async def add_item(self, item: PlanItem) -> PlanItem:
         stored = item.model_copy(deep=True)

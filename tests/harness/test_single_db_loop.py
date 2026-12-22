@@ -14,12 +14,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
 from app.core.security import ExecutionPrincipal, PrincipalResourceScope
 from app.core.settings import AppSettings
 from app.models.auth import Admin
-from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.runtime.steps import HarnessState, RuntimeRunConfig
 from app.services.runtime.execution import execute_text_run
@@ -103,6 +103,18 @@ async def test_single_db_snapshot_atomic_persistence_and_step_fork(tmp_path: Pat
             assert latest_snap is not None and latest_snap.id == finished.checkpoint_id
 
         async with sessions.begin() as db:
+            for seq, checkpoint, title in [(1, action_snap, "分叉时任务"), (2, latest_snap, "后续主线任务")]:
+                db.add(
+                    AgentRunEvent(
+                        run_id=run.id,
+                        sequence=1000 + seq,
+                        event_type=RunEventType.TASK_LIST_UPDATED,
+                        state=RunState.RUNNING,
+                        create_time=checkpoint.create_time,
+                        details={"task_id": "task-fork", "revision": seq, "items": [{"id": "1", "title": title, "status": "pending"}]},
+                    )
+                )
+            await db.flush()
             forked_cp_id, forked_msgs = await fork_checkpoint_state(
                 db,
                 source_thread_id=run.thread_id,
@@ -130,6 +142,7 @@ async def test_single_db_snapshot_atomic_persistence_and_step_fork(tmp_path: Pat
         followup_model = ScriptedChatModel(responses=[ai_text("分叉线替代建议已完成。")])
         resumed = await execute_text_run(sessions, followup.id, followup_model, resolve_tools=resolve_tools)
         assert resumed.state == RunState.COMPLETED, resumed.failure_code
+        assert resumed.task_list and resumed.task_list["items"][0]["title"] == "分叉时任务"
         seen_text = extract_all_text(followup_model.seen_messages[0])
         assert "FACT_42" in seen_text and "原始主线回答" not in seen_text
     finally:

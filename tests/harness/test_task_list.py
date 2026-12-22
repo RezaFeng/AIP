@@ -20,8 +20,8 @@ from app.schemas.task_list import (
     validate_task_dag,
 )
 from app.services.runtime.execution import execute_text_run
-from app.services.runtime.attempts import claim_run
-from app.services.runtime.finalization import fail_run, timeout_run
+from app.services.runtime.attempts import claim_run, requeue_run_for_drain
+from app.services.runtime.finalization import complete_run, fail_run, timeout_run
 from app.services.runtime.lifecycle import (
     create_run,
     get_event_seq,
@@ -53,7 +53,7 @@ def test_task_list_terminal_reconciliation_and_inheritance() -> None:
     reconciled_done, changed_done = reconcile_task_list_for_terminal_state(snapshot, RunState.COMPLETED)
     assert changed_done is True and reconciled_done is not None
     assert reconciled_done["revision"] == 4
-    assert [item["status"] for item in reconciled_done["items"]] == ["completed", "completed", "pending", "skipped"]
+    assert [item["status"] for item in reconciled_done["items"]] == ["completed", "in_progress", "pending", "skipped"]
     assert snapshot["items"][1]["status"] == "in_progress"
 
     reconciled_fail, changed_fail = reconcile_task_list_for_terminal_state(snapshot, RunState.FAILED)
@@ -83,8 +83,8 @@ def test_task_list_terminal_reconciliation_and_inheritance() -> None:
     assert prepare_inherited_task_list(all_done, RunState.COMPLETED) is None
 
     inherited_fail = prepare_inherited_task_list(reconciled_fail, RunState.FAILED)
-    assert inherited_fail is not None and inherited_fail["revision"] == 1
-    assert [item["status"] for item in inherited_fail["items"]] == ["completed", "in_progress", "pending", "skipped"]
+    assert inherited_fail is not None and inherited_fail["revision"] == 4
+    assert [item["status"] for item in inherited_fail["items"]] == ["completed", "failed", "pending", "skipped"]
 
     # 已取消运行不得默认自动继承复活，仅在显式恢复时按 DAG 依赖重新激活 cancelled/pending 并保持 completed/skipped 不变
     assert prepare_inherited_task_list(reconciled_cancel, RunState.CANCELLED) is None
@@ -94,8 +94,10 @@ def test_task_list_terminal_reconciliation_and_inheritance() -> None:
 
     inherited_partial = prepare_inherited_task_list(reconciled_done, RunState.COMPLETED)
     assert inherited_partial is not None
-    assert [item["status"] for item in inherited_partial["items"]] == ["completed", "completed", "in_progress", "skipped"]
+    assert [item["status"] for item in inherited_partial["items"]] == ["completed", "in_progress", "pending", "skipped"]
 
+    for status in ("paused", "archived", "completed", "cancelled"):
+        assert prepare_inherited_task_list({**snapshot, "task_status": status}) is None
     dto = TaskListSnapshotOut.model_validate(reconciled_done)
     assert dto.revision == 4 and len(dto.items) == 4 and dto.task_status == "active"
 
@@ -179,7 +181,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
     async with environment(tmp_path) as (sessions, _, _):
         resolver = make_worker_tool_resolver(sessions, sources=(_NativePlanningToolSource(),))
 
-        # 1) 正常完成：write_plan -> update_task_status -> 完成时剩余 in_progress 自动收敛为 completed
+        # 1) 正常完成：write_plan -> update_task_status -> 保留尚未显式完成的步骤
         async with sessions.begin() as db:
             run_ok = await create_run(
                 db,
@@ -224,14 +226,14 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
         finished = await execute_text_run(sessions, run_ok.id, model_ok, resolve_tools=resolver)
         assert finished.state == RunState.COMPLETED
         assert finished.task_list is not None
-        assert [item["status"] for item in finished.task_list["items"]] == ["completed", "completed", "pending"]
+        assert [item["status"] for item in finished.task_list["items"]] == ["completed", "in_progress", "pending"]
         async with sessions() as db:
             seq = await get_event_seq(db, finished.id)
             out = RunOut.from_run(finished, seq)
             assert out.task_list is not None
             assert [i.status for i in out.task_list.items] == [
                 TaskItemStatus.COMPLETED,
-                TaskItemStatus.COMPLETED,
+                TaskItemStatus.IN_PROGRESS,
                 TaskItemStatus.PENDING,
             ]
 
@@ -351,11 +353,11 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
             await fail_run(db, c_fl.id, attempt_from_run(c_fl), "model_error")
             refreshed_fl = await db.get(AgentRun, c_fl.id)
             assert refreshed_fl is not None and refreshed_fl.task_list is not None
-            assert refreshed_fl.task_list["items"][0]["status"] == "failed"
+            assert refreshed_fl.task_list["items"][0]["status"] == "pending"
 
 
 def test_validate_task_dag_and_dependency_aware_inheritance() -> None:
-    """验证 validate_task_dag 校验重复 ID、悬空引用、自环、父子环与有向环，且跨轮继承仅激活依赖已满足的首项。"""
+    """验证 validate_task_dag 校验重复 ID、悬空引用、自环、父子环与有向环，且显式恢复仅激活依赖已满足的首项。"""
     # 合法菱形 DAG 与父子层级
     validate_task_dag(
         [
@@ -387,7 +389,7 @@ def test_validate_task_dag_and_dependency_aware_inheritance() -> None:
             ]
         )
 
-    # 跨轮继承：step1 依赖尚未完成的 step2，则仅把依赖已满足的 step2 置为 in_progress
+    # 显式恢复：step1 依赖尚未完成的 step2，则仅把依赖已满足的 step2 置为 in_progress
     dag_snapshot = {
         "version": 1,
         "revision": 2,
@@ -397,7 +399,7 @@ def test_validate_task_dag_and_dependency_aware_inheritance() -> None:
             {"id": "0", "title": "初始化", "status": "completed"},
         ],
     }
-    inherited = prepare_inherited_task_list(dag_snapshot, RunState.FAILED)
+    inherited = prepare_resumed_task_list(dag_snapshot)
     assert inherited is not None
     status_by_id = {item["id"]: item["status"] for item in inherited["items"]}
     assert status_by_id == {"1": "pending", "2": "in_progress", "0": "completed"}
@@ -485,3 +487,64 @@ async def test_run_plan_store_dag_guards_cleanup_and_concurrent_lost_update_prev
         assert remaining[0].id == "s2"
         assert remaining[0].parent_id is None
         assert remaining[0].depends_on == []
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_queued_followup_reads_latest_plan_and_reclaim_preserves_changes(tmp_path: Path) -> None:
+    async with environment(tmp_path) as (sessions, _, _):
+        async with sessions.begin() as db:
+            first = await create_run(
+                db, 1, input_text="整理资料", agent_system_prompt="", agent_max_output_tokens=None, session_id="session", thread_id="checkpoint-thread"
+            )
+            await claim_run(db, first.id)
+            question = await create_run(
+                db,
+                1,
+                input_text="为什么这样安排？",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                session_id="session",
+                thread_id=first.thread_id,
+                allow_thread_queue=True,
+            )
+            assert question.task_list is None
+        store = RunPlanStore(sessions, first.id, attempt_from_run(first))
+        await store.set_items([PlanItem(id="a", content="核实来源", status=TaskStatus.in_progress)])
+        await store.update_context(constraints=["仅用原始资料"])
+        async with sessions.begin() as db:
+            done = await complete_run(db, first.id, attempt_from_run(first), final_text="还在核实。")
+        reply = await execute_text_run(sessions, question.id, ScriptedChatModel([ai_text("需要验证出处。")]))
+        assert reply.state == RunState.COMPLETED
+        assert reply.task_list and done.task_list
+        assert reply.task_list["task_id"] == done.task_list["task_id"]
+        assert reply.task_list["revision"] == done.task_list["revision"]
+        assert reply.task_list["items"] == done.task_list["items"]
+        assert reply.task_list["constraints"] == ["仅用原始资料"]
+        async with sessions.begin() as db:
+            followup = await create_run(
+                db, 1, input_text="补充来源", agent_system_prompt="", agent_max_output_tokens=None, session_id="session", thread_id=first.thread_id
+            )
+            await claim_run(db, followup.id)
+            resume = await create_run(
+                db,
+                1,
+                input_text="恢复该计划",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                session_id="session",
+                thread_id=first.thread_id,
+                allow_thread_queue=True,
+                initial_event_details={"submitted_task_intent": {"mode": "resume", "resume_task_id": reply.task_list["task_id"]}},
+            )
+            resume.task_list = prepare_resumed_task_list(reply.task_list)
+        attempt = attempt_from_run(followup)
+        await RunPlanStore(sessions, followup.id, attempt).update_item("a", status=TaskStatus.completed)
+        async with sessions.begin() as db:
+            await requeue_run_for_drain(db, followup.id, attempt, checkpoint_id=None)
+            reclaimed = await claim_run(db, followup.id)
+            assert reclaimed.task_list and reclaimed.task_list["items"][0]["status"] == "completed"
+            assert reclaimed.task_list["revision"] == reply.task_list["revision"] + 1
+            await complete_run(db, reclaimed.id, attempt_from_run(reclaimed), final_text="已核实。")
+            resumed = await claim_run(db, resume.id)
+            assert resumed.task_list and resumed.task_list["items"][0]["status"] == "completed"

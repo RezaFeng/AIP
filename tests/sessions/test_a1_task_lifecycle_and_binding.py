@@ -149,6 +149,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
                         },
                     ]
                 ),
+                ai_tool_calls([{"id": "call-a-done", "name": "update_task_status", "args": {"task_id": "s3", "status": "completed"}}]),
                 ai_text("阶段一完成，继续推进中。"),
             ]
         )
@@ -307,6 +308,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
             str(part.content) for msg in model_d.seen_messages[0] if isinstance(msg, ModelRequest) for part in msg.parts if isinstance(part, UserPromptPart)
         )
         # 会话级 task_ledger_json L2 锚点注入已下线：恢复后的单次运行通过 AgentRun.task_list 持有完整任务快照
+        assert "仅使用2026审计口径" in wire_d and "art-east-1" in wire_d
         assert "<task_progress_ledger>" not in wire_d
 
         # 5. Rewind 回退至 run_b 之前，验证 task_ledger_json 置空为 None
