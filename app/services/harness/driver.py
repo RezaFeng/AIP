@@ -287,7 +287,7 @@ class AgentDriver:
         return StepDecision(
             StepDecisionKind.PROPOSE_COMPLETE,
             msgs,
-            CursorPhase.CANDIDATE_OUTPUT,
+            CursorPhase.FINALIZING,
             guard_checked=True,
             final_text=out if isinstance(out, str) else "",
             acked_steer_ids=steer_ids,

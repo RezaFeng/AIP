@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
@@ -48,6 +48,30 @@ class StepCursor:
     model_steps_used: int = 0
     completion_guard_retries: int = 0
     guard_checked: bool = False
+
+    def advance(
+        self,
+        phase: CursorPhase,
+        *,
+        completion_guard_retries: int,
+        pending_tool_calls: list[dict[str, Any]] | None = None,
+        wait_interrupt_kind: str | None = None,
+        acked_inbox_seq: int = 0,
+        steer_delta: int = 0,
+        model_steps_used: int = 0,
+    ) -> "StepCursor":
+        """跨步骤保留已确认输入与进度，清除上一步专属的调用和等待信息。"""
+        return replace(
+            self,
+            phase=phase,
+            completion_guard_retries=completion_guard_retries,
+            pending_tool_calls=pending_tool_calls or [],
+            wait_interrupt_kind=wait_interrupt_kind,
+            acked_inbox_seq=max(self.acked_inbox_seq, acked_inbox_seq),
+            acked_steer_count=self.acked_steer_count + steer_delta,
+            model_steps_used=max(self.model_steps_used, model_steps_used),
+            guard_checked=phase in (CursorPhase.FINALIZING, CursorPhase.COMPLETED),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

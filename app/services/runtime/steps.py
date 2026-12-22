@@ -119,6 +119,7 @@ from app.services.runtime.contracts import (
     RunConflictError,
     RunSourceRecord,
     StepCursor,
+    decode_step_cursor_payload,
     UnsupportedCursorVersionError,
     iter_run_inbox_ack_providers,
     iter_run_inbox_delivery_providers,
@@ -587,17 +588,24 @@ async def persist_closed_interrupted_snapshot(
 ) -> RunStepSnapshot | None:
     if run.checkpoint_id:
         current = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
-        if current is not None and current.run_id == run.id and current.node_name == "interrupted":
-            return current
+        if current is not None and current.run_id == run.id:
+            with suppress(UnsupportedCursorVersionError):
+                if decode_step_cursor(current).phase == CursorPhase.TERMINAL:
+                    return current
     if state is None:
         return None
+    cursor = StepCursor()
+    if run.checkpoint_id:
+        # 损坏的游标也必须允许关闭运行并记录失败。
+        with suppress(UnsupportedCursorVersionError):
+            cursor = decode_step_cursor_payload(state.to_state_json())
     closed_state = HarnessState(
         close_interrupted_messages(state.messages, state=RunState(run.state), failure_code=run.failure_code, partial_text=partial_text),
         dict(state.active_skill_state),
         state.completion_guard_retries,
         dict(state.liveness_state),
         list(state.unconfirmed_writes),
-        StepCursor(phase=CursorPhase.TERMINAL).to_dict(),
+        cursor.advance(CursorPhase.TERMINAL, completion_guard_retries=state.completion_guard_retries).to_dict(),
     )
     snap = await save_step_snapshot(
         db,
@@ -1275,6 +1283,9 @@ async def run_harness_loop(
         classify_failure=classify_model_failure,
         token_limit=token_limit,
     )
+    cursor = decode_step_cursor_payload(state.to_state_json())
+    deps.acked_inbox_seq = cursor.acked_inbox_seq
+    deps.current_model_step = cursor.model_steps_used
     await bridge.start()
     try:
         async with driver:
@@ -1285,20 +1296,21 @@ async def run_harness_loop(
                     check_model_output(decision.model_response)
                 if decision.yielded_for_drain:
                     return LoopOutcome(last_cp_id, list(state.messages), state, step_index, yielded_for_drain=True)
-                if decision.kind == StepDecisionKind.WAIT and decision.paused_interrupt is not None:
-                    state.messages = list(decision.messages)
-                    return LoopOutcome(last_cp_id, list(state.messages), state, step_index, paused_interrupt=decision.paused_interrupt)
                 if decision.messages:
                     state.messages = list(decision.messages)
                 if decision.cursor_phase is not None:
-                    state.cursor = StepCursor(
-                        phase=decision.cursor_phase,
-                        pending_tool_calls=list(decision.planned_calls) if decision.cursor_phase == CursorPhase.TOOL_PLANNED else [],
+                    cursor = cursor.advance(
+                        decision.cursor_phase,
+                        pending_tool_calls=list(decision.planned_calls),
+                        wait_interrupt_kind=str(decision.paused_interrupt["kind"]) if decision.paused_interrupt else None,
                         acked_inbox_seq=deps.acked_inbox_seq,
+                        steer_delta=len(decision.acked_steer_ids),
                         model_steps_used=deps.current_model_step,
                         completion_guard_retries=state.completion_guard_retries,
-                        guard_checked=decision.guard_checked,
-                    ).to_dict()
+                    )
+                    state.cursor = cursor.to_dict()
+                if decision.kind == StepDecisionKind.WAIT and decision.paused_interrupt is not None:
+                    return LoopOutcome(last_cp_id, list(state.messages), state, step_index, paused_interrupt=decision.paused_interrupt)
                 u = decision.usage
                 cur_usage = (
                     (

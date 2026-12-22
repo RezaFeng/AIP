@@ -11,7 +11,7 @@ from typing import Any
 
 from loguru import logger
 from opentelemetry import trace
-from pydantic_ai.messages import ModelRequest, ModelResponse
+from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,7 +53,6 @@ from app.services.runtime.contracts import (
     ModelResolver,
     RunConflictError,
     RunContextUnavailableError,
-    StepCursor,
     SummaryModelResolver,
     iter_run_completion_guards,
     iter_run_context_providers,
@@ -170,7 +169,9 @@ async def prepare_run_context(
         if early_failed is None:
             if not resume and run.checkpoint_id:
                 snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
-                if snap is not None and snap.run_id == run_id and snap.pending_interrupt_json is None:
+                if snap is None or snap.run_id != run_id:
+                    early_failed = await fail_run(db, run_id, attempt, "checkpoint_mismatch")
+                else:
                     drain_snapshot = snap
             if resume:
                 interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
@@ -413,9 +414,6 @@ async def run_loop(
         )
     if outcome.paused_interrupt is not None:
         pending, pk, raw_payload = outcome.paused_interrupt, InterruptKind(str(outcome.paused_interrupt["kind"])), dict(outcome.paused_interrupt["raw_payload"])
-        outcome.state.cursor = StepCursor(
-            phase=CursorPhase.WAITING, wait_interrupt_kind=pk.value, completion_guard_retries=outcome.state.completion_guard_retries
-        ).to_dict()
         async with ctx.sessions.begin() as db:
             snap = await save_step_snapshot(
                 db,
@@ -538,21 +536,15 @@ async def execute_text_run(
             if isinstance(prepared, AgentRun):
                 result = prepared
                 return result
-            if (
-                prepared.resumed_from_drain
-                and prepared.resumed_cursor is not None
-                and prepared.resumed_cursor.phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.COMPLETED)
-                and prepared.state.messages
-                and isinstance(prepared.state.messages[-1], ModelResponse)
-                and not prepared.state.messages[-1].tool_calls
-            ):
+            cursor = prepared.resumed_cursor
+            if cursor is not None and cursor.phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.FINALIZING):
                 need_retry = False
-                if prepared.resumed_cursor.phase == CursorPhase.CANDIDATE_OUTPUT and not prepared.resumed_cursor.guard_checked and guards:
+                if cursor.phase == CursorPhase.CANDIDATE_OUTPUT and not cursor.guard_checked and guards:
                     if correction := await evaluate_completion_guard_step(prepared.state, _check_guards):
                         need_retry = True
                         prepared.state.messages.append(ModelRequest.user_text_prompt(correction))
-                        prepared.state.cursor = StepCursor(
-                            phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=prepared.state.completion_guard_retries
+                        prepared.state.cursor = cursor.advance(
+                            CursorPhase.BEFORE_MODEL, completion_guard_retries=prepared.state.completion_guard_retries
                         ).to_dict()
                         async with ctx.sessions.begin() as db:
                             gs = await save_step_snapshot(

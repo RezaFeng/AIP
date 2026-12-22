@@ -53,7 +53,8 @@ async def _seed_user(sessions: async_sessionmaker, user_id: int = 1) -> None:
 
 
 @pytest.mark.anyio
-async def test_real_save_step_snapshot_writes_sql_null_and_recovers_with_tool_calls(tmp_path: Path) -> None:
+@pytest.mark.parametrize("phase", [CursorPhase.BEFORE_MODEL, CursorPhase.FINALIZING])
+async def test_real_save_step_snapshot_writes_sql_null_and_recovers_with_tool_calls(tmp_path: Path, phase: CursorPhase) -> None:
     """复现 0B->1C：真实 save_step_snapshot(pending_interrupt=None) 写入 SQL NULL，即使 tool_call_count>=1 崩溃后仍可沿 run.checkpoint_id 恢复。"""
     engine = create_test_sqlite_engine(tmp_path / "stage1c-sql-null.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -70,8 +71,12 @@ async def test_real_save_step_snapshot_writes_sql_null_and_recovers_with_tool_ca
                     ModelResponse(parts=[ToolCallPart(tool_name="read_doc", args={}, tool_call_id="call-1")]),
                     ModelRequest(parts=[ToolReturnPart(tool_name="read_doc", content="doc-ok", tool_call_id="call-1")]),
                 ],
-                cursor=StepCursor(phase=CursorPhase.BEFORE_MODEL, model_steps_used=1).to_dict(),
+                cursor=StepCursor(
+                    phase=phase, model_steps_used=1, acked_inbox_seq=7, acked_steer_count=3, guard_checked=phase == CursorPhase.FINALIZING
+                ).to_dict(),
             )
+            if phase == CursorPhase.FINALIZING:
+                state.messages.append(ModelResponse(parts=[TextPart(content="已完成资料总结。")]))
             snap = await save_step_snapshot(
                 db,
                 thread_id=run.thread_id,
@@ -118,6 +123,13 @@ async def test_real_save_step_snapshot_writes_sql_null_and_recovers_with_tool_ca
         done = await execute_text_run(sessions, run.id, model, settings=AppSettings())
         assert done.state == RunState.COMPLETED
         assert done.tool_call_count == 1
+        assert len(model.seen_messages) == (0 if phase == CursorPhase.FINALIZING else 1)
+        async with sessions() as db:
+            final = await db.get(RunStepSnapshot, done.checkpoint_id)
+            assert final is not None
+            cursor = decode_step_cursor(final)
+            assert cursor.phase == CursorPhase.COMPLETED and cursor.guard_checked
+            assert (cursor.acked_inbox_seq, cursor.acked_steer_count) == (7, 3)
     finally:
         await engine.dispose()
 
@@ -442,6 +454,12 @@ async def test_p1_05_approval_resume_rejects_unknown_cursor_and_post_approval_cr
         )
         assert paused_ok.state == RunState.INTERRUPTED and paused_ok.checkpoint_id is not None
         wait_cp_id = paused_ok.checkpoint_id
+        async with sessions() as db:
+            waiting = await db.get(RunStepSnapshot, wait_cp_id)
+            assert waiting is not None
+            wait_cursor = decode_step_cursor(waiting)
+            assert wait_cursor.phase == CursorPhase.WAITING and wait_cursor.model_steps_used == 1
+            assert wait_cursor.wait_interrupt_kind == InterruptKind.TOOL_APPROVAL
 
         async with sessions.begin() as db:
             await resolve_interrupt(db, r_ok.id, 1, "approve")

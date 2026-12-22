@@ -39,7 +39,7 @@ MAX_DRAIN_REQUEUE_COUNT, DRAIN_REQUEUE_REASON, FAILOVER_REQUEUE_REASON = 3, "wor
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.RUNNING: frozenset({RunState.QUEUED, RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
-    RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.COMPLETED, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
+    RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
 STANDARD_AG_UI_EVENT_TYPES = frozenset(et.value for et in EventType)
@@ -284,7 +284,9 @@ async def transition_run_state(
     cur_epoch, resolved_ik = int(run.lease_epoch or 0), None
     if state == RunState.INTERRUPTED:
         resolved_ik = str(active_interrupt_kind) if (not isinstance(active_interrupt_kind, EllipsisType) and active_interrupt_kind is not None) else None
-        resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else interrupt_kind_to_execution_phase(resolved_ik)
+        if not checkpoint_id or resolved_ik not in InterruptKind:
+            raise RunConflictError("等待中的运行必须绑定检查点和有效的中断类型")
+        resolved_phase = interrupt_kind_to_execution_phase(resolved_ik)
     else:
         default_phases = {
             RunState.RUNNING: RunExecutionPhase.PREPARING,

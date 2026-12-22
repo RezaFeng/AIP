@@ -13,7 +13,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, Tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import InterruptKind, RunState, ToolActionState, ToolFailureDisposition
+from app.core.enums.run import InterruptKind, InterruptState, RunState, ToolActionState, ToolFailureDisposition
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import WorkerSettings
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunToolAction
@@ -59,6 +59,30 @@ _DISCONNECTED_WRITE_NOTE = (
 )
 
 
+def _recovery_cursor(run: AgentRun, snap: RunStepSnapshot, interrupt: RunInterrupt | None) -> StepCursor | None:
+    """只允许从本轮已提交的活动检查点推进。等待载荷与中断记录仅用于校验。"""
+    if snap.id != run.checkpoint_id or snap.run_id != run.id or snap.thread_id != run.thread_id or snap.tenant_id != run.tenant_id:
+        return None
+    cursor = decode_step_cursor(snap)
+    pending = snap.pending_interrupt_json
+    if cursor.phase in (CursorPhase.COMPLETED, CursorPhase.TERMINAL):
+        return None
+    if cursor.phase == CursorPhase.WAITING:
+        if (
+            interrupt is None
+            or interrupt.run_id != run.id
+            or interrupt.checkpoint_id != snap.id
+            or interrupt.state not in (InterruptState.PENDING, InterruptState.RESOLVED)
+            or not isinstance(pending, Mapping)
+            or pending.get("kind") != interrupt.kind
+            or cursor.wait_interrupt_kind != interrupt.kind
+        ):
+            return None
+    elif pending is not None or interrupt is not None or cursor.wait_interrupt_kind is not None:
+        return None
+    return cursor
+
+
 def decide_orphan_recovery(
     run: AgentRun, snapshot: RunStepSnapshot | None, *, max_recovery_attempts: int, interrupt: RunInterrupt | None = None
 ) -> tuple[str, str | None]:
@@ -68,11 +92,13 @@ def decide_orphan_recovery(
         return "fail", "checkpoint_mismatch"
     if snapshot is not None:
         try:
-            decode_step_cursor(snapshot)
+            cursor = _recovery_cursor(run, snapshot, interrupt)
         except UnsupportedCursorVersionError:
             return "fail", "checkpoint_error"
-    if snapshot is not None and snapshot.pending_interrupt_json is not None and interrupt is not None:
-        return "restore_interrupt", snapshot.id
+        if cursor is None:
+            return "fail", "checkpoint_mismatch"
+        if cursor.phase == CursorPhase.WAITING:
+            return "restore_interrupt", snapshot.id
     if int(run.recovery_attempt or 0) >= max(0, int(max_recovery_attempts)):
         return "fail", "lease_expired"
     return "requeue", snapshot.id if snapshot is not None else run.checkpoint_id
@@ -113,7 +139,7 @@ async def recover_orphaned_run(db: AsyncSession, run_id: str, *, stale_seconds: 
         )
         intr = (
             await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id, RunInterrupt.checkpoint_id == snap.id).limit(1))
-            if (snap is not None and snap.pending_interrupt_json is not None)
+            if snap is not None
             else None
         )
         action, detail = decide_orphan_recovery(run, snap, max_recovery_attempts=eff_max, interrupt=intr)
@@ -237,10 +263,8 @@ async def _try_heal_safe_read(ctx: RunExecutionContext, tc: ToolCallPart, planne
 async def _recover_planned_tool_step(
     ctx: RunExecutionContext, state: HarnessState, snap: RunStepSnapshot, cursor: StepCursor
 ) -> tuple[HarnessState, RunStepSnapshot]:
-    last_resp = next((m for m in reversed(state.messages) if isinstance(m, ModelResponse) and m.tool_calls), None)
-    if last_resp is None:
-        state.cursor = StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=state.completion_guard_retries).to_dict()
-        return state, snap
+    last_resp = state.messages[-1]
+    assert isinstance(last_resp, ModelResponse)
     async with ctx.sessions() as db:
         actions = list(
             (
@@ -341,13 +365,7 @@ async def _recover_planned_tool_step(
         state.messages = strip_unclosed_trailing_tool_calls(state.messages)
     elif return_parts:
         state.messages.append(ModelRequest(parts=return_parts))
-    state.cursor = StepCursor(
-        phase=CursorPhase.BEFORE_MODEL,
-        acked_steer_count=cursor.acked_steer_count,
-        acked_inbox_seq=cursor.acked_inbox_seq,
-        model_steps_used=cursor.model_steps_used,
-        completion_guard_retries=state.completion_guard_retries,
-    ).to_dict()
+    state.cursor = cursor.advance(CursorPhase.BEFORE_MODEL, completion_guard_retries=state.completion_guard_retries).to_dict()
     async with ctx.sessions.begin() as db:
         new_snap = await save_step_snapshot(
             db,
@@ -364,6 +382,7 @@ async def _recover_planned_tool_step(
         )
         await commit_run_step(db, ctx.attempt, snapshot_id=new_snap.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
     ctx.run.checkpoint_id = new_snap.id
+    ctx.drain_snapshot = new_snap
     return state, new_snap
 
 
@@ -384,16 +403,29 @@ def _extract_plain_input(input_content: str | list[Any]) -> str:
 async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | AgentRun:
     state, parent_cp_id, step_index = HarnessState(), None, 0
     resume_intr, resumed_from_drain, resumed_cursor = None, False, None
+    snap = ctx.drain_snapshot
     if ctx.resume:
-        assert ctx.interrupt is not None
         async with ctx.sessions() as db:
             snap = await load_step_snapshot(db, ctx.run.checkpoint_id or "", thread_id=ctx.thread_id)
-            if snap is None or not isinstance(snap.pending_interrupt_json, Mapping):
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
-            try:
-                decode_step_cursor(snap)
-            except UnsupportedCursorVersionError:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
+    if snap is not None:
+        try:
+            resumed_cursor = _recovery_cursor(ctx.run, snap, ctx.interrupt)
+        except UnsupportedCursorVersionError:
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
+        if resumed_cursor is None or (resumed_cursor.phase == CursorPhase.WAITING) != ctx.resume:
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+        async with ctx.sessions() as db:
+            state = await load_harness_state(db, snap)
+        state.cursor = resumed_cursor.to_dict()
+        ctx.step_counter = max(ctx.step_counter, resumed_cursor.model_steps_used)
+        parent_cp_id, step_index = snap.id, int(snap.step_index)
+    elif ctx.resume or ctx.run.checkpoint_id:
+        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+    if resumed_cursor is not None and resumed_cursor.phase == CursorPhase.WAITING:
+        assert snap is not None and ctx.interrupt is not None and isinstance(snap.pending_interrupt_json, Mapping)
+        if ctx.interrupt.state != InterruptState.RESOLVED:
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+        async with ctx.sessions() as db:
             pending = dict(snap.pending_interrupt_json)
             try:
                 handler = get_interrupt_handler(str(pending.get("kind") or ""))
@@ -410,7 +442,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 verified = False
             if not verified:
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
-            state, parent_cp_id, step_index, resume_intr = await load_harness_state(db, snap), snap.id, int(snap.step_index), (ctx.interrupt, pending)
+            resume_intr = (ctx.interrupt, pending)
         if ctx.interrupt.kind == InterruptKind.USER_QUESTION and isinstance(ctx.interrupt.resolution, Mapping):
             answer_text = format_ask_user_resolution_text(ctx.interrupt.resolution)
             if answer_text:
@@ -434,18 +466,19 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                             )
                         ],
                     )
-    elif ctx.drain_snapshot is not None:
-        snap = ctx.drain_snapshot
-        try:
-            cursor = decode_step_cursor(snap)
-        except UnsupportedCursorVersionError:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
-        async with ctx.sessions() as db:
-            state = await load_harness_state(db, snap)
-        if cursor.phase == CursorPhase.TOOL_PLANNED:
-            state, snap = await _recover_planned_tool_step(ctx, state, snap, cursor)
-            cursor = decode_step_cursor(snap)
-        parent_cp_id, step_index, resumed_from_drain, resumed_cursor = snap.id, int(snap.step_index), True, cursor
+    elif resumed_cursor is not None and snap is not None:
+        resumed_from_drain = True
+        phase = resumed_cursor.phase
+        last = state.messages[-1] if state.messages else None
+        if phase == CursorPhase.TOOL_PLANNED:
+            if not isinstance(last, ModelResponse) or not last.tool_calls:
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+            state, snap = await _recover_planned_tool_step(ctx, state, snap, resumed_cursor)
+            resumed_cursor = decode_step_cursor(snap)
+            parent_cp_id, step_index = snap.id, int(snap.step_index)
+        elif phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.FINALIZING):
+            if not isinstance(last, ModelResponse) or last.tool_calls:
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
     else:
         async with ctx.sessions() as db:
             if (latest := await load_latest_thread_snapshot(db, ctx.thread_id)) is not None:

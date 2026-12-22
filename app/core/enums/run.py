@@ -162,11 +162,12 @@ class ToolFailureDisposition(StrEnum):
 
 
 class CursorPhase(StrEnum):
-    BEFORE_MODEL, TOOL_PLANNED, WAITING, CANDIDATE_OUTPUT, COMPLETED, TERMINAL = (
+    BEFORE_MODEL, TOOL_PLANNED, WAITING, CANDIDATE_OUTPUT, FINALIZING, COMPLETED, TERMINAL = (
         "before_model",
         "tool_planned",
         "waiting",
         "candidate_output",
+        "finalizing",
         "completed",
         "terminal",
     )

@@ -49,6 +49,7 @@ from app.services.runtime.attempts import (
     AttemptRef,
     PostCommitSignals,
     allocate_event_sequences,
+    attempt_where_clauses,
     flush_post_commit_signals,
     notify_run_event,
     pop_post_commit_signals,
@@ -60,7 +61,7 @@ from app.services.runtime.contracts import (
     LeaseMonitorError,
     RunConflictError,
     RunNotFoundError,
-    StepCursor,
+    decode_step_cursor_payload,
     iter_run_completion_hooks,
     iter_run_state_listeners,
     write_committed_checkpoint,
@@ -380,7 +381,35 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
             step_index=outcome.step_index,
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
+    cursor = decode_step_cursor_payload(outcome.state.to_state_json())
     async with ctx.sessions.begin() as db:
+        # 锁只覆盖交付资格检查和游标提交，外部文件发布在事务结束后执行。
+        active = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                *attempt_where_clauses(ctx.attempt),
+                AgentRun.state == RunState.RUNNING,
+                AgentRun.checkpoint_id == outcome.checkpoint_id,
+                AgentRun.is_deleted == 0,
+            )
+            .with_for_update()
+        )
+        if active is None:
+            raise RunConflictError("最终交付前执行租约或检查点已失效")
+        if outcome.checkpoint_id and cursor.phase == CursorPhase.CANDIDATE_OUTPUT:
+            cursor = cursor.advance(CursorPhase.FINALIZING, completion_guard_retries=outcome.state.completion_guard_retries)
+            outcome.state.cursor = cursor.to_dict()
+            advanced = await db.execute(
+                update(RunStepSnapshot)
+                .where(
+                    RunStepSnapshot.id == outcome.checkpoint_id,
+                    RunStepSnapshot.run_id == ctx.run_id,
+                    RunStepSnapshot.is_deleted == 0,
+                )
+                .values(state_json=outcome.state.to_state_json())
+            )
+            if advanced.rowcount != 1:
+                raise RunConflictError("候选步骤快照不存在或已失效")
         phase_ok, phase_sigs = await set_run_execution_phase(db, ctx.run_id, ctx.attempt, RunExecutionPhase.FINISHING), pop_post_commit_signals(db)
     if phase_ok and phase_sigs:
         await flush_post_commit_signals(ctx.sessions, phase_sigs)
@@ -457,17 +486,9 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                 if total_rej > 0 and "根任务累计操作配额已耗尽" not in final_text:
                     final_text = f"{final_text.rstrip()}\n\n> ⚠️ 根任务累计操作配额已耗尽：本运行共 {total_rej} 次受限工具调用被拒。"
                 if outcome.checkpoint_id:
-                    pc = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
                     done_state = {
                         **outcome.state.to_state_json(),
-                        "cursor": StepCursor(
-                            phase=CursorPhase.COMPLETED,
-                            acked_steer_count=max(0, int(pc.get("acked_steer_count") or 0)),
-                            acked_inbox_seq=max(0, int(pc.get("acked_inbox_seq") or 0)),
-                            model_steps_used=max(0, int(pc.get("model_steps_used") or 0)),
-                            completion_guard_retries=outcome.state.completion_guard_retries,
-                            guard_checked=True,
-                        ).to_dict(),
+                        "cursor": cursor.advance(CursorPhase.COMPLETED, completion_guard_retries=outcome.state.completion_guard_retries).to_dict(),
                     }
                     if (
                         await db.execute(

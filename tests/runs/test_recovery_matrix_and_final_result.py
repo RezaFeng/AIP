@@ -13,6 +13,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import (
     CursorPhase,
     InterruptKind,
+    InterruptState,
     RunExecutionMode,
     RunState,
 )
@@ -58,7 +59,7 @@ def test_decide_recovery_full_matrix() -> None:
     def _run(*, state: RunState = RunState.RUNNING, cp_id: str | None = "cp-1", recovery_attempt: int = 0) -> AgentRun:
         return AgentRun(id="r-1", owner_id=1, thread_id="t-1", state=state, checkpoint_id=cp_id, recovery_attempt=recovery_attempt)
 
-    intr = RunInterrupt(id="i-1", run_id="r-1", owner_id=1, checkpoint_id="cp-1", kind=InterruptKind.TOOL_APPROVAL, payload={})
+    intr = RunInterrupt(id="i-1", run_id="r-1", owner_id=1, checkpoint_id="cp-1", kind=InterruptKind.TOOL_APPROVAL, state=InterruptState.RESOLVED, payload={})
 
     # 1. CANCEL_REQUESTED -> cancel_timeout
     assert decide_orphan_recovery(_run(state=RunState.CANCEL_REQUESTED), _snap(), max_recovery_attempts=3) == ("cancel", "cancel_timeout")
@@ -68,7 +69,12 @@ def test_decide_recovery_full_matrix() -> None:
     assert decide_orphan_recovery(_run(), _snap(cursor={"version": 99, "phase": "before_model"}), max_recovery_attempts=3) == ("fail", "checkpoint_error")
 
     # 3. Pending interrupt + interrupt record -> restore_interrupt
-    assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=intr) == ("restore_interrupt", "cp-1")
+    waiting = _snap(cursor=StepCursor(phase=CursorPhase.WAITING, wait_interrupt_kind=intr.kind).to_dict(), pending={"kind": intr.kind})
+    assert decide_orphan_recovery(_run(), waiting, max_recovery_attempts=3, interrupt=intr) == ("restore_interrupt", "cp-1")
+    assert decide_orphan_recovery(_run(), waiting, max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
+    assert decide_orphan_recovery(_run(), _snap(pending={"kind": intr.kind}), max_recovery_attempts=3, interrupt=intr) == ("fail", "checkpoint_mismatch")
+    for phase in (CursorPhase.COMPLETED, CursorPhase.TERMINAL):
+        assert decide_orphan_recovery(_run(), _snap(cursor=StepCursor(phase=phase).to_dict()), max_recovery_attempts=3) == ("fail", "checkpoint_mismatch")
 
     # 4. Retry budget exhausted -> fail(lease_expired)
     assert decide_orphan_recovery(_run(recovery_attempt=3), _snap(), max_recovery_attempts=3) == ("fail", "lease_expired")
@@ -76,8 +82,8 @@ def test_decide_recovery_full_matrix() -> None:
     # 5. Normal orphan with remaining attempts -> requeue
     assert decide_orphan_recovery(_run(cp_id=None), None, max_recovery_attempts=3) == ("requeue", None)
     assert decide_orphan_recovery(_run(), _snap(), max_recovery_attempts=3) == ("requeue", "cp-1")
-    # Pending interrupt json without RunInterrupt row falls back to requeue
-    assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=None) == ("requeue", "cp-1")
+    # A detached pending payload must not restart the model.
+    assert decide_orphan_recovery(_run(), _snap(pending={"kind": "tool_approval"}), max_recovery_attempts=3, interrupt=None) == ("fail", "checkpoint_mismatch")
 
 
 @pytest.mark.anyio

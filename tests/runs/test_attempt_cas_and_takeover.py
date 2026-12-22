@@ -327,7 +327,8 @@ async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> No
                 )
 
         async with sessions.begin() as late_db:
-            await record_run_usage(late_db, run_b.id, old_attempt, model_calls_delta=5, total_tokens_delta=500)
+            with pytest.raises(RunConflictError):
+                await record_run_usage(late_db, old_attempt, model_calls_delta=5, total_tokens_delta=500)
             assert await set_run_execution_phase(late_db, run_b.id, old_attempt, RunExecutionPhase.THINKING) is False
 
         for op in (

@@ -37,7 +37,6 @@ from app.services.runtime.attempts import (
     flush_post_commit_signals as flush_post_commit_signals,
     get_event_seq,
     get_event_seqs as get_event_seqs,
-    interrupt_kind_to_execution_phase,
     pop_post_commit_signals as pop_post_commit_signals,
     queue_blackboard_revision as queue_blackboard_revision,
     queue_run_cancel_signal as queue_run_cancel_signal,
@@ -485,7 +484,6 @@ async def pause_for_interrupt(
         attempt=attempt,
         checkpoint_id=checkpoint_id,
         notify_listeners=notify_listeners,
-        execution_phase=interrupt_kind_to_execution_phase(nk),
         active_interrupt_kind=nk,
     )
 
@@ -596,8 +594,10 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, worker_id: st
     if (run := await db.get(AgentRun, run_id)) is None:
         raise RunNotFoundError("运行不存在")
     intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
-    if intr is None or intr.state != InterruptState.RESOLVED:
+    if run.state != RunState.INTERRUPTED or intr is None or intr.state != InterruptState.RESOLVED:
         raise RunConflictError("中断尚未处置")
+    if run.active_interrupt_kind and run.active_interrupt_kind != intr.kind:
+        raise RunConflictError("运行等待原因与中断记录不一致")
     for guard in iter_run_claim_guards():
         await guard(db, run)
     resumed = await transition_run_state(db, run, RunState.RUNNING, now=await db_shanghai_now(db), worker_id=worker_id, lease_seconds=lease_seconds)
