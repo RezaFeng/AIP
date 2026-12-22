@@ -61,7 +61,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         completed = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
         assert completed.state == RunState.COMPLETED, completed.failure_code
 
-        # 3. 持久化标准 AG-UI 1.0 帧通过官方冻结 JSON Schema 校验，且不含任何旧 y-point.* 活动投影
+        # 3. 持久化标准 AG-UI 1.0 帧通过官方冻结 JSON Schema 校验，且工具活动通过标准 ACTIVITY_SNAPSHOT(yp.tool_activity) 输出
         async with sessions() as db:
             run = await db.get(AgentRun, run_id)
             assert run is not None and run.state == RunState.COMPLETED
@@ -76,7 +76,15 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         assert "TEXT_MESSAGE_CONTENT" in types
         assert types[-1] == "RUN_FINISHED"
         assert events[-1]["outcome"] == {"type": "success"}
-        assert not any(ev["type"] == "ACTIVITY_SNAPSHOT" for ev in events)
+        activity_events = [ev for ev in events if ev["type"] == "ACTIVITY_SNAPSHOT"]
+        assert activity_events
+        assert any(
+            ev["activityType"] == "yp.tool_activity"
+            and ev["messageId"] == "tool-activity:call-metric-1"
+            and ev["replace"] is True
+            and ev["content"]["toolName"] == "fetch_metric"
+            for ev in activity_events
+        )
         assert any(ev["type"] == "TEXT_MESSAGE_CONTENT" and "你好，AG-UI！" in ev.get("delta", "") for ev in events)
 
         # 4. GET /api/v2/runs/{run_id}/stream 线输出的标准协议帧同样通过官方 Schema 校验
