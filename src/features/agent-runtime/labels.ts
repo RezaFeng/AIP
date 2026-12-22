@@ -41,7 +41,7 @@ const failureLabels: Record<string, string> = {
   model_authentication: '模型供应商认证失败（401），请联系管理员更新凭据后重试，或切换模型',
   model_access_denied: '当前凭据无权调用该模型（403），请联系管理员检查授权后重试，或切换模型',
   mcp_session_lost: '与连接器的连接已中断，请重新发送',
-  delegation_unavailable: '协作成员上下文不可用，请重试',
+  delegation_unavailable: 'AI员工上下文不可用，请重试',
   tool_error: '工具执行失败，请展开查看失败的调用',
   summary_error: '上下文摘要失败',
   checkpoint_mismatch: '上一轮中断后，这段对话暂时无法继续，请新建对话',

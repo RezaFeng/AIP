@@ -66,7 +66,7 @@ const CTA_TONE_CLASS: Record<SubagentTone, string> = {
 function ctaText(tone: SubagentTone) {
   if (tone === 'warning') return '进入处理';
   if (tone === 'running') return '查看进度';
-  return '查看对话';
+  return '查看';
 }
 
 /** 个人/项目对话右侧「协作成员」抽屉：标准线型 Tabs 筛选（含协作黑板分项）、白色卡片布局与窗口滚动加载。 */
@@ -319,11 +319,7 @@ export function SubagentList({
             )}
           </div>
         ) : (
-          <EmptyState
-            compact
-            title="暂无协作成员"
-            description="主控委派的协作 AI员工会显示在这里"
-          />
+          <EmptyState compact title="暂无 AI员工" description="主控委派的协作 AI员工会显示在这里" />
         )}
       </div>
     </div>

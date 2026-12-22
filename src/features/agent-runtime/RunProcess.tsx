@@ -1,6 +1,5 @@
 import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
 import {
-  ArrowUpRight,
   Bot,
   Brain,
   ChevronDown,
@@ -93,7 +92,7 @@ function phaseInfo(
     };
   }
   if (reply.executionPhase === 'waiting_subagents' || reply.interruptKind === 'delegation') {
-    return { status: '等待协作成员', full: '等待协作成员' };
+    return { status: '等待 AI员工', full: '等待 AI员工' };
   }
   const call = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
   if (call?.kind === 'call') {
@@ -145,17 +144,17 @@ function liveStatusLine(
   if (activeSubagent) {
     const runningSubCall = activeSubagent.calls.findLast((c) => c.status === 'running');
     if (runningSubCall) {
-      return `协作成员「${activeSubagent.name}」正在调用 ${callLabel(runningSubCall.name)}`;
+      return `AI员工「${activeSubagent.name}」正在调用 ${callLabel(runningSubCall.name)}`;
     }
     const subSnippet = extractLiveSnippet(activeSubagent.reasoning);
     if (subSnippet) {
-      return `协作成员「${activeSubagent.name}」：${subSnippet}`;
+      return `AI员工「${activeSubagent.name}」：${subSnippet}`;
     }
-    return `协作成员「${activeSubagent.name}」正在执行中…`;
+    return `AI员工「${activeSubagent.name}」正在执行中…`;
   }
 
   if (reply.executionPhase === 'waiting_subagents' || reply.interruptKind === 'delegation') {
-    return '等待协作成员返回执行结果…';
+    return '等待 AI员工返回执行结果…';
   }
 
   const runningCall = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
@@ -652,10 +651,9 @@ function SubagentCard({
                 title: subagent.name,
               });
             }}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+            className="inline-flex shrink-0 cursor-pointer items-center rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >
-            查看对话
-            <ArrowUpRight className="size-3" />
+            查看
           </button>
         )}
       </div>

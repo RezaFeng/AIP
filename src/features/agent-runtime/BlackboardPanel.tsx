@@ -1,4 +1,4 @@
-import { ArrowUpRight, BellRing, FileText, Layers, MessageSquare, Sparkles } from 'lucide-react';
+import { BellRing, FileText, Layers, MessageSquare, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import type {
@@ -38,7 +38,7 @@ const SCOPE_TITLES: Record<BlackboardSnapshot['scope_kind'], string> = {
 
 const EMPTY_DESCRIPTIONS: Record<BlackboardSnapshot['scope_kind'], string> = {
   session:
-    '当主控委派后台协作成员、收到异步回流信号或子成员产出交付物时，将在此同步展示注入给 AI员工的实时协作黑板',
+    '当主控委派后台 AI员工、收到异步回流信号或子成员产出交付物时，将在此同步展示注入给 AI员工的实时协作黑板',
   project:
     '当同项目存在其他开放对话进展、并发任务或挂载至 /input 的项目共享文件时，将在此同步展示注入给 AI员工的项目黑板',
   space:
@@ -58,6 +58,24 @@ const ACTIVE_STATUS_KINDS = new Set<BlackboardTaskItem['status_kind']>([
   'coordinating_subagents',
   'sleeping',
 ]);
+
+const TASK_STATUS_LABELS: Record<BlackboardTaskItem['status_kind'], string> = {
+  running: '运行中',
+  queued: '排队中',
+  waiting_human: '待确认',
+  coordinating_subagents: '运行中',
+  sleeping: '定时休眠中',
+  completed: '已完成',
+  failed: '运行失败',
+};
+
+const TOPIC_BUSY_LABELS: Record<string, string> = {
+  running: '运行中',
+  queued: '排队中',
+  waiting_human: '待确认',
+  coordinating_subagents: '运行中',
+  sleeping: '定时休眠中',
+};
 
 interface BlackboardSummary {
   digest: BlackboardTopicDigest | null | undefined;
@@ -380,9 +398,8 @@ function BlackboardSections({
                           aria-hidden="true"
                           className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])}
                         />
-                        {task.status_label}
+                        {TASK_STATUS_LABELS[task.status_kind] ?? task.status_label}
                       </Badge>
-                      {clickable && <ArrowUpRight className="size-3.5 text-muted-foreground" />}
                     </div>
                   </>
                 );
@@ -502,9 +519,8 @@ function BlackboardSections({
                         aria-hidden="true"
                         className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])}
                       />
-                      {topic.status_label}
+                      {TOPIC_BUSY_LABELS[topic.busy_state] ?? topic.status_label}
                     </Badge>
-                    {clickable && <ArrowUpRight className="size-3.5 text-muted-foreground" />}
                   </div>
                 </>
               );
@@ -590,9 +606,6 @@ function BlackboardSections({
                       </p>
                     )}
                   </div>
-                  {onOpenFile && (
-                    <ArrowUpRight className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                  )}
                 </>
               );
 

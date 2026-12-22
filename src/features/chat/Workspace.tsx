@@ -147,7 +147,7 @@ export function Workspace({
     tabs.section === 'subagents'
       ? {
           key: 'subagents',
-          label: '协作成员',
+          label: 'AI员工',
           count: subagentCount,
           icon: <Bot className="size-3.5 shrink-0" />,
           closable: false,
@@ -234,7 +234,7 @@ export function Workspace({
               variant="ghost"
               size="icon-xs"
               onClick={onRefreshSubagents}
-              aria-label="刷新协作成员"
+              aria-label="刷新 AI员工"
               className="text-muted-foreground hover:text-foreground"
             />
           }
@@ -246,7 +246,7 @@ export function Workspace({
             )}
           />
         </TooltipTrigger>
-        <TooltipContent>刷新协作成员</TooltipContent>
+        <TooltipContent>刷新 AI员工</TooltipContent>
       </Tooltip>
     ) : undefined;
 

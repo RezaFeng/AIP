@@ -56,8 +56,8 @@ export const ChatHeader = memo(function ChatHeader({
   const hasSubagentMembers = Boolean(subagentSummary && subagentSummary.count > 0);
   const subagentLabel =
     hasSubagentMembers && subagentSummary
-      ? `协作成员（${subagentSummary.count} 位 · ${subagentSummary.label}）`
-      : '协作成员';
+      ? `AI员工（${subagentSummary.count} 位 · ${subagentSummary.label}）`
+      : 'AI员工';
   const subagentTone =
     hasSubagentMembers && subagentSummary && subagentSummary.tone !== 'muted'
       ? subagentSummary.tone

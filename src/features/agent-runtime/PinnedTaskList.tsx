@@ -1,5 +1,4 @@
 import {
-  ArrowUpRight,
   Ban,
   Bot,
   CheckCircle2,
@@ -135,11 +134,12 @@ export const PinnedTaskList = memo(function PinnedTaskList({
           <button
             type="button"
             onClick={onOpenSubagentList}
+            aria-label={`查看 ${subagents.length} 位 AI员工`}
+            title={`${subagents.length} 位 AI员工`}
             className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--nw-type-accent)] transition-colors hover:bg-[var(--nw-primary-subtle)]/80"
           >
             <Bot className="size-3" />
-            <span className="tabular-nums">{subagents.length} 位协作成员</span>
-            <ArrowUpRight className="size-3" />
+            <span className="tabular-nums">{subagents.length}</span>
           </button>
         )}
       </div>
@@ -249,7 +249,6 @@ export const PinnedTaskList = memo(function PinnedTaskList({
                           ? `${linkedLabel} · ${subagentStateLabel(linked.latest_state, linked.interrupt_kind)}`
                           : linkedLabel}
                     </span>
-                    <ArrowUpRight className="size-3 shrink-0" />
                   </button>
                 )}
               </li>

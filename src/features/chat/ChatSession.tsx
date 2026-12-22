@@ -892,7 +892,7 @@ function ChatConversation({
               : isNewChat
                 ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
                 : canContinueWhileDelegating
-                  ? '协作成员正在执行，可直接发送消息继续对话…'
+                  ? 'AI员工正在执行，可直接发送消息继续对话…'
                   : running
                     ? queuedDockItems.length > 0
                       ? '继续输入将追加到排队列表，或点击上方「立即发送」插话引导…'

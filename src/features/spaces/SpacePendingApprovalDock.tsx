@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowUpRight, Bot, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
+import { Bot, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { runApi } from '@/api/chat';
 import type { SpaceRunSummary } from '@/api/spaces';
@@ -137,10 +137,9 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
               <button
                 type="button"
                 onClick={() => onOpenTask(activeRun.run_id, activeRun.agent_name, 'warning')}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-xs font-medium text-primary hover:underline"
+                className="inline-flex shrink-0 cursor-pointer items-center text-xs font-medium text-primary hover:underline"
               >
-                查看任务
-                <ArrowUpRight className="size-3" />
+                查看
               </button>
             </div>
 

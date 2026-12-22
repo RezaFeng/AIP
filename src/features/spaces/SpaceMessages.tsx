@@ -1,11 +1,11 @@
 import { MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import {
   AlertCircle,
-  ArrowUpRight,
   CheckCircle2,
   ChevronRight,
   CircleAlert,
   Copy,
+  Eye,
   LoaderCircle,
   MessageSquare,
   Reply,
@@ -738,10 +738,9 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRun
           <button
             type="button"
             onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+            className="inline-flex shrink-0 cursor-pointer items-center rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >
-            {needsApproval && run.can_current_user_approve ? '进入审批' : '查看对话'}
-            <ArrowUpRight className="size-3.5" />
+            {needsApproval && run.can_current_user_approve ? '进入审批' : '查看'}
           </button>
         }
       />
@@ -869,10 +868,9 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
             <button
               type="button"
               onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+              className="inline-flex shrink-0 cursor-pointer items-center rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
             >
-              查看对话
-              <ArrowUpRight className="size-3.5" />
+              查看
             </button>
           ) : undefined
         }
@@ -950,8 +948,8 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceM
                   <ContextMenuItem
                     onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
                   >
-                    <ArrowUpRight className="size-3.5" />
-                    查看对话
+                    <Eye className="size-3.5" />
+                    查看
                   </ContextMenuItem>
                 </>
               )}

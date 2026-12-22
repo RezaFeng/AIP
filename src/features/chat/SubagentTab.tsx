@@ -648,13 +648,13 @@ export function SubagentTab({
                 variant="ghost"
                 size="icon-xs"
                 onClick={onBack}
-                aria-label="返回协作成员列表"
+                aria-label="返回 AI员工列表"
               />
             }
           >
             <ArrowLeft className="size-3.5" />
           </TooltipTrigger>
-          <TooltipContent>返回协作成员列表</TooltipContent>
+          <TooltipContent>返回 AI员工列表</TooltipContent>
         </Tooltip>
         <span className="min-w-0 truncate text-sm font-semibold text-foreground" title={title}>
           {title}
