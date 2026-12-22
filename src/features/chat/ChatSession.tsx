@@ -32,6 +32,7 @@ import {
   uniqueFiles,
   type Turn,
 } from '@/features/agent-runtime/reply';
+import { useRunObservations } from '@/features/agent-runtime/runObserver';
 import {
   aggregateSubagentStatus,
   mergeLiveSubagents,
@@ -57,7 +58,14 @@ import {
   type ChatComposerTopState,
 } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
-import { isBusy, liveRunOf, trackRun, useLiveRuns, useRunning } from './liveRuns';
+import {
+  isBusy,
+  liveRunOf,
+  readSessionReply,
+  trackRun,
+  useRunning,
+  useSessionSubmitting,
+} from './liveRuns';
 import {
   useChatAgents,
   useChatCache,
@@ -289,10 +297,11 @@ function ChatConversation({
   );
 
   const liveRunning = useRunning(effectiveSessionId);
+  const liveSubmitting = useSessionSubmitting(effectiveSessionId);
   // 仅订阅粗粒度运行状态切片，避免回答正文流式增量触发整页重渲染
-  const liveSlice = useLiveRuns(
+  const liveSlice = useRunObservations(
     useShallow((s) => {
-      const reply = effectiveSessionId ? s.runs[effectiveSessionId] : undefined;
+      const reply = effectiveSessionId ? readSessionReply(s, effectiveSessionId) : undefined;
       return {
         runId: reply?.runId,
         state: reply?.state,
@@ -300,7 +309,6 @@ function ChatConversation({
         approval: reply?.approval,
         taskList: reply?.taskList,
         subagents: reply?.subagents,
-        submitting: Boolean(effectiveSessionId && effectiveSessionId in s.submitting),
       };
     }),
   );
@@ -308,7 +316,6 @@ function ChatConversation({
   const pendingApproval = liveSlice.approval;
   const liveTaskList = liveSlice.taskList;
   const liveSubagents = liveSlice.subagents;
-  const liveSubmitting = liveSlice.submitting;
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length

@@ -14,7 +14,7 @@ import {
 import type { Turn } from '@/features/agent-runtime/reply';
 import type { ChatInput } from '@/features/agent-runtime/submit';
 import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
-import { useLiveRuns } from './liveRuns';
+import { useSessionReply } from './liveRuns';
 
 export {
   createSessionAttachmentAdapter,
@@ -70,7 +70,7 @@ export function useSessionRuntime({
   useEffect(() => {
     attachments.setLimits(uploadLimits);
   }, [attachments, uploadLimits]);
-  const liveReply = useLiveRuns((s) => (sessionId ? s.runs[sessionId] : undefined));
+  const liveReply = useSessionReply(sessionId);
 
   const modelIdRef = useRef(modelId);
   const mentionedRef = useRef(mentionedAgentIds);

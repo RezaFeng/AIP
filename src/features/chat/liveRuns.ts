@@ -1,319 +1,115 @@
 import { create } from 'zustand';
+import type { RunStream } from '@/api/chat';
+import { emptyReply, type Reply } from '@/features/agent-runtime/reply';
 import {
-  runApi,
-  terminalStates,
-  type BlackboardSnapshot,
-  type RunStream,
-  type RunStreamEvent,
-} from '@/api/chat';
-import { ApiError } from '@/api/client';
-import {
-  applyFrame,
-  applyRunState,
-  applySubagentFrame,
-  applySubagentState,
-  emptyReply,
-  isTerminalFrame,
-  type Reply,
-} from '@/features/agent-runtime/reply';
-import {
-  createRafBatcher,
-  DENIED_STATUSES,
-  hydrateRunSnapshot,
-  MAX_STREAM_ERRORS,
-  RECONNECT_DELAY_MS,
-  registerLiveRunReset,
-  shouldBatchFrame,
-  sleepWithAbort,
-} from '@/features/agent-runtime/runStreamEngine';
+  getObservation,
+  isObserving,
+  observeRun,
+  replyOfBinding,
+  stopRun,
+  unbind,
+  useBoundReply,
+  useRunObservations,
+  type RunCallbacks,
+} from '@/features/agent-runtime/runObserver';
+import { registerLiveRunReset } from '@/features/agent-runtime/runStreamEngine';
 
-interface StreamCallbacks {
-  onFinish: () => Promise<unknown>;
-  onResource?: () => void;
-  onSubagentChange?: () => void;
-  onBlackboard?: (blackboard: BlackboardSnapshot) => void;
-}
-
-/**
- * 各对话正在进行的运行（按对话 ID）。跟随不依赖页面：切换到其他对话后仍在后台读到结束，
- * 对话列表据此显示进行中状态，切回时直接接着显示。
- */
-export const useLiveRuns = create<{
-  runs: Record<string, Reply>;
-  submitting: Record<string, true>;
-  hydrating: Record<string, true>;
-}>(() => ({ runs: {}, submitting: {}, hydrating: {} }));
-
-const controllers = new Map<string, AbortController>();
-const activeRunIds = new Map<string, string>();
-
-const batcher = createRafBatcher<Reply>((batch) => {
-  useLiveRuns.setState(({ runs }) => {
-    const next = { ...runs };
-    for (const [sessionId, reply] of batch) {
-      if (reply) next[sessionId] = reply;
-      else delete next[sessionId];
-    }
-    return { runs: next };
-  });
-});
+/** 仅存放提交中 UI 标志；运行快照、批处理与 SSE 循环统一由 runObserver 托管。 */
+export const useSessionRunFlags = create<{ submitting: Record<string, true> }>(() => ({
+  submitting: {},
+}));
 
 registerLiveRunReset(() => {
-  for (const abort of controllers.values()) abort.abort();
-  controllers.clear();
-  activeRunIds.clear();
-  batcher.clearPending();
-  useLiveRuns.setState({ runs: {}, submitting: {}, hydrating: {} });
+  useSessionRunFlags.setState({ submitting: {} });
 });
 
-const put = (sessionId: string, reply?: Reply) => batcher.put(sessionId, reply);
+export const sessionBindingKey = (sessionId: string) => `session:${sessionId}`;
 
-const setFlag = (key: 'submitting' | 'hydrating', sessionId: string, on: boolean) =>
-  useLiveRuns.setState((state) => {
-    if (Boolean(state[key][sessionId]) === on) return state;
-    const next = { ...state[key] };
-    if (on) next[sessionId] = true;
-    else delete next[sessionId];
-    return { [key]: next };
+const setSubmitting = (sessionId: string, on: boolean) =>
+  useSessionRunFlags.setState((state) => {
+    if (Boolean(state.submitting[sessionId]) === on) return state;
+    const submitting = { ...state.submitting };
+    if (on) submitting[sessionId] = true;
+    else delete submitting[sessionId];
+    return { submitting };
   });
 
-export const liveRunOf = (sessionId: string) =>
-  batcher.has(sessionId) ? batcher.get(sessionId) : useLiveRuns.getState().runs[sessionId];
-
-export const isTrackingRun = (sessionId: string, runId: string) =>
-  activeRunIds.get(sessionId) === runId && controllers.has(sessionId);
-
-export const useRunning = (sessionId?: string) =>
-  useLiveRuns((s) =>
-    Boolean(
-      sessionId && (sessionId in s.runs || sessionId in s.submitting || sessionId in s.hydrating),
-    ),
-  );
-
-export const isBusy = (sessionId: string) => {
-  const s = useLiveRuns.getState();
-  return Boolean(liveRunOf(sessionId)) || sessionId in s.submitting || sessionId in s.hydrating;
+export const liveRunOf = (sessionId: string): Reply | undefined => {
+  const b = useRunObservations.getState().bindings[sessionBindingKey(sessionId)];
+  return b ? getObservation(b.runId)?.reply : undefined;
 };
 
+export const isTrackingRun = (sessionId: string, runId: string) =>
+  useRunObservations.getState().bindings[sessionBindingKey(sessionId)]?.runId === runId &&
+  isObserving(runId);
+
+export const useRunning = (sessionId?: string) => {
+  const bound = useRunObservations((s) =>
+    Boolean(sessionId && sessionBindingKey(sessionId) in s.bindings),
+  );
+  const sub = useSessionRunFlags((s) => Boolean(sessionId && sessionId in s.submitting));
+  return bound || sub;
+};
+
+export const useSessionSubmitting = (sessionId?: string) =>
+  useSessionRunFlags((s) => Boolean(sessionId && sessionId in s.submitting));
+
+export function useSessionReply<T = Reply | undefined>(
+  sessionId: string | undefined,
+  selector?: (reply: Reply | undefined) => T,
+): T {
+  return useBoundReply(sessionId ? sessionBindingKey(sessionId) : undefined, selector);
+}
+
+export const readSessionReply = (state: Parameters<typeof replyOfBinding>[0], sessionId: string) =>
+  replyOfBinding(state, sessionBindingKey(sessionId));
+
+export const isBusy = (sessionId: string) =>
+  Boolean(
+    sessionBindingKey(sessionId) in useRunObservations.getState().bindings ||
+    sessionId in useSessionRunFlags.getState().submitting,
+  );
+
 export async function submitting(sessionId: string, task: () => Promise<void>) {
-  setFlag('submitting', sessionId, true);
+  setSubmitting(sessionId, true);
   try {
     await task();
   } finally {
-    setFlag('submitting', sessionId, false);
+    setSubmitting(sessionId, false);
   }
 }
 
-function beginTracking(sessionId: string, runId: string): AbortController {
-  controllers.get(sessionId)?.abort();
-  const abort = new AbortController();
-  controllers.set(sessionId, abort);
-  activeRunIds.set(sessionId, runId);
-  return abort;
+export function observeSessionRun(sessionId: string, runId: string, callbacks: RunCallbacks) {
+  observeRun(runId, {
+    group: 'session',
+    priority: true,
+    includeChildren: true,
+    initialReply: emptyReply(runId),
+    bind: { key: sessionBindingKey(sessionId), scope: sessionId, unbindOnSettle: true },
+    callbacks,
+  });
 }
 
-function finishTracking(sessionId: string, abort: AbortController) {
-  if (controllers.get(sessionId) !== abort) return;
-  abort.abort();
-  controllers.delete(sessionId);
-  activeRunIds.delete(sessionId);
-  setFlag('hydrating', sessionId, false);
-  put(sessionId);
-}
-
-type StreamAction = 'continue' | 'terminal';
-
-function handleStreamEvent(
-  sessionId: string,
-  reply: Reply,
-  event: RunStreamEvent,
-  callbacks: StreamCallbacks,
-): { reply: Reply; action: StreamAction } {
-  if (event.kind === 'frame') {
-    // 后端 PG 折叠增量帧合法跳号（单调递增），仅按 <= cursor 去重，不再因非连续清空重连
-    if (event.frame.sequence <= reply.cursor) return { reply, action: 'continue' };
-    const next = applyFrame(reply, event.frame);
-    if (!shouldBatchFrame(event.frame) || next.steps !== reply.steps) {
-      put(sessionId, next);
-    }
-    return { reply: next, action: isTerminalFrame(event.frame) ? 'terminal' : 'continue' };
-  }
-  if (event.kind === 'run-state') {
-    const next = applyRunState(reply, event.run);
-    put(sessionId, next);
-    return { reply: next, action: terminalStates.has(event.run.state) ? 'terminal' : 'continue' };
-  }
-  if (event.kind === 'blackboard') {
-    callbacks.onBlackboard?.(event.blackboard);
-    return { reply, action: 'continue' };
-  }
-  if (event.kind === 'subagent-state') {
-    const next = applySubagentState(reply, event.run);
-    put(sessionId, next);
-    callbacks.onSubagentChange?.();
-    if (terminalStates.has(event.run.state)) callbacks.onResource?.();
-    return { reply: next, action: 'continue' };
-  }
-  if (event.kind === 'subagent-frame') {
-    const next = applySubagentFrame(reply, event.runId, event.frame);
-    if (next !== reply) put(sessionId, next);
-    return { reply: next, action: 'continue' };
-  }
-  if (event.kind === 'resource') {
-    callbacks.onResource?.();
-  } else if (event.kind === 'subagent-resource') {
-    callbacks.onResource?.();
-    callbacks.onSubagentChange?.();
-  }
-  return { reply, action: 'continue' };
-}
-
-async function consumeEvents(
-  sessionId: string,
-  abort: AbortController,
-  initial: Reply,
-  events: AsyncGenerator<RunStreamEvent>,
-  callbacks: StreamCallbacks,
-): Promise<{ reply: Reply; outcome: StreamAction | 'ended' }> {
-  let reply = initial;
-  for await (const event of events) {
-    if (abort.signal.aborted || controllers.get(sessionId) !== abort) {
-      return { reply, outcome: 'terminal' };
-    }
-    const result = handleStreamEvent(sessionId, reply, event, callbacks);
-    reply = result.reply;
-    if (result.action !== 'continue') {
-      return { reply, outcome: result.action };
-    }
-  }
-  return { reply, outcome: 'ended' };
-}
-
-async function followLive(
-  sessionId: string,
-  abort: AbortController,
-  initialReply: Reply,
-  callbacks: StreamCallbacks,
-  needsInitialHydrate: boolean,
-) {
-  let reply = initialReply;
-  let shouldHydrate = needsInitialHydrate;
-  let consecutiveErrors = 0;
-  const runId = reply.runId;
-
-  while (!abort.signal.aborted && controllers.get(sessionId) === abort) {
-    let hadError = false;
-    const startedAt = Date.now();
-    try {
-      if (shouldHydrate) {
-        const hydrated = await hydrateRunSnapshot(runId, reply, abort.signal, {
-          includeChildren: true,
-        });
-        if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-        reply = hydrated.reply;
-        setFlag('hydrating', sessionId, false);
-        if (terminalStates.has(hydrated.run.state)) {
-          await callbacks.onFinish();
-          finishTracking(sessionId, abort);
-          return;
-        }
-        put(sessionId, reply);
-        shouldHydrate = false;
-      }
-
-      const result = await consumeEvents(
-        sessionId,
-        abort,
-        reply,
-        runApi.observe(runId, reply.cursor, abort.signal),
-        callbacks,
-      );
-      reply = result.reply;
-      if (result.outcome === 'terminal') {
-        await callbacks.onFinish();
-        finishTracking(sessionId, abort);
-        return;
-      }
-    } catch (error) {
-      if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-      if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
-        await callbacks.onFinish();
-        finishTracking(sessionId, abort);
-        return;
-      }
-      if (error instanceof ApiError && error.status === 400) {
-        reply = emptyReply(runId);
-      } else {
-        hadError = true;
-        console.error('运行事件流中断，稍后重连', error);
-      }
-    }
-
-    if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-    if (!hadError && Date.now() - startedAt >= 5_000) {
-      consecutiveErrors = 0;
-    } else {
-      consecutiveErrors += 1;
-      if (consecutiveErrors > MAX_STREAM_ERRORS) {
-        await callbacks.onFinish();
-        finishTracking(sessionId, abort);
-        return;
-      }
-    }
-    shouldHydrate = true;
-    await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
-  }
-}
-
-export async function observeRun(sessionId: string, runId: string, callbacks: StreamCallbacks) {
-  const abort = beginTracking(sessionId, runId);
-  setFlag('hydrating', sessionId, true);
-  await followLive(sessionId, abort, emptyReply(runId), callbacks, true);
-}
-
-export async function trackRun(
+export function trackRun(
   sessionId: string,
   initial: Reply,
   stream: RunStream,
-  callbacks: StreamCallbacks,
+  callbacks: RunCallbacks,
 ) {
-  const abort = beginTracking(sessionId, stream.runId);
-  setFlag('hydrating', sessionId, false);
-  let reply = initial;
-  put(sessionId, reply);
-
-  if (stream.after > reply.cursor) {
-    await followLive(sessionId, abort, emptyReply(stream.runId), callbacks, true);
-    return;
-  }
-
-  let streamError = false;
-  try {
-    const result = await consumeEvents(sessionId, abort, reply, stream.events, callbacks);
-    reply = result.reply;
-    if (result.outcome === 'terminal') {
-      await callbacks.onFinish();
-      finishTracking(sessionId, abort);
-      return;
-    }
-  } catch (error) {
-    if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-    streamError = true;
-    console.error('运行事件流中断，稍后通过观察流重连', error);
-  }
-
-  if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-  if (streamError) {
-    await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
-    if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-  }
-  await followLive(sessionId, abort, reply, callbacks, streamError);
+  observeRun(stream.runId, {
+    group: 'session',
+    priority: true,
+    includeChildren: true,
+    initialReply: initial,
+    initialStream: stream,
+    bind: { key: sessionBindingKey(sessionId), scope: sessionId, unbindOnSettle: true },
+    callbacks,
+  });
 }
 
 export function dropRun(sessionId: string) {
-  controllers.get(sessionId)?.abort();
-  controllers.delete(sessionId);
-  activeRunIds.delete(sessionId);
-  setFlag('hydrating', sessionId, false);
-  put(sessionId);
+  const key = sessionBindingKey(sessionId);
+  const b = useRunObservations.getState().bindings[key];
+  if (b) stopRun(b.runId);
+  unbind(key);
 }

@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useRunObservations } from '@/features/agent-runtime/runObserver';
 import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import { ProjectSidebarSection } from '@/features/projects/ProjectSidebarSection';
 import { useChatLayout } from '@/layouts/chatLayoutContext';
@@ -36,7 +37,7 @@ import {
   ConversationDropdownItems,
   useConversationMenu,
 } from './conversationActions';
-import { useLiveRuns } from './liveRuns';
+import { readSessionReply } from './liveRuns';
 import { useConversations, useSession } from './queries';
 import { preloadSpaces, SpaceList } from './spaceLazy';
 
@@ -317,11 +318,11 @@ function PersonalConversationList() {
 
 /** 对话图标：回答进行中显示加载圈，等待审批显示提醒，其余显示对话图标。 */
 function ConversationIcon({ sessionId }: { sessionId: string }) {
-  const { state, interruptKind } = useLiveRuns(
-    useShallow((s) => ({
-      state: s.runs[sessionId]?.state,
-      interruptKind: s.runs[sessionId]?.interruptKind,
-    })),
+  const { state, interruptKind } = useRunObservations(
+    useShallow((s) => {
+      const reply = readSessionReply(s, sessionId);
+      return { state: reply?.state, interruptKind: reply?.interruptKind };
+    }),
   );
   if (state === 'interrupted' && !isSystemWaitInterrupt(state, interruptKind)) {
     return (

@@ -19,7 +19,14 @@ import {
   type ApprovalDecision,
   type ChatInput,
 } from '@/features/agent-runtime/submit';
-import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
+import {
+  dropRun,
+  isTrackingRun,
+  liveRunOf,
+  observeSessionRun,
+  submitting,
+  trackRun,
+} from './liveRuns';
 import { useChatCache } from './queries';
 
 const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
@@ -74,7 +81,7 @@ export function useLiveRun(
 
   useEffect(() => {
     if (!sessionId || !activeRunId || isTrackingRun(sessionId, activeRunId)) return;
-    void observeRun(sessionId, activeRunId, {
+    observeSessionRun(sessionId, activeRunId, {
       onFinish: finish,
       onResource,
       onSubagentChange,
@@ -149,7 +156,7 @@ export function useLiveRun(
       if (!current?.approval) return;
       try {
         await resolveInterrupt(current.runId, current.approval.id, decision);
-        void observeRun(sessionId, current.runId, {
+        observeSessionRun(sessionId, current.runId, {
           onFinish: finish,
           onResource,
           onSubagentChange,
@@ -164,7 +171,7 @@ export function useLiveRun(
           return;
         }
         if (latest) {
-          void observeRun(sessionId, current.runId, {
+          observeSessionRun(sessionId, current.runId, {
             onFinish: finish,
             onResource,
             onSubagentChange,
