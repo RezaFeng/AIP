@@ -26,6 +26,8 @@ import {
 const MAX_BACKGROUND_STREAMS = 4;
 const MAX_SETTLED_CACHE = 60;
 const TERMINAL_DRAIN_TIMEOUT_MS = 3_000;
+const REPLAY_IDLE_TIMEOUT_MS = 15_000;
+const MAX_REPLAY_ERRORS = 2;
 
 export interface RunObservation {
   runId: string;
@@ -294,23 +296,51 @@ async function consumeStream(
   drainAbort: AbortController,
   opts: ObserveOptions,
   group?: string,
+  idleTimeoutMs?: number,
 ): Promise<{ reply: Reply; terminal: boolean; terminalRun?: RunSummary }> {
   let reply = initialReply;
   let sawTerminal = false;
+  let timedOut = false;
   let terminalRun: RunSummary | undefined;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const scheduleDrainStop = () => {
-    if (drainTimer !== undefined) return;
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+
+  const resetIdleTimer = () => {
+    if (idleTimeoutMs === undefined || sawTerminal) return;
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      drainAbort.abort();
+    }, idleTimeoutMs);
+  };
+
+  // 收到终态后按静默时长（而非总耗时）收尾，避免长历史回放仍在持续吐帧时被 3s 提前截断
+  const resetDrainStop = () => {
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
     drainTimer = setTimeout(() => {
       drainAbort.abort();
     }, TERMINAL_DRAIN_TIMEOUT_MS);
   };
 
+  resetIdleTimer();
+
   try {
     for await (const event of events) {
       if (outerAbort.signal.aborted || controllers.get(runId)?.abort !== outerAbort) {
         return { reply, terminal: sawTerminal, terminalRun };
+      }
+
+      if (sawTerminal) {
+        resetDrainStop();
+      } else {
+        resetIdleTimer();
       }
 
       if (event.kind === 'blackboard') {
@@ -398,16 +428,20 @@ async function consumeStream(
 
       if (folded.terminal) {
         sawTerminal = true;
-        scheduleDrainStop();
+        clearIdleTimer();
+        resetDrainStop();
       }
     }
   } catch (err) {
-    if (drainAbort.signal.aborted && !outerAbort.signal.aborted && sawTerminal) {
-      // 终态排空超时，视为已完成（保留已收到的尾帧）
+    if (drainAbort.signal.aborted && !outerAbort.signal.aborted && sawTerminal && !timedOut) {
+      // 终态排空静默超时，视为已完成（保留已收到的尾帧）
+    } else if (timedOut && !outerAbort.signal.aborted) {
+      throw new Error('运行过程回放超时', { cause: err });
     } else {
       throw err;
     }
   } finally {
+    clearIdleTimer();
     if (drainTimer !== undefined) clearTimeout(drainTimer);
   }
 
@@ -513,6 +547,7 @@ async function runLoop(
 
   while (!abort.signal.aborted && controllers.get(runId)?.abort === abort) {
     let hadError = false;
+    let isTerminalReplay = false;
     const attemptStart = Date.now();
     try {
       const hydrated = await hydrateRunSnapshot(runId, reply, abort.signal, {
@@ -525,23 +560,31 @@ async function runLoop(
       if (terminalStates.has(hydrated.run.state)) {
         const existingDrained = Boolean(getObservation(runId)?.drained);
         if ((opts.replay || reply.cursor > 0) && !existingDrained) {
+          isTerminalReplay = true;
           const after = opts.replay && !startedFromZero ? 0 : reply.cursor;
           if (after === 0) startedFromZero = true;
           putEntry(runId, { runId, reply, phase: 'live', drained: false, failed: false, group });
           const { drainAbort, cleanup } = makeDrainController();
+          let res: { reply: Reply; terminal: boolean };
           try {
-            const res = await consumeStream(
+            // 已终态回放只拉取主运行自身事件流：子运行列表已由 hydrateRunSnapshot 拉齐，
+            // 避免多路复用把几十个已结束 AI员工的全量历史帧一并灌入导致后端 Redis 超时与前端卡顿。
+            res = await consumeStream(
               runId,
               reply,
-              runApi.observe(runId, after, drainAbort.signal, includeChildren),
+              runApi.observe(runId, after, drainAbort.signal, false),
               abort,
               drainAbort,
               opts,
               group,
+              REPLAY_IDLE_TIMEOUT_MS,
             );
             reply = mergeRunMeta(res.reply, hydrated.run, opts.fallbackStartedAt);
           } finally {
             cleanup();
+          }
+          if (!res.terminal) {
+            throw new Error('运行过程事件流提前中断');
           }
           await settle(reply, startedFromZero, false);
           return;
@@ -591,7 +634,8 @@ async function runLoop(
       consecutiveErrors = 0;
     } else {
       consecutiveErrors += 1;
-      if (consecutiveErrors > MAX_STREAM_ERRORS) {
+      const maxErrors = isTerminalReplay ? MAX_REPLAY_ERRORS : MAX_STREAM_ERRORS;
+      if (consecutiveErrors > maxErrors) {
         await settle(reply, false, true);
         return;
       }
