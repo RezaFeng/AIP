@@ -39,6 +39,7 @@ from app.services.sandbox.lifecycle import (
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    isolated_subagent_output_path,
     wrap_run_workspace,
 )
 from app.services.tools.bindings import active_tool_context, make_worker_tool_resolver
@@ -212,7 +213,10 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
             await ok_ws.write_bytes("/workspace/scratch.tmp", b"noise")
             await ok_ws.write_bytes("/workspace/output/report.md", b"child-report")
             await ok_ws.write_bytes("/workspace/output/existing.md", b"child-existing")
-            # 父目录并发更新 output/existing.md 以触发冲突保护
+            # 在实际合并目标制造同名冲突，同时保护父目录下的同名原件。
+            existing = isolated_subagent_output_path(child_ok.id, "output/existing.md")
+            report = isolated_subagent_output_path(child_ok.id, "output/report.md")
+            await parent_ws.write_bytes(f"/workspace/{existing}", b"previous-child")
             await parent_ws.write_bytes("/workspace/output/existing.md", b"parent-v1")
 
             # 暂存阶段（publish_ready=False，子任务仍为 RUNNING）：严禁触碰父目录
@@ -325,10 +329,12 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
                 settings=settings,
             )
             assert committed is not None and committed.committed is True
-            assert committed.committed_paths == ("output/report.md",)
             assert len(committed.conflict_paths) == 1
-            assert committed.conflict_paths[0][0] == "output/existing.md"
-            assert await parent_ws.read_bytes("/workspace/output/report.md") == b"child-report"
+            assert committed.conflict_paths[0][0] == existing
+            assert set(committed.committed_paths) == {report, committed.conflict_paths[0][1]}
+            assert await parent_ws.read_bytes(f"/workspace/{report}") == b"child-report"
+            assert await parent_ws.read_bytes(f"/workspace/{existing}") == b"previous-child"
+            assert not await parent_ws.exists("/workspace/output/report.md")
             assert await parent_ws.read_bytes("/workspace/output/existing.md") == b"parent-v1"
             assert await parent_ws.read_bytes(f"/workspace/{committed.conflict_paths[0][1]}") == b"child-existing"
             assert await parent_ws.read_bytes("/workspace/shared.md") == b"original"
@@ -443,7 +449,9 @@ async def test_p1_12_multilevel_isolated_tree_forks_and_commits_to_direct_parent
                 settings=settings,
             )
             assert gc_commit is not None and gc_commit.committed is True
-            assert await mid_ws.read_bytes("/workspace/output/gc_deliverable.md") == b"grandchild-result"
+            target = isolated_subagent_output_path(grandchild.id, "output/gc_deliverable.md")
+            assert await mid_ws.read_bytes(f"/workspace/{target}") == b"grandchild-result"
+            assert not await root_ws.exists(f"/workspace/{target}")
             assert not await root_ws.exists("/workspace/output/gc_deliverable.md")
             assert not await root_ws.exists("/workspace/mid_context.md")
 
@@ -530,13 +538,14 @@ async def test_p1_10_present_files_receives_artifact_publish_capability_and_enfo
 
             async def _invoke_present(call_id: str, paths: list[str]) -> Any:
                 async def _handler(args_dict: dict[str, Any]) -> Any:
+                    from pydantic_ai.models.test import TestModel
                     from pydantic_ai.tools import RunContext
                     from pydantic_ai.usage import RunUsage
 
                     bound_ctx = active_tool_context()
                     assert bound_ctx is not None
                     captured_invocations.append(bound_ctx.runtime.authorized_invocation)
-                    rc: Any = RunContext(deps=bound_ctx, model=None, usage=RunUsage())  # type: ignore[arg-type]
+                    rc: Any = RunContext(deps=bound_ctx, model=TestModel(), usage=RunUsage())
                     return await orig_handler(rc, **args_dict)
 
                 return await run_governed_tool_call(
@@ -563,7 +572,7 @@ async def test_p1_10_present_files_receives_artifact_publish_capability_and_enfo
             # 2a) 超出单文件能力配额（64B > 32B）-> 拒绝发布
             from pydantic_ai.exceptions import ToolFailed
 
-            with pytest.raises(ToolFailed, match="超过单交付物大小上限"):
+            with pytest.raises(ToolFailed, match="文件超出上限 32 B"):
                 await _invoke_present("call-over-single", ["/workspace/oversized.txt"])
             assert len(captured_invocations) == 1
             inv = captured_invocations[0]
@@ -580,7 +589,7 @@ async def test_p1_10_present_files_receives_artifact_publish_capability_and_enfo
             assert ok_data["published"][0]["byte_size"] == 20
 
             # 2c) 再发 30B（累计 50B > 48B max_total_bytes）-> 拒绝发布
-            with pytest.raises(ToolFailed, match="总大小能力配额上限"):
+            with pytest.raises(ToolFailed, match="总大小超过配额上限.*48 B"):
                 await _invoke_present("call-over-total", ["/workspace/second.txt"])
     finally:
         await manager.aclose()

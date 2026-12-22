@@ -7,9 +7,13 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import json
 import pytest
+from pydantic_ai.models.test import TestModel as SDKTestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -22,7 +26,7 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.artifacts.store import list_session_ready_deliverables_by_source
 from app.services.runtime.lifecycle import create_run
-from app.services.sandbox.lifecycle import ManagedSandboxHandle, SandboxSessionManager
+from app.services.sandbox.lifecycle import ManagedSandboxHandle, SandboxScope, SandboxSessionManager
 from app.services.sandbox.mounts import ProvisionedSandboxContract
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.bindings import ToolContext
@@ -74,7 +78,7 @@ async def test_waiting_shell_check_command_blocks_until_exit_and_caps_wait(monke
     monkeypatch.setattr(shell_tools, "settle_job", lambda _ctx, cid: settled.append(cid))
 
     t0 = time.monotonic()
-    out = await toolset.check_command(SimpleNamespace(), "a" * 32, wait_seconds=120.0)
+    out = await toolset.check_command(RunContext(deps=None, model=SDKTestModel(), usage=RunUsage()), "a" * 32, wait_seconds=120.0)
     elapsed = time.monotonic() - t0
     assert "[status: finished]" in out
     assert "done" in out
@@ -97,6 +101,9 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
         async def stat_entry(self, _root: str, _rel: str) -> tuple[bool, int] | None:
             return False, 4
 
+        async def read_bytes(self, _rel: str) -> bytes:
+            return b"data"
+
         async def copy_file_to_local(self, _rel: str, dst: Path, *, root: str = "workspace", max_bytes: int | None = None) -> None:
             del root, max_bytes
             dst.write_bytes(b"data")
@@ -111,9 +118,9 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
             self.recorded_outputs: dict[str, set[str]] = {}
             self._handle = ManagedSandboxHandle(
                 lease_id=1,
-                scope=SimpleNamespace(tenant_id=1, owner_id=1, scope_key="t1:u1:session:s-hyd", workspace_readonly=False),  # type: ignore[arg-type]
-                compute=_FakeCompute(),  # type: ignore[arg-type]
-                storage=_FakeStorage(),  # type: ignore[arg-type]
+                scope=SandboxScope(tenant_id=1, owner_id=1, scope_key="t1:u1:session:s-hyd", session_id="s-hyd", persistent=True),
+                compute=Mock(wraps=_FakeCompute()),
+                storage=Mock(wraps=_FakeStorage()),
                 synced_inputs={},
                 provisioned_contract=contract,
             )
@@ -133,7 +140,7 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
             return self._handle
 
     settings = AppSettings(code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path), enable_network_deny_policy=False))
-    run = SimpleNamespace(
+    run = AgentRun(
         id="run-hyd-1",
         tenant_id=1,
         owner_id=1,
@@ -143,7 +150,7 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
         workspace_mode=AgentWorkspaceMode.SHARED.value,
         tool_timeout_seconds=120,
     )
-    be = SandboxWorkspaceBackend(manager=_FakeManager(), sessions=None, run=run, settings=settings)  # type: ignore[arg-type]
+    be = SandboxWorkspaceBackend(manager=Mock(wraps=_FakeManager()), sessions=async_sessionmaker(), run=run, settings=settings)
     await be.list_dir("/workspace")
     await be.stat("/workspace/a.txt")
     await be.read_bytes("/workspace/a.txt")
@@ -154,7 +161,8 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
     from app.services.tools.builtin.code_execution import _WaitingShell
 
     shell = _WaitingShell(tools=("run_command",)).get_toolset()
-    ctx = SimpleNamespace(workspace=wrap_run_workspace(be))
+    assert isinstance(shell, _WaitingShellToolset)
+    ctx = RunContext(deps=None, model=SDKTestModel(), usage=RunUsage(), workspace=wrap_run_workspace(be))
     assert "input_artifact_ids" in shell.tools["run_command"].function_schema.json_schema["properties"]
     assert "ok" in await shell.run_command(ctx, "ls /input", input_artifact_ids=["report"])
     await shell.run_command(ctx, "ls /input")
