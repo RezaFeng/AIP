@@ -33,7 +33,7 @@ interface Props {
 export function CreateAutomationDrawer({ open, sessionKey, onOpenChange, onCreated }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[560px]">
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
         <CreateAutomationBody
           key={sessionKey}
           onClose={() => onOpenChange(false)}

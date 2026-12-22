@@ -76,6 +76,7 @@ interface Props {
   agents?: SpaceAgent[];
   fallbackTitle: string;
   canManage?: boolean;
+  inSheet?: boolean;
   onBack?: () => void;
   onDeleted?: () => void;
   onEnterSpace?: (spaceId: string) => void;
@@ -92,6 +93,7 @@ export function SpaceAutomationDetailTab({
   agents: passedAgents,
   fallbackTitle,
   canManage,
+  inSheet = false,
   onBack,
   onDeleted,
   onEnterSpace,
@@ -238,9 +240,14 @@ export function SpaceAutomationDetailTab({
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+      <div
+        className={cn(
+          'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border',
+          inSheet ? 'px-6 py-4 pr-12' : 'px-3 py-2.5',
+        )}
+      >
         <div className="flex min-w-0 items-center gap-2">
-          {onBack && (
+          {onBack && !inSheet && (
             <Button
               type="button"
               variant="ghost"
@@ -251,7 +258,14 @@ export function SpaceAutomationDetailTab({
               <ArrowLeft className="size-4" />
             </Button>
           )}
-          <span className="truncate text-sm font-semibold text-foreground">{automation.name}</span>
+          <span
+            className={cn(
+              'truncate font-semibold text-foreground',
+              inSheet ? 'text-base' : 'text-sm',
+            )}
+          >
+            {automation.name}
+          </span>
           <Badge
             variant="outline"
             className={cn('shrink-0 gap-1.5 font-medium', TONE_BADGE_CLASS[status.tone])}
@@ -344,7 +358,7 @@ export function SpaceAutomationDetailTab({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div className={cn('min-h-0 flex-1 overflow-y-auto', inSheet ? 'px-6 py-6' : 'p-3')}>
         <div className="flex flex-col gap-4">
           <section className="flex flex-col gap-2">
             <h3 className="text-xs font-semibold text-foreground">调度与群播报配置</h3>

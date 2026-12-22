@@ -13,7 +13,6 @@ import {
 import { lazy, Suspense, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { Automation, AutomationState, AutomationTriggerType } from '@/api/automations';
-import { breakpoints } from '@/app/breakpoints';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { PageFilters, PageHeader } from '@/components/PageShell';
@@ -33,7 +32,6 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
-import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { AutomationDetailPanel } from './AutomationDetailPanel';
@@ -125,7 +123,6 @@ function AutomationRowIcon({ item }: { item: Automation }) {
 export function AutomationsPage() {
   const navigate = useNavigate();
   const { automationId } = useParams<{ automationId?: string }>();
-  const isLaptopUp = useMinWidth(breakpoints.laptop);
 
   const [view, setView] = useState<AutomationsView>('personal');
   const [selectedSpaceItem, setSelectedSpaceItem] = useState<{
@@ -134,6 +131,8 @@ export function AutomationsPage() {
     title: string;
     item?: Automation;
   } | null>(null);
+  const [spaceDrawerOpen, setSpaceDrawerOpen] = useState(false);
+  const [lastPersonalId, setLastPersonalId] = useState<string | undefined>(automationId);
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const [triggerFilter, setTriggerFilter] = useState<TriggerFilter>('all');
   const [keyword, setKeyword] = useState('');
@@ -144,6 +143,10 @@ export function AutomationsPage() {
   const [createKey, setCreateKey] = useState(0);
   const [secretPayload, setSecretPayload] = useState<WebhookSecretPayload | null>(null);
   const [detailDirty, setDetailDirty] = useState(false);
+
+  if (automationId && automationId !== lastPersonalId) {
+    setLastPersonalId(automationId);
+  }
 
   const listQuery = useAutomationsList({
     scope: view === 'space' ? 'space' : 'personal',
@@ -169,14 +172,14 @@ export function AutomationsPage() {
   const selectAutomation = async (id: string) => {
     if (id === automationId && view === 'personal') return;
     if (!(await confirmDiscardIfDirty())) return;
-    setSelectedSpaceItem(null);
+    setSpaceDrawerOpen(false);
     setView('personal');
     void navigate(`/automation/${id}`);
   };
 
   const closeDetail = async () => {
     if (view === 'space') {
-      setSelectedSpaceItem(null);
+      setSpaceDrawerOpen(false);
       return;
     }
     if (!automationId) return;
@@ -186,8 +189,9 @@ export function AutomationsPage() {
 
   const hasFilters = stateFilter !== 'all' || triggerFilter !== 'all' || Boolean(keyword.trim());
   const showPersonalDetail = view === 'personal' && Boolean(automationId);
-  const showSpaceDetail = view === 'space' && Boolean(selectedSpaceItem);
+  const showSpaceDetail = view === 'space' && spaceDrawerOpen && Boolean(selectedSpaceItem);
   const hasActiveDetail = showPersonalDetail || showSpaceDetail;
+  const activePersonalId = automationId ?? lastPersonalId;
 
   return (
     <div className="relative flex h-full min-h-0 w-full overflow-hidden">
@@ -223,7 +227,7 @@ export function AutomationsPage() {
                 if (target === 'space') {
                   if (automationId) void navigate('/automation');
                 } else {
-                  setSelectedSpaceItem(null);
+                  setSpaceDrawerOpen(false);
                 }
               })();
             }}
@@ -350,7 +354,7 @@ export function AutomationsPage() {
                     {listQuery.data!.items.map((item) => {
                       const isSpaceRow = view === 'space' || item.scope === 'space';
                       const selected = isSpaceRow
-                        ? selectedSpaceItem?.id === item.id
+                        ? spaceDrawerOpen && selectedSpaceItem?.id === item.id
                         : item.id === automationId;
                       const stateMeta = AUTOMATION_STATE_META[item.state];
 
@@ -362,6 +366,7 @@ export function AutomationsPage() {
                             title: item.name,
                             item,
                           });
+                          setSpaceDrawerOpen(true);
                           return;
                         }
                         void selectAutomation(item.id);
@@ -487,51 +492,19 @@ export function AutomationsPage() {
         </div>
       </div>
 
-      {isLaptopUp && hasActiveDetail && (
-        <aside className="h-full min-h-0 w-[500px] shrink-0 overflow-hidden border-l border-border bg-background xl:w-[540px]">
-          {showSpaceDetail && selectedSpaceItem ? (
-            <Suspense fallback={null}>
-              <SpaceAutomationDetailTab
-                key={selectedSpaceItem.id}
-                spaceId={selectedSpaceItem.spaceId}
-                automationId={selectedSpaceItem.id}
-                automation={selectedSpaceItem.item}
-                fallbackTitle={selectedSpaceItem.title}
-                onBack={() => setSelectedSpaceItem(null)}
-                onDeleted={() => setSelectedSpaceItem(null)}
-                onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
-              />
-            </Suspense>
-          ) : (
-            automationId && (
-              <AutomationDetailPanel
-                key={automationId}
-                automationId={automationId}
-                onClose={() => void closeDetail()}
-                onDeleted={() => void navigate('/automation', { replace: true })}
-                onWebhookSecret={setSecretPayload}
-                onDirtyChange={setDetailDirty}
-              />
-            )
-          )}
-        </aside>
-      )}
-
-      {!isLaptopUp && (
-        <Sheet
-          open={hasActiveDetail}
-          onOpenChange={(open) => {
-            if (!open) void closeDetail();
-          }}
-        >
-          <SheetContent
-            side="right"
-            showCloseButton={false}
-            className="w-full gap-0 p-0 sm:max-w-[540px]"
-          >
-            <SheetTitle className="sr-only">自动任务详情</SheetTitle>
-            <SheetDescription className="sr-only">编辑自动任务规则与查看运行记录</SheetDescription>
-            {showSpaceDetail && selectedSpaceItem ? (
+      <Sheet
+        open={hasActiveDetail}
+        onOpenChange={(open) => {
+          if (!open) void closeDetail();
+        }}
+      >
+        <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
+          {view === 'space' && selectedSpaceItem ? (
+            <>
+              <SheetTitle className="sr-only">{selectedSpaceItem.title}</SheetTitle>
+              <SheetDescription className="sr-only">
+                查看并管理协作群自动任务规则与运行记录
+              </SheetDescription>
               <Suspense fallback={null}>
                 <SpaceAutomationDetailTab
                   key={selectedSpaceItem.id}
@@ -539,26 +512,29 @@ export function AutomationsPage() {
                   automationId={selectedSpaceItem.id}
                   automation={selectedSpaceItem.item}
                   fallbackTitle={selectedSpaceItem.title}
-                  onBack={() => setSelectedSpaceItem(null)}
-                  onDeleted={() => setSelectedSpaceItem(null)}
+                  inSheet
+                  onDeleted={() => {
+                    setSpaceDrawerOpen(false);
+                    setSelectedSpaceItem(null);
+                  }}
                   onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
                 />
               </Suspense>
-            ) : (
-              automationId && (
-                <AutomationDetailPanel
-                  key={automationId}
-                  automationId={automationId}
-                  onClose={() => void closeDetail()}
-                  onDeleted={() => void navigate('/automation', { replace: true })}
-                  onWebhookSecret={setSecretPayload}
-                  onDirtyChange={setDetailDirty}
-                />
-              )
-            )}
-          </SheetContent>
-        </Sheet>
-      )}
+            </>
+          ) : (
+            activePersonalId && (
+              <AutomationDetailPanel
+                key={activePersonalId}
+                automationId={activePersonalId}
+                onClose={() => void closeDetail()}
+                onDeleted={() => void navigate('/automation', { replace: true })}
+                onWebhookSecret={setSecretPayload}
+                onDirtyChange={setDetailDirty}
+              />
+            )
+          )}
+        </SheetContent>
+      </Sheet>
 
       {createOpen && (
         <Suspense fallback={null}>
@@ -567,7 +543,7 @@ export function AutomationsPage() {
             sessionKey={createKey}
             onOpenChange={setCreateOpen}
             onCreated={(created) => {
-              setSelectedSpaceItem(null);
+              setSpaceDrawerOpen(false);
               setView('personal');
               void navigate(`/automation/${created.id}`);
               if (created.webhook_secret && created.webhook) {

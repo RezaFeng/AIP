@@ -8,7 +8,6 @@ import {
   Play,
   PlayCircle,
   Trash2,
-  X,
 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -28,6 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -171,180 +171,44 @@ export function AutomationDetailPanel({
         : automation.unread_count
       : 0;
 
+  const subtitle = automation
+    ? automation.state === 'active' && automation.next_run_at
+      ? `下次运行：${formatTime(automation.next_run_at)}`
+      : automation.state === 'paused' && automation.pause_reason
+        ? PAUSE_REASON_LABELS[automation.pause_reason]
+        : automation.schedule_summary
+    : undefined;
+
   return (
-    <section aria-label="自动任务详情" className="flex h-full min-h-0 flex-col bg-background">
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-6 pt-3">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as 'rules' | 'dispatches')}>
-          <TabsList variant="line" className="border-b-0">
-            <TabsTrigger value="rules">规则</TabsTrigger>
-            <TabsTrigger value="dispatches">
-              任务运行记录
-              {attentionBadge > 0 && (
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    'ml-0.5 h-5 min-w-5 px-1.5 text-xs',
-                    automation?.waiting_approval_count
-                      ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
-                      : 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]',
-                  )}
-                >
-                  {attentionBadge}
-                </Badge>
-              )}
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-
-        <div className="flex items-center gap-1 pb-2">
-          {automation &&
-            (isTabletUp ? (
-              <>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        disabled={pending}
-                        aria-label="立即试跑"
-                        onClick={() => void handleTrigger(automation)}
-                      />
-                    }
-                  >
-                    <Play className="size-4" />
-                  </TooltipTrigger>
-                  <TooltipContent>立即试跑</TooltipContent>
-                </Tooltip>
-
-                {automation.state !== 'completed' && (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          disabled={pending}
-                          aria-label={automation.state === 'active' ? '暂停任务' : '恢复启用'}
-                          onClick={() => void handlePauseOrResume(automation)}
-                        />
-                      }
-                    >
-                      {automation.state === 'active' ? (
-                        <PauseCircle className="size-4" />
-                      ) : (
-                        <PlayCircle className="size-4" />
-                      )}
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      {automation.state === 'active' ? '暂停任务' : '恢复启用'}
-                    </TooltipContent>
-                  </Tooltip>
-                )}
-
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        disabled={pending}
-                        aria-label="删除任务"
-                        className="text-muted-foreground hover:text-destructive"
-                        onClick={() => void handleDelete(automation)}
-                      />
-                    }
-                  >
-                    <Trash2 className="size-4" />
-                  </TooltipTrigger>
-                  <TooltipContent>删除</TooltipContent>
-                </Tooltip>
-              </>
-            ) : (
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      disabled={pending}
-                      aria-label="更多操作"
-                    />
-                  }
-                >
-                  <MoreHorizontal className="size-4" />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={() => void handleTrigger(automation)}>
-                    <Play className="size-4" />
-                    立即试跑
-                  </DropdownMenuItem>
-                  {automation.state !== 'completed' && (
-                    <DropdownMenuItem onClick={() => void handlePauseOrResume(automation)}>
-                      {automation.state === 'active' ? (
-                        <>
-                          <PauseCircle className="size-4" />
-                          暂停任务
-                        </>
-                      ) : (
-                        <>
-                          <PlayCircle className="size-4" />
-                          恢复启用
-                        </>
-                      )}
-                    </DropdownMenuItem>
-                  )}
-                  {linkedSessionId && (
-                    <DropdownMenuItem onClick={() => void navigate(`/chat/${linkedSessionId}`)}>
-                      <ArrowUpRight className="size-4" />
-                      查看关联对话
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    onClick={() => void handleDelete(automation)}
-                  >
-                    <Trash2 className="size-4" />
-                    删除
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ))}
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="关闭详情"
-                  onClick={onClose}
-                />
-              }
+    <>
+      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+        <div className="flex flex-wrap items-center gap-2">
+          <SheetTitle className="min-w-0 truncate">{automation?.name ?? '自动任务详情'}</SheetTitle>
+          {automation && (
+            <Badge
+              variant="outline"
+              className={cn('shrink-0', AUTOMATION_STATE_META[automation.state].badgeClass)}
             >
-              <X className="size-4" />
-            </TooltipTrigger>
-            <TooltipContent>关闭</TooltipContent>
-          </Tooltip>
+              {AUTOMATION_STATE_META[automation.state].label}
+            </Badge>
+          )}
         </div>
-      </div>
+        {subtitle ? (
+          <SheetDescription className="truncate text-xs">{subtitle}</SheetDescription>
+        ) : (
+          <SheetDescription className="sr-only">编辑自动任务规则与查看运行记录</SheetDescription>
+        )}
+      </SheetHeader>
 
       {detailQuery.isLoading ? (
-        <div className="flex flex-1 flex-col gap-4 p-6">
-          <Skeleton className="h-7 w-48" />
-          <Skeleton className="h-4 w-64" />
+        <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 py-6">
+          <Skeleton className="h-9 w-48" />
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-24 w-full" />
           <Skeleton className="h-44 w-full" />
         </div>
       ) : !automation ? (
-        <div className="flex flex-1 items-center justify-center p-6">
+        <div className="flex flex-1 items-center justify-center px-6 py-6">
           <EmptyState
             title="未找到该自动任务"
             description="可能已被删除或暂无访问权限。"
@@ -357,26 +221,149 @@ export function AutomationDetailPanel({
         </div>
       ) : (
         <>
-          <div className="flex-1 overflow-y-auto px-6 py-5">
-            <div className="mb-5 flex flex-col gap-1.5">
-              <div className="flex items-center gap-2.5">
-                <h2 className="min-w-0 truncate text-lg font-semibold text-foreground">
-                  {automation.name}
-                </h2>
-                <Badge
-                  variant="outline"
-                  className={cn('shrink-0', AUTOMATION_STATE_META[automation.state].badgeClass)}
-                >
-                  {AUTOMATION_STATE_META[automation.state].label}
-                </Badge>
+          <div className="flex-1 overflow-y-auto px-6 py-6">
+            <div className="mb-6 flex items-center justify-between gap-3">
+              <Tabs value={tab} onValueChange={(v) => setTab(v as 'rules' | 'dispatches')}>
+                <TabsList variant="line">
+                  <TabsTrigger value="rules">规则</TabsTrigger>
+                  <TabsTrigger value="dispatches">
+                    任务运行记录
+                    {attentionBadge > 0 && (
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          'ml-0.5 h-5 min-w-5 px-1.5 text-xs',
+                          automation.waiting_approval_count
+                            ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
+                            : 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]',
+                        )}
+                      >
+                        {attentionBadge}
+                      </Badge>
+                    )}
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <div className="flex shrink-0 items-center gap-1">
+                {isTabletUp ? (
+                  <>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={pending}
+                            aria-label="立即试跑"
+                            onClick={() => void handleTrigger(automation)}
+                          />
+                        }
+                      >
+                        <Play className="size-4" />
+                      </TooltipTrigger>
+                      <TooltipContent>立即试跑</TooltipContent>
+                    </Tooltip>
+
+                    {automation.state !== 'completed' && (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={pending}
+                              aria-label={automation.state === 'active' ? '暂停任务' : '恢复启用'}
+                              onClick={() => void handlePauseOrResume(automation)}
+                            />
+                          }
+                        >
+                          {automation.state === 'active' ? (
+                            <PauseCircle className="size-4" />
+                          ) : (
+                            <PlayCircle className="size-4" />
+                          )}
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {automation.state === 'active' ? '暂停任务' : '恢复启用'}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={pending}
+                            aria-label="删除任务"
+                            className="text-muted-foreground hover:text-destructive"
+                            onClick={() => void handleDelete(automation)}
+                          />
+                        }
+                      >
+                        <Trash2 className="size-4" />
+                      </TooltipTrigger>
+                      <TooltipContent>删除</TooltipContent>
+                    </Tooltip>
+                  </>
+                ) : (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={pending}
+                          aria-label="更多操作"
+                        />
+                      }
+                    >
+                      <MoreHorizontal className="size-4" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onClick={() => void handleTrigger(automation)}>
+                        <Play className="size-4" />
+                        立即试跑
+                      </DropdownMenuItem>
+                      {automation.state !== 'completed' && (
+                        <DropdownMenuItem onClick={() => void handlePauseOrResume(automation)}>
+                          {automation.state === 'active' ? (
+                            <>
+                              <PauseCircle className="size-4" />
+                              暂停任务
+                            </>
+                          ) : (
+                            <>
+                              <PlayCircle className="size-4" />
+                              恢复启用
+                            </>
+                          )}
+                        </DropdownMenuItem>
+                      )}
+                      {linkedSessionId && (
+                        <DropdownMenuItem onClick={() => void navigate(`/chat/${linkedSessionId}`)}>
+                          <ArrowUpRight className="size-4" />
+                          查看关联对话
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onClick={() => void handleDelete(automation)}
+                      >
+                        <Trash2 className="size-4" />
+                        删除
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               </div>
-              <p className="text-xs text-muted-foreground">
-                {automation.state === 'active' && automation.next_run_at
-                  ? `下次运行：${formatTime(automation.next_run_at)}`
-                  : automation.state === 'paused' && automation.pause_reason
-                    ? PAUSE_REASON_LABELS[automation.pause_reason]
-                    : automation.schedule_summary}
-              </p>
             </div>
 
             {automation.state === 'paused' &&
@@ -512,15 +499,38 @@ export function AutomationDetailPanel({
             )}
           </div>
 
-          {tab === 'rules' && (
-            <div className="flex shrink-0 items-center justify-end gap-3 border-t border-border bg-background px-6 py-4">
-              <Button type="submit" form={EDIT_FORM_ID} disabled={!isDirty} loading={pending}>
-                保存
-              </Button>
+          <SheetFooter className="flex-row items-center justify-between gap-3 border-t border-border px-6 py-4">
+            <div>
+              {linkedSessionId && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void navigate(`/chat/${linkedSessionId}`)}
+                >
+                  <ArrowUpRight className="size-3.5" />
+                  查看关联对话
+                </Button>
+              )}
             </div>
-          )}
+            <div className="flex items-center gap-3">
+              {tab === 'rules' ? (
+                <>
+                  <Button type="button" variant="outline" onClick={onClose}>
+                    取消
+                  </Button>
+                  <Button type="submit" form={EDIT_FORM_ID} disabled={!isDirty} loading={pending}>
+                    保存
+                  </Button>
+                </>
+              ) : (
+                <Button type="button" variant="outline" onClick={onClose}>
+                  关闭
+                </Button>
+              )}
+            </div>
+          </SheetFooter>
         </>
       )}
-    </section>
+    </>
   );
 }
