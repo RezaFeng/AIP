@@ -405,9 +405,11 @@ function SpaceComposerTop() {
 function SpaceComposerInput({
   autoFocus,
   placeholder,
+  compact,
 }: {
   autoFocus: boolean;
   placeholder?: string | undefined;
+  compact?: boolean | undefined;
 }) {
   const aui = useAui();
   const {
@@ -481,6 +483,7 @@ function SpaceComposerInput({
       onToggleSpaceFile={handleToggleFileById}
       autoFocus={autoFocus}
       placeholder={placeholder}
+      compact={compact}
     />
   );
 }

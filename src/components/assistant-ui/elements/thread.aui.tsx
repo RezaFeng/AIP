@@ -42,7 +42,12 @@ export type ThreadComponents = {
   ScrollToBottom?: ComponentType | undefined;
   ComposerTop?: ComponentType | undefined;
   ComposerInput?:
-    ComponentType<{ autoFocus: boolean; placeholder?: string | undefined }> | undefined;
+    | ComponentType<{
+        autoFocus: boolean;
+        placeholder?: string | undefined;
+        compact?: boolean | undefined;
+      }>
+    | undefined;
   ComposerActionStart?: ComponentType | undefined;
   ComposerActionEnd?: ComponentType | undefined;
 };
@@ -282,7 +287,12 @@ const ThreadRoot: FC<{
           >
             {ScrollToBottom && <ScrollToBottom />}
             {ComposerTop && <ComposerTop />}
-            <Composer autoFocus={autoFocus} placeholder={placeholder} cancelAction={cancelAction} />
+            <Composer
+              compact={!isEmpty}
+              autoFocus={autoFocus}
+              placeholder={placeholder}
+              cancelAction={cancelAction}
+            />
           </ThreadPrimitive.ViewportFooter>
         </div>
       </ThreadPrimitive.Viewport>
@@ -302,42 +312,54 @@ const ThreadMessage: FC = () => {
 };
 
 const Composer: FC<{
+  compact: boolean;
   autoFocus: boolean;
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
-}> = ({ autoFocus, placeholder, cancelAction }) => {
+}> = ({ compact, autoFocus, placeholder, cancelAction }) => {
   const { ComposerInput } = useContext(ThreadComponentsContext);
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
       <ComposerPrimitive.AttachmentDropzone asChild>
         <div
           data-slot="aui_composer-shell"
-          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
+          data-compact={compact ? 'true' : undefined}
+          className={cn(
+            '@container/composer relative flex w-full min-w-0 cursor-text flex-col rounded-(--composer-radius) border border-border bg-card shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))]',
+            compact
+              ? 'gap-1.5 px-3 py-2.5 @sm/composer:px-3.5 @sm/composer:py-2.5'
+              : 'gap-2 px-3 pt-3 pb-3 @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3',
+          )}
         >
           <ComposerAttachments />
           {ComposerInput ? (
-            <ComposerInput autoFocus={autoFocus} placeholder={placeholder} />
+            <ComposerInput autoFocus={autoFocus} placeholder={placeholder} compact={compact} />
           ) : (
             <ComposerPrimitive.Input
               placeholder={placeholder ?? '输入消息...'}
-              className="aui-composer-input max-h-[220px] min-h-[68px] w-full resize-none bg-transparent text-sm leading-6 caret-primary outline-none placeholder:text-muted-foreground @sm/composer:min-h-[84px]"
-              rows={3}
+              className={cn(
+                'aui-composer-input block max-h-[220px] w-full resize-none bg-transparent text-sm leading-6 caret-primary outline-none placeholder:text-muted-foreground',
+                compact ? 'min-h-6' : 'min-h-[68px] @sm/composer:min-h-[84px]',
+              )}
+              minRows={compact ? 1 : 3}
+              rows={compact ? 1 : 3}
               maxRows={9}
               autoFocus={autoFocus}
               enterKeyHint="send"
               aria-label="输入消息"
             />
           )}
-          <ComposerAction cancelAction={cancelAction} />
+          <ComposerAction compact={compact} cancelAction={cancelAction} />
         </div>
       </ComposerPrimitive.AttachmentDropzone>
     </ComposerPrimitive.Root>
   );
 };
 
-const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = ({
-  cancelAction,
-}) => {
+const ComposerAction: FC<{
+  compact: boolean;
+  cancelAction?: ComposerCancelAction | undefined;
+}> = ({ compact, cancelAction }) => {
   const { ComposerActionStart, ComposerActionEnd } = useContext(ThreadComponentsContext);
   const isSending = useAuiState(
     (s) =>
@@ -350,7 +372,12 @@ const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = 
   const showSteerCancel = Boolean(cancelAction && !hasText);
 
   return (
-    <div className="aui-composer-action-wrapper relative mt-1 flex min-w-0 items-center justify-between gap-2">
+    <div
+      className={cn(
+        'aui-composer-action-wrapper relative flex min-w-0 items-center justify-between gap-2',
+        compact ? 'mt-0.5' : 'mt-1',
+      )}
+    >
       {ComposerActionStart && (
         <div className="aui-composer-action-start flex shrink-0 items-center gap-2">
           <ComposerActionStart />

@@ -154,9 +154,11 @@ function SessionComposerTop() {
 function SessionComposerInput({
   autoFocus,
   placeholder,
+  compact,
 }: {
   autoFocus: boolean;
   placeholder?: string | undefined;
+  compact?: boolean | undefined;
 }) {
   const {
     employees,
@@ -171,6 +173,7 @@ function SessionComposerInput({
     <ComposerMentionInput
       autoFocus={autoFocus}
       placeholder={placeholder}
+      compact={compact}
       employees={employees}
       mentionedAgentIds={mentionedAgentIds}
       onMentionIdsChange={onMentionIdsChange}

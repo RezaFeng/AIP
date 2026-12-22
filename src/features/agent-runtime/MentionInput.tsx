@@ -209,6 +209,7 @@ function sameIds(a: number[], b: number[]): boolean {
 interface Props {
   autoFocus: boolean;
   placeholder?: string | undefined;
+  compact?: boolean | undefined;
   spaceAssistant?: MentionSpaceAssistant | null;
   mentionSpaceAssistant?: boolean;
   onMentionSpaceAssistantChange?: (mentioned: boolean) => void;
@@ -235,6 +236,7 @@ interface Props {
 export function ComposerMentionInput({
   autoFocus,
   placeholder,
+  compact = false,
   spaceAssistant = null,
   mentionSpaceAssistant = false,
   onMentionSpaceAssistantChange,
@@ -686,8 +688,12 @@ export function ComposerMentionInput({
         <ComposerPrimitive.Input
           ref={textareaRef}
           placeholder={placeholder ?? '输入消息...'}
-          className="aui-composer-input relative z-10 max-h-[220px] min-h-[68px] w-full resize-none bg-transparent text-sm leading-6 text-transparent caret-primary outline-none selection:bg-primary/20 placeholder:text-muted-foreground @sm/composer:min-h-[84px]"
-          rows={3}
+          className={cn(
+            'aui-composer-input relative z-10 block max-h-[220px] w-full resize-none bg-transparent text-sm leading-6 text-transparent caret-primary outline-none selection:bg-primary/20 placeholder:text-muted-foreground',
+            compact ? 'min-h-6' : 'min-h-[68px] @sm/composer:min-h-[84px]',
+          )}
+          minRows={compact ? 1 : 3}
+          rows={compact ? 1 : 3}
           maxRows={9}
           autoFocus={autoFocus}
           enterKeyHint="send"
