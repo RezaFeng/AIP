@@ -268,6 +268,7 @@ async def _recover_planned_tool_step(
                 ToolReturnPart(
                     tool_name=tc.tool_name,
                     content=content,
+                    metadata=act.result_ref.get("metadata") if isinstance(act.result_ref, Mapping) else None,
                     tool_call_id=tc.tool_call_id,
                     outcome="failed" if act.state != ToolActionState.SUCCEEDED.value else "success",
                 )

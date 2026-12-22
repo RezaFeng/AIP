@@ -515,46 +515,40 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
             assert "只读" in (py_tool.description or "")
 
             # 1) 可读取父 /workspace 文件，且可写 /tmp 临时文件
-            res_read = json.loads(
-                await py_tool.function(
-                    SimpleNamespace(deps=ctx, tool_call_id="c1"),
-                    code=(
-                        "from pathlib import Path\n"
-                        "Path('/tmp/scratch.txt').write_text('ok')\n"
-                        "print(Path('/workspace/data.txt').read_text(), Path('/tmp/scratch.txt').read_text())\n"
-                    ),
-                    input_artifact_ids=None,
-                )
+            res_read = await py_tool.function(
+                SimpleNamespace(deps=ctx, tool_call_id="c1"),
+                code=(
+                    "from pathlib import Path\n"
+                    "Path('/tmp/scratch.txt').write_text('ok')\n"
+                    "print(Path('/workspace/data.txt').read_text(), Path('/tmp/scratch.txt').read_text())\n"
+                ),
+                input_artifact_ids=None,
             )
-            assert res_read["exit_code"] == 0
-            assert "hello-readonly ok" in res_read["stdout"]
-            assert res_read["workspace_changed_files"] == []
+            assert res_read.metadata["exit_code"] == 0
+            assert "hello-readonly ok" in res_read.return_value
+            assert res_read.metadata["workspace_changed_files"] == []
 
             # 2) Python open 写 /workspace 被内核 --ro-bind 物理拦截
-            res_write = json.loads(
-                await py_tool.function(
-                    SimpleNamespace(deps=ctx, tool_call_id="c2"),
-                    code="open('/workspace/hack.txt', 'w').write('bad')",
-                    input_artifact_ids=None,
-                )
+            res_write = await py_tool.function(
+                SimpleNamespace(deps=ctx, tool_call_id="c2"),
+                code="open('/workspace/hack.txt', 'w').write('bad')",
+                input_artifact_ids=None,
             )
-            assert res_write["exit_code"] != 0
-            assert "Read-only file system" in res_write["stderr"] or "PermissionError" in res_write["stderr"]
+            assert res_write.metadata["exit_code"] != 0
+            assert "Read-only file system" in res_write.return_value or "PermissionError" in res_write.return_value
 
             # 3) 通过 subprocess 绕过 Shell 剥离也无法修改 /workspace
-            res_subproc = json.loads(
-                await py_tool.function(
-                    SimpleNamespace(deps=ctx, tool_call_id="c3"),
-                    code=(
-                        "import subprocess, sys\n"
-                        "r = subprocess.run(['touch', '/workspace/hack2.txt'], capture_output=True, text=True)\n"
-                        "sys.stderr.write(r.stderr)\n"
-                        "sys.exit(r.returncode)\n"
-                    ),
-                    input_artifact_ids=None,
-                )
+            res_subproc = await py_tool.function(
+                SimpleNamespace(deps=ctx, tool_call_id="c3"),
+                code=(
+                    "import subprocess, sys\n"
+                    "r = subprocess.run(['touch', '/workspace/hack2.txt'], capture_output=True, text=True)\n"
+                    "sys.stderr.write(r.stderr)\n"
+                    "sys.exit(r.returncode)\n"
+                ),
+                input_artifact_ids=None,
             )
-            assert res_subproc["exit_code"] != 0
+            assert res_subproc.metadata["exit_code"] != 0
             assert not (parent_ws_dir / "hack.txt").exists()
             assert not (parent_ws_dir / "hack2.txt").exists()
             assert (parent_ws_dir / "data.txt").read_text(encoding="utf-8") == "hello-readonly"

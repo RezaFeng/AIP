@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 
 from PIL import Image
@@ -51,7 +52,7 @@ from app.services.sandbox.lifecycle import (
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.bindings import make_worker_tool_resolver
-from app.services.tools.builtin.code_execution import code_execution_tool
+from app.services.tools.builtin.code_execution import _WaitingShell, code_execution_tool
 from app.services.tools.builtin.workspace import (
     delete_workspace_file_tool,
     move_workspace_file_tool,
@@ -408,21 +409,27 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
         provider_ctx = replace(ctx, sandbox_manager=manager)
         tool_fn = code_execution_tool(provider_ctx)
 
-        res = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "make_chart()"}))
-        assert res["exit_code"] == 0
-        assert "output/chart.png" in res["workspace_changed_files"]
-        assert [m["filename"] for m in res["mounted_inputs"]] == ["source.csv"]
+        res = await invoke_tool(tool_fn, provider_ctx, {"code": "make_chart()"})
+        assert res.metadata["exit_code"] == 0
+        assert "output/chart.png" in res.metadata["workspace_changed_files"]
+        assert [m["filename"] for m in res.metadata["mounted_inputs"]] == ["source.csv"]
 
         storage = next(iter(provider._storages.values()))
         assert [e.path for e in await storage.list_entries("input")] == ["source.csv"]
+
+        shell = _WaitingShell(tools=("run_command",)).get_toolset()
+        backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=claimed, settings=settings)
+        shell_ctx = SimpleNamespace(workspace=wrap_run_workspace(backend))
+        with pytest.raises(ModelRetry, match="无权挂载"):
+            await shell.run_command(shell_ctx, "ls /input", input_artifact_ids=["not-accessible"])
 
         async with sessions.begin() as db:
             art = await db.get(Artifact, "u-upload-1")
             assert art is not None
             art.state = "deleted"
-        res2 = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "pass"}))
-        assert res2["exit_code"] == 0
-        assert res2["mounted_inputs"] == []
+        res2 = await invoke_tool(tool_fn, provider_ctx, {"code": "pass"})
+        assert res2.metadata["exit_code"] == 0
+        assert res2.metadata["mounted_inputs"] == []
         assert await storage.list_entries("input") == []
         await manager.aclose()
     finally:
@@ -644,6 +651,7 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
             assert "SLA=99.95%" in by_name["read_file"]
             assert "SLA=99.95%" in by_name["grep"]
             assert "SLA=99.95%" in by_name["run_command"]
+            assert all("run_command" in names and "execute_python" not in names for names in scripted.bound_tool_names)
 
             async with env.sessions() as db:
                 published = list(

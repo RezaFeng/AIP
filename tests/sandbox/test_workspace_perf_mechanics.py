@@ -69,9 +69,9 @@ async def test_waiting_shell_check_command_blocks_until_exit_and_caps_wait(monke
 
     monkeypatch.setattr(toolset, "_job", _fake_job)
     monkeypatch.setattr(toolset, "_read_bg_output", _fake_read)
-    import app.services.tools.builtin.code_execution as ce_mod
+    import pydantic_ai_harness.shell._toolset as shell_tools
 
-    monkeypatch.setattr(ce_mod, "settle_job", lambda _ctx, cid: settled.append(cid))
+    monkeypatch.setattr(shell_tools, "settle_job", lambda _ctx, cid: settled.append(cid))
 
     t0 = time.monotonic()
     out = await toolset.check_command(SimpleNamespace(), "a" * 32, wait_seconds=120.0)
@@ -85,6 +85,7 @@ async def test_waiting_shell_check_command_blocks_until_exit_and_caps_wait(monke
 @pytest.mark.anyio
 async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_path: Path) -> None:
     calls: list[bool] = []
+    selections: list[tuple[str, ...]] = []
     settings = AppSettings(code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path), enable_network_deny_policy=False))
     cs = settings.code_sandbox
     contract = ProvisionedSandboxContract(1, 1, "t1:u1:session:s-hyd", False, False, float(cs.cpus), int(cs.memory_mib), ())
@@ -127,6 +128,7 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
             return 1
 
         async def acquire_for_run(self, _sessions: Any, _run: Any, _settings: Any, *, hydrate: bool = True, **_kw: Any) -> ManagedSandboxHandle:
+            selections.append(tuple(_kw["extra_input_ids"]))
             calls.append(hydrate)
             return self._handle
 
@@ -148,6 +150,16 @@ async def test_workspace_pure_ops_skip_hydrate_while_run_command_hydrates(tmp_pa
     assert calls == [False]
     await be.run(["echo", "ok"])
     assert calls == [False, True]
+
+    from app.services.tools.builtin.code_execution import _WaitingShell
+
+    shell = _WaitingShell(tools=("run_command",)).get_toolset()
+    ctx = SimpleNamespace(workspace=wrap_run_workspace(be))
+    assert "input_artifact_ids" in shell.tools["run_command"].function_schema.json_schema["properties"]
+    assert "ok" in await shell.run_command(ctx, "ls /input", input_artifact_ids=["report"])
+    await shell.run_command(ctx, "ls /input")
+    await shell.run_command(ctx, "ls /input")
+    assert selections == [(), (), ("report",), ()]
 
 
 @pytest.mark.anyio

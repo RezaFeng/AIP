@@ -37,7 +37,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
 )
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import ClampOversizedMessages, DeduplicateFileReads, DetectLoops, SummarizingCompaction
 from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
@@ -902,6 +902,18 @@ async def _evaluate_action_batch_approval(
 
 
 class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
+    async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Filter only the outbound schema. Resumed tool calls still need their original handlers.
+        params = request_context.model_request_parameters
+        shell = ctx.deps.resolved_toolset.tool_specs.get("run_command")
+        if shell is None or shell.decision.is_denied or not any(t.name == "run_command" for t in params.function_tools):
+            return request_context
+        allowed = ctx.deps.active_skill_allowed()
+        if allowed is not None and "run_command" not in allowed:
+            return request_context
+        tools = [t for t in params.function_tools if t.name != "execute_python"]
+        return replace(request_context, model_request_parameters=replace(params, function_tools=tools))
+
     async def wrap_tool_execute(
         self, ctx: AgentRunContext[HarnessDeps], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], handler: WrapToolExecuteHandler
     ) -> Any:

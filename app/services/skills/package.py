@@ -47,7 +47,7 @@ _ASSET_OVERRIDES |= {".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff
 _ASSET_OVERRIDES |= {".gz": "application/gzip", ".sqlite": "application/vnd.sqlite3", ".parquet": "application/vnd.apache.parquet"}
 TEMPLATE_SKILL_MD = (
     "---\nname: example-skill\ndescription: 简要说明何时以及如何触发该技能\n---\n\n# 执行指南\n\n写明工作流步骤、关键约束与预期输出。\n\n"
-    "- 详细规范见 [参考手册](references/guide.md)\n- 可在沙箱中通过 `run_command` 或 `execute_python` 执行 `scripts/validate.py`\n"
+    "- 详细规范见 [参考手册](references/guide.md)\n- 可使用沙箱提供的工具运行 Python 脚本 `scripts/validate.py`\n"
 )
 
 

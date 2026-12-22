@@ -330,8 +330,8 @@ def _collect_bounded_lines(lines: Iterable[str], *, max_bytes: int) -> tuple[str
 _NO_TEXT_PDF_WARN = "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
 NO_TEXT_LAYER_PDF_NOTICE = (
     _NO_TEXT_PDF_WARN
-    + "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 读取 sandbox_path 并将所需页面渲染为 PNG 保存到 /workspace/，"
-    "再调用 read_workspace_file 查看图片内容；"
+    + "若当前模型支持视觉能力且具备代码沙箱，可通过可用的沙箱工具运行 Python，使用 pymupdf (fitz) 读取 sandbox_path 并将所需页面渲染为 PNG 保存到 /workspace/，"
+    "再调用 read_file 查看图片内容；"
     "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。"
 )
 

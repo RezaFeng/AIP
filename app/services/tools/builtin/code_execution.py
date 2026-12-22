@@ -3,30 +3,29 @@ import asyncio
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-import json
 import time
-from typing import Any
+from typing import Annotated, Any
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import RunContext, Tool
-from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness import Shell
-from pydantic_ai_harness.shell._jobs import settle_job
 from pydantic_ai_harness.shell._limits import format_exit_code
 from pydantic_ai_harness.shell._policy import recoverable
-from pydantic_ai_harness.shell._toolset import ShellToolset
+from pydantic_ai_harness.shell._toolset import ShellToolset, _labelled
 from sqlalchemy.ext.asyncio import AsyncSession
 import app.core.enums.tool as _et
 from app.core.settings import AppSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
-from app.services.artifacts.access import normalize_extra_input_ids
+from app.services.artifacts.access import MAX_EXTRA_INPUT_ARTIFACTS
 from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts
 from app.services.sandbox.compute import ComputeExecRequest
 from app.services.sandbox.lifecycle import assert_compute_network_deny_satisfied
 from app.services.sandbox.mounts import narrow_code_sandbox_settings
+from app.services.sandbox.workspace import command_inputs
 import app.services.tools.bindings as _tb
 import app.services.tools.builtin.workspace as _bw
 from app.services.tools.definitions import effective_tool_timeout
@@ -50,20 +49,19 @@ def _enabled(run: AgentRun, settings: AppSettings) -> bool:
     return settings.code_sandbox.enabled and _et.BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
 
 
+_InputIds = Annotated[list[str], Field(max_length=MAX_EXTRA_INPUT_ARTIFACTS)]
+
+
 class _ExecutePythonArgs(BaseModel):
     code: str = Field(description="待在会话沙箱中执行的完整 Python 代码（中间结果请写入 /workspace 文件）")
-    input_artifact_ids: list[str] | None = Field(default=None, max_length=10, description="额外只读挂载至 /input/ 的 artifact_id 列表（最多 10 个）")
+    input_artifact_ids: _InputIds | None = Field(default=None, description="额外只读挂载至 /input/ 的 artifact_id 列表")
 
 
 def code_execution_tool(context: _tb.ToolContext, *, readonly: bool = False, network_deny: bool | None = None) -> Tool[Any]:
     mgr = context.require_sandbox_manager()
 
-    async def execute_python(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
+    async def execute_python(ctx: _tb.ToolContext, args: dict[str, Any]) -> ToolReturn[str]:
         st, active_mgr = ctx.settings, (ctx.sandbox_manager or mgr)
-        try:
-            extra_ids = normalize_extra_input_ids(args["input_artifact_ids"])
-        except ValueError as exc:
-            raise ModelRetry(str(exc)) from None
         bound = _tb.active_tool_context()
         auth_inv = ctx.runtime.authorized_invocation or (bound.runtime.authorized_invocation if bound else None)
         facts: ToolPolicyFacts | None = None
@@ -83,7 +81,9 @@ def code_execution_tool(context: _tb.ToolContext, *, readonly: bool = False, net
         to = effective_tool_timeout(run.tool_timeout_seconds, timeout_cap=_code_sandbox_timeout_cap, settings=eff_st)
         to = min(to, int(c.timeout_seconds)) if (c.timeout_seconds is not None and c.timeout_seconds > 0) else to
         try:
-            handle = await active_mgr.acquire_for_run(ctx.sessions, run, eff_st, extra_input_ids=extra_ids, delegation_workspace_mode=c.workspace_mode)
+            handle = await active_mgr.acquire_for_run(
+                ctx.sessions, run, eff_st, extra_input_ids=args["input_artifact_ids"] or (), delegation_workspace_mode=c.workspace_mode
+            )
             if eff_cs.enable_network_deny_policy:
                 await assert_compute_network_deny_satisfied(handle.compute)
             is_ro = _bw.is_readonly_workspace_run(run, delegation_workspace_mode=c.workspace_mode)
@@ -95,11 +95,13 @@ def code_execution_tool(context: _tb.ToolContext, *, readonly: bool = False, net
         changed = sorted(
             it.path for it in (() if is_ro else await handle.storage.list_entries("workspace")) if before.get(it.path) != (it.byte_size, it.mtime_ns)
         )
-        return json.dumps(
-            {
+        output = _labelled(ex.stdout, ex.stderr, empty="(no output)")
+        if ex.exit_code:
+            output += f"\n{format_exit_code(ex.exit_code, None)}"
+        return ToolReturn(
+            return_value=output,
+            metadata={
                 "exit_code": ex.exit_code,
-                "stdout": ex.stdout,
-                "stderr": ex.stderr,
                 "stdout_truncated": ex.stdout_truncated,
                 "stderr_truncated": ex.stderr_truncated,
                 "duration_ms": ex.duration_ms,
@@ -107,7 +109,6 @@ def code_execution_tool(context: _tb.ToolContext, *, readonly: bool = False, net
                 "mounted_inputs": handle.mounted_inputs[:8],
                 **({"mounted_inputs_total": len(handle.mounted_inputs)} if len(handle.mounted_inputs) > 8 else {}),
             },
-            ensure_ascii=False,
         )
 
     nd = bool(network_deny) if network_deny is not None else bool(context.settings.code_sandbox.enable_network_deny_policy)
@@ -132,37 +133,24 @@ _MAX_CHECK_WAIT_SECONDS = 60.0
 _CHECK_POLL_INTERVAL_SECONDS = 0.5
 
 
-def _format_bg_output(stdout: str, stderr: str) -> str:
-    sections: list[str] = []
-    if stdout:
-        sections.append(f"[stdout]\n{stdout}")
-    if stderr:
-        sections.append(f"[stderr]\n{stderr}")
-    return "\n".join(sections) if sections else "(no output yet)"
-
-
 class _WaitingShellToolset(ShellToolset[Any]):
     """支持短阻塞等待的后台命令查询工具集，避免零等待忙轮询与盲目长 sleep。"""
 
-    async def for_run(self, ctx: RunContext[Any]) -> AbstractToolset[Any]:
-        if not self._persist_cwd:
-            return self
-        return _WaitingShellToolset(
-            allowed_commands=self._allowed_commands,
-            denied_commands=self._denied_commands,
-            denied_operators=self._denied_operators,
-            default_timeout=self._default_timeout,
-            max_output_chars=self._max_output_chars,
-            max_file_bytes=self._max_file_bytes,
-            max_log_bytes=self._max_log_bytes,
-            persist_cwd=self._persist_cwd,
-            allow_interactive=self._allow_interactive,
-            env=self._env,
-            denied_env_patterns=self._denied_env_patterns,
-            secret_env=self._secret_env,
-            tools=self._tools,
-            id=self.id,
-        )
+    async def run_command(
+        self, ctx: RunContext[Any], command: str, *, timeout_seconds: float | None = None, input_artifact_ids: _InputIds | None = None
+    ) -> str:
+        """Run a shell command in /workspace. Use write_file then python script.py for long or reusable scripts.
+
+        Args:
+            command: Shell command to execute.
+            timeout_seconds: Optional timeout within the sandbox limit.
+            input_artifact_ids: Additional authorized artifacts to mount read-only in /input for this command.
+        """
+        try:
+            with command_inputs(input_artifact_ids):
+                return await super().run_command(ctx, command, timeout_seconds=timeout_seconds)
+        except ValueError as exc:
+            raise ModelRetry(str(exc)) from exc
 
     @recoverable
     async def check_command(self, ctx: RunContext[Any], command_id: str, wait_seconds: float = 20.0) -> str:
@@ -177,25 +165,14 @@ class _WaitingShellToolset(ShellToolset[Any]):
             Status and recent output of the background command.
         """
         job = await self._job(ctx, command_id)
-        if job is None:
-            return f"[Error: unknown command ID {command_id!r}]"
-        max_wait = max(0.0, min(float(wait_seconds), _MAX_CHECK_WAIT_SECONDS))
-        if self._default_timeout > 4.0:
-            max_wait = min(max_wait, float(self._default_timeout) - 2.0)
+        max_wait = max(0.0, min(float(wait_seconds), _MAX_CHECK_WAIT_SECONDS, self._default_timeout - 2.0))
         deadline = time.monotonic() + max_wait
-        while True:
-            running, exit_code = await job.status()
+        while job is not None and (remaining := deadline - time.monotonic()) > 0:
+            running, _ = await job.status()
             if not running:
-                settle_job(ctx, command_id)
-                break
-            if (remaining := deadline - time.monotonic()) <= 0:
                 break
             await asyncio.sleep(min(_CHECK_POLL_INTERVAL_SECONDS, remaining))
-        stdout, stderr = await self._read_bg_output(job)
-        parts = [_format_bg_output(stdout, stderr), f"[status: {'running' if running else 'finished'}]"]
-        if exit_code is not None:
-            parts.append(format_exit_code(exit_code, self._max_file_bytes))
-        return "\n".join(parts)
+        return await super().check_command(ctx, command_id)
 
 
 @dataclass

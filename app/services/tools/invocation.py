@@ -761,6 +761,8 @@ async def run_governed_tool_call(
             if existing is not None:
                 st, ref = existing.state, existing.result_ref or {}
                 if st == _S.SUCCEEDED.value:
+                    if ref.get("metadata") is not None:
+                        return ToolReturn(return_value=ref.get("content", ""), metadata=ref["metadata"])
                     return ref.get("content", "")
                 if st == _S.REJECTED.value:
                     return ToolDenied(str(ref.get("content") or "该操作已被拒绝，未执行。"))

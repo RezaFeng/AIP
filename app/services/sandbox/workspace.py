@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -54,6 +55,19 @@ _VROOTS = (
     ("/skills", "skills", _sm.normalize_skill_relpath),
 )
 register_skill_authority_loader = _SKILL_AUTHORITY_LOADER.set
+
+
+_COMMAND_INPUTS: ContextVar[tuple[str, ...]] = ContextVar("command_inputs", default=())
+
+
+@contextmanager
+def command_inputs(ids: Sequence[str] | None) -> Generator[None]:
+    """Scope explicit input selection to this SDK command, including its workspace callbacks."""
+    token = _COMMAND_INPUTS.set(tuple(ids or ()))
+    try:
+        yield
+    finally:
+        _COMMAND_INPUTS.reset(token)
 
 
 async def resolve_run_skill_path_authority(db: _DB, run: AgentRun) -> dict[str, AuthorityLevel]:
@@ -653,7 +667,8 @@ class SandboxWorkspaceBackend(
         h = self._cached_handle
         fresh = h and self.manager.has_active_run(self._run.id) and (time.monotonic() - self._cached_at) < _HANDLE_CACHE_TTL
         rev_ok = self.manager.run_skill_revision(self._run.id) == self._cached_sk_rev
-        hyd_ok = (not hydrate) or self._cached_hydrated
+        extra_ids = _COMMAND_INPUTS.get() if hydrate else ()
+        hyd_ok = not hydrate or (self._cached_hydrated and not extra_ids)
         if fresh and rev_ok and hyd_ok:
             net_ok = (not net_d) or await _sl.check_compute_network_deny_satisfied(h.compute)
             enf = bool(require_verified_contract or extra_constraints or self._rt_c_provider or isinstance(self.manager, _sl.SandboxSessionManager))
@@ -667,13 +682,21 @@ class SandboxWorkspaceBackend(
                 return h
             self._cached_handle, self._cached_at, self._cached_hydrated = None, 0.0, False
         prev_h = self._cached_handle
+        if extra_ids:
+            # A one-off selection can change filenames and displace historical inputs.
+            self._cached_hydrated = False
         h = await self.manager.acquire_for_run(
-            self._sessions, self._run, replace(self._settings, code_sandbox=eff_cs), hydrate=hydrate, delegation_workspace_mode=eff_ws
+            self._sessions,
+            self._run,
+            replace(self._settings, code_sandbox=eff_cs),
+            hydrate=hydrate,
+            delegation_workspace_mode=eff_ws,
+            extra_input_ids=extra_ids,
         )
         if eff_cs.enable_network_deny_policy:
             await _sl.assert_compute_network_deny_satisfied(h.compute)
         self._acquired, self._cached_handle, self._cached_at = True, h, time.monotonic()
-        self._cached_hydrated = bool(hydrate) or (prev_h is h and self._cached_hydrated)
+        self._cached_hydrated = not extra_ids and (hydrate or (prev_h is h and self._cached_hydrated))
         self._cached_sk_rev = self.manager.run_skill_revision(self._run.id)
         return h
 

@@ -12,7 +12,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from pydantic_ai.exceptions import ToolFailed
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ToolCallPart, ToolReturn
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -155,7 +155,8 @@ async def test_action_ledger_five_boundaries_parallel_same_args_and_stale_attemp
 
 
 @pytest.mark.anyio
-async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_unknown(tmp_path: Path) -> None:
+@pytest.mark.parametrize("success", ["CHARGE_OK", ToolReturn(return_value="CHARGE_OK", metadata={"exit_code": 0})])
+async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_unknown(tmp_path: Path, success: str | ToolReturn[str]) -> None:
     """验证 call_runner 在受控替身下精准区分 not_sent / remote_persistent_failure / UNKNOWN(uncertain) 且携带稳定 action.id。"""
     async with v2_test_env(
         tmp_path,
@@ -197,12 +198,12 @@ async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_u
         exec_count = 0
         seen_action_ids: list[str | None] = []
 
-        async def _ok_handler(_args: dict[str, Any]) -> str:
+        async def _ok_handler(_args: dict[str, Any]) -> str | ToolReturn[str]:
             nonlocal exec_count
             exec_count += 1
             ctx = active_tool_context()
             seen_action_ids.append(ctx.runtime.action_id if ctx is not None else None)
-            return "CHARGE_OK"
+            return success
 
         res_ok = await run_governed_tool_call(
             sessions=env.sessions,
@@ -225,7 +226,7 @@ async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_u
             control_plane=False,
             action_id=action_ids[0],
         )
-        assert res_ok == "CHARGE_OK"
+        assert res_ok == success
         assert exec_count == 1
         assert seen_action_ids == [action_ids[0]]
 
@@ -251,7 +252,7 @@ async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_u
             control_plane=False,
             action_id=action_ids[0],
         )
-        assert res_dup == "CHARGE_OK"
+        assert res_dup == success
         assert exec_count == 1
 
         # 2) Confirmed NOT_SENT -> FAILED + failure_disposition=not_sent

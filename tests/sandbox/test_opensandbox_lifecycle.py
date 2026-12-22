@@ -242,14 +242,12 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
         py_tool = code_execution_tool(ctx1)
 
         await ws_cap1.workspace.write_bytes("/workspace/drafts/outline.md", "# 大纲\n第一编\n".encode("utf-8"))
-        py1 = json.loads(
-            await invoke_tool(
-                py_tool,
-                ctx1,
-                {"code": "shared_counter = 99\nwrite_ws('figs/a.txt', 'plot-data')\nprint('PY1_OK')"},
-            )
+        py1 = await invoke_tool(
+            py_tool,
+            ctx1,
+            {"code": "shared_counter = 99\nwrite_ws('figs/a.txt', 'plot-data')\nprint('PY1_OK')"},
         )
-        assert py1["exit_code"] == 0 and "PY1_OK" in py1["stdout"]
+        assert py1.metadata["exit_code"] == 0 and "PY1_OK" in py1.return_value
 
         cmd_res = await ws_cap1.workspace.run("WRITE_WS:output/bash_deliverable.txt:from-bash", shell=True)
         assert cmd_res.exit_code == 0
@@ -278,15 +276,13 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
         run2 = await _new_claimed_run(sessions, "s-conv", "turn 2")
         ctx2 = ToolContext(sessions, run2.id, 1, run2.lease_token or "", settings=settings, sandbox_manager=manager)
         py_tool2 = code_execution_tool(ctx2)
-        py2 = json.loads(
-            await invoke_tool(
-                py_tool2,
-                ctx2,
-                {"code": "print(shared_counter, read_ws('output/bash_deliverable.txt'))\nwrite_ws('notes/turn2.txt', 'turn2-ok')"},
-            )
+        py2 = await invoke_tool(
+            py_tool2,
+            ctx2,
+            {"code": "print(shared_counter, read_ws('output/bash_deliverable.txt'))\nwrite_ws('notes/turn2.txt', 'turn2-ok')"},
         )
-        assert py2["exit_code"] == 0 and "99 from-bash" in py2["stdout"]
-        assert "notes/turn2.txt" in py2["workspace_changed_files"]
+        assert py2.metadata["exit_code"] == 0 and "99 from-bash" in py2.return_value
+        assert "notes/turn2.txt" in py2.metadata["workspace_changed_files"]
         assert len(backend.created_ids) == 1
 
         async with sessions.begin() as db:

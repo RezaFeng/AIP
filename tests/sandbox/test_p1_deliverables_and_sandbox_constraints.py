@@ -975,7 +975,7 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
                 action_batch_size=1,
                 control_plane=False,
             )
-            assert json.loads(str(out_raw))["exit_code"] == 0
+            assert out_raw.metadata["exit_code"] == 0
             assert len(spy_backend.provisioned_plans) == 1
             plan_1 = spy_backend.provisioned_plans[0]
             assert plan_1.network_deny is True
@@ -1087,8 +1087,8 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
                 runtime=ToolExecutionRuntime(authorized_invocation=deny_inv),
             )
             with bind_tool_context(deny_ctx):
-                deny_out = json.loads(await invoke_tool(py_direct, deny_ctx, {"code": "print(2)", "input_artifact_ids": None}))
-            assert deny_out["exit_code"] == 0
+                deny_out = await invoke_tool(py_direct, deny_ctx, {"code": "print(2)", "input_artifact_ids": None})
+            assert deny_out.metadata["exit_code"] == 0
             assert len(old_open_inst.exec_requests) == old_open_execs
             assert old_open_inst.destroyed is True
             assert spy_backend.provisioned_plans[-1].network_deny is True
@@ -1182,8 +1182,8 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
                 sandbox_manager=manager,
             )
             py1 = code_execution_tool(ctx1)
-            out1 = json.loads(await invoke_tool(py1, ctx1, {"code": "print('run1')", "input_artifact_ids": None}))
-            assert out1["exit_code"] == 0
+            out1 = await invoke_tool(py1, ctx1, {"code": "print('run1')", "input_artifact_ids": None})
+            assert out1.metadata["exit_code"] == 0
             assert len(spy_backend.provisioned_plans) == 1
             assert spy_backend.provisioned_plans[0].network_deny is False
             c1 = spy_backend.instances["spy-1"]
@@ -1218,8 +1218,8 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
                 sandbox_manager=manager,
             )
             py2 = code_execution_tool(ctx2)
-            out2 = json.loads(await invoke_tool(py2, ctx2, {"code": "print('rebuilt-under-deny')", "input_artifact_ids": None}))
-            assert out2["exit_code"] == 0
+            out2 = await invoke_tool(py2, ctx2, {"code": "print('rebuilt-under-deny')", "input_artifact_ids": None})
+            assert out2.metadata["exit_code"] == 0
             assert len(c1.exec_requests) == 1
             assert c1.destroyed is True
             assert len(spy_backend.provisioned_plans) == 2
@@ -1526,8 +1526,8 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 sandbox_manager=manager,
             )
             py_tool2 = code_execution_tool(py_ctx2)
-            py_out = json.loads(await invoke_tool(py_tool2, py_ctx2, {"code": "print('check')", "input_artifact_ids": None}))
-            assert py_out["exit_code"] == 0
+            py_out = await invoke_tool(py_tool2, py_ctx2, {"code": "print('check')", "input_artifact_ids": None})
+            assert py_out.metadata["exit_code"] == 0
 
             run2_ws_dir = spy_backend.resolve_workspace_host_dir("t1:u1:session:s-reg")
             dst_bg_pending = isolated_subagent_output_path(bg_pending.id, "output/bg_from_run1_pending.md")
