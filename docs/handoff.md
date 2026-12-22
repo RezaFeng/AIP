@@ -2,14 +2,13 @@
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-12-22：工具活动详情与历史运行过程按需回放）
+## 〇、当前状态（2026-12-22：工具活动详情与统一运行观测底座）
 
-已完成前端消费 `ACTIVITY_SNAPSHOT(activityType="yp.tool_activity")` 与历史轮次按需回放运行过程（对齐 y-point `f5084514`、`689973ca`，通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 1440px/390px 截图验证，**待用户验收**）：
+已完成前端消费 `ACTIVITY_SNAPSHOT(activityType="yp.tool_activity")` 与全量运行流统一收敛（对齐 y-point `f5084514`、`689973ca`，通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 验证，**待用户验收**）：
 
-- **工具活动解析与单行元信息**：新增 `src/features/agent-runtime/toolActivity.ts`，校验 `yp.tool_activity` 负载（兼容 camelCase 可选字段），按操作类型生成单行灰色元信息（路径、增删行数、匹配数、条目数、退出码/行数）并提取可展开代码详情（`diff`、写入 `content` 或命令文本）。
-- **调用行折叠预览**：新增 `src/features/agent-runtime/CallStep.tsx`，从 `RunProcess.tsx` 抽离调用行渲染并共享 `StepIcon`；复用现有 `Markdown` / Shiki 渲染带高亮的 unified diff、写入内容与命令（限高 `max-h-64` 可滚动，超长提示 8KB 截断）。
-- **统一历史运行回放底座**：在 `src/features/agent-runtime/runStreamEngine.ts` 新增共享原语 `replayFinishedRun(runId, signal)`（先水合运行与子代理，再排空回放流直至 EOF），`src/features/agent-runtime/queries.ts`（`useRunReplay`）统一以 `['runs', runId, 'replay']` 缓存完整 `Reply`；个人对话 `RunProcess.tsx`、协作群聊内联卡片 `SpaceMessages.tsx`（终态历史消息设置 `replayable: true`）与群聊任务标签页 `SpaceTaskTab.tsx`（冷终态复用缓存，不再重复建连）共用同一套回放底座。移除 `spaceLiveRuns.ts` 中的 `allowTerminalReplay` 冷回放分支（该 store 仅保留活跃流观测与尾帧排空），同步清理 `SpacePendingApprovalDock.tsx`。
-- **回归脚本**：`/tmp/pw/tool-activity-e2e.py`（个人对话：展开前不请求、展开触发 1 次回放、标题/元信息/diff 展开与折叠再展开缓存复用，附 1440px/390px 截图 `/tmp/pw/tool-activity-1440.png`、`/tmp/pw/tool-activity-390.png`）；`/tmp/pw/space-replay-e2e.py`（协作群聊：内联展开触发 1 次回放，打开“查看对话”任务页共享缓存不发第二次 stream 请求，附 `/tmp/pw/space-replay-1440.png`）。
+- **工具活动解析与调用行展开**：新增 `src/features/agent-runtime/toolActivity.ts`（校验负载并生成单行灰色元信息与可展开详情）与 `src/features/agent-runtime/CallStep.tsx`（从 `RunProcess.tsx` 抽离并共享 `StepIcon`，经 `8f82926` 优化为协调的变更差异视图）；`reply.ts` 扩展 `CallActivity.activity`、`Reply.replayable` 与 `EventType.ACTIVITY_SNAPSHOT` 分支，`chatEntryAdapter.ts` 放行 `replayable` 历史轮次。
+- **统一运行观测底座（实时流 + 历史回放合一）**：新增 `src/features/agent-runtime/runObserver.ts`（单一 `useRunObservations` store、`entries` + `bindings`、rAF 批处理、LRU、3s 终态排空上限与 `useRunReplay`）并在 `runStreamEngine.ts` 提炼纯函数 `foldRunEvent`；删除旧 `src/features/agent-runtime/queries.ts` 与 `replayFinishedRun`。个人对话 `chat/liveRuns.ts`、协作成员线程 `chat/subagentLiveRuns.ts` 与协作群聊 `spaces/spaceLiveRuns.ts` 均收敛为仅含绑定与并发配额策略的薄适配器，全仓仅 `runObserver.ts` 调用 `runApi.observe`。活跃流结束后条目标记 `settled + drained`，展开历史“运行过程”直接命中同一缓存、零额外请求；子代理线程历史仍复用 `replyFromTurnFrames` 消费后端批量返回的 `frames`。
+- **回归脚本**：`/tmp/pw/tool-activity-e2e.py`（个人历史按需回放与 diff 展开）、`/tmp/pw/space-replay-e2e.py`（群聊内联展开与任务页共享缓存，1 次 stream 请求）、`/tmp/pw/live-run-e2e.py`（个人实时提交结束后展开过程零回放请求）。
 
 ---
 

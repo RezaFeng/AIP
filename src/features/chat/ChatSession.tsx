@@ -79,7 +79,6 @@ import {
   useTurns,
 } from './queries';
 import { useSessionRuntime } from './sessionRuntime';
-import { useSubagentLiveRuns } from './subagentLiveRuns';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
@@ -468,12 +467,12 @@ function ChatConversation({
   });
   const effectiveBlackboard = blackboardQuery.data ?? null;
 
-  const subagentRunIdKey = useSubagentLiveRuns((s) => {
+  const subagentRunIdKey = useRunObservations((s) => {
     if (!effectiveSessionId) return '';
     let key = '';
-    for (const entry of Object.values(s.entries)) {
-      if (entry.sessionId === effectiveSessionId) {
-        key += key ? `,${entry.runId}` : entry.runId;
+    for (const [bindKey, binding] of Object.entries(s.bindings)) {
+      if (bindKey.startsWith('thread:') && binding.scope === effectiveSessionId) {
+        key += key ? `,${binding.runId}` : binding.runId;
       }
     }
     return key;

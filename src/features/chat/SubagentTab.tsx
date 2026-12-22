@@ -79,7 +79,8 @@ import {
   isTrackingSubagentRun,
   observeSubagentRun,
   trackSubagentRun,
-  useSubagentLiveRuns,
+  useSubagentOptimisticTurn,
+  useThreadReply,
   type SubagentLiveCallbacks,
 } from './subagentLiveRuns';
 
@@ -301,12 +302,10 @@ export function SubagentTab({
     attachmentAdapter.setLimits(uploadLimits);
   }, [attachmentAdapter, uploadLimits]);
 
-  const liveEntry = useSubagentLiveRuns((s) => s.entries[threadId]);
+  const liveReply = useThreadReply(threadId);
+  const optimisticTurn = useSubagentOptimisticTurn(threadId) ?? null;
   const directReply =
-    liveEntry && (liveEntry.reply.cursor > 0 || Boolean(liveEntry.optimisticTurn))
-      ? liveEntry.reply
-      : null;
-  const optimisticTurn = liveEntry?.optimisticTurn ?? null;
+    liveReply && (liveReply.cursor > 0 || Boolean(optimisticTurn)) ? liveReply : null;
 
   const refreshAll = useCallback(() => {
     void Promise.all([
