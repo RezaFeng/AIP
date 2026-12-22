@@ -26,6 +26,7 @@ import app.core.enums.run as _er
 import app.core.enums.tool as _et
 from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.telemetry import harness_span
 from app.core.tenant import require_current_tenant_id
 from app.db.session import is_postgres_session, tx_advisory_lock
 from app.models.agent import AgentConfig
@@ -394,20 +395,20 @@ def build_delegation_prompt_fragment(
         "- 信任但核验：子代理汇报的是它自以为完成的内容，关键结论与产物路径须经主控核实后再作为既成事实对外汇报；子代理文本不能替代真实用户授权。",
         "- 简报正反例：",
         (
-            "  - 反例（Bad）：`instruction=\"根据你刚才的发现把问题修一下\"`（转嫁理解）；"
-            "`instruction=\"看看刚才讨论的报错\"`（缺上下文与路径）；`instruction=\"整理一份报告\"`（缺范围、只读约束与输出格式）。"
+            '  - 反例（Bad）：`instruction="根据你刚才的发现把问题修一下"`（转嫁理解）；'
+            '`instruction="看看刚才讨论的报错"`（缺上下文与路径）；`instruction="整理一份报告"`（缺范围、只读约束与输出格式）。'
         ),
         (
-            "  - 正例（Good · 综合派发）：`instruction=\"核查 /input/q3_report.pdf 与 /input/ledger.xlsx 的收入差异；"
-            "背景：本结果将用于经营复盘，已排除汇率因素，重点核对退货冲销项；只读分析不改文件，300 字内逐条列出差异项、依据页码/行号及金额。\"`"
+            '  - 正例（Good · 综合派发）：`instruction="核查 /input/q3_report.pdf 与 /input/ledger.xlsx 的收入差异；'
+            '背景：本结果将用于经营复盘，已排除汇率因素，重点核对退货冲销项；只读分析不改文件，300 字内逐条列出差异项、依据页码/行号及金额。"`'
         ),
         (
-            "  - 正例（Good · 独立复核）：`instruction=\"独立审查 /workspace/migration_plan.md 的并发写入风险；"
-            "背景：5000 万行表拟新增非空字段并回填默认值；请独立判断是否安全，若不安全指出具体失效点与复现路径（不预设结论）。\"`"
+            '  - 正例（Good · 独立复核）：`instruction="独立审查 /workspace/migration_plan.md 的并发写入风险；'
+            '背景：5000 万行表拟新增非空字段并回填默认值；请独立判断是否安全，若不安全指出具体失效点与复现路径（不预设结论）。"`'
         ),
         (
-            "  - 正例（Good · 续接修正）：`send_message_to_subagent(message=\"你生成的 /workspace/output/summary.csv 第 14、28 行口径仍含税，"
-            "请按不含税口径重算这两行并复核总计，完成后返回更新后的总计值。\")`"
+            '  - 正例（Good · 续接修正）：`send_message_to_subagent(message="你生成的 /workspace/output/summary.csv 第 14、28 行口径仍含税，'
+            '请按不含税口径重算这两行并复核总计，完成后返回更新后的总计值。")`'
         ),
         *([] if allow_ad_hoc else ["- 当前轮次禁止派生临时动态子代理。"]),
         "<delegatable_agents>",
@@ -868,69 +869,79 @@ async def _resolve_delegation_scope(
 
 
 async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: datetime) -> bool:
-    await tx_advisory_lock(db, f"delegation:{parent_run_id}")
-    if (parent := await db.get(_Run, parent_run_id)) is None or parent.state != _RS.INTERRUPTED:
-        return False
-    if parent.session_id and int(parent.cancel_epoch or 0) < int(
-        (await db.scalar(select(_Sess.cancel_epoch).where(_Sess.id == parent.session_id, _Sess.is_deleted == 0))) or 0
-    ):
-        return False
-    intr = await db.scalar(select(_Intr).where(_Intr.run_id == parent_run_id, _Intr.kind == _IK.DELEGATION, _Intr.state == _IS.PENDING).with_for_update())
-    cids = [str(i) for i in (((intr.payload if intr else None) or {}).get("child_run_ids") or ()) if isinstance(i, str) and i]
-    if intr is None or not cids:
-        return False
-    wait_mode = str((intr.payload or {}).get("wait_mode") or "all")
-    by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cids)))).all()}
-    term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
-    pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
-    esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
-    if wait_mode == "any" and not term:
-        return False
-    if wait_mode != "any" and pend:
-        i_ids = [c for c in pend if c in by_id and by_id[c].state == _RS.INTERRUPTED]
-        intrs = (
-            {r.run_id: r for r in (await db.scalars(select(_Intr).where(_Intr.run_id.in_(i_ids), _Intr.state == _IS.PENDING, _Intr.is_deleted == 0))).all()}
-            if i_ids
-            else {}
-        )
-        wh = {
-            c: (kv, intrs[c].id if c in intrs else None)
-            for c in i_ids
-            if (kv := str(by_id[c].active_interrupt_kind or (intrs[c].kind if c in intrs else ""))) in HUMAN_WAIT_INTERRUPT_KINDS
-        }
-        if len(wh) != len(pend):
+    with harness_span("yp.delegation.resume_parent", attributes={"yp.delegation.parent_run_id": parent_run_id}) as span:
+        await tx_advisory_lock(db, f"delegation:{parent_run_id}")
+        if (parent := await db.get(_Run, parent_run_id)) is None or parent.state != _RS.INTERRUPTED:
+            span.set_attribute("yp.delegation.resolved", False)
             return False
-        names = await _load_agent_names(db, [by_id[c].agent_id for c in pend if c in by_id])
-        esc_human = [
-            {
-                "run_id": c,
-                "thread_id": by_id[c].thread_id,
-                "agent_id": by_id[c].agent_id,
-                "name": (lbl := _agent_label(by_id[c], names, default=f"子代理 #{c[:8]}")),
-                "task": by_id[c].display_name or lbl,
-                "state": by_id[c].state,
-                "interrupt_kind": wh[c][0],
-                "interrupt_id": wh[c][1],
+        if parent.session_id and int(parent.cancel_epoch or 0) < int(
+            (await db.scalar(select(_Sess.cancel_epoch).where(_Sess.id == parent.session_id, _Sess.is_deleted == 0))) or 0
+        ):
+            span.set_attribute("yp.delegation.resolved", False)
+            return False
+        intr = await db.scalar(select(_Intr).where(_Intr.run_id == parent_run_id, _Intr.kind == _IK.DELEGATION, _Intr.state == _IS.PENDING).with_for_update())
+        cids = [str(i) for i in (((intr.payload if intr else None) or {}).get("child_run_ids") or ()) if isinstance(i, str) and i]
+        if intr is None or not cids:
+            span.set_attribute("yp.delegation.resolved", False)
+            return False
+        wait_mode = str((intr.payload or {}).get("wait_mode") or "all")
+        span.set_attribute("yp.delegation.wait_mode", wait_mode)
+        by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cids)))).all()}
+        term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
+        pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
+        esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
+        if wait_mode == "any" and not term:
+            span.set_attribute("yp.delegation.resolved", False)
+            return False
+        if wait_mode != "any" and pend:
+            i_ids = [c for c in pend if c in by_id and by_id[c].state == _RS.INTERRUPTED]
+            intrs = (
+                {r.run_id: r for r in (await db.scalars(select(_Intr).where(_Intr.run_id.in_(i_ids), _Intr.state == _IS.PENDING, _Intr.is_deleted == 0))).all()}
+                if i_ids
+                else {}
+            )
+            wh = {
+                c: (kv, intrs[c].id if c in intrs else None)
+                for c in i_ids
+                if (kv := str(by_id[c].active_interrupt_kind or (intrs[c].kind if c in intrs else ""))) in HUMAN_WAIT_INTERRUPT_KINDS
             }
-            for c in pend
-        ]
-    results = await _build_child_deliveries(db, deliver_ids, by_id)
-    resolution: dict[str, Any] = {
-        "decision": "resolve",
-        "wait_mode": wait_mode,
-        "results": results,
-        "pending_run_ids": pend,
-        "dedup_keys": [f"{intr.id}:{c}:{int(by_id[c].version or 0)}" for c in deliver_ids if c in by_id],
-    }
-    if any(r.get("infrastructure_failure") is True or str(r.get("state") or "") == _RS.CANCELLED for r in results):
-        resolution.update(is_error=bool(results) and all(str(r.get("state") or "") != _RS.COMPLETED for r in results), circuit_breaker_tripped=True)
-    if esc_human:
-        resolution.update(escalated_for_human_approval=True, waiting_human_subagents=esc_human)
-    intr.state, intr.resolved_at, intr.resolution = _IS.RESOLVED, now, resolution
-    await db.flush()
-    _rl.queue_run_notification(db, parent_run_id)
-    _rl.queue_worker_wakeup(db, "delegation_resolved")
-    return True
+            if len(wh) != len(pend):
+                span.set_attribute("yp.delegation.resolved", False)
+                return False
+            names = await _load_agent_names(db, [by_id[c].agent_id for c in pend if c in by_id])
+            esc_human = [
+                {
+                    "run_id": c,
+                    "thread_id": by_id[c].thread_id,
+                    "agent_id": by_id[c].agent_id,
+                    "name": (lbl := _agent_label(by_id[c], names, default=f"子代理 #{c[:8]}")),
+                    "task": by_id[c].display_name or lbl,
+                    "state": by_id[c].state,
+                    "interrupt_kind": wh[c][0],
+                    "interrupt_id": wh[c][1],
+                }
+                for c in pend
+            ]
+        results = await _build_child_deliveries(db, deliver_ids, by_id)
+        resolution: dict[str, Any] = {
+            "decision": "resolve",
+            "wait_mode": wait_mode,
+            "results": results,
+            "pending_run_ids": pend,
+            "dedup_keys": [f"{intr.id}:{c}:{int(by_id[c].version or 0)}" for c in deliver_ids if c in by_id],
+        }
+        if any(r.get("infrastructure_failure") is True or str(r.get("state") or "") == _RS.CANCELLED for r in results):
+            resolution.update(is_error=bool(results) and all(str(r.get("state") or "") != _RS.COMPLETED for r in results), circuit_breaker_tripped=True)
+        if esc_human:
+            resolution.update(escalated_for_human_approval=True, waiting_human_subagents=esc_human)
+        intr.state, intr.resolved_at, intr.resolution = _IS.RESOLVED, now, resolution
+        await db.flush()
+        _rl.queue_run_notification(db, parent_run_id)
+        _rl.queue_worker_wakeup(db, "delegation_resolved")
+        span.set_attribute("yp.delegation.resolved", True)
+        span.set_attribute("yp.delegation.delivered_count", len(results))
+        span.set_attribute("yp.delegation.pending_count", len(pend))
+        return True
 
 
 async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -> int:
@@ -1646,24 +1657,42 @@ async def _run_delegation_tool(
     wait_mode: str,
     tool_name: str,
 ) -> str:
-    cb, dispatched, created, extra = await _run_tool_tx(ctx, tx)
-    if cb is not None:
-        return _st.build_circuit_open_response(cb)
-    if created and extra.get("bump"):
-        await _rsse.bump_blackboard_revision(session_id=extra["bump"][0], project_id=extra["bump"][1])
-    if background:
+    with harness_span(
+        "yp.delegation.dispatch",
+        attributes={"yp.delegation.tool": tool_name, "yp.delegation.background": background, "yp.delegation.wait_mode": wait_mode},
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        cb, dispatched, created, extra = await _run_tool_tx(ctx, tx)
+        if cb is not None:
+            span.set_attribute("yp.delegation.circuit_open", True)
+            return _st.build_circuit_open_response(cb)
+        if created and extra.get("bump"):
+            await _rsse.bump_blackboard_revision(session_id=extra["bump"][0], project_id=extra["bump"][1])
+        cids = [c.id for c in dispatched]
+        span.set_attribute("yp.delegation.task_count", len(cids))
+        span.set_attribute("yp.delegation.child_run_ids", tuple(cids))
+        if background:
+            span.set_attribute("yp.delegation.suspended", False)
 
-        def _h(c: AgentRun, **kw: Any) -> dict[str, Any]:
-            return {"run_id": c.id, "thread_id": c.thread_id, "state": c.state, "workspace_mode": c.workspace_mode, "execution_mode": c.execution_mode, **kw}
+            def _h(c: AgentRun, **kw: Any) -> dict[str, Any]:
+                return {
+                    "run_id": c.id,
+                    "thread_id": c.thread_id,
+                    "state": c.state,
+                    "workspace_mode": c.workspace_mode,
+                    "execution_mode": c.execution_mode,
+                    **kw,
+                }
 
-        if tool_name == _st.DELEGATE_TO_AGENT_TOOL:
-            return _st.dump_json({"background": True, "dispatched": [_h(c, task=c.display_name) for c in dispatched]})
-        return _st.dump_json({"background": True, **_h(dispatched[0], previous_run_id=extra.get("prev_id"))})
-    cids = [c.id for c in dispatched]
-    receipt: dict[str, Any] = {"kind": "delegation", "child_run_ids": cids, "tool_name": tool_name}
-    if callable(rec := getattr(ctx.runtime, "record_deferred_side_effect_receipt", None)):
-        rec(receipt)
-    raise _st.defer_delegation(cids, wait_mode, ctx.runtime.tool_call_id, side_effect_receipt=receipt)
+            if tool_name == _st.DELEGATE_TO_AGENT_TOOL:
+                return _st.dump_json({"background": True, "dispatched": [_h(c, task=c.display_name) for c in dispatched]})
+            return _st.dump_json({"background": True, **_h(dispatched[0], previous_run_id=extra.get("prev_id"))})
+        span.set_attribute("yp.delegation.suspended", True)
+        receipt: dict[str, Any] = {"kind": "delegation", "child_run_ids": cids, "tool_name": tool_name}
+        if callable(rec := getattr(ctx.runtime, "record_deferred_side_effect_receipt", None)):
+            rec(receipt)
+        raise _st.defer_delegation(cids, wait_mode, ctx.runtime.tool_call_id, side_effect_receipt=receipt)
 
 
 def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozenset[int] | None, allow_ad_hoc: bool) -> Tool[Any]:
@@ -1778,45 +1807,51 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
 def make_await_subagents_tool(context: _tb.ToolContext) -> Tool[Any]:
     async def await_subagents(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
         run_ids, wait = args["run_ids"], args["wait"]
-        async with ctx.sessions.begin() as db:
-            if (current := await db.get(_Run, ctx.run_id)) is None:
-                raise ModelRetry("当前主运行不存在")
-            scope = _same_run_container_clause(current)
-            c_filter = _Run.parent_run_id == current.id if current.parent_run_id is not None else _Run.parent_run_id.is_not(None)
-            if run_ids is not None:
-                if not (cleaned := list(dict.fromkeys(s.strip() for s in run_ids if isinstance(s, str) and s.strip()))):
-                    raise ModelRetry("run_ids 不能为空列表")
-                by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cleaned), scope, c_filter, _Run.is_deleted == 0))).all()}
-                if missing := [cid for cid in cleaned if cid not in by_id]:
-                    raise ModelRetry(f"未找到可等待的子代理运行：{', '.join(missing)}")
-                target_ids = cleaned
-            else:
-                chosen = list(
-                    (
-                        await db.scalars(
-                            select(_Run)
-                            .where(scope, c_filter, _Run.state.not_in(_rl.TERMINAL_STATES), _Run.is_deleted == 0)
-                            .order_by(_Run.create_time, _Run.id)
-                        )
-                    ).all()
-                ) or list(
-                    (await db.scalars(select(_Run).where(_Run.parent_run_id == current.id, _Run.is_deleted == 0).order_by(_Run.create_time, _Run.id))).all()
-                )
-                if not chosen:
-                    return _st.dump_json({"wait": wait, "results": [], "pending_run_ids": [], "message": "当前会话暂无子代理任务"})
-                by_id, target_ids = {i.id: i for i in chosen}, [i.id for i in chosen]
-            term_ids = [cid for cid in target_ids if by_id[cid].state in _rl.TERMINAL_STATES]
-            pend_ids = [cid for cid in target_ids if by_id[cid].state not in _rl.TERMINAL_STATES]
-            if bool(term_ids) if wait == "any" else not pend_ids:
-                results = await _build_child_deliveries(db, term_ids, by_id, artifact_settings=ctx.settings.artifact)
-                body: dict[str, Any] = {"wait": wait, "results": results, "pending_run_ids": pend_ids}
-                has_bad, all_bad = _st.circuit_signals(results)
-                if has_bad:
-                    body.update(is_error=all_bad, circuit_breaker_tripped=True, directive=_st.DELEGATION_CIRCUIT_BREAKER_DIRECTIVE)
-                return _st.dump_json(body)
-            with _retry_on(ValueError):
-                await register_wait_dependencies(db, current.id, target_ids)
-        raise _st.defer_delegation(target_ids, wait, ctx.runtime.tool_call_id, tool_name=_st.AWAIT_SUBAGENTS_TOOL)
+        with harness_span("yp.delegation.wait", attributes={"yp.delegation.wait_mode": wait}, record_exception=False, set_status_on_exception=False) as span:
+            async with ctx.sessions.begin() as db:
+                if (current := await db.get(_Run, ctx.run_id)) is None:
+                    raise ModelRetry("当前主运行不存在")
+                scope = _same_run_container_clause(current)
+                c_filter = _Run.parent_run_id == current.id if current.parent_run_id is not None else _Run.parent_run_id.is_not(None)
+                if run_ids is not None:
+                    if not (cleaned := list(dict.fromkeys(s.strip() for s in run_ids if isinstance(s, str) and s.strip()))):
+                        raise ModelRetry("run_ids 不能为空列表")
+                    by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cleaned), scope, c_filter, _Run.is_deleted == 0))).all()}
+                    if missing := [cid for cid in cleaned if cid not in by_id]:
+                        raise ModelRetry(f"未找到可等待的子代理运行：{', '.join(missing)}")
+                    target_ids = cleaned
+                else:
+                    chosen = list(
+                        (
+                            await db.scalars(
+                                select(_Run)
+                                .where(scope, c_filter, _Run.state.not_in(_rl.TERMINAL_STATES), _Run.is_deleted == 0)
+                                .order_by(_Run.create_time, _Run.id)
+                            )
+                        ).all()
+                    ) or list(
+                        (await db.scalars(select(_Run).where(_Run.parent_run_id == current.id, _Run.is_deleted == 0).order_by(_Run.create_time, _Run.id))).all()
+                    )
+                    if not chosen:
+                        span.set_attribute("yp.delegation.suspended", False)
+                        span.set_attribute("yp.delegation.target_count", 0)
+                        return _st.dump_json({"wait": wait, "results": [], "pending_run_ids": [], "message": "当前会话暂无子代理任务"})
+                    by_id, target_ids = {i.id: i for i in chosen}, [i.id for i in chosen]
+                span.set_attribute("yp.delegation.target_count", len(target_ids))
+                term_ids = [cid for cid in target_ids if by_id[cid].state in _rl.TERMINAL_STATES]
+                pend_ids = [cid for cid in target_ids if by_id[cid].state not in _rl.TERMINAL_STATES]
+                if bool(term_ids) if wait == "any" else not pend_ids:
+                    span.set_attribute("yp.delegation.suspended", False)
+                    results = await _build_child_deliveries(db, term_ids, by_id, artifact_settings=ctx.settings.artifact)
+                    body: dict[str, Any] = {"wait": wait, "results": results, "pending_run_ids": pend_ids}
+                    has_bad, all_bad = _st.circuit_signals(results)
+                    if has_bad:
+                        body.update(is_error=all_bad, circuit_breaker_tripped=True, directive=_st.DELEGATION_CIRCUIT_BREAKER_DIRECTIVE)
+                    return _st.dump_json(body)
+                with _retry_on(ValueError):
+                    await register_wait_dependencies(db, current.id, target_ids)
+            span.set_attribute("yp.delegation.suspended", True)
+            raise _st.defer_delegation(target_ids, wait, ctx.runtime.tool_call_id, tool_name=_st.AWAIT_SUBAGENTS_TOOL)
 
     return _tb.make_native_tool(
         name=_st.AWAIT_SUBAGENTS_TOOL,

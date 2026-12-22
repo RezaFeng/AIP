@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from loguru import logger
+from opentelemetry import trace
 from pydantic_ai.messages import ModelRequest, ModelResponse
 from pydantic_ai.models import Model
 from sqlalchemy import select
@@ -21,7 +22,9 @@ from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlo
 from app.core.enums.run import InterruptKind, RunModelFailureReason, RunRuntimeFailureReason, RunState
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
+from app.core.telemetry import harness_span, harness_tracer, record_span, run_trace_context
 from app.models.agent import AgentConfig
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
@@ -134,6 +137,8 @@ async def prepare_run_context(
     input_text: str | None = None
     drain_snapshot: RunStepSnapshot | None = None
     interrupt: RunInterrupt | None = None
+    prepare_marks: list[tuple[str, int, int]] = []
+    t_claim_0 = time.time_ns()
     async with sessions.begin() as db:
         if claimed_run is not None:
             run = await db.get(AgentRun, run_id)
@@ -172,6 +177,7 @@ async def prepare_run_context(
                 if interrupt is None:
                     early_failed = await fail_run(db, run_id, attempt, "checkpoint_mismatch")
         claim_signals = pop_post_commit_signals(db)
+    prepare_marks.append(("yp.run.prepare.claim", t_claim_0, time.time_ns()))
     await notify_run_event(run_id, terminal=(early_failed is not None))
     if claim_signals:
         await flush_post_commit_signals(sessions, claim_signals)
@@ -194,7 +200,9 @@ async def prepare_run_context(
     context_contributions, summary_model = [], None
     try:
         async with sessions() as db:
+            t_ts_0 = time.time_ns()
             toolset = await resolve_run_toolset(db, sessions, run, attempt.token, resolve_tools, resume=resume, settings=active_settings)
+            prepare_marks.append(("yp.run.prepare.toolset", t_ts_0, time.time_ns()))
             if isinstance(toolset, str):
                 return await finish_interrupted(sessions, run_id, attempt, toolset)
             if not resuming_from_drain:
@@ -204,10 +212,13 @@ async def prepare_run_context(
                 except RunContextUnavailableError as exc:
                     return await finish_interrupted(sessions, run_id, attempt, exc.failure_code)
             if resolve_model is not None:
+                t_m_0 = time.time_ns()
                 try:
                     model = await resolve_model(db, run)
                 except Exception:
                     return await finish_interrupted(sessions, run_id, attempt, RunModelFailureReason.UPSTREAM)
+                finally:
+                    prepare_marks.append(("yp.run.prepare.model", t_m_0, time.time_ns()))
             with suppress(Exception):
                 summary_model = await (resolve_summary_model(db, run) if resolve_summary_model is not None else _resolve_default_summary_model(db, run))
             session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
@@ -294,6 +305,7 @@ async def prepare_run_context(
         drain_event,
         input_message_id,
         drain_snapshot,
+        prepare_marks=prepare_marks,
     )
 
 
@@ -473,6 +485,7 @@ async def execute_text_run(
     settings: AppSettings | None = None,
     drain_event: asyncio.Event | None = None,
 ) -> AgentRun:
+    t0 = time.time_ns()
     ctx = await prepare_run_context(
         sessions,
         run_id,
@@ -487,62 +500,90 @@ async def execute_text_run(
         settings=settings,
         drain_event=drain_event,
     )
+    t_ready = time.time_ns()
     if isinstance(ctx, AgentRun):
         return ctx
-    try:
-        guards = iter_run_completion_guards()
+    root_attrs: dict[str, Any] = {
+        "yp.run_id": ctx.run_id,
+        "yp.session_id": ctx.run.session_id,
+        "yp.agent_id": ctx.run.agent_id,
+        "yp.parent_run_id": ctx.run.parent_run_id,
+        "yp.resume": ctx.resume,
+    }
+    if ctx.resume and ctx.interrupt is not None:
+        root_attrs["yp.resume.interrupt_kind"] = str(ctx.interrupt.kind)
+        if ctx.interrupt.create_time is not None:
+            root_attrs["yp.resume.wait_ms"] = max(0, round((shanghai_now(naive=True) - ctx.interrupt.create_time).total_seconds() * 1000))
+    with run_trace_context(ctx.run.trace_id, ctx.run.parent_run_id), harness_span("yp.run.execute", start_time=t0, attributes=root_attrs) as root_span:
+        prep_span = harness_tracer().start_span("yp.run.prepare", start_time=t0, attributes={"yp.run_id": ctx.run_id})
+        prep_ctx = trace.set_span_in_context(prep_span)
+        for mark_name, m_start, m_end in ctx.prepare_marks:
+            record_span(mark_name, m_start, m_end, context=prep_ctx, attributes={"yp.run_id": ctx.run_id})
+        prep_span.end(end_time=t_ready)
+        result: AgentRun | None = None
+        try:
+            guards = iter_run_completion_guards()
 
-        async def _check_guards() -> str | None:
-            async with ctx.sessions() as db:
-                if (latest := await db.get(AgentRun, ctx.run_id)) is None:
-                    return None
-                for g in guards:
-                    if correction := await g(db, latest):
-                        return correction
-            return None
+            async def _check_guards() -> str | None:
+                async with ctx.sessions() as db:
+                    if (latest := await db.get(AgentRun, ctx.run_id)) is None:
+                        return None
+                    for g in guards:
+                        if correction := await g(db, latest):
+                            return correction
+                return None
 
-        prepared = await reconcile_checkpoint(ctx)
-        if isinstance(prepared, AgentRun):
-            return prepared
-        if (
-            prepared.resumed_from_drain
-            and prepared.resumed_cursor is not None
-            and prepared.resumed_cursor.phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.COMPLETED)
-            and prepared.state.messages
-            and isinstance(prepared.state.messages[-1], ModelResponse)
-            and not prepared.state.messages[-1].tool_calls
-        ):
-            need_retry = False
-            if prepared.resumed_cursor.phase == CursorPhase.CANDIDATE_OUTPUT and not prepared.resumed_cursor.guard_checked and guards:
-                if correction := await evaluate_completion_guard_step(prepared.state, _check_guards):
-                    need_retry = True
-                    prepared.state.messages.append(ModelRequest.user_text_prompt(correction))
-                    prepared.state.cursor = StepCursor(
-                        phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=prepared.state.completion_guard_retries
-                    ).to_dict()
-                    async with ctx.sessions.begin() as db:
-                        gs = await save_step_snapshot(
-                            db,
-                            thread_id=ctx.thread_id,
-                            run_id=ctx.run_id,
-                            owner_id=ctx.run.owner_id,
-                            node_name="guard",
-                            step_index=prepared.step_index + 1,
-                            state=prepared.state,
-                            parent_checkpoint_id=prepared.parent_checkpoint_id,
-                            metadata=ctx.runtime_config.snapshot_metadata(),
-                            tenant_id=ctx.attempt.tenant_id,
-                        )
-                        await commit_run_step(db, ctx.attempt, snapshot_id=gs.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
-                    ctx.run.checkpoint_id = ctx.last_checkpoint_id = prepared.parent_checkpoint_id = gs.id
-                    ctx.last_step_index = prepared.step_index = gs.step_index
-            if not need_retry:
-                return await finalize_run(ctx, LoopOutcome(prepared.parent_checkpoint_id, list(prepared.state.messages), prepared.state, prepared.step_index))
-        outcome = await run_loop(ctx, prepared, completion_guard=_check_guards if guards else None, cancel_watcher=cancel_watcher)
-        return outcome if isinstance(outcome, AgentRun) else await finalize_run(ctx, outcome)
-    except (Exception, asyncio.CancelledError) as exc:
-        return await handle_execution_exception(ctx, exc)
-    finally:
-        if isinstance(ctx.resolve_tools, RunSessionCloseAware):
-            with suppress(Exception):
-                await ctx.resolve_tools.close_run(ctx.run_id)
+            with harness_span("yp.run.restore_context", attributes={"yp.run_id": ctx.run_id}):
+                prepared = await reconcile_checkpoint(ctx)
+            if isinstance(prepared, AgentRun):
+                result = prepared
+                return result
+            if (
+                prepared.resumed_from_drain
+                and prepared.resumed_cursor is not None
+                and prepared.resumed_cursor.phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.COMPLETED)
+                and prepared.state.messages
+                and isinstance(prepared.state.messages[-1], ModelResponse)
+                and not prepared.state.messages[-1].tool_calls
+            ):
+                need_retry = False
+                if prepared.resumed_cursor.phase == CursorPhase.CANDIDATE_OUTPUT and not prepared.resumed_cursor.guard_checked and guards:
+                    if correction := await evaluate_completion_guard_step(prepared.state, _check_guards):
+                        need_retry = True
+                        prepared.state.messages.append(ModelRequest.user_text_prompt(correction))
+                        prepared.state.cursor = StepCursor(
+                            phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=prepared.state.completion_guard_retries
+                        ).to_dict()
+                        async with ctx.sessions.begin() as db:
+                            gs = await save_step_snapshot(
+                                db,
+                                thread_id=ctx.thread_id,
+                                run_id=ctx.run_id,
+                                owner_id=ctx.run.owner_id,
+                                node_name="guard",
+                                step_index=prepared.step_index + 1,
+                                state=prepared.state,
+                                parent_checkpoint_id=prepared.parent_checkpoint_id,
+                                metadata=ctx.runtime_config.snapshot_metadata(),
+                                tenant_id=ctx.attempt.tenant_id,
+                            )
+                            await commit_run_step(db, ctx.attempt, snapshot_id=gs.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
+                        ctx.run.checkpoint_id = ctx.last_checkpoint_id = prepared.parent_checkpoint_id = gs.id
+                        ctx.last_step_index = prepared.step_index = gs.step_index
+                if not need_retry:
+                    result = await finalize_run(
+                        ctx, LoopOutcome(prepared.parent_checkpoint_id, list(prepared.state.messages), prepared.state, prepared.step_index)
+                    )
+                    return result
+            outcome = await run_loop(ctx, prepared, completion_guard=_check_guards if guards else None, cancel_watcher=cancel_watcher)
+            result = outcome if isinstance(outcome, AgentRun) else await finalize_run(ctx, outcome)
+            return result
+        except (Exception, asyncio.CancelledError) as exc:
+            result = await handle_execution_exception(ctx, exc)
+            return result
+        finally:
+            if result is not None:
+                root_span.set_attribute("yp.run.state", str(result.state))
+            if isinstance(ctx.resolve_tools, RunSessionCloseAware):
+                with suppress(Exception):
+                    await ctx.resolve_tools.close_run(ctx.run_id)

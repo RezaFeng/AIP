@@ -35,6 +35,7 @@ from app.core.enums.run import (
 )
 from app.core.execution import RootBudgetExceededError
 from app.core.settings import ArtifactStorageSettings
+from app.core.telemetry import harness_span
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction
@@ -289,6 +290,11 @@ async def finish_interrupted(
 
 
 async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseException) -> AgentRun:
+    with harness_span("yp.run.finalize", attributes={"yp.run_id": ctx.run_id, "yp.outcome": "error", "yp.error.type": type(exc).__name__}):
+        return await _handle_execution_exception_inner(ctx, exc)
+
+
+async def _handle_execution_exception_inner(ctx: RunExecutionContext, exc: BaseException) -> AgentRun:
     snap_kw: dict[str, Any] = {
         "state": ctx.active_state,
         "parent_checkpoint_id": ctx.last_checkpoint_id,
@@ -356,6 +362,11 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
 
 
 async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
+    with harness_span("yp.run.finalize", attributes={"yp.run_id": ctx.run_id, "yp.outcome": "complete"}):
+        return await _finalize_run_inner(ctx, outcome)
+
+
+async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
     final_text = (outcome.messages[-1].text or "") if outcome.messages and isinstance(outcome.messages[-1], ModelResponse) else ""
     if not final_text.strip():
         return await finish_interrupted(
@@ -378,19 +389,20 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         bool(getattr(c, "recorded_output_paths", ())) for c in ctx.resolved_toolset.capabilities
     )
     try:
-        staged = await publish_workspace_output_deliverables(
-            ctx.sessions,
-            ctx.run,
-            ctx.lease_token,
-            ctx.resolved_toolset.capabilities,
-            settings=ctx.settings,
-            skipped_out=skipped,
-            publish_ready=False,
-            replace_pending=True,
-            checkpoint_id=outcome.checkpoint_id,
-            fail_on_unrecoverable=True,
-            expected_output_written=expected_out,
-        )
+        with harness_span("yp.run.finalize.publish", attributes={"yp.run_id": ctx.run_id}):
+            staged = await publish_workspace_output_deliverables(
+                ctx.sessions,
+                ctx.run,
+                ctx.lease_token,
+                ctx.resolved_toolset.capabilities,
+                settings=ctx.settings,
+                skipped_out=skipped,
+                publish_ready=False,
+                replace_pending=True,
+                checkpoint_id=outcome.checkpoint_id,
+                fail_on_unrecoverable=True,
+                expected_output_written=expected_out,
+            )
     except UnrecoverableWorkspaceDeliverableError as exc:
         logger.warning("工作区交付物不可恢复 run_id={} err={}", ctx.run_id, exc)
         return await finish_interrupted(
@@ -491,7 +503,8 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                         "output_tokens": int(cur.reported_output_tokens or 0),
                     },
                 )
-                final_run = await complete_run(db, ctx.run_id, ctx.attempt, final_result=final_payload, artifact_settings=ctx.settings.artifact)
+                with harness_span("yp.run.finalize.commit", attributes={"yp.run_id": ctx.run_id}):
+                    final_run = await complete_run(db, ctx.run_id, ctx.attempt, final_result=final_payload, artifact_settings=ctx.settings.artifact)
                 await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)
     if blocked_all:

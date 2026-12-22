@@ -25,6 +25,7 @@ from ag_ui.core import (
     TextMessageEndEvent,
     TextMessageStartEvent,
 )
+from opentelemetry import context as otel_context
 from pydantic import TypeAdapter
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import (
@@ -46,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState, describe_run_failure
 from app.core.enums.tool import SessionApprovalScope
+from app.core.telemetry import record_span
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runtime.attempts import (
@@ -180,6 +182,15 @@ class AGUIEventBridge:
         self._pending_chars, self._last_flush, self._prev_seq, self._closed = 0, time.monotonic(), 0, False
         self.last_text_message_id: str | None = None
         self._step_text_chunks: list[str] = []
+        self._otel_ctx: otel_context.Context | None = None
+        self._t_start_ns: int = 0
+        self._events_total = 0
+        self._live_frames = 0
+        self._pg_batches = 0
+        self._pg_persist_ms_total = 0.0
+        self._pg_persist_ms_max = 0.0
+        self._queue_wait_ms_total = 0.0
+        self._queue_wait_ms_max = 0.0
 
     current_step_text = property(lambda self: "".join(self._step_text_chunks))
 
@@ -189,6 +200,8 @@ class AGUIEventBridge:
     async def start(self) -> None:
         if self._consumer_task is not None:
             return
+        self._otel_ctx = otel_context.get_current()
+        self._t_start_ns = time.time_ns()
         async with self._sessions() as db:
             pg_seq = await max_ag_ui_seq(db, self._run_id)
         self._prev_seq = max(pg_seq, await buffered_tail_seq(self._run_id))
@@ -211,32 +224,45 @@ class AGUIEventBridge:
             self._step_text_chunks.append(event.part.content)
         elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
             self._step_text_chunks.append(event.delta.content_delta)
-        await self._queue.put(event)
+        await self._queue.put((time.perf_counter(), event))
 
     async def _iter_native(self) -> AsyncIterator[NativeEvent]:
         while True:
             if self._pending_live is not None:
                 try:
-                    item = await asyncio.wait_for(self._queue.get(), timeout=max(0.005, self._flush_interval - (time.monotonic() - self._last_flush)))
+                    enqueued_at, item = await asyncio.wait_for(
+                        self._queue.get(), timeout=max(0.005, self._flush_interval - (time.monotonic() - self._last_flush))
+                    )
                 except TimeoutError:
                     await self._flush_live()
                     continue
             else:
-                item = await self._queue.get()
+                enqueued_at, item = await self._queue.get()
             if item is _STREAM_END:
                 return
             if isinstance(item, BaseException):
                 raise item
+            wait_ms = max(0.0, (time.perf_counter() - enqueued_at) * 1000.0)
+            self._queue_wait_ms_total += wait_ms
+            if wait_ms > self._queue_wait_ms_max:
+                self._queue_wait_ms_max = wait_ms
             yield item
 
     async def _persist_drafts(self, drafts: Sequence[RunningEventDraft], *, allow_cancel_requested: bool = False) -> bool:
         if not drafts:
             return True
+        t0 = time.perf_counter()
         try:
             async with self._sessions.begin() as db:
                 await append_running_events(db, self._run_id, self._attempt, drafts, allow_cancel_requested=allow_cancel_requested)
         except RunConflictError:
             return False
+        finally:
+            self._pg_batches += 1
+            ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+            self._pg_persist_ms_total += ms
+            if ms > self._pg_persist_ms_max:
+                self._pg_persist_ms_max = ms
         return True
 
     async def _flush_live(self) -> None:
@@ -245,9 +271,11 @@ class AGUIEventBridge:
         self._pending_live, self._pending_chars, self._last_flush = None, 0, time.monotonic()
         prev_seq = self._prev_seq
         self._prev_seq = prev_seq + 1
+        self._live_frames += 1
         await publish_ag_ui_frame(self._run_id, self._prev_seq, prev_seq, ev)
 
     async def _handle_event(self, payload: dict[str, Any]) -> None:
+        self._events_total += 1
         ev_type = payload.get("type")
         if ev_type == EventType.TEXT_MESSAGE_START.value and isinstance(payload.get("messageId"), str):
             self.last_text_message_id = payload["messageId"]
@@ -285,6 +313,7 @@ class AGUIEventBridge:
         self._prev_seq = seq = prev_seq + 1
         drafts.append(build_ag_ui_draft(payload, ag_ui_seq=seq))
         if await self._persist_drafts(drafts):
+            self._live_frames += 1
             await publish_ag_ui_frame(self._run_id, seq, prev_seq, payload)
 
     async def _consume(self) -> None:
@@ -305,10 +334,30 @@ class AGUIEventBridge:
         self._closed = True
         if self._consumer_task is None:
             return
-        await self._queue.put(RunCancelled("运行已取消") if cancelled else (error if error is not None else _STREAM_END))
+        sentinel = RunCancelled("运行已取消") if cancelled else (error if error is not None else _STREAM_END)
+        await self._queue.put((time.perf_counter(), sentinel))
         with suppress(asyncio.CancelledError, RunConflictError):
             await asyncio.shield(self._consumer_task)
         self._consumer_task = None
+        if self._t_start_ns > 0:
+            record_span(
+                "yp.stream.bridge",
+                self._t_start_ns,
+                time.time_ns(),
+                context=self._otel_ctx,
+                attributes={
+                    "yp.run_id": self._run_id,
+                    "yp.stream.events_total": self._events_total,
+                    "yp.stream.live_frames": self._live_frames,
+                    "yp.stream.pg_batches": self._pg_batches,
+                    "yp.stream.pg_persist_ms_total": round(self._pg_persist_ms_total, 3),
+                    "yp.stream.pg_persist_ms_max": round(self._pg_persist_ms_max, 3),
+                    "yp.stream.queue_wait_ms_total": round(self._queue_wait_ms_total, 3),
+                    "yp.stream.queue_wait_ms_max": round(self._queue_wait_ms_max, 3),
+                    "yp.stream.error": type(error).__name__ if error is not None else None,
+                    "yp.stream.cancelled": cancelled,
+                },
+            )
 
 
 async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:

@@ -33,6 +33,7 @@ from app.core.enums.model import ModelCapability as _CAP, ModelKind as _MK, Mode
 from app.core.lifespan import register_shutdown_hook
 from app.core.registry import PluginSlot
 from app.core.security import RequestActorContext
+from app.core.telemetry import harness_span
 from app.core.tenant import system_cross_tenant_scope
 from app.models.provider import ModelCatalog as _MC, ProviderConnection as _PC
 from app.services.auth.grants import GrantPrincipalContext
@@ -397,6 +398,7 @@ class GatewayStreamedResponse(StreamedResponse):
         p = self._candidates[0]
         self._mn, self._pu, self._pn, self._ts = p.external_id, p.base_url, p.provider_kind, datetime.now(UTC)
         self._active_inner, self._raw_params = cast(StreamedResponse | None, None), self.model_request_parameters
+        self._attempt_index = 0
 
     async def close_stream(self) -> None:
         if self._active_inner is not None:
@@ -415,6 +417,7 @@ class GatewayStreamedResponse(StreamedResponse):
         self.provider_response_id = self.provider_details = self.finish_reason = self._active_inner = None
 
     async def _stream_once(self, t: ModelTarget) -> AsyncIterator[pm.ModelResponseStreamEvent]:
+        self._attempt_index += 1
         msgs = D.strip_thinking_for_policy(self._messages, t.dialect.reasoning_history_policy)
         started, loop, got_any, ttft, inner = time.perf_counter(), asyncio.get_running_loop(), False, None, cast(StreamedResponse | None, None)
         first_dl, exit_exc = loop.time() + float(t.first_token_timeout_seconds), cast(tuple[Any, Any, Any], (None, None, None))
@@ -422,7 +425,22 @@ class GatewayStreamedResponse(StreamedResponse):
         t_set = self._gateway.build_target_settings(t, self._model_settings, stream=True)
         cm = self._gateway.build_delegate_model(t).request_stream(msgs, t_set, self._raw_params)
         try:
-            inner = await asyncio.wait_for(cm.__aenter__(), timeout=max(0.01, first_dl - loop.time()))
+            with harness_span(
+                "yp.model.attempt",
+                attributes={
+                    "yp.model.id": t.model_id,
+                    "yp.provider.id": t.provider_id,
+                    "yp.model.attempt": self._attempt_index,
+                    "yp.model.stream": True,
+                },
+            ) as attempt_span:
+                try:
+                    inner = await asyncio.wait_for(cm.__aenter__(), timeout=max(0.01, first_dl - loop.time()))
+                except Exception as exc:
+                    attempt_span.set_attribute("yp.outcome", "error")
+                    attempt_span.set_attribute("yp.error.type", type(exc).__name__)
+                    raise
+                attempt_span.set_attribute("yp.outcome", "ok")
             self._active_inner, self.model_request_parameters, self.__dict__["_parts_manager"] = inner, inner.model_request_parameters, inner._parts_manager
             if self.cancelled:
                 await self.close_stream()
@@ -553,13 +571,30 @@ class GatewayModel(Model):
         )
         return dict(merge_model_settings(self.settings, model_settings) or {}), cands
 
-    async def _invoke_once(self, t: ModelTarget, messages: Sequence[pm.ModelMessage], model_settings: Mapping[str, Any], params: _Params) -> pm.ModelResponse:
+    async def _invoke_once(
+        self, t: ModelTarget, messages: Sequence[pm.ModelMessage], model_settings: Mapping[str, Any], params: _Params, *, attempt_index: int = 1
+    ) -> pm.ModelResponse:
         delegated, started = D.strip_thinking_for_policy(messages, t.dialect.reasoning_history_policy), time.perf_counter()
         try:
-            resp = await asyncio.wait_for(
-                self.build_delegate_model(t).request(delegated, self.build_target_settings(t, model_settings, stream=False), params),
-                timeout=float(t.first_token_timeout_seconds),
-            )
+            with harness_span(
+                "yp.model.attempt",
+                attributes={
+                    "yp.model.id": t.model_id,
+                    "yp.provider.id": t.provider_id,
+                    "yp.model.attempt": attempt_index,
+                    "yp.model.stream": False,
+                },
+            ) as attempt_span:
+                try:
+                    resp = await asyncio.wait_for(
+                        self.build_delegate_model(t).request(delegated, self.build_target_settings(t, model_settings, stream=False), params),
+                        timeout=float(t.first_token_timeout_seconds),
+                    )
+                except Exception as exc:
+                    attempt_span.set_attribute("yp.outcome", "error")
+                    attempt_span.set_attribute("yp.error.type", type(exc).__name__)
+                    raise
+                attempt_span.set_attribute("yp.outcome", "ok")
         except Exception as exc:
             _reraise_norm(exc, phase="first_token")
         rep, ms = bool(resp.usage.has_values() and resp.usage.unmeasured_requests == 0), round((time.perf_counter() - started) * 1000)
@@ -570,10 +605,16 @@ class GatewayModel(Model):
 
     async def request(self, messages: list[pm.ModelMessage], model_settings: ModelSettings | None, model_request_parameters: _Params) -> pm.ModelResponse:
         smap, cands = await self._prepare_call(model_settings)
+        attempt_counter = [0]
+
+        async def _call(t: ModelTarget) -> pm.ModelResponse:
+            attempt_counter[0] += 1
+            return await self._invoke_once(t, messages, smap, model_request_parameters, attempt_index=attempt_counter[0])
+
         kw: dict[str, Any] = dict(
             tenant_id=self.tenant_id, tenant_conc=self.tenant_max_concurrency, qos_lane=self.qos_lane, on_success=self.record_served_target
         )
-        return await _failover_run(cands, lambda t: self._invoke_once(t, messages, smap, model_request_parameters), **kw)
+        return await _failover_run(cands, _call, **kw)
 
     @asynccontextmanager
     async def request_stream(

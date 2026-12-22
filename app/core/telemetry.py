@@ -1,12 +1,12 @@
 """原生 Pydantic AI OpenTelemetry 遥测配置与跨 Worker W3C TraceContext 传递。"""
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 import hashlib
 from typing import Any
 
 from loguru import logger
-from opentelemetry import context as otel_context
+from opentelemetry import context as otel_context, trace
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 from pydantic_ai import Agent
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -14,6 +14,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from app.core.settings import TelemetrySettings
 
 SPAN_METADATA_KEYS: tuple[str, ...] = ("run_id", "session_id", "owner_id", "agent_id", "parent_run_id", "automation_id")
+HARNESS_TRACER = "y-point.harness"
 _active_tracer_provider: Any = None
 
 
@@ -93,3 +94,43 @@ def run_trace_context(trace_id: str | None, parent_run_id: str | None = None) ->
         yield
     finally:
         otel_context.detach(token)
+
+
+def harness_tracer() -> trace.Tracer:
+    return _active_tracer_provider.get_tracer(HARNESS_TRACER) if _active_tracer_provider is not None else trace.NoOpTracer()
+
+
+def _clean_attrs(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {k: v for k, v in attributes.items() if v is not None} if attributes else {}
+
+
+@contextmanager
+def harness_span(
+    name: str,
+    *,
+    start_time: int | None = None,
+    attributes: Mapping[str, Any] | None = None,
+    record_exception: bool = True,
+    set_status_on_exception: bool = True,
+) -> Generator[trace.Span, None, None]:
+    with harness_tracer().start_as_current_span(
+        name,
+        start_time=start_time,
+        attributes=_clean_attrs(attributes),
+        record_exception=record_exception,
+        set_status_on_exception=set_status_on_exception,
+    ) as span:
+        yield span
+
+
+def record_span(
+    name: str,
+    start_ns: int,
+    end_ns: int,
+    *,
+    context: otel_context.Context | None = None,
+    attributes: Mapping[str, Any] | None = None,
+) -> trace.Span:
+    span = harness_tracer().start_span(name, context=context, start_time=start_ns, attributes=_clean_attrs(attributes))
+    span.end(end_time=end_ns)
+    return span

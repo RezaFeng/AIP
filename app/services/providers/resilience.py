@@ -16,6 +16,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.concurrency import ConcurrencyLease, ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.model import UpstreamRetryOperation
+from app.core.telemetry import harness_tracer
 from app.db.redis_client import get_redis_pool
 import app.services.providers.dialects as D
 from app.services.providers.dialects import RETRYABLE_HTTP_STATUSES as RETRYABLE_HTTP_STATUSES, retry_after_seconds as retry_after_seconds
@@ -254,13 +255,19 @@ async def invoke_with_provider_retry(
     attempt, loop, retry_until = 1, asyncio.get_running_loop(), asyncio.get_running_loop().time() + MODEL_RETRY_WINDOW_SECONDS
     while True:
         to, received = asyncio.timeout_at(retry_until if attempt > 1 else None), list[bool]()
+        span = harness_tracer().start_span("yp.model.attempt", attributes={"yp.model.operation": str(operation), "yp.model.attempt": attempt})
+        span_ended = False
         try:
             async with to:
                 if on_attempt_start is not None:
                     async with sessions.begin() as db:
                         await on_attempt_start(db, operation)
-                return await invoke(lambda: received.append(True))
+                res = await invoke(lambda: received.append(True))
+                span.set_attribute("yp.outcome", "ok")
+                return res
         except Exception as exc:
+            span.set_attribute("yp.outcome", "error")
+            span.set_attribute("yp.error.type", type(exc).__name__)
             if isinstance(exc, TimeoutError) and to.expired():
                 raise D.ModelRetryWindowExpired("模型重试窗口已到期") from exc
             if (fault := None if received else model_retry_hint(exc)) is None:
@@ -269,8 +276,15 @@ async def invoke_with_provider_retry(
             delay, now = max(fault[0], uniform(cap / 2, cap)), loop.time()
             if not (attempt <= max_retries and now + delay < retry_until and (deadline is None or fault[0] == 0 or now + delay < deadline)):
                 raise
+            span.set_attribute("yp.model.backoff_s", round(delay, 3))
+            span.set_attribute("yp.model.retrying", True)
+            span.end()
+            span_ended = True
             logger.warning("模型响应前发生短暂故障 {} retry={} delay={:.3f} err={}", log_context, attempt, delay, type(exc).__name__)
             await asyncio.sleep(delay)
             if loop.time() >= retry_until:
                 raise
             attempt += 1
+        finally:
+            if not span_ended:
+                span.end()

@@ -17,7 +17,7 @@ from pydantic_ai.run import AgentRun as PydanticAIAgentRun
 
 from app.core.enums.run import CursorPhase
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
-from app.core.telemetry import run_trace_context
+from app.core.telemetry import harness_span
 from app.services.harness.decisions import (
     DriverStepInput,
     SDKAdapterContractError,
@@ -129,8 +129,6 @@ class AgentDriver:
             self._pending_acks.append(sid)
 
     async def __aenter__(self) -> "AgentDriver":
-        cfg = self._deps.run_config
-        self._stack.enter_context(run_trace_context(cfg.trace_id, cfg.parent_run_id))
         if hasattr(self._deps, "on_enqueued_event"):
             self._deps.on_enqueued_event = self.record_enqueued_event
         kw: dict[str, Any] = {
@@ -163,29 +161,32 @@ class AgentDriver:
     async def _sync_steering(self) -> None:
         if self._poll_steering is None or self._agent_run is None:
             return
-        latest = {
-            r["id"]: dict(r)
-            for r in await self._poll_steering()
-            if isinstance(r.get("id"), str) and r["id"] and isinstance(r.get("content"), str) and r["content"]
-        }
-        for sid in list(self._enqueued_steers):
-            if sid in self._delivered_steers:
-                continue
-            pai_id, old_c, old_p = self._enqueued_steers[sid]
-            inc = latest.get(sid)
-            if inc is None or str(inc["content"]) != old_c:
-                if self._agent_run.dequeue(pai_id):
-                    self._enqueued_steers.pop(sid, None)
-                    self._pai_to_steer_id.pop(pai_id, None)
-                    if inc is not None:
-                        self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
-                    else:
-                        self._steer_items.pop(sid, None)
-            elif (np := "when_idle" if inc.get("priority") == "when_idle" else "asap") != old_p and self._agent_run.set_enqueue_priority(pai_id, np):
-                self._enqueued_steers[sid], self._steer_items[sid] = (pai_id, old_c, np), inc
-        for sid, inc in latest.items():
-            if sid not in self._enqueued_steers and sid not in self._delivered_steers:
-                self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
+        with harness_span("yp.steering.sync") as span:
+            latest = {
+                r["id"]: dict(r)
+                for r in await self._poll_steering()
+                if isinstance(r.get("id"), str) and r["id"] and isinstance(r.get("content"), str) and r["content"]
+            }
+            for sid in list(self._enqueued_steers):
+                if sid in self._delivered_steers:
+                    continue
+                pai_id, old_c, old_p = self._enqueued_steers[sid]
+                inc = latest.get(sid)
+                if inc is None or str(inc["content"]) != old_c:
+                    if self._agent_run.dequeue(pai_id):
+                        self._enqueued_steers.pop(sid, None)
+                        self._pai_to_steer_id.pop(pai_id, None)
+                        if inc is not None:
+                            self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
+                        else:
+                            self._steer_items.pop(sid, None)
+                elif (np := "when_idle" if inc.get("priority") == "when_idle" else "asap") != old_p and self._agent_run.set_enqueue_priority(pai_id, np):
+                    self._enqueued_steers[sid], self._steer_items[sid] = (pai_id, old_c, np), inc
+            for sid, inc in latest.items():
+                if sid not in self._enqueued_steers and sid not in self._delivered_steers:
+                    self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
+            span.set_attribute("yp.steering.acked_count", len(self._pending_acks))
+            span.set_attribute("yp.steering.incoming_count", len(latest))
 
     def _pop_acks(self) -> tuple[list[str], list[dict[str, Any]]]:
         ids, self._pending_acks = list(self._pending_acks), []
@@ -322,32 +323,36 @@ class AgentDriver:
                 rem_s = max(0.001, self._deadline - time.monotonic()) if self._deadline is not None else None
                 timeout_s = StepBudget(self._step_input.budget.remaining_requests, rem_s, deps.model_timeout_seconds).effective_model_timeout()
                 t0 = time.perf_counter()
-                await self._sync_steering()
                 deadline = asyncio.timeout(timeout_s)
-                try:
-                    async with deadline:
-                        deps.current_step_deadline = deadline.when()
-                        await self._pump_stream(node)
-                    logger.info("模型调用完成 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, round((time.perf_counter() - t0) * 1000))
-                except TimeoutError as exc:
-                    raise (ModelExecutionTimeout("单次模型调用超过时限") if deadline.expired() else ModelProviderTimeout("模型上游读取超时")) from exc
-                except Exception as exc:
-                    reason, _ = self._classify_failure(exc) if self._classify_failure else ("unknown", None)
-                    (logger.opt(exception=exc).error if reason == "runtime_error" else logger.warning)(
-                        "模型调用失败 run_id={} err={} causes={}", cfg.run_id, type(exc).__name__, cause_types(exc)
-                    )
-                    raise
-                finally:
-                    deps.current_step_deadline = None
+                with harness_span(
+                    "yp.step.model", attributes={"yp.run_id": cfg.run_id, "yp.step.index": deps.current_model_step, "yp.step.timeout_s": timeout_s}
+                ):
+                    await self._sync_steering()
+                    try:
+                        async with deadline:
+                            deps.current_step_deadline = deadline.when()
+                            await self._pump_stream(node)
+                        logger.info("模型调用完成 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, round((time.perf_counter() - t0) * 1000))
+                    except TimeoutError as exc:
+                        raise (ModelExecutionTimeout("单次模型调用超过时限") if deadline.expired() else ModelProviderTimeout("模型上游读取超时")) from exc
+                    except Exception as exc:
+                        reason, _ = self._classify_failure(exc) if self._classify_failure else ("unknown", None)
+                        (logger.opt(exception=exc).error if reason == "runtime_error" else logger.warning)(
+                            "模型调用失败 run_id={} err={} causes={}", cfg.run_id, type(exc).__name__, cause_types(exc)
+                        )
+                        raise
+                    finally:
+                        deps.current_step_deadline = None
                 decision = self._build_model_decision(ar.ctx.state.message_history)
                 self._node = await resolve_sdk_next_node(ar, node)
                 self.active_usage = decision.usage = ar.usage
                 return decision
             if Agent.is_call_tools_node(node):
-                if node.model_response.tool_calls and self._on_tool_executing is not None:
-                    await self._on_tool_executing()
-                await self._pump_stream(node)
-                await self._sync_steering()
+                with harness_span("yp.step.tools", attributes={"yp.run_id": cfg.run_id, "yp.tool_call_count": len(node.model_response.tool_calls)}):
+                    if node.model_response.tool_calls and self._on_tool_executing is not None:
+                        await self._on_tool_executing()
+                    await self._pump_stream(node)
+                    await self._sync_steering()
                 next_node = self._node = await resolve_sdk_next_node(ar, node)
                 self.active_usage = ar.usage
                 if Agent.is_end_node(next_node):

@@ -19,6 +19,7 @@ import app.core.enums.tool as _et
 from app.core.execution import AttemptRef, RootBudgetExceededError, RunConflictError, attempt_fencing_predicates, get_action_budget_authority
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
+from app.core.telemetry import harness_span, record_span
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunToolAction
 import app.services.auth.approvals as _ap
@@ -638,6 +639,7 @@ async def _call_slots(
     if not needed:
         yield
         return
+    t_wait_0 = time.time_ns()
     async with sem:
         if (r_owner := owner_id) is None:
             async with sessions() as db:
@@ -646,8 +648,10 @@ async def _call_slots(
                 r_owner = run.owner_id
         try:
             async with _td.tool_execution_slot(r_owner, run_id, _td.ToolLeaseKind.CALL, timeout_seconds, settings=settings.run):
+                record_span("yp.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"yp.run_id": run_id})
                 yield
         except _td.ToolCapacityError as exc:
+            record_span("yp.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"yp.run_id": run_id, "yp.outcome": "capacity_error"})
             msg = "工具并发资源繁忙（排队等待超时），本次调用未发送；请减少单轮并行工具调用数量改为串行执行，或稍后重试。"
             raise ModelRetry(_jerr(_F.RATE_LIMITED.value, msg, retryable=True)) from exc
 
@@ -874,7 +878,11 @@ async def run_governed_tool_call(
                     else:
                         dref = _dref_for(approved_evidence, call_id, eff_dec or (spec.decision if spec is not None else None))
                         try:
-                            await acquire_action_dispatch(db, existing.id, attempt=cand_att, auth_ref=dref)
+                            with harness_span(
+                                "yp.tool.dispatch",
+                                attributes={"yp.tool.name": tool_name, "yp.tool.call_id": call_id, "yp.tool.action_id": existing.id},
+                            ):
+                                await acquire_action_dispatch(db, existing.id, attempt=cand_att, auth_ref=dref)
                             dispatched_att = cand_att
                         except RootBudgetExceededError as exc:
                             fail_msg = _budget_err_json(exc, exc.budget_status)
@@ -913,11 +921,20 @@ async def run_governed_tool_call(
                 return True
             try:
                 async with sessions.begin() as db:
-                    return (
-                        await complete_action_dispatch(
-                            db, action_id, attempt=dispatched_att, outcome=out, failure_disposition=disp, external_receipt=receipt, result_ref=ref
-                        )
-                    )[1]
+                    with harness_span(
+                        "yp.tool.settle",
+                        attributes={
+                            "yp.tool.name": call.tool_name,
+                            "yp.tool.call_id": call.tool_call_id,
+                            "yp.tool.action_id": action_id,
+                            "yp.tool.outcome": str(out),
+                        },
+                    ):
+                        return (
+                            await complete_action_dispatch(
+                                db, action_id, attempt=dispatched_att, outcome=out, failure_disposition=disp, external_receipt=receipt, result_ref=ref
+                            )
+                        )[1]
             except RunConflictError:
                 if not ignore_conflict:
                     raise
@@ -959,7 +976,11 @@ async def run_governed_tool_call(
             )
             with bind_tool_context(ctx):
                 outer_to = call_timeout + 10 if (spec is not None and spec.definition.timeout_cap is not None) else call_timeout
-                raw_output = await asyncio.wait_for(handler(args_dict), timeout=outer_to)
+                with harness_span(
+                    "yp.tool.run",
+                    attributes={"yp.tool.name": tool_name, "yp.tool.call_id": call_id, "yp.tool.action_id": action_id},
+                ):
+                    raw_output = await asyncio.wait_for(handler(args_dict), timeout=outer_to)
         except (CallDeferred, ApprovalRequired) as deferred_exc:
             if budget_key is not None or (action_id is not None and dispatched_att is not None):
                 receipt, kind, payload = extract_deferred_call_metadata(deferred_exc, runtime=tool_runtime)

@@ -57,6 +57,7 @@ from app.core.context_budget import DEFAULT_COMPACTION_POLICY
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState, ToolActionState
 from app.core.enums.tool import ToolAuthReason
+from app.core.telemetry import harness_span
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
@@ -179,6 +180,7 @@ class RunExecutionContext:
     active_state: HarnessState | None = None
     last_checkpoint_id: str | None = None
     last_step_index: int = 0
+    prepare_marks: list[tuple[str, int, int]] = field(default_factory=list)
     run_id = property(lambda self: self.run.id)
     thread_id = property(lambda self: self.run.thread_id)
     lease_token = property(lambda self: self.attempt.token)
@@ -227,36 +229,43 @@ async def commit_run_step(
     reasoning_tokens_delta: int = 0,
     rollup_root_usage: bool = True,
 ) -> int:
-    if not snapshot_id or not attempt.token:
-        raise RunConflictError("运行执行世代围栏或检查点无效")
-    run = await db.scalar(
-        select(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING, AgentRun.is_deleted == 0).with_for_update()
-    )
-    if run is None or run.checkpoint_id != expected_prev_checkpoint_id:
-        raise RunConflictError("运行执行权失效或检查点指针已推进")
-    ack_set, acked_count = {s for s in ack_steer_ids if s}, 0
-    values: dict[str, Any] = {
-        "checkpoint_id": snapshot_id,
-        "heartbeat_at": now or shanghai_now(naive=True),
-        **_usage_deltas(
-            model_calls_delta, tool_calls_delta, total_tokens_delta, input_tokens_delta, cached_input_tokens_delta, output_tokens_delta, reasoning_tokens_delta
-        ),
-    }
-    if ack_set and run.pending_steering_messages:
-        kept = [i for i in run.pending_steering_messages if not (isinstance(i, dict) and i.get("id") in ack_set)]
-        acked_count, values["pending_steering_messages"] = len(run.pending_steering_messages) - len(kept), kept
-    if (
-        await db.execute(
-            update(AgentRun)
-            .where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING)
-            .values(**values)
-            .execution_options(synchronize_session=False)
+    with harness_span("yp.step.commit", attributes={"yp.run_id": attempt.run_id, "yp.step.snapshot_id": snapshot_id}):
+        if not snapshot_id or not attempt.token:
+            raise RunConflictError("运行执行世代围栏或检查点无效")
+        run = await db.scalar(
+            select(AgentRun).where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING, AgentRun.is_deleted == 0).with_for_update()
         )
-    ).rowcount != 1:
-        raise RunConflictError("运行步骤提交失败")
-    if rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0):
-        await settle_root_step_budget(db, run_id=attempt.run_id, model_calls=max(0, int(model_calls_delta)), total_tokens=max(0, int(total_tokens_delta)))
-    return acked_count
+        if run is None or run.checkpoint_id != expected_prev_checkpoint_id:
+            raise RunConflictError("运行执行权失效或检查点指针已推进")
+        ack_set, acked_count = {s for s in ack_steer_ids if s}, 0
+        values: dict[str, Any] = {
+            "checkpoint_id": snapshot_id,
+            "heartbeat_at": now or shanghai_now(naive=True),
+            **_usage_deltas(
+                model_calls_delta,
+                tool_calls_delta,
+                total_tokens_delta,
+                input_tokens_delta,
+                cached_input_tokens_delta,
+                output_tokens_delta,
+                reasoning_tokens_delta,
+            ),
+        }
+        if ack_set and run.pending_steering_messages:
+            kept = [i for i in run.pending_steering_messages if not (isinstance(i, dict) and i.get("id") in ack_set)]
+            acked_count, values["pending_steering_messages"] = len(run.pending_steering_messages) - len(kept), kept
+        if (
+            await db.execute(
+                update(AgentRun)
+                .where(*attempt_where_clauses(attempt), AgentRun.state == RunState.RUNNING)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+        ).rowcount != 1:
+            raise RunConflictError("运行步骤提交失败")
+        if rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0):
+            await settle_root_step_budget(db, run_id=attempt.run_id, model_calls=max(0, int(model_calls_delta)), total_tokens=max(0, int(total_tokens_delta)))
+        return acked_count
 
 
 async def record_run_usage(
@@ -361,6 +370,41 @@ def _serialize_message_cached(msg: ModelMessage) -> tuple[str, str]:
 
 
 async def save_step_snapshot(
+    db: AsyncSession,
+    *,
+    thread_id: str,
+    run_id: str,
+    owner_id: int,
+    node_name: str,
+    step_index: int,
+    state: HarnessState,
+    lease_token: str | None = None,
+    parent_checkpoint_id: str | None = None,
+    pending_interrupt: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    tenant_id: int | None = None,
+) -> RunStepSnapshot:
+    with harness_span(
+        "yp.step.snapshot",
+        attributes={"yp.run_id": run_id, "yp.step.node_name": node_name, "yp.step.index": int(step_index), "yp.step.message_count": len(state.messages)},
+    ):
+        return await _save_step_snapshot_inner(
+            db,
+            thread_id=thread_id,
+            run_id=run_id,
+            owner_id=owner_id,
+            node_name=node_name,
+            step_index=step_index,
+            state=state,
+            lease_token=lease_token,
+            parent_checkpoint_id=parent_checkpoint_id,
+            pending_interrupt=pending_interrupt,
+            metadata=metadata,
+            tenant_id=tenant_id,
+        )
+
+
+async def _save_step_snapshot_inner(
     db: AsyncSession,
     *,
     thread_id: str,
@@ -716,7 +760,8 @@ class _TrackedInContextCompaction(InContextCompaction[HarnessDeps]):
     async def _compact(self, ctx: AgentRunContext[HarnessDeps], request: Any) -> Any:
         tok = _IN_CONTEXT_COMPACTION_ACTIVE.set(True)
         try:
-            return await super()._compact(ctx, request)
+            with harness_span("yp.step.compact", attributes={"yp.run_id": ctx.deps.run_config.run_id}):
+                return await super()._compact(ctx, request)
         finally:
             _IN_CONTEXT_COMPACTION_ACTIVE.reset(tok)
 
@@ -870,23 +915,32 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         verified = bool(ctx.tool_call_approved and call.tool_call_id in deps.approved_evidence)
         deps.approved_call_ids.add(call.tool_call_id) if verified else (deps.approved_call_ids.discard(call.tool_call_id) if ctx.tool_call_approved else None)
         if not is_ctrl:
-            approval_ids, denied_ids = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
-            if not verified:
-                if call.tool_call_id in denied_ids:
-                    if (aid := deps.current_step_action_ids.get(call.tool_call_id)) is not None:
-                        async with deps.sessions.begin() as db:
-                            await settle_unstarted_action(
-                                db,
-                                aid,
-                                tenant_id=deps.attempt.tenant_id,
-                                attempt=deps.attempt,
-                                outcome=ToolActionState.REJECTED,
-                                auth_ref=f"policy:{ToolAuthReason.DENY_UNAPPROVED.value}",
-                                result_ref={"content": _DENY_UNAPPROVED_MESSAGE},
-                            )
-                    return ToolDenied(_DENY_UNAPPROVED_MESSAGE)
-                if approval_ids and (not ctx.tool_call_approved or call.tool_call_id in approval_ids):
-                    raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
+            with harness_span(
+                "yp.tool.admission",
+                attributes={"yp.tool.name": call.tool_name, "yp.tool.call_id": call.tool_call_id},
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as adm_span:
+                approval_ids, denied_ids = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
+                if not verified:
+                    if call.tool_call_id in denied_ids:
+                        adm_span.set_attribute("yp.tool.admission.outcome", "denied")
+                        if (aid := deps.current_step_action_ids.get(call.tool_call_id)) is not None:
+                            async with deps.sessions.begin() as db:
+                                await settle_unstarted_action(
+                                    db,
+                                    aid,
+                                    tenant_id=deps.attempt.tenant_id,
+                                    attempt=deps.attempt,
+                                    outcome=ToolActionState.REJECTED,
+                                    auth_ref=f"policy:{ToolAuthReason.DENY_UNAPPROVED.value}",
+                                    result_ref={"content": _DENY_UNAPPROVED_MESSAGE},
+                                )
+                        return ToolDenied(_DENY_UNAPPROVED_MESSAGE)
+                    if approval_ids and (not ctx.tool_call_approved or call.tool_call_id in approval_ids):
+                        adm_span.set_attribute("yp.tool.admission.outcome", "approval_required")
+                        raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
+                adm_span.set_attribute("yp.tool.admission.outcome", "allowed")
         return await run_governed_tool_call(
             sessions=deps.sessions,
             run_id=deps.run_config.run_id,
@@ -1249,87 +1303,91 @@ async def run_harness_loop(
                 )
                 deltas, prev_usage = tuple(max(0, c - p) for c, p in zip(cur_usage, prev_usage, strict=True)), cur_usage
                 ensure_liveness_state(state)
-                async with deps.sessions.begin() as db:
-                    snap = await save_step_snapshot(
-                        db,
-                        thread_id=cfg.thread_id,
-                        run_id=cfg.run_id,
-                        owner_id=cfg.owner_id,
-                        node_name=decision.commit_node_name or "model",
-                        step_index=step_index + 1,
-                        state=state,
-                        parent_checkpoint_id=last_cp_id,
-                        metadata=snapshot_meta,
-                        tenant_id=deps.attempt.tenant_id,
-                    )
-                    if decision.planned_actions:
-                        deps.current_step_action_ids = {
-                            a.tool_call_id: a.id
-                            for a in await prepare_planned_tool_actions(
-                                db, tenant_id=deps.attempt.tenant_id, run_id=cfg.run_id, committed_step_id=snap.id, items=decision.planned_actions
-                            )
-                        }
-                    elif deps.current_step_action_ids and decision.kind != StepDecisionKind.WAIT:
-                        stale_ids = list(deps.current_step_action_ids.values())
-                        stale_rows = list(
-                            (
-                                await db.scalars(
-                                    select(RunToolAction).where(
-                                        RunToolAction.tenant_id == deps.attempt.tenant_id,
-                                        RunToolAction.run_id == cfg.run_id,
-                                        RunToolAction.id.in_(stale_ids),
-                                        RunToolAction.state == ToolActionState.PREPARED.value,
-                                        RunToolAction.is_deleted == 0,
-                                    )
-                                )
-                            ).all()
+                with harness_span(
+                    "yp.step.settle",
+                    attributes={"yp.run_id": cfg.run_id, "yp.step.decision": str(decision.kind), "yp.step.index": step_index + 1},
+                ):
+                    async with deps.sessions.begin() as db:
+                        snap = await save_step_snapshot(
+                            db,
+                            thread_id=cfg.thread_id,
+                            run_id=cfg.run_id,
+                            owner_id=cfg.owner_id,
+                            node_name=decision.commit_node_name or "model",
+                            step_index=step_index + 1,
+                            state=state,
+                            parent_checkpoint_id=last_cp_id,
+                            metadata=snapshot_meta,
+                            tenant_id=deps.attempt.tenant_id,
                         )
-                        for stale_act in stale_rows:
-                            await settle_unstarted_action(
-                                db,
-                                stale_act.id,
-                                tenant_id=deps.attempt.tenant_id,
-                                attempt=deps.attempt,
-                                outcome=ToolActionState.FAILED,
-                                auth_ref="sdk:validation_rejected",
-                                result_ref={"error": "sdk_rejected_before_dispatch"},
-                                release_budget=False,
-                            )
-                        deps.current_step_action_ids = {}
-                    await commit_run_step(
-                        db,
-                        deps.attempt,
-                        snapshot_id=snap.id,
-                        expected_prev_checkpoint_id=run_cp_id,
-                        ack_steer_ids=decision.acked_steer_ids,
-                        model_calls_delta=deltas[0],
-                        tool_calls_delta=deltas[1],
-                        total_tokens_delta=deltas[2],
-                        input_tokens_delta=deltas[3],
-                        cached_input_tokens_delta=deltas[4],
-                        output_tokens_delta=deltas[5],
-                        reasoning_tokens_delta=deltas[6],
-                    )
-                    if (decision.acked_inbox_ids or decision.acked_steer_items) and (run_obj := await db.get(AgentRun, cfg.run_id)) is not None:
-                        for ack_p in iter_run_inbox_ack_providers() if decision.acked_inbox_ids else ():
-                            await ack_p(db, run_obj, decision.acked_inbox_ids)
-                        if decision.acked_steer_items:
-                            srcs = [
-                                RunSourceRecord(
-                                    source_type="user_steering", source_id=str(i.get("id") or ""), text=str(i.get("content") or ""), run_id=cfg.run_id
+                        if decision.planned_actions:
+                            deps.current_step_action_ids = {
+                                a.tool_call_id: a.id
+                                for a in await prepare_planned_tool_actions(
+                                    db, tenant_id=deps.attempt.tenant_id, run_id=cfg.run_id, committed_step_id=snap.id, items=decision.planned_actions
                                 )
-                                for i in decision.acked_steer_items
-                            ]
-                            for listener in iter_run_source_extraction_listeners():
-                                with suppress(Exception):
-                                    await listener(db, run_obj, srcs)
-                    sigs = pop_post_commit_signals(db)
-                if sigs:
-                    await flush_post_commit_signals(deps.sessions, sigs)
-                last_cp_id = run_cp_id = snap.id
-                step_index = snap.step_index
-                if deps.on_checkpoint is not None:
-                    deps.on_checkpoint(snap.id, snap.step_index)
+                            }
+                        elif deps.current_step_action_ids and decision.kind != StepDecisionKind.WAIT:
+                            stale_ids = list(deps.current_step_action_ids.values())
+                            stale_rows = list(
+                                (
+                                    await db.scalars(
+                                        select(RunToolAction).where(
+                                            RunToolAction.tenant_id == deps.attempt.tenant_id,
+                                            RunToolAction.run_id == cfg.run_id,
+                                            RunToolAction.id.in_(stale_ids),
+                                            RunToolAction.state == ToolActionState.PREPARED.value,
+                                            RunToolAction.is_deleted == 0,
+                                        )
+                                    )
+                                ).all()
+                            )
+                            for stale_act in stale_rows:
+                                await settle_unstarted_action(
+                                    db,
+                                    stale_act.id,
+                                    tenant_id=deps.attempt.tenant_id,
+                                    attempt=deps.attempt,
+                                    outcome=ToolActionState.FAILED,
+                                    auth_ref="sdk:validation_rejected",
+                                    result_ref={"error": "sdk_rejected_before_dispatch"},
+                                    release_budget=False,
+                                )
+                            deps.current_step_action_ids = {}
+                        await commit_run_step(
+                            db,
+                            deps.attempt,
+                            snapshot_id=snap.id,
+                            expected_prev_checkpoint_id=run_cp_id,
+                            ack_steer_ids=decision.acked_steer_ids,
+                            model_calls_delta=deltas[0],
+                            tool_calls_delta=deltas[1],
+                            total_tokens_delta=deltas[2],
+                            input_tokens_delta=deltas[3],
+                            cached_input_tokens_delta=deltas[4],
+                            output_tokens_delta=deltas[5],
+                            reasoning_tokens_delta=deltas[6],
+                        )
+                        if (decision.acked_inbox_ids or decision.acked_steer_items) and (run_obj := await db.get(AgentRun, cfg.run_id)) is not None:
+                            for ack_p in iter_run_inbox_ack_providers() if decision.acked_inbox_ids else ():
+                                await ack_p(db, run_obj, decision.acked_inbox_ids)
+                            if decision.acked_steer_items:
+                                srcs = [
+                                    RunSourceRecord(
+                                        source_type="user_steering", source_id=str(i.get("id") or ""), text=str(i.get("content") or ""), run_id=cfg.run_id
+                                    )
+                                    for i in decision.acked_steer_items
+                                ]
+                                for listener in iter_run_source_extraction_listeners():
+                                    with suppress(Exception):
+                                        await listener(db, run_obj, srcs)
+                        sigs = pop_post_commit_signals(db)
+                    if sigs:
+                        await flush_post_commit_signals(deps.sessions, sigs)
+                    last_cp_id = run_cp_id = snap.id
+                    step_index = snap.step_index
+                    if deps.on_checkpoint is not None:
+                        deps.on_checkpoint(snap.id, snap.step_index)
                 if decision.kind == StepDecisionKind.PROPOSE_COMPLETE and decision.guard_checked:
                     return LoopOutcome(last_cp_id, list(state.messages), state, step_index)
         return LoopOutcome(last_cp_id, list(state.messages), state, step_index)
