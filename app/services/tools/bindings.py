@@ -24,7 +24,7 @@ from app.core.security import ExecutionPrincipal, build_execution_principal_from
 from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun
+from app.models.run import AgentRun, RunStepSnapshot
 import app.services.auth.authorization as _az
 from app.services.auth.authorization import (
     RunAccessTierProvider as RunAccessTierProvider,
@@ -319,6 +319,9 @@ class ResolvedToolset:
     interrupt_on: dict[str, bool] = field(default_factory=dict)
     deferred_tool_names: frozenset[str] = frozenset()
     aliases: dict[str, str] = field(default_factory=dict)
+
+    def snapshot_bindings(self) -> dict[str, Any]:
+        return _az.snapshot_tool_bindings({name: spec.binding for name, spec in self.tool_specs.items()})
 
     @property
     def has_file_read_tool(self) -> bool:
@@ -624,6 +627,20 @@ async def resolve_run_toolset(
         return finalize_resolved_toolset(tools=[], interrupt_on={}, settings=settings)
     try:
         resolved = await resolve_tools(db, run)
+        if run.checkpoint_id:
+            metadata = await db.scalar(
+                select(RunStepSnapshot.metadata_json).where(
+                    RunStepSnapshot.tenant_id == run.tenant_id,
+                    RunStepSnapshot.run_id == run.id,
+                    RunStepSnapshot.step_index == 0,
+                    RunStepSnapshot.node_name == "input",
+                    RunStepSnapshot.is_deleted == 0,
+                )
+            )
+            if metadata and "tool_bindings" in metadata:
+                specs = resolved.tool_specs
+                bindings = _az.restore_tool_bindings(metadata["tool_bindings"], {n: spec.binding for n, spec in specs.items()})
+                resolved = replace(resolved, tool_specs={n: replace(spec, binding=bindings[n]) for n, spec in specs.items()})
         return "runtime_error" if (resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities)) else resolved
     except Exception as exc:
         logger.warning("解析运行工具集失败 run_id={} error_type={}", run.id, type(exc).__name__)

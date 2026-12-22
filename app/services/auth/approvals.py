@@ -38,6 +38,7 @@ from app.models.governance import ApprovalTicket, Role, RoleBinding
 from app.models.run import AgentRun
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, TenantMember
 from app.schemas.governance import ApprovalTicketOut
+from app.services.auth.delegation import ToolBinding
 from app.services.auth.grants import list_layer_resource_grants, parse_optional_expires_at, sync_layer_grants, validate_grantee_in_tenant
 from app.services.auth.hooks import (
     get_asset_publication_adapter,
@@ -504,11 +505,6 @@ def _action_scope(p: ExecutionPrincipal) -> str:
     return f"{sc.scope_kind}:{sc.space_id or sc.project_id or sc.automation_id or sc.parent_run_id or p.run_owner_id}"
 
 
-def _version_stem(bver: str) -> str:
-    parts = bver.split(":")
-    return ":".join(parts[:3]) if len(parts) >= 4 else bver
-
-
 def build_action_binding_payload(
     spec: Any | None,
     *,
@@ -602,17 +598,23 @@ def validate_approved_action_binding(
 
 
 def verify_action_approval_evidence(
-    evidence: ApprovedActionEvidence, *, spec: Any | None, principal: ExecutionPrincipal, args_digest: str, now: datetime | None = None
+    evidence: ApprovedActionEvidence,
+    *,
+    spec: Any | None = None,
+    binding: ToolBinding | None = None,
+    principal: ExecutionPrincipal,
+    args_digest: str,
+    now: datetime | None = None,
 ) -> bool:
     ev_ctx = (evidence.tenant_id, evidence.principal_fingerprint, evidence.args_digest, evidence.action_scope)
     if ev_ctx != (principal.tenant_id, principal.fingerprint(), args_digest, _action_scope(principal)):
         return False
-    if spec is not None:
-        lb = spec.binding
-        bver = lb.binding_version or f"{lb.resource_type or 'builtin'}:{spec.name}:v1"
+    lb = spec.binding if spec is not None else binding
+    if lb is not None:
+        bver = lb.binding_version or f"{lb.resource_type or 'builtin'}:{lb.tool_name}:v1"
         cred = lb.credential_ref if lb.credential_ref is not None else f"principal:{principal.effective_principal_id}"
-        same = (evidence.tool_name, _version_stem(evidence.binding_version), evidence.resource_type, evidence.resource_id, evidence.credential_ref)
-        if same != (spec.name, _version_stem(bver), lb.resource_type, lb.resource_id, cred):
+        same = (evidence.tool_name, evidence.binding_version, evidence.resource_type, evidence.resource_id, evidence.credential_ref)
+        if same != (lb.tool_name, bver, lb.resource_type, lb.resource_id, cred):
             return False
     return validate_action_binding_expiry({"expires_at": evidence.expires_at}, now=now)
 
@@ -660,7 +662,7 @@ def _is_v2_grant(item: Any) -> bool:
 def _grant_matches(saved: Mapping[str, Any], cand: Mapping[str, Any]) -> bool:
     exact = ("grant_schema_version", "tool_name", "resource_type", "resource_id", "tenant_id", "principal_fingerprint", "credential_ref", "boundary")
     both = _is_v2_grant(saved) and _is_v2_grant(cand) and all(saved.get(k) == cand.get(k) for k in exact)
-    return both and _version_stem(str(saved["binding_version"])) == _version_stem(str(cand["binding_version"]))
+    return both and saved["binding_version"] == cand["binding_version"]
 
 
 async def _candidates(db: AsyncSession, run: AgentRun, active: RunRuntimeSettings) -> dict[str, dict]:

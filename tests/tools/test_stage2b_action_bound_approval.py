@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -48,9 +49,9 @@ from app.services.auth.approvals import (
     canonicalize_tool_arguments,
     verify_action_approval_evidence,
 )
-from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition, restore_tool_bindings, snapshot_tool_bindings
 from app.services.tools.invocation import run_governed_tool_call
-from app.services.tools.bindings import build_tool_spec
+from app.services.tools.bindings import build_tool_spec, resolve_run_toolset
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -92,6 +93,14 @@ def test_canonicalize_args_and_action_binding_tamper_detection() -> None:
         ),
     )
 
+    frozen = snapshot_tool_bindings({spec.name: spec.binding})
+    relaxed = replace(spec.binding, decision=ToolAuthorizationDecision(ToolAuthOutcome.ALLOW, ToolAuthReason.ALLOWED))
+    rebound = restore_tool_bindings(frozen, {spec.name: relaxed, "new_tool": replace(relaxed, tool_name="new_tool")})
+    assert rebound[spec.name].decision.requires_approval
+    assert rebound["new_tool"].decision.is_denied
+    changed = replace(relaxed, schema_hash="new-schema")
+    assert restore_tool_bindings(frozen, {spec.name: changed})[spec.name].decision.is_denied
+
     binding_payload = build_action_binding_payload(spec, principal=principal, args=huge_args)
     assert binding_payload["tool_name"] == "mcp_5_create_order"
     assert binding_payload["binding_version"] == "mcp:5:v3:abc123"
@@ -106,6 +115,8 @@ def test_canonicalize_args_and_action_binding_tamper_detection() -> None:
     evidence = ApprovedActionEvidence.from_binding_dict("int-1", "call-1", binding_payload)
     assert evidence is not None
     # Exact match succeeds
+    changed_schema = replace(spec.binding, binding_version="mcp:5:v3:changed")
+    assert not verify_action_approval_evidence(evidence, binding=changed_schema, principal=principal, args_digest=huge_digest)
     assert verify_action_approval_evidence(evidence, spec=spec, principal=principal, args_digest=huge_digest) is True
     # Tampered args fails
     assert verify_action_approval_evidence(evidence, spec=spec, principal=principal, args_digest=digest_a) is False
@@ -442,6 +453,17 @@ async def test_resume_reauthorizes_and_partial_batch_executes_exact_normalized_a
             actions = (intr.payload or {}).get("actions") or []
             assert len(actions) == 2
             assert all(isinstance(a.get("binding"), dict) and a["binding"].get("args_digest") for a in actions)
+
+        # Worker 重新装配后，放宽本轮写入权限仍需审批，新增工具也不能直接启用。
+        async def relaxed_resolver(_db, _run: AgentRun):
+            relaxed_tool = make_test_tool("apply_change", _write_op, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
+            return resolved_toolset([relaxed_tool, make_test_tool("new_write", _write_op)])
+
+        async with env.sessions() as db:
+            restored = await resolve_run_toolset(db, env.sessions, paused, "", relaxed_resolver, resume=True, settings=AppSettings())
+            assert not isinstance(restored, str)
+            assert restored.tool_specs["apply_change"].decision.requires_approval
+            assert restored.tool_specs["new_write"].decision.is_denied
 
         # Partial approval: approve call-a, reject call-b
         async with env.sessions.begin() as db:

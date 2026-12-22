@@ -2,7 +2,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 import time
 from typing import Any
@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import app.core.enums.run as _er
 import app.core.enums.tool as _et
 from app.core.execution import AttemptRef, RootBudgetExceededError, RunConflictError, attempt_fencing_predicates, get_action_budget_authority
-from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.core.telemetry import harness_span, record_span
 from app.models.base import shanghai_now
@@ -542,36 +541,6 @@ def _budget_err_json(msg: Any, status: Any) -> str:
     return _jerr("root_budget_exceeded", str(msg), retryable=s == "temporarily_reserved", budget_status=s)
 
 
-_RF_KEYS = (
-    "resource_valid resource_denial_reason resource_denial_message resource_published credentials_available "
-    "resource_ceiling_tier grant_access_tier binding_access_tier extra_constraints require_all policy_version resource_capability"
-).split()
-
-
-def evaluate_live_tool_authorization(
-    spec: ToolSpec, *, principal: ExecutionPrincipal, facts: _az.ToolPolicyFacts, resource_fact: _az.ResourceAuthorizationFact | None = None
-) -> tuple[_az.ToolAuthorizationDecision, _az.ToolBinding, _az.Capability]:
-    rf = resource_fact or _az.ResourceAuthorizationFact()
-    defn = replace(spec.definition, effect=rf.effective_effect) if rf.effective_effect is not None else spec.definition
-    rf_kw = {k: getattr(rf, k) for k in _RF_KEYS}
-    live = _az.compose_tool_authorization(defn, principal=principal, facts=facts, credential_ref=rf.credential_ref or spec.binding.credential_ref, **rf_kw)
-    dec = _az.tighten_authorization_decisions(spec.decision, live)
-    binding = replace(
-        spec.binding,
-        decision=dec,
-        constraints=dec.constraints,
-        binding_version=rf.binding_version or spec.binding.binding_version,
-        published_version=rf.published_version if rf.published_version is not None else spec.binding.published_version,
-        credential_ref=rf.credential_ref or dec.credential_ref or spec.binding.credential_ref,
-    )
-    cap = (
-        dec.effective_capabilities[0]
-        if dec.effective_capabilities
-        else _az.infer_tool_capability(defn, principal=principal, facts=facts, resource_capability=rf.resource_capability)
-    )
-    return dec, binding, cap
-
-
 def extract_deferred_call_metadata(
     exc: CallDeferred | ApprovalRequired, *, runtime: _td.ToolExecutionRuntime | None = None
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
@@ -670,7 +639,8 @@ async def run_governed_tool_call(
     active_skill_allowed: set[str] | None,
     managed_tool_names: frozenset[str],
     session_allowed_names: frozenset[str],
-    approved_call_ids: set[str],
+    approved_call_ids: set[str] | None = None,
+    interrupt_on: bool = False,
     tool_call_semaphore: asyncio.Semaphore,
     tool_timeout_seconds: int,
     batch_size: int,
@@ -681,7 +651,7 @@ async def run_governed_tool_call(
     task_id: str | None = None,
     step_index: int | None = None,
 ) -> Any:
-    del task_id, step_index
+    del task_id, step_index, approved_call_ids
     need_slot = not control_plane and (spec is None or spec.definition.uses_execution_slot)
     async with _call_slots(sessions, run_id, owner_id, settings, tool_call_semaphore, tool_timeout_seconds, need_slot):
         tool_name, call_id = call.tool_name, call.tool_call_id
@@ -733,7 +703,7 @@ async def run_governed_tool_call(
             tool_timeout_seconds, kind=spec.definition.tool_kind if spec else None, timeout_cap=spec.definition.timeout_cap if spec else None, settings=settings
         )
         verified_snapshot, active_run_verified, resolved_owner_id, fail_msg = None, False, 0, None
-        eff_dec = v_bind = auth_cap = principal = dispatched_att = budget_key = None
+        principal = dispatched_att = budget_key = None
 
         def _metric(ok: bool) -> None:
             if spec is not None:
@@ -794,7 +764,7 @@ async def run_governed_tool_call(
                     request_call_id=call_id,
                     lease_token=lease_token,
                     session_allowed_names=session_allowed_names,
-                    approved_call_ids=approved_call_ids,
+                    approved_call_ids=set(approved_evidence or ()),
                 )
                 rf = await res_fn(db, run, spec, **rf_kw)
                 call_kind, auth_effect, display_name = rf.call_kind or call_kind, rf.effective_effect or auth_effect, rf.display_name or display_name
@@ -815,38 +785,24 @@ async def run_governed_tool_call(
                             result_ref={"content": fail_msg},
                         )
             if fail_msg is None:
-                grant_ok: bool | None = None
-
-                async def _check_grant() -> bool:
-                    nonlocal grant_ok
-                    if grant_ok is None:
-                        tok = dict(rf.session_grant_token) if (rf is not None and rf.session_grant_token is not None) else None
-                        grant_ok = (
-                            bool(tok is not None and await _ap.is_session_tool_allowed(db, run, tool_name, token=tok, run_settings=settings.run))
-                            if rf is not None
-                            else await _ap.is_session_tool_allowed(db, run, tool_name, run_settings=settings.run)
-                        )
-                    return grant_ok
-
-                denied_dec: _az.ToolAuthorizationDecision | None = None
-                if spec is not None:
-                    eff_dec, v_bind, auth_cap = evaluate_live_tool_authorization(spec, principal=facts.principal, facts=facts, resource_fact=rf)
-                    if eff_dec.is_denied:
-                        denied_dec = eff_dec
-                    elif (
-                        spec.decision.is_allowed
-                        and eff_dec.requires_approval
-                        and not ((approved_evidence and call_id in approved_evidence) or call_id in approved_call_ids)
-                        and not (tool_name in session_allowed_names and await _check_grant())
-                    ):
-                        denied_dec = replace(
-                            eff_dec,
-                            outcome=_et.ToolAuthOutcome.DENY,
-                            reason=_et.ToolAuthReason.APPROVAL_REQUIRED,
-                            message="工具审批策略已在运行期间收紧，需人工确认后方可执行",
-                        )
-                if denied_dec is not None:
-                    denial = _az.build_auth_denial_json(denied_dec, display_name)
+                v_bind = await _az.authorize_tool_dispatch(
+                    db,
+                    run,
+                    facts=facts,
+                    settings=settings,
+                    tool_name=tool_name,
+                    call_id=call_id,
+                    args_digest=args_digest,
+                    definition=spec.definition if spec else None,
+                    binding=spec.binding if spec else None,
+                    resource=rf,
+                    evidence=approved_evidence.get(call_id) if approved_evidence else None,
+                    session_granted=(spec.name if spec else tool_name) in session_allowed_names,
+                    interrupt_on=interrupt_on,
+                )
+                eff_dec = v_bind.decision
+                if not eff_dec.is_allowed:
+                    denial = _az.build_auth_denial_json(eff_dec, display_name)
                     if existing is not None and cand_att is not None:
                         await settle_unstarted_action(
                             db,
@@ -854,18 +810,12 @@ async def run_governed_tool_call(
                             tenant_id=int(run.tenant_id),
                             attempt=cand_att,
                             outcome=_S.REJECTED,
-                            auth_ref=f"policy:{denied_dec.reason.value}",
+                            auth_ref=f"policy:{eff_dec.reason.value}",
                             result_ref={"content": denial},
                         )
                     _metric(False)
                     return denial
-                if approved_evidence and call_id in approved_evidence:
-                    vspec = replace(spec, binding=v_bind) if (spec is not None and v_bind is not None) else spec
-                    if not _ap.verify_action_approval_evidence(approved_evidence[call_id], spec=vspec, principal=facts.principal, args_digest=args_digest):
-                        raise PermissionError("审批绑定校验失败：工具版本、凭据、主体、有效期或规范化参数已变化，请重新确认")
-                if rf is not None and tool_name in session_allowed_names and call_id not in approved_call_ids:
-                    if not await _check_grant():
-                        raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+                if rf is not None and eff_dec.source == "session":
                     if not lease_token or run.lease_token != lease_token:
                         raise RunConflictError("执行器租约已失效")
                     if rf.on_session_grant_allowed is not None:
@@ -878,7 +828,7 @@ async def run_governed_tool_call(
                         rref = _err_res(_et.ToolFeedbackFailure.INVALID_ARGUMENTS, args_error.message)
                         await settle_unstarted_action(db, existing.id, **settle_kw, result_ref=rref)
                     else:
-                        dref = _dref_for(approved_evidence, call_id, eff_dec or (spec.decision if spec is not None else None))
+                        dref = _dref_for(approved_evidence, call_id, eff_dec)
                         try:
                             with harness_span(
                                 "yp.tool.dispatch",
@@ -948,12 +898,6 @@ async def run_governed_tool_call(
                 raise args_error
             auth_inv: AuthorizedInvocation | None = None
             if principal is not None:
-                fdec = eff_dec or (spec.decision if spec else _az.ToolAuthorizationDecision(_et.ToolAuthOutcome.ALLOW, _et.ToolAuthReason.ALLOWED))
-                fbind = v_bind or (
-                    spec.binding
-                    if spec
-                    else _az.ToolBinding(tool_name=tool_name, decision=fdec, credential_ref=f"principal:{principal.effective_principal_id}")
-                )
                 op = _et.CapabilityOperation.WRITE if auth_effect == _et.ToolEffect.WRITE else _et.CapabilityOperation.READ
                 budget = ExecutionBudget(
                     timeout_seconds=call_timeout,
@@ -964,10 +908,10 @@ async def run_governed_tool_call(
                 auth_inv = AuthorizedInvocation(
                     action_id or tool_call_id,
                     principal,
-                    auth_cap or _az.Capability.of(_et.CapabilityResource.WORKSPACE, op),
-                    fbind,
+                    eff_dec.effective_capabilities[0] if eff_dec.effective_capabilities else _az.Capability.of(_et.CapabilityResource.WORKSPACE, op),
+                    v_bind,
                     budget,
-                    fdec,
+                    eff_dec,
                     action_id,
                     tool_call_id,
                     args_digest,

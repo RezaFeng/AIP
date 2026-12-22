@@ -5,9 +5,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from pydantic import TypeAdapter
 from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +16,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode as _eff_ws
 from app.core.enums.governance import PermissionCode, ResourceType
 from app.core.enums.run import RunCallKind, RunTriggerSource
-from app.core.enums.tool import ACCESS_TIER_RANK, CapabilityOperation, ToolApprovalMode, ToolAuthReason, ToolEffect, narrow_access_tier
+from app.core.enums.tool import ACCESS_TIER_RANK, CapabilityOperation, ToolApprovalMode, ToolAuthOutcome, ToolAuthReason, ToolEffect, narrow_access_tier
 from app.core.registry import PluginRegistry
 from app.core.security import ExecutionPrincipal, build_actor_context, build_execution_principal_from_run
 from app.core.settings import AppSettings
@@ -25,6 +26,7 @@ from app.models.auth import Admin
 from app.models.governance import ResourceGrant
 from app.models.run import AgentRun
 from app.models.tenant import Tenant
+from app.services.auth.approvals import ApprovedActionEvidence, is_session_tool_allowed, verify_action_approval_evidence
 from app.services.auth.delegation import (
     ArtifactPublishLimits as ArtifactPublishLimits,
     Capability as Capability,
@@ -486,3 +488,137 @@ async def resolve_live_artifact_publish_policy(
     }
     kw |= {"policy_facts": facts, "explicit_limits": explicit_limits, "max_single_bytes": ms, "max_total_bytes": mt, "max_file_count": mc}
     return LiveArtifactPublishPolicy(True, resolve_artifact_publish_limits(**kw), policy_facts=facts)
+
+
+def evaluate_tool_binding(
+    definition: ToolDefinition,
+    binding: ToolBinding,
+    facts: ToolPolicyFacts,
+    *,
+    resource: ResourceAuthorizationFact | None = None,
+    interrupt_on: bool = False,
+) -> ToolBinding:
+    """批量审批预判与派发共用规则。派发时纳入资源域实时事实。"""
+    rf = resource or ResourceAuthorizationFact(extra_constraints=binding.constraints)
+    if rf.effective_effect is not None:
+        definition = replace(definition, effect=rf.effective_effect)
+    live = compose_tool_authorization(
+        definition,
+        principal=facts.principal,
+        facts=facts,
+        resource_valid=rf.resource_valid,
+        resource_denial_reason=rf.resource_denial_reason,
+        resource_denial_message=rf.resource_denial_message,
+        resource_published=rf.resource_published,
+        credentials_available=rf.credentials_available,
+        resource_ceiling_tier=rf.resource_ceiling_tier,
+        grant_access_tier=rf.grant_access_tier,
+        binding_access_tier=rf.binding_access_tier,
+        extra_constraints=rf.extra_constraints,
+        require_all=rf.require_all,
+        policy_version=rf.policy_version,
+        resource_capability=rf.resource_capability,
+        credential_ref=rf.credential_ref or binding.credential_ref,
+    )
+    decision = tighten_authorization_decisions(binding.decision, live)
+    if interrupt_on and decision.is_allowed:
+        decision = replace(decision, outcome=ToolAuthOutcome.REQUIRE_APPROVAL, reason=ToolAuthReason.APPROVAL_REQUIRED)
+    return replace(
+        binding,
+        decision=decision,
+        constraints=decision.constraints,
+        binding_version=rf.binding_version or binding.binding_version,
+        published_version=rf.published_version if rf.published_version is not None else binding.published_version,
+        credential_ref=rf.credential_ref or decision.credential_ref or binding.credential_ref,
+    )
+
+
+def preview_tool_approval(
+    definition: ToolDefinition | None,
+    binding: ToolBinding | None,
+    facts: ToolPolicyFacts,
+    *,
+    interrupt_on: bool,
+    session_granted: bool,
+) -> ToolAuthOutcome:
+    """只决定 SDK 是否需要暂停批次。资源可用性在派发时实时复核。"""
+    if definition is not None and binding is not None:
+        decision = evaluate_tool_binding(definition, binding, facts, interrupt_on=interrupt_on).decision
+        if decision.is_denied and decision.reason in (ToolAuthReason.DENY_UNAPPROVED, ToolAuthReason.UNATTENDED_POLICY_EXCEEDS_GRANT):
+            return ToolAuthOutcome.DENY
+        interrupt_on = decision.requires_approval
+    return ToolAuthOutcome.REQUIRE_APPROVAL if interrupt_on and not session_granted else ToolAuthOutcome.ALLOW
+
+
+async def authorize_tool_dispatch(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    facts: ToolPolicyFacts,
+    settings: AppSettings,
+    tool_name: str,
+    call_id: str,
+    args_digest: str,
+    definition: ToolDefinition | None,
+    binding: ToolBinding | None,
+    resource: ResourceAuthorizationFact | None,
+    evidence: ApprovedActionEvidence | None,
+    session_granted: bool,
+    interrupt_on: bool,
+) -> ToolBinding:
+    """执行前统一裁决。显式拒绝优先，审批只确认当前主体获准的动作。"""
+    if definition is not None and binding is not None:
+        binding = evaluate_tool_binding(definition, binding, facts, resource=resource, interrupt_on=interrupt_on)
+    else:
+        decision = (
+            ToolAuthorizationDecision(ToolAuthOutcome.REQUIRE_APPROVAL, ToolAuthReason.APPROVAL_REQUIRED)
+            if interrupt_on
+            else ToolAuthorizationDecision(ToolAuthOutcome.ALLOW, ToolAuthReason.ALLOWED)
+        )
+        binding = ToolBinding(tool_name, decision, credential_ref=f"principal:{facts.principal.effective_principal_id}")
+    decision = binding.decision
+    if decision.is_denied:
+        return binding
+    if evidence is not None:
+        if evidence.call_id != call_id or not verify_action_approval_evidence(evidence, binding=binding, principal=facts.principal, args_digest=args_digest):
+            raise PermissionError("审批绑定校验失败：工具版本、凭据、主体、有效期或规范化参数已变化，请重新确认")
+        source = "interrupt"
+    elif session_granted:
+        token = resource.session_grant_token if resource else None
+        if (resource and token is None) or not await is_session_tool_allowed(
+            db, run, binding.tool_name, token=dict(token) if token is not None else None, run_settings=settings.run
+        ):
+            raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+        source = "session"
+    else:
+        return binding
+    return replace(binding, decision=replace(decision, outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED, source=source))
+
+
+# 仅首个输入检查点保存，沿用现有强类型绑定和能力交集。
+_RUN_TOOL_BINDINGS = TypeAdapter(dict[str, ToolBinding])
+
+
+def snapshot_tool_bindings(bindings: dict[str, ToolBinding]) -> dict[str, Any]:
+    return _RUN_TOOL_BINDINGS.dump_python(bindings, mode="json", exclude={"__all__": {"decision": {"audit_context"}}})
+
+
+def restore_tool_bindings(raw: object, current: Mapping[str, ToolBinding]) -> dict[str, ToolBinding]:
+    frozen = _RUN_TOOL_BINDINGS.validate_python(raw)
+    restored = {}
+    for name, binding in current.items():
+        previous = frozen.get(name)
+        if previous is None or (
+            previous.tool_name,
+            previous.resource_type,
+            previous.resource_id,
+            previous.binding_version,
+            previous.schema_hash,
+        ) != (binding.tool_name, binding.resource_type, binding.resource_id, binding.binding_version, binding.schema_hash):
+            decision = replace(
+                binding.decision, outcome=ToolAuthOutcome.DENY, reason=ToolAuthReason.RESOURCE_UNBOUND, message="工具未在本轮授权或定义已变更，请重新发起任务"
+            )
+        else:
+            decision = tighten_authorization_decisions(previous.decision, binding.decision)
+        restored[name] = replace(binding, decision=decision, constraints=decision.constraints)
+    return restored

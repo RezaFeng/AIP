@@ -145,8 +145,10 @@ def _open_leaf_read_sync(base_dir: Path, clean_rel: str, *, root_label: str, max
         st = os.fstat(fd)
         if _is_dir(st.st_mode):
             raise IsADirectoryError(f"/{root_label}/{clean_rel}")
-        if not _is_reg(st.st_mode) or (max_bytes is not None and st.st_size > max_bytes):
-            raise ValueError(f"目标非常规文件或超出上限：{clean_rel}")
+        if not _is_reg(st.st_mode):
+            raise ValueError(f"目标非常规文件：{clean_rel}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f"文件超出上限 {max_bytes} B：{clean_rel}")
         if not (resolved := (resolved_base / clean_rel).resolve()).is_relative_to(resolved_base):
             raise ValueError(f"路径超出 /{root_label} 允许边界：{clean_rel}")
         return fd, resolved

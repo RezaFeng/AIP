@@ -56,7 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.context_budget import DEFAULT_COMPACTION_POLICY
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState, ToolActionState
-from app.core.enums.tool import ToolAuthReason
+from app.core.enums.tool import ToolAuthOutcome, ToolAuthReason
 from app.core.telemetry import harness_span
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
@@ -73,7 +73,7 @@ from app.services.auth.approvals import (
     build_action_binding_payload,
     canonicalize_tool_arguments,
 )
-from app.services.auth.authorization import compose_tool_authorization, resolve_run_policy_facts, tighten_authorization_decisions
+from app.services.auth.authorization import preview_tool_approval, resolve_run_policy_facts
 from app.services.harness.decisions import (
     DriverStepInput,
     LoopOutcome,
@@ -723,7 +723,6 @@ class HarnessDeps:
     pending_inbox_ids: list[str] = field(default_factory=list)
     acked_inbox_ids: set[str] = field(default_factory=set)
     acked_inbox_seq: int = 0
-    approved_call_ids: set[str] = field(default_factory=set)
     approved_evidence: dict[str, ApprovedActionEvidence] = field(default_factory=dict)
     current_step_action_ids: dict[str, str] = field(default_factory=dict)
     current_model_step: int = 0
@@ -874,8 +873,10 @@ async def _evaluate_action_batch_approval(
             return deps._approval_batch[1], deps._approval_batch[2]
         async with deps.sessions() as db:
             cur = await db.get(AgentRun, deps.run_config.run_id)
-            deps.session_allowed_names = frozenset(await allowed_session_tools(db, cur, run_settings=deps.settings.run) if cur is not None else {})
-            live_facts = await resolve_run_policy_facts(db, cur, settings=deps.settings, skip_agent_access=True) if cur is not None else None
+            if cur is None:
+                raise RunConflictError("运行不存在")
+            deps.session_allowed_names = frozenset(await allowed_session_tools(db, cur, run_settings=deps.settings.run))
+            live_facts = await resolve_run_policy_facts(db, cur, settings=deps.settings, skip_agent_access=True)
         interrupt_on, specs, aliases, approval_ids, denied_ids = (
             deps.resolved_toolset.interrupt_on,
             deps.resolved_toolset.tool_specs,
@@ -884,25 +885,24 @@ async def _evaluate_action_batch_approval(
             set(),
         )
         for tc in action_calls:
-            if tc.tool_call_id in deps.approved_call_ids:
+            if tc.tool_call_id in deps.approved_evidence:
                 continue
             name = aliases.get(tc.tool_name, tc.tool_name)
             _, tc_digest, _ = canonicalize_tool_arguments(tc.args_as_dict())
             if _is_blocked_unconfirmed_write(deps, tc, name, tc_digest):
                 approval_ids.add(tc.tool_call_id)
                 continue
-            spec, allowed = specs.get(name) or specs.get(tc.tool_name), tc.tool_name in deps.session_allowed_names or name in deps.session_allowed_names
-            if spec is not None and live_facts is not None:
-                eff = tighten_authorization_decisions(
-                    spec.decision,
-                    compose_tool_authorization(spec.definition, principal=live_facts.principal, facts=live_facts, extra_constraints=spec.binding.constraints),
-                )
-                if eff.is_denied:
-                    if not allowed and eff.reason in (ToolAuthReason.DENY_UNAPPROVED, ToolAuthReason.UNATTENDED_POLICY_EXCEEDS_GRANT):
-                        denied_ids.add(tc.tool_call_id)
-                elif (eff.requires_approval or interrupt_on.get(tc.tool_name) or interrupt_on.get(name)) and not allowed:
-                    approval_ids.add(tc.tool_call_id)
-            elif (interrupt_on.get(tc.tool_name) or interrupt_on.get(name)) and not allowed:
+            spec = specs.get(name) or specs.get(tc.tool_name)
+            outcome = preview_tool_approval(
+                spec.definition if spec else None,
+                spec.binding if spec else None,
+                live_facts,
+                interrupt_on=bool(interrupt_on.get(tc.tool_name) or interrupt_on.get(name)),
+                session_granted=name in deps.session_allowed_names,
+            )
+            if outcome == ToolAuthOutcome.DENY:
+                denied_ids.add(tc.tool_call_id)
+            elif outcome == ToolAuthOutcome.REQUIRE_APPROVAL:
                 approval_ids.add(tc.tool_call_id)
         res = (frozenset(approval_ids), frozenset(denied_ids))
         deps._approval_batch = (batch_key, *res)
@@ -928,12 +928,13 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         del tool_def
         if (deps := ctx.deps).fenced:
             raise RunConflictError("运行已失去执行权，停止执行工具调用")
-        spec, is_ctrl = deps.resolved_toolset.tool_specs.get(call.tool_name), deps.is_control_tool(call.tool_name)
+        tools = deps.resolved_toolset
+        name = tools.aliases.get(call.tool_name, call.tool_name)
+        spec, is_ctrl = tools.tool_specs.get(name) or tools.tool_specs.get(call.tool_name), deps.is_control_tool(call.tool_name)
         last_resp = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
         all_calls = last_resp.tool_calls if last_resp is not None else [call]
         action_calls = [tc for tc in all_calls if not deps.is_control_tool(tc.tool_name)]
         verified = bool(ctx.tool_call_approved and call.tool_call_id in deps.approved_evidence)
-        deps.approved_call_ids.add(call.tool_call_id) if verified else (deps.approved_call_ids.discard(call.tool_call_id) if ctx.tool_call_approved else None)
         if not is_ctrl:
             with harness_span(
                 "yp.tool.admission",
@@ -974,8 +975,8 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
             active_skill_allowed=set(sa) if (sa := deps.active_skill_allowed()) is not None else None,
             managed_tool_names=deps.managed_tool_names,
             session_allowed_names=deps.session_allowed_names,
-            approved_call_ids=deps.approved_call_ids,
-            approved_evidence=deps.approved_evidence,
+            interrupt_on=bool(tools.interrupt_on.get(name) or tools.interrupt_on.get(call.tool_name)),
+            approved_evidence=deps.approved_evidence if verified else None,
             action_id=deps.current_step_action_ids.get(call.tool_call_id),
             tool_call_semaphore=deps.tool_call_semaphore or asyncio.Semaphore(8),
             tool_timeout_seconds=deps.tool_timeout_seconds,
@@ -1033,7 +1034,6 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
                 str(raw_decs[idx] if idx < len(raw_decs) else "reject") == "approve"
                 and (ev := ApprovedActionEvidence.from_binding_dict(interrupt.id, cid, act.get("binding"))) is not None
             ):
-                deps.approved_call_ids.add(cid)
                 deps.approved_evidence[cid], approvals[cid] = ev, ToolApproved()
                 if isinstance(aid, str) and aid:
                     updates.append((aid, True, f"interrupt:{interrupt.id}", None))

@@ -243,7 +243,7 @@ async def _try_heal_safe_read(ctx: RunExecutionContext, tc: ToolCallPart, planne
             active_skill_allowed=None,
             managed_tool_names=frozenset(tb.tool_specs) | frozenset(tb.interrupt_on),
             session_allowed_names=ctx.session_allowed_names,
-            approved_call_ids=set(),
+            interrupt_on=bool(tb.interrupt_on.get(tc.tool_name)),
             approved_evidence={},
             action_id=None,
             tool_call_semaphore=asyncio.Semaphore(4),
@@ -505,7 +505,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 state=state,
                 lease_token=ctx.lease_token,
                 parent_checkpoint_id=parent_cp_id,
-                metadata=ctx.runtime_config.snapshot_metadata(),
+                metadata={**ctx.runtime_config.snapshot_metadata(), "tool_bindings": ctx.resolved_toolset.snapshot_bindings()},
                 tenant_id=ctx.attempt.tenant_id,
             )
             await commit_run_step(db, ctx.attempt, snapshot_id=init_snap.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
