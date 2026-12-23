@@ -2,17 +2,12 @@ ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 
 FROM ${PYTHON_IMAGE} AS py-deps
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update -o Acquire::Retries=3 \
-    && apt-get install -y --no-install-recommends -o Acquire::Retries=3 binutils \
-    && rm -rf /var/lib/apt/lists/*
 COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --no-compile -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt \
     && find /usr/local/lib/python3.12/site-packages -maxdepth 4 -type d -name 'tests' -exec rm -rf {} + \
     && find /usr/local/lib/python3.12/site-packages -type d -name '__pycache__' -exec rm -rf {} + \
     && find /usr/local/lib/python3.12/site-packages -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete \
-    && find /usr/local/lib/python3.12/site-packages -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true \
     && python -c "import numpy, pandas, scipy, matplotlib, PIL, openpyxl, docx, pptx, reportlab, fitz, pdfplumber, bs4, httpx, requests, yaml"
 
 FROM ${PYTHON_IMAGE} AS rootfs-prep

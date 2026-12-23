@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && find /app/.venv/lib/python3.12/site-packages -maxdepth 3 -type d -name 'tests' -exec rm -rf {} + \
     && find /app/.venv -type d -name '__pycache__' -exec rm -rf {} + \
     && find /app/.venv -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete \
-    && find /app/.venv -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true \
+    && (find /app/.venv -type f -name '*.so*' ! -path '*/*.libs/*' -exec strip --strip-unneeded {} + 2>/dev/null || true) \
     && /app/.venv/bin/python -c "import fitz, PIL, cryptography, asyncpg, pydantic_core, uvloop, sqlalchemy, boto3, fastapi, pydantic_ai"
 
 # 根文件系统准备阶段：安装最小运行库、创建非特权用户并清理文档/缓存/未用标准库。
