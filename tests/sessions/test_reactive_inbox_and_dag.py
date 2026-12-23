@@ -2,13 +2,16 @@
 """Wave 2 方案 2.1（反应式收件箱 + 主动休眠）与方案 2.3（真 DAG 计划、去上限委派、产物直通、分档路由与批处理）测试。"""
 
 from datetime import timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import CallDeferred
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 import pytest
 from sqlalchemy import func, select, update
@@ -526,6 +529,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                     "input_artifact_ids": [own_art_id],
                 },
             )
+        assert send_exc.value.metadata is not None
         followup_id = send_exc.value.metadata["payload"]["child_run_ids"][0]
         async with env.sessions() as db:
             f_msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == followup_id))
@@ -566,6 +570,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                     ],
                 },
             )
+        assert esc_defer.value.metadata is not None
         esc_c1, esc_c2 = esc_defer.value.metadata["payload"]["child_run_ids"]
         async with env.sessions.begin() as db:
             esc_parent_row = await db.get(AgentRun, esc_parent_id)
@@ -826,7 +831,7 @@ async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path:
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="请分步核查合同条款",
@@ -860,7 +865,7 @@ async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path:
         deleg_tool = make_delegation_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
         with tenant_scope(1):
             raw_result = await deleg_tool.function(
-                SimpleNamespace(deps=tool_ctx, tool_call_id="call-dag-1"),
+                RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="call-dag-1"),
                 tasks=[
                     {
                         "agent_id": None,

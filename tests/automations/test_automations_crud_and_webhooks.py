@@ -283,6 +283,7 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
             lease_token = claimed_run.lease_token or ""
 
         tool_ctx = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease_token)
+        assert create_spec.factory is not None
         tool = create_spec.factory(tool_ctx)
 
         # 1. 创建 Webhook 自动化：返回值绝不含明文密钥

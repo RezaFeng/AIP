@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 import pytest
 from sqlalchemy import select
 
@@ -805,7 +807,7 @@ async def test_p1_15_dispatch_workspace_task_enforces_root_budget_and_depth_limi
         budget_tool = _make_dispatch_workspace_task_tool(budget_ctx)
         with pytest.raises(ModelRetry, match="配额"):
             await budget_tool.function(
-                SimpleNamespace(tool_call_id="tc-ws-budget"),
+                RunContext(deps=budget_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="tc-ws-budget"),
                 prompt="应当被预算拦截的任务",
                 agent_id=None,
                 session_id=None,
@@ -826,7 +828,7 @@ async def test_p1_15_dispatch_workspace_task_enforces_root_budget_and_depth_limi
         depth_tool = _make_dispatch_workspace_task_tool(depth_ctx)
         with pytest.raises(ModelRetry, match="深度"):
             await depth_tool.function(
-                SimpleNamespace(tool_call_id="tc-ws-depth"),
+                RunContext(deps=depth_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="tc-ws-depth"),
                 prompt="应当被深度限制拦截的第二跳任务",
                 agent_id=None,
                 session_id=None,

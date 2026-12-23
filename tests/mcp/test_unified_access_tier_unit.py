@@ -310,7 +310,7 @@ async def test_v1_readonly_visibility_interception_and_midrun_tightening(tmp_pat
                 supports_vision=False,
                 defer_loading=False,
             )
-            inner = getattr(toolset, "wrapped", toolset)
+            inner: Any = getattr(toolset, "wrapped", toolset)
             tools_by_name = {t.name: t for t in inner._kept_tools}
             assert "[当前仅只读权限，写操作不可执行]" in (tools_by_name["update_item"].description or "")
             assert "[当前仅只读权限，写操作不可执行]" not in (tools_by_name["list_items"].description or "")

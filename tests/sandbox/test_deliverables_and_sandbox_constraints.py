@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -23,7 +24,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunEventType, RunState
-from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource, SandboxLeaseState
+from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource, SandboxLeaseState, ToolAuthOutcome, ToolAuthReason
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
@@ -653,7 +654,7 @@ async def test_p1_10_shared_publish_quota_ssot_enforced_by_present_files_and_aut
 
                     bound_ctx = active_tool_context()
                     assert bound_ctx is not None
-                    rc: Any = RunContext(deps=bound_ctx, model=None, usage=RunUsage())  # type: ignore[arg-type]
+                    rc: Any = RunContext(deps=bound_ctx, model=TestModel(), usage=RunUsage())
                     return await orig_handler(rc, **args_dict)
 
                 return await run_governed_tool_call(
@@ -860,11 +861,11 @@ class _SpyComputeBackend:
         inst = _SpyComputeInstance(sid, mount_plan, root_dir)
         orig_exec = inst.execute
 
-        async def _capture_exec(req: ComputeExecRequest) -> ComputeExecResult:
-            self.all_exec_requests.append(req)
-            return await orig_exec(req)
+        async def _capture_exec(request: ComputeExecRequest) -> ComputeExecResult:
+            self.all_exec_requests.append(request)
+            return await orig_exec(request)
 
-        inst.execute = _capture_exec  # type: ignore[method-assign]
+        inst.execute = _capture_exec
         self.instances[sid] = inst
         return inst
 
@@ -948,7 +949,7 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
 
                 bound_ctx = active_tool_context()
                 assert bound_ctx is not None
-                rc: Any = RunContext(deps=bound_ctx, model=None, usage=RunUsage())  # type: ignore[arg-type]
+                rc: Any = RunContext(deps=bound_ctx, model=TestModel(), usage=RunUsage())
                 return await orig_py_fn(rc, **args_dict)
 
             out_raw = await run_governed_tool_call(
@@ -1290,10 +1291,10 @@ async def test_adv_defect2_present_files_republish_quota_bypass_aliases_and_fail
                 capability=alias_cap,
                 verified_binding=ToolBinding(
                     tool_name="present_files",
-                    decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+                    decision=ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED),
                 ),
                 execution_budget=ExecutionBudget(timeout_seconds=30),
-                decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+                decision=ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED),
             )
             resolved_limits = await resolve_effective_artifact_publish_limits(
                 sessions,

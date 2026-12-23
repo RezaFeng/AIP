@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunRuntimeFailureReason, RunState
+from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
@@ -374,8 +374,8 @@ async def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: P
 
 @pytest.mark.slow
 @pytest.mark.anyio
-async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_path: Path) -> None:
-    """原生 pydantic_ai_harness.DetectLoops：首次重复注入防死循环提醒后换路可恢复；二次无视或震荡终止为 doom_loop_detected；有效增量推进不误杀。"""
+async def test_native_detect_loops_nudges_without_false_positives(tmp_path: Path) -> None:
+    """原生 pydantic_ai_harness.DetectLoops（默认 action='nudge'）：重复返回与交替震荡注入纠偏提醒并允许换路恢复；有效增量推进不误报。"""
     engine = create_test_sqlite_engine(tmp_path / "doom-loop.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -461,7 +461,10 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
                 ]
             )
 
-        # 1) 连续 3 次相同返回 -> Strike 1 注入 [系统防死循环提醒] -> 第 4 次换参数恢复完成
+        def _seen_loop_text(model: ScriptedChatModel) -> str:
+            return "\n".join(extract_all_text(step) for step in model.seen_messages)
+
+        # 1) 连续 3 次相同返回 -> 原生 DetectLoops 注入纠偏提醒 -> 第 4 次换参数恢复完成
         recover_model = ScriptedChatModel(
             responses=[
                 ai_tool_calls([{"id": "d1", "name": "probe_tool", "args": {"query": "same"}}]),
@@ -473,17 +476,20 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
         )
         done = await execute_text_run(sessions, r_recover.id, recover_model, resolve_tools=resolve_tools)
         assert done.state == RunState.COMPLETED
-        assert any("[系统防死循环提醒]" in extract_all_text(step) for step in recover_model.seen_messages)
+        assert "Change your approach" in _seen_loop_text(recover_model)
 
-        # 2) 无视警告继续重复调用 -> Strike 2 抛出 LoopDetectedError 终止为 doom_loop_detected
-        fail_model = ScriptedChatModel(
-            responses=[ai_tool_calls([{"id": f"f{i}", "name": "probe_tool", "args": {"query": "same"}}]) for i in range(1, 7)],
+        # 2) 持续重复调用 -> 原生 DetectLoops(action='nudge') 注入纠偏提醒（不直接以 DOOM_LOOP 强杀）
+        nudge_model = ScriptedChatModel(
+            responses=[
+                *[ai_tool_calls([{"id": f"f{i}", "name": "probe_tool", "args": {"query": "same"}}]) for i in range(1, 7)],
+                ai_text("已收到纠偏提醒并收敛"),
+            ],
         )
-        failed = await execute_text_run(sessions, r_fail.id, fail_model, resolve_tools=resolve_tools)
-        assert failed.state == RunState.FAILED
-        assert failed.failure_code == RunRuntimeFailureReason.DOOM_LOOP
+        nudged = await execute_text_run(sessions, r_fail.id, nudge_model, resolve_tools=resolve_tools)
+        assert nudged.state == RunState.COMPLETED
+        assert "Change your approach" in _seen_loop_text(nudge_model)
 
-        # 3) 增量不同返回（3 次 await_subagents）不会触发误杀
+        # 3) 增量不同返回（3 次 await_subagents）不会触发误报
         await_model = ScriptedChatModel(
             responses=[
                 ai_tool_calls([{"id": "w1", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
@@ -494,16 +500,20 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
         )
         ok = await execute_text_run(sessions, r_await.id, await_model, resolve_tools=resolve_tools)
         assert ok.state == RunState.COMPLETED
-        assert not any("[系统防死循环提醒]" in extract_all_text(step) for step in await_model.seen_messages)
+        assert "Change your approach" not in _seen_loop_text(await_model)
 
-        # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected（拉高停滞滑窗以独立验证 DetectLoops）
+        # 4) ABABAB 二步交替震荡触发 DetectLoops 纠偏提醒（第 5 步起重复命中 tool_a 同参同返）
         osc_model = ScriptedChatModel(
-            responses=[ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}]) for i in range(1, 12)],
+            responses=[
+                *[ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}]) for i in range(1, 10)],
+                ai_text("已停止交替调用"),
+            ],
         )
         osc_settings = AppSettings(run=RunRuntimeSettings(stagnation_window_steps=20, stagnation_strike2_window_steps=20))
-        osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
-        assert osc_failed.state == RunState.FAILED
-        assert osc_failed.failure_code == RunRuntimeFailureReason.DOOM_LOOP
+        osc_done = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
+        assert osc_done.state == RunState.COMPLETED
+        osc_txt = _seen_loop_text(osc_model)
+        assert "Change your approach" in osc_txt and "`tool_a`" in osc_txt
     finally:
         await engine.dispose()
 
@@ -613,7 +623,7 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
             if step_counter["n"] == 1:
                 async with sessions.begin() as db:
                     _, s2 = await enqueue_run_steering(db, queued.id, 1, "第二条实时纠正：补充输出预算建议")
-                    steer2_holder["id"] = s2["id"]
+                    steer2_holder["id"] = str(s2["id"])
                 return ai_tool_calls(
                     [{"id": "st-1", "name": "step_tool", "args": {}}],
                     usage=RequestUsage(input_tokens=50, output_tokens=10),

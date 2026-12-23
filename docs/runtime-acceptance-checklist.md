@@ -30,10 +30,10 @@
 
 | 数量 | 复现入口 | 实际观察 | 关闭条件 |
 | --- | --- | --- | --- |
-| 2 | [工具超时与接管](../tests/tools/test_stage2_audit_fixes.py) | 用例断言完成，实际失败。旧任务中也出现过未确认写入阻止终态提交 | B02–B04。明确核对结局，断言外部执行次数、恢复状态、最终消息 |
-| 1 | [四个终态故障点](../tests/runs/test_unified_finalization_and_guards.py) | 用例导入已移除的 `unregister_run_completion_hook` 时中断，业务断言未执行 | B06。恢复测试注入与清理，四处均实际触发并比较结果 |
-| 2 | [预算与转交](../tests/harness/test_stage4_audit_fixes.py) | 一项读取到空的按动作明细，另一项转交后旧根仍预留 1。第一个断言涉及 024 精简后的表达方式 | C02、C03。用数据库总量、动作归属与执行次数验证守恒 |
-| 2 | [隔离工作区补偿](../tests/sandbox/test_p1_deliverables_and_sandbox_constraints.py) | 用例要求事件记录旧的合并状态，在检查字段时已失败。当前补偿函数固定返回空列表 | C04。按交付契约验证父目录实际字节、可重建性和失败可见性 |
+| 2 | [工具超时与接管](../tests/tools/test_tool_authorization_and_recovery_guards.py) | 用例断言完成，实际失败。旧任务中也出现过未确认写入阻止终态提交 | B02–B04。明确核对结局，断言外部执行次数、恢复状态、最终消息 |
+| 1 | [四个终态故障点](../tests/runtime/test_unified_finalization_and_guards.py) | 用例导入已移除的 `unregister_run_completion_hook` 时中断，业务断言未执行 | B06。恢复测试注入与清理，四处均实际触发并比较结果 |
+| 2 | [预算与转交](../tests/harness/test_context_and_budget_invariants.py) | 一项读取到空的按动作明细，另一项转交后旧根仍预留 1。第一个断言涉及 024 精简后的表达方式 | C02、C03。用数据库总量、动作归属与执行次数验证守恒 |
+| 2 | [隔离工作区补偿](../tests/sandbox/test_deliverables_and_sandbox_constraints.py) | 用例要求事件记录旧的合并状态，在检查字段时已失败。当前补偿函数固定返回空列表 | C04。按交付契约验证父目录实际字节、可重建性和失败可见性 |
 
 实施前明确以下产品取舍，并在对应条目附决议。已有设计或公开行为确定的部分可先做回归。
 
@@ -54,7 +54,7 @@
 - [ ] A03 分别在排队、生成中、工具执行中停止，再发送“继续”。取消进入终态，停止后的迟到结果不重启旧轮，原问题与已公开内容可追溯，已发工具按账本处理。重复停止只生成一次闭合快照。
 - [ ] A04 生成长回答，在首帧前、正文中、末帧后断开并用原游标重连，再刷新。逐 Run 核对父子事件顺序和去重结果，最终正文与历史一致，终态只呈现一次。Redis 缓冲过期后通过持久化事件或历史恢复，空闲连接撤权后停止投递。
 
-入口见 [会话协议](../app/services/sessions/protocol.py)、[流式回放](../app/services/runtime/streaming/sse.py)、[取消和续聊](../tests/harness/test_resilience.py)、[重连与丢通知](../tests/runs/test_stage5a_signals_and_sse_replay.py)。
+入口见 [会话协议](../app/services/sessions/protocol.py)、[流式回放](../app/services/runtime/streaming/sse.py)、[取消和续聊](../tests/harness/test_resilience.py)、[重连与丢通知](../tests/runtime/test_post_commit_signals_and_sse_replay.py)。
 
 ### 工具、附件和交付
 
@@ -77,8 +77,8 @@
 - [ ] B03 **结果未知的退出路径。** 接通 [操作核对](../app/services/tools/invocation.py)、[中断处理](../app/services/runtime/interrupts.py) 与 [终态提交](../app/services/runtime/finalization.py)。目前已有核对函数和枚举，内置处理器缺少对应入口。按 D01 验证 `confirm_succeeded` 复用回执、`confirm_not_executed` 记录未执行、`close_unresolved` 保留未解决事实。重复或相反决议、越权、迟到回执、取消竞争均可追溯，预算只结算一次。新动作需单独授权。同步核验南枢决议卡和老客户端遇到未知类型时的表现。
 - [ ] B04 **历史遗留任务。** 统计超时仍运行、等待无有效依赖、终态仍有在途动作、未核对写入、孤立预留五类记录。按租户、Run、操作和外部回执逐笔核实。区分可恢复、需人工核对、已确认结束，保留处理前后计数与负责人。对已失败的旧轮次单独解释结果，未经核对的操作禁止批量重放或改为成功。
 - [ ] B05 **对话历史权威来源。** [会话提交指针](../app/services/sessions/service.py) 已存在，普通新轮仍按线程最新快照取历史。区分新轮、同轮接管、审批恢复与分叉种子。制造比已提交指针更新的中间快照，下一轮只能读已提交历史，同轮只能从合法运行指针恢复。验证回退、旧格式、空指针、错误线程、游标未知版本与坏计数字段。
-- [ ] B06 **唯一终态。** 使用 [终态故障测试](../tests/runs/test_unified_finalization_and_guards.py) 比较正常完成与恢复完成。检查正式消息、已解决动作、交付清单、指针、用量和可见终态。取消获胜时没有新增成功消息或自动发布的正式成果。事务回滚后没有对外成功通知。
-- [ ] B07 **撤权与委派。** 在装配后、等待审批时、恢复前分别撤销成员、Agent、项目、空间或 MCP 授权，轮换个人凭据。外部执行次数为零。变更参数、资源、工具版本或执行主体后旧批准失效。用不同发起人、配置人、凭据持有人和子代理发布人验证审计归属、只读继承及能力交集。见 [权限事实](../app/services/auth/authorization.py)、[审批绑定](../tests/tools/test_stage2b_action_bound_approval.py)。
+- [ ] B06 **唯一终态。** 使用 [终态故障测试](../tests/runtime/test_unified_finalization_and_guards.py) 比较正常完成与恢复完成。检查正式消息、已解决动作、交付清单、指针、用量和可见终态。取消获胜时没有新增成功消息或自动发布的正式成果。事务回滚后没有对外成功通知。
+- [ ] B07 **撤权与委派。** 在装配后、等待审批时、恢复前分别撤销成员、Agent、项目、空间或 MCP 授权，轮换个人凭据。外部执行次数为零。变更参数、资源、工具版本或执行主体后旧批准失效。用不同发起人、配置人、凭据持有人和子代理发布人验证审计归属、只读继承及能力交集。见 [权限事实](../app/services/auth/authorization.py)、[审批绑定](../tests/tools/test_action_bound_approval.py)。
 - [ ] B08 **存储与隔离底线。** 两租户使用同名文件和相同业务键，交叉访问消息、SSE、MCP、文件下载、索引与沙箱挂载均应拒绝。复用计算实例时重新验证只读、网络和资源限制，后端能力不足时拒绝运行。删除计算实例后从已提交版本恢复，校验摘要，恢复失败时保护原版本。见 [挂载](../app/services/sandbox/mounts.py)、[实例生命周期](../app/services/sandbox/lifecycle.py)。
 
 ### 故障注入矩阵
@@ -100,11 +100,11 @@
 - [ ] C02 **跨根转交。** `transfer_root_budget_reservations` 当前丢弃全部入参。让 A 有一个预留、B 无预留，转交后 A 为 0、B 为 1，重复转交结果相同。子任务结束后 B 预留归零并结算一次。反向转交、目标额度不足和中途回滚时监督关系、投递目标与额度保持一致。见 [根预算](../app/services/runtime/attempts.py)。
 - [ ] C03 **并行预算。** 剩一次动作或模型调用额度时让两个子任务并发申请，只允许一个消耗。区分未发出、在途、已结算和未知，拒绝未派发动作不能释放其他任务的预留。跨重试累积模型调用、Token、工具和子任务用量，核对供应商实际用量及超限处理。明确硬限制和事后统计各自的边界。
 - [ ] C04 **父工作区投影。** [工作区模块](../app/services/sandbox/workspace.py) 的补偿函数固定返回空列表，合并状态由子任务完成状态推导。按 D02 在正式 Artifact 提交后中断父目录写入，重启并删除子计算实例。由正式对象恢复到约定目录，内容摘要一致，重复补偿无额外副本。失败时显示待处理或失败，保护父目录已有内容与其他孩子的同名文件。
-- [ ] C05 **沙箱与正式文件。** 模拟创建 A 超时、B 接管、A 迟到清理，以及休眠上传失败和 GC 并发。验证代次、远端 ID 与版本一致，旧请求无法删除新实例。暂存覆盖不改变 READY 字节，重复完成上传只扣一次配额，项目多重引用释放到最后一份才按保留策略回收。见 [创建代次](../tests/sandbox/test_stage3b_provisioning_identity.py)、[文件提交](../tests/artifacts/test_stage3c_formal_vs_staging.py)。
+- [ ] C05 **沙箱与正式文件。** 模拟创建 A 超时、B 接管、A 迟到清理，以及休眠上传失败和 GC 并发。验证代次、远端 ID 与版本一致，旧请求无法删除新实例。暂存覆盖不改变 READY 字节，重复完成上传只扣一次配额，项目多重引用释放到最后一份才按保留策略回收。见 [创建代次](../tests/sandbox/test_provisioning_identity.py)、[文件提交](../tests/artifacts/test_formal_vs_staging_delivery.py)。
 - [ ] C06 **调度与公平性。** 两个 Worker 争最后一个租户槽，只有一个认领成功。持续注入大租户积压、普通用户和高优先级请求，记录队列年龄与跨批次分配，检查小租户持续取得进展。排空期间停止新认领、续期已领任务。见 [准入](../app/services/worker/admission.py)。
 - [ ] C07 **异常对象隔离。** [过期回收](../app/services/worker/maintenance.py) 在候选循环外处理异常，故障对象可能阻塞整批。把坏游标、受保护快照、上传失败分别放队首，批量设为 1 和多条。要求后续有效对象在完整扫描内得到处理，失败对象有记录可重试，回绕后重新检查保护条件。对 Inbox、记忆、文件和沙箱维护重复检查。
-- [ ] C08 **派生数据。** 在隔离库清除缓存或制造投影漂移，重建黑板、摘要、运行预览、记忆检索与文件索引。验证源记录撤回、撤权和 A → B → A 模型版本切换后检索仍符合当前权限，回滚不广播，重复修复结果一致。见 [记忆对账](../tests/memory/test_stage5c_projection_reconciliation.py)。
-- [ ] C09 **业务入口。** 项目绑定与自动归档并发时同名文件只有一个最新版本。群助手按当前群成员和授权可见范围回复。Webhook 同键重送共用一次派发，定时与手工触发按重叠策略处理。Skill 更新后在途轮次沿用固定版本，新轮次看到发布版本。见 [项目文件](../tests/projects/test_stage3d_file_versioning_and_locks.py)、[自动化](automations.md)、[空间](spaces.md)。
+- [ ] C08 **派生数据。** 在隔离库清除缓存或制造投影漂移，重建黑板、摘要、运行预览、记忆检索与文件索引。验证源记录撤回、撤权和 A → B → A 模型版本切换后检索仍符合当前权限，回滚不广播，重复修复结果一致。见 [记忆对账](../tests/memory/test_projection_reconciliation.py)。
+- [ ] C09 **业务入口。** 项目绑定与自动归档并发时同名文件只有一个最新版本。群助手按当前群成员和授权可见范围回复。Webhook 同键重送共用一次派发，定时与手工触发按重叠策略处理。Skill 更新后在途轮次沿用固定版本，新轮次看到发布版本。见 [项目文件](../tests/projects/test_file_versioning_and_locks.py)、[自动化](automations.md)、[空间](spaces.md)。
 - [ ] C10 **供应商生命周期。** 同一供应商保持两条流，刷新配置、禁用、撤销密钥、切换备用模型并排空。普通刷新等待在途调用释放，撤权按策略立即生效。新请求使用新配置，旧客户端最终关闭。验证已输出内容的流失败后不会拼接另一份完整答案。见 [客户端池](../app/services/providers/client_pool.py)。
 - [ ] C11 **上下文预算。** 对小窗口、未知窗口、长文件、工具 Schema 占满窗口、连续两次修正执行真实出站请求检查。保留系统约束、用户最新要求和工具调用配对，优先裁剪可选资料，报告与实际保留内容一致。记忆和外部内容不改变执行权限。见 [上下文组装](../app/services/harness/context.py)。
 
@@ -153,11 +153,11 @@ uv run --no-sync --offline pytest -q -m e2e tests/e2e -rs
 第一条覆盖七项失败，第二条复验已修复的 PostgreSQL 工具回合，第三条覆盖对话、流式与模型适配。第四、五条用于双连接接管、最后一个容量槽、迁移和角色验证。合并前在具备对应基础设施的测试环境运行完整慢测。
 
 ~~~bash
-uv run --no-sync --offline pytest -q -m slow tests/tools/test_stage2_audit_fixes.py tests/runs/test_unified_finalization_and_guards.py tests/harness/test_stage4_audit_fixes.py tests/sandbox/test_p1_deliverables_and_sandbox_constraints.py -k 'live_timeout or write_mode_execute_python or four_fault_points or root_usage_budget or r10_handoff or transient_parent_merge_failure or pending_crash' -rs
+uv run --no-sync --offline pytest -q -m slow tests/tools/test_tool_authorization_and_recovery_guards.py tests/runtime/test_unified_finalization_and_guards.py tests/harness/test_context_and_budget_invariants.py tests/sandbox/test_deliverables_and_sandbox_constraints.py -k 'live_timeout or write_mode_execute_python or four_fault_points or root_usage_budget or r10_handoff or transient_parent_merge_failure or pending_crash' -rs
 uv run --no-sync --offline pytest -q tests/sessions/test_root_budget_concurrency_and_handoff.py::test_pg_tool_turn_settles_and_releases_reserved_actions -rs
-uv run --no-sync --offline pytest -q tests/sessions/test_agent_sessions.py tests/harness/test_resilience.py tests/runs/test_stage5a_signals_and_sse_replay.py tests/providers/test_openai_compatibility.py -rs
-uv run --no-sync --offline pytest -q tests/runs/test_attempt_cas_and_takeover.py tests/worker/test_stage4d_capacity_locks_and_dispatch.py tests/tools/test_stage2_audit_fixes.py -k 'pg16 or pg_dual or pg_p1' -rs
-uv run --no-sync --offline pytest -q tests/db/test_migration_upgrades_and_pg_rls.py tests/ops/test_stage5f_worker_isolation_and_roles.py -rs
+uv run --no-sync --offline pytest -q tests/sessions/test_agent_sessions.py tests/harness/test_resilience.py tests/runtime/test_post_commit_signals_and_sse_replay.py tests/providers/test_openai_compatibility.py -rs
+uv run --no-sync --offline pytest -q tests/runtime/test_attempt_cas_and_takeover.py tests/worker/test_capacity_locks_and_dispatch.py tests/tools/test_tool_authorization_and_recovery_guards.py -k 'pg16 or pg_dual or pg_p1' -rs
+uv run --no-sync --offline pytest -q tests/db/test_migration_upgrades_and_pg_rls.py tests/ops/test_worker_isolation_and_db_roles.py -rs
 uv run --no-sync --offline pytest -q -m slow -rs
 ~~~
 

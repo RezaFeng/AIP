@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 from types import SimpleNamespace
+from typing import cast
 import urllib.parse
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from app.core.enums.mcp import (
     McpUserBindingMode,
 )
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
+from app.models.mcp import McpConnection
 from app.services.mcp.client import (
     McpCallerIdentity,
     build_caller_identity_headers,
@@ -50,19 +52,22 @@ def _fake_connection(
     approval_mode: str = ToolApprovalMode.AUTO_APPROVE.value,
     config: dict | None = None,
     version: int = 1,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=10,
-        owner_id=owner_id,
-        visibility=visibility,
-        share_credentials=share_credentials,
-        encrypted_credentials=encrypted_credentials,
-        approval_mode=approval_mode,
-        config=config if config is not None else {"transport": McpTransport.STREAMABLE_HTTP.value, "url": "https://mcp.example.com/mcp"},
-        version=version,
-        enabled=True,
-        is_deleted=0,
-        status=1,
+) -> McpConnection:
+    return cast(
+        McpConnection,
+        SimpleNamespace(
+            id=10,
+            owner_id=owner_id,
+            visibility=visibility,
+            share_credentials=share_credentials,
+            encrypted_credentials=encrypted_credentials,
+            approval_mode=approval_mode,
+            config=config if config is not None else {"transport": McpTransport.STREAMABLE_HTTP.value, "url": "https://mcp.example.com/mcp"},
+            version=version,
+            enabled=True,
+            is_deleted=0,
+            status=1,
+        ),
     )
 
 

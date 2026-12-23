@@ -454,7 +454,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
             assert caps_vis_off[1].max_media_bytes == 1
 
         # 2) ToolRegistry.resolve (app/services/tools/registry.py)
-        seen_registry_vision: list[bool] = []
+        seen_registry_vision: list[bool | None] = []
 
         def _capture_factory(ctx: ToolContext) -> Tool[object]:
             seen_registry_vision.append(ctx.supports_vision)

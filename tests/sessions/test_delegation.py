@@ -77,13 +77,15 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
 
     pg.execute.reset_mock()
     pg.scalar.return_value = 0
-    await guard_subagent_claim_slot(pg, AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1"))
-    assert pg.execute.await_args.args[1] == {"lock_key": "subagent_slot:parent:parent-x"}
-
-    # 2. guard_subagent_claim_slot 严格拦截超额并发
+    child = AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1")
     prev_limit = get_max_parallel_subagents()
-    set_max_parallel_subagents(1)
     try:
+        set_max_parallel_subagents(None)
+        await guard_subagent_claim_slot(pg, child)
+        pg.execute.assert_not_awaited()
+        set_max_parallel_subagents(1)
+        await guard_subagent_claim_slot(pg, child)
+        assert pg.execute.await_args.args[1] == {"lock_key": "subagent_slot:parent:parent-x"}
         async with environment(tmp_path) as (sessions, _client, _headers):
             async with sessions.begin() as db:
                 parent = await create_run(
@@ -505,8 +507,7 @@ async def test_multiple_delegation_calls_restore_each_result(tmp_path: Path) -> 
         parent = run.json()["id"]
         resolver = make_worker_tool_resolver(sessions, settings=AppSettings())
         calls = [
-            {"id": tag, "name": "delegate_to_agent", "args": {"tasks": [{"role": tag, "task": tag, "instruction": "核对资料"}]}}
-            for tag in ("east", "west")
+            {"id": tag, "name": "delegate_to_agent", "args": {"tasks": [{"role": tag, "task": tag, "instruction": "核对资料"}]}} for tag in ("east", "west")
         ]
         paused = await execute_text_run(sessions, parent, ScriptedChatModel([ai_tool_calls(calls)]), resolve_tools=resolver)
         assert paused.state == RunState.INTERRUPTED

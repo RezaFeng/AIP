@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Wave 2 Slice A 单元测试：统一 ResourceGrant 引擎、策略门控与 LCA 组织冒泡审批状态机。"""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -72,7 +72,7 @@ from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks
 
 
 @asynccontextmanager
-async def _unit_db(tmp_path: Path, name: str = "grants-approvals.db") -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+async def _unit_db(tmp_path: Path, name: str = "grants-approvals.db") -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     with isolated_auth_hooks():
         engine = create_test_sqlite_engine(tmp_path / name)
         session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)

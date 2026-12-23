@@ -302,23 +302,22 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
     )
     from app.core.settings import AppSettings, CodeSandboxSettings
     from app.models.project import ProjectFile
-    from app.services.runtime.contracts import (
-        capture_run_hook_registries,
-        clear_run_hook_registrations,
-        iter_run_context_providers,
-        restore_run_hook_registries,
-    )
+    from app.services.runtime import contracts as runtime_contracts
 
     engine = create_test_sqlite_engine(tmp_path / "r8-prod-assembly.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     was_frozen = is_plugin_registries_frozen()
-    prev_hooks = capture_run_hook_registries()
+    hook_containers = [
+        value for value in vars(runtime_contracts).values() if isinstance(value, (runtime_contracts.PluginRegistry, runtime_contracts.PluginSlot))
+    ]
+    prev_hooks = [c.capture() for c in hook_containers]
     prev_proj_budget = get_project_max_input_bytes()
     prev_space_budget = get_space_max_input_bytes()
 
     try:
         unfreeze_plugin_registries()
-        clear_run_hook_registrations()
+        for c in hook_containers:
+            c.clear()
         custom_settings = AppSettings(
             code_sandbox=CodeSandboxSettings(max_input_bytes=_TEN_MIB),
         )
@@ -504,10 +503,14 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
 
             async with sessions() as db:
                 proj_contribs = [
-                    contrib for provider in iter_run_context_providers() for contrib in await provider(db, proj_run, catalog_model=None, resume=True)
+                    contrib
+                    for provider in runtime_contracts.iter_run_context_providers()
+                    for contrib in await provider(db, proj_run, catalog_model=None, resume=True)
                 ]
                 space_contribs = [
-                    contrib for provider in iter_run_context_providers() for contrib in await provider(db, space_run, catalog_model=None, resume=True)
+                    contrib
+                    for provider in runtime_contracts.iter_run_context_providers()
+                    for contrib in await provider(db, space_run, catalog_model=None, resume=True)
                 ]
 
             proj_unmounted = [d for c in proj_contribs for d in c.documents if d.source == "project_files_unmounted_delta"]
@@ -520,7 +523,8 @@ async def test_r8_real_assemble_plugins_worker_propagates_10mib_budget_and_resum
             assert "已从 /input 卸载" in space_unmounted[0].content
     finally:
         unfreeze_plugin_registries()
-        restore_run_hook_registries(prev_hooks)
+        for c, snap in zip(hook_containers, prev_hooks, strict=True):
+            c.restore(snap)
         set_project_max_input_bytes(prev_proj_budget)
         set_space_max_input_bytes(prev_space_budget)
         if was_frozen:

@@ -2,6 +2,7 @@
 """P1-16（Run SSE Last-Event-ID 崩溃越界回退 PG 重放）与 P1-17（SSO state 跨副本 Redis 原子防重放）回归测试。"""
 
 import asyncio
+from decimal import Decimal
 import json
 from pathlib import Path
 import time
@@ -171,7 +172,7 @@ async def test_sse_last_event_id_overflow_clamps_to_pg_tail_and_replays_after_cr
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="worker-crash-reconnect",
@@ -251,7 +252,7 @@ async def test_sse_overflow_contracts_zero_pg_clamp_and_explicit_after_400(tmp_p
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="zero-pg-reconnect",

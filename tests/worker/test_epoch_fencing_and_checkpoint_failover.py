@@ -66,7 +66,7 @@ def test_config_ssot_and_cross_layer_timing_invariants() -> None:
     assert from_cfg.worker.maintenance_lease_seconds == 45
     assert from_cfg.worker.fallback_lease_seconds == 300
     assert from_cfg.worker.job_lease_seconds == 120
-    assert from_cfg.run.max_subagents_per_wave == 8
+    assert from_cfg.run.max_parallel_subagents is None
     assert from_cfg.code_sandbox.max_concurrent_creates == 2
 
     with pytest.raises(ValidationError):
@@ -76,7 +76,7 @@ def test_config_ssot_and_cross_layer_timing_invariants() -> None:
     with pytest.raises(ValidationError):
         BaseConfig(_env_file=(), WORKER_MAINTENANCE_LEASE_SECONDS=30)
     with pytest.raises(ValidationError):
-        BaseConfig(_env_file=(), MAX_SUBAGENTS_PER_WAVE=8, MAX_SUBAGENTS_PER_TURN=4)
+        BaseConfig(_env_file=(), MAX_PARALLEL_SUBAGENTS=0)
 
 
 @pytest.mark.anyio
@@ -342,7 +342,7 @@ async def test_session_supervision_cancel_hook_and_flush_signals_tenant_safety(t
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     hook_calls: list[tuple[str, int, str | None]] = []
 
-    async def _fake_hook(_db, session_id: str, *, actor_id: int, trigger_run_id: str | None = None) -> None:
+    async def _fake_hook(db, session_id: str, *, actor_id: int, trigger_run_id: str | None = None) -> None:
         hook_calls.append((session_id, actor_id, trigger_run_id))
 
     register_session_supervision_cancel_hook("test_ws2_hook", _fake_hook)

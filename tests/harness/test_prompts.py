@@ -5,7 +5,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, cast
 
 from pydantic_ai import RunContext, ToolDenied
 from pydantic_ai.messages import ModelRequest, ToolCallPart, UserPromptPart
@@ -96,6 +96,7 @@ def test_wrap_untrusted_documents_escapes_spoofed_boundary_and_encodes_metadata(
     ctx_msg = build_untrusted_context_message([doc], token="deadbeef12345678", metadata={"is_attachment_context": True})
     assert isinstance(ctx_msg, ModelRequest)
     assert ctx_msg.metadata == {"is_attachment_context": True, "has_untrusted_data": True}
+    assert isinstance(ctx_msg.parts[0], UserPromptPart)
     assert "<environment_context>" in str(ctx_msg.parts[0].content)
 
 
@@ -186,8 +187,8 @@ async def test_native_planning_tool_source_uses_chinese_descriptions_without_eng
         capability_overrides={"tools": True},
         published_version=1,
     )
-    ctx = ToolSourceContext(sessions=None, model=model, settings=AppSettings())  # type: ignore[arg-type]
-    caps = await source.capabilities(None, run, context=ctx)  # type: ignore[arg-type]
+    ctx = ToolSourceContext(sessions=cast(Any, None), model=model, settings=AppSettings())
+    caps = await source.capabilities(cast(Any, None), run, context=ctx)
     assert len(caps) == 1
     cap = caps[0]
     assert isinstance(cap, Planning)

@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 from pydantic_ai.mcp import MCPToolset
@@ -411,7 +412,7 @@ async def test_mcp_tool_source_reuses_verified_snapshot_without_db_reopen() -> N
         auth=auth,
     )
     ctx = ToolContext(
-        sessions=_NoDbSessionFactory(),  # type: ignore[arg-type]
+        sessions=cast(Any, _NoDbSessionFactory()),
         run_id=run.id,
         owner_id=1,
         lease_token="lease-1",
@@ -422,11 +423,11 @@ async def test_mcp_tool_source_reuses_verified_snapshot_without_db_reopen() -> N
         run=run,
         connection=conn,
         conn_items=[ResolvedRunMcpTool(row=row, connection=conn, input_schema={"type": "object", "properties": {}})],
-        context=ToolSourceContext(sessions=_NoDbSessionFactory(), settings=AppSettings()),  # type: ignore[arg-type]
+        context=ToolSourceContext(sessions=cast(Any, _NoDbSessionFactory()), settings=AppSettings()),
         supports_vision=False,
         defer_loading=False,
     )
-    inner = getattr(toolset, "wrapped", toolset)
+    inner: Any = getattr(toolset, "wrapped", toolset)
 
     async def _fake_call(name: str, args: dict) -> str:
         return f"pong:{name}:{len(args)}"

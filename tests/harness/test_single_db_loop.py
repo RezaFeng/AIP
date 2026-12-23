@@ -2,7 +2,7 @@
 """单库事务 RunStepSnapshot、步骤分叉、原生 AskUser 挂起恢复、审批拒绝阻断 held_call_ids 与原生 ToolSearch 测试。"""
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel
 from pydantic_ai import ToolApproved, ToolDenied
@@ -323,8 +323,9 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
         sibling_tool = make_test_tool("check_release_health", run_sibling, args_model=_RiskyArgs)
 
         async def resolve_tools(_db, _run: AgentRun):
-            c_tool = control_spec.factory(None)  # type: ignore[arg-type]
-            r_tool = risky_spec.factory(None)  # type: ignore[arg-type]
+            assert control_spec.factory is not None and risky_spec.factory is not None
+            c_tool = control_spec.factory(cast(Any, None))
+            r_tool = risky_spec.factory(cast(Any, None))
             return resolved_toolset(
                 [c_tool, r_tool, sibling_tool],
                 tool_specs={"record_control_plan": control_spec, "deploy_release": risky_spec},
@@ -424,6 +425,7 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
                 resolution={"decision": decision, "decisions": raw_decisions},
             )
             deferred = await _build_deferred_tool_results(intr, pending, dummy_deps)
+            assert deferred is not None
             if expect_denied:
                 assert isinstance(deferred.approvals["call-held-1"], ToolDenied)
             else:

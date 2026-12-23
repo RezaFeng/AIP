@@ -4,23 +4,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from functools import lru_cache
 import json
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai.exceptions import CallDeferred, ModelRetry
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.concurrency import subagent_slot_scope_key
 from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import InterruptKind, RunCallFailure, RunRuntimeFailureReason, RunState, RunTriggerSource
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import McpSettings, RunRuntimeSettings
+from app.db.session import tx_advisory_lock
 from app.models.run import AgentRun
 from app.services.auth.authorization import DelegationLimits, ToolPolicyFacts, resolve_delegation_limits
-from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sandbox.mounts import normalize_workspace_relpath
 from app.services.tools.definitions import check_output_schema
 from app.services.tools.bindings import ToolCatalogEntry, ToolContext
@@ -39,7 +39,6 @@ HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
 
 ROSTER_PROMPT_LIMIT = 20
 MAX_CHILD_INPUT_CHARS = MAX_RUN_INPUT_CHARS
-DEFAULT_MAX_SUBAGENTS_PER_WAVE = RunRuntimeSettings().max_subagents_per_wave
 ModelTier = Literal["inherit", "fast", "balanced", "reasoning"]
 
 INFRASTRUCTURE_FAILURE_CODES: frozenset[str] = frozenset(
@@ -110,9 +109,18 @@ class DelegationTaskIn(FileDeliveryIn):
         return self
 
 
-class DelegateToAgentIn(BaseModel):
+class _DelegationBatch(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def check_request_size(cls, data: Any) -> Any:
+        if isinstance(data, dict) and len(json.dumps(data, ensure_ascii=False, default=str)) > MAX_RUN_INPUT_CHARS:
+            raise ValueError(f"委派请求超过协议输入上限 {MAX_RUN_INPUT_CHARS} 字符，请拆分提交")
+        return data
+
+
+class DelegateToAgentIn(_DelegationBatch):
     model_config = ConfigDict(extra="forbid")
-    tasks: list[DelegationTaskIn] = Field(min_length=1, max_length=16, description="本波次并行委派的子任务列表。")
+    tasks: list[DelegationTaskIn] = Field(min_length=1, description="本波次并行委派的子任务列表。")
     background: bool = Field(default=False, description="true 立即返回句柄并在完成后唤醒主控。")
     wait: Literal["all", "any"] = Field(default="all", description="同步等待条件：all 或 any。")
 
@@ -137,9 +145,9 @@ class FollowupIn(FileDeliveryIn):
         return self
 
 
-class SendMessageToSubagentIn(BaseModel):
+class SendMessageToSubagentIn(_DelegationBatch):
     model_config = ConfigDict(extra="forbid")
-    tasks: list[FollowupIn] | None = Field(default=None, min_length=1, max_length=16, description="批量续接不同子代理线程。")
+    tasks: list[FollowupIn] | None = Field(default=None, min_length=1, description="批量续接不同子代理线程。")
     background: bool = Field(default=False, description="true 后台异步执行。")
     wait: Literal["all", "any"] = "all"
     run_id: str | None = None
@@ -194,25 +202,6 @@ class HandoffToAgentIn(BaseModel):
     target: str = Field(min_length=1, max_length=64, description='目标标识："coordinator"、"agent:<id>" 或 "<id>"')
     reason: str = Field(min_length=1, max_length=512, description="转交原因")
     context_summary: str = Field(default="", max_length=4000, description="已核实上下文摘要")
-
-
-@lru_cache(maxsize=32)
-def delegate_args_model(max_wave: int) -> type[DelegateToAgentIn]:
-    lim = max(1, int(max_wave))
-    return create_model(
-        f"DelegateToAgentInMax{lim}",
-        __base__=DelegateToAgentIn,
-        tasks=(list[DelegationTaskIn], Field(min_length=1, max_length=lim, description=f"本波次并行子任务列表（最多 {lim} 个）。")),
-    )
-
-
-@lru_cache(maxsize=16)
-def followup_args_model(max_wave: int) -> type[SendMessageToSubagentIn]:
-    return create_model(
-        f"SendMessageToSubagentInMax{max_wave}",
-        __base__=SendMessageToSubagentIn,
-        tasks=(list[FollowupIn] | None, Field(default=None, min_length=1, max_length=max_wave, description="批量续接不同子代理线程。")),
-    )
 
 
 class SpaceWorkspaceAdapter(Protocol):
@@ -276,7 +265,9 @@ def circuit_signals(results: Sequence[Mapping[str, Any]]) -> tuple[bool, bool]:
 
 
 def build_circuit_open_response(reason: str) -> str:
-    return dump_json({"ok": False, "is_error": True, "circuit_open": True, "error": reason, "directive": DELEGATION_CIRCUIT_BREAKER_DIRECTIVE})
+    return dump_json(
+        {"ok": False, "is_error": True, "circuit_open": True, "retryable": False, "error": reason, "directive": DELEGATION_CIRCUIT_BREAKER_DIRECTIVE}
+    )
 
 
 def settings_delegation_limits(cfg: RunRuntimeSettings | None, **kwargs: Any) -> DelegationLimits:
@@ -307,6 +298,13 @@ async def user_turn_window_since(db: AsyncSession, scope: Any, parent: AgentRun)
     return await db.scalar(stmt) or parent.create_time
 
 
+class DelegationLimitExceeded(ModelRetry):
+    def __init__(self, scope: str, limit: int, used: int):
+        self.failure_code = RunCallFailure.PERMISSION_DENIED if used >= limit else RunCallFailure.INVALID_ARGUMENTS
+        message = f"{scope}已达上限 {limit}，剩余 {max(0, limit - used)}。" if limit else "当前授权能力约束限制子代理预算为 0，禁止派生新子代理。"
+        super().__init__(message)
+
+
 async def enforce_subagent_quotas(
     db: AsyncSession,
     parent: AgentRun,
@@ -317,29 +315,31 @@ async def enforce_subagent_quotas(
     delegation_limits: DelegationLimits | None = None,
 ) -> None:
     limits = delegation_limits or settings_delegation_limits(run_settings)
-    if limits.explicit_zero_budget or limits.max_children_per_window <= 0 or limits.max_children_per_run <= 0:
-        raise ModelRetry("当前授权能力约束限制子代理预算为 0，禁止派生新子代理。")
-
-    async def _count(*conds: Any) -> int:
-        return int(await db.scalar(select(func.count()).select_from(AgentRun).where(*conds, AgentRun.is_deleted == 0)) or 0)
-
-    turn_spawned = await _count(AgentRun.parent_run_id == parent.id)
-    if turn_spawned + requested_count > limits.max_children_per_run:
-        raise ModelRetry(f"本轮派生子代理已达上限（已派生 {turn_spawned}，本次 {requested_count}，上限 {limits.max_children_per_run}）。")
-    scope = same_container_clause(parent)
-    win_since = await user_turn_window_since(db, scope, parent)
-    win_spawned = await _count(scope, AgentRun.parent_run_id.is_not(None), *([AgentRun.create_time >= win_since] if win_since else []))
-    if win_spawned + requested_count > limits.max_children_per_window:
-        raise ModelRetry(f"当前用户轮次窗口累计子代理已达上限（已派生 {win_spawned}，本次 {requested_count}，上限 {limits.max_children_per_window}）。")
-    inf_scope = (
-        or_(AgentRun.session_id == parent.session_id, AgentRun.delivery_target_session_id == parent.session_id)
-        if parent.session_id is not None
-        else (AgentRun.space_id == parent.space_id if parent.space_id is not None else AgentRun.parent_run_id == parent.id)
-    )
-    inf_cnt = await _count(inf_scope, AgentRun.parent_run_id.is_not(None), AgentRun.state.not_in(TERMINAL_STATES))
-    inf_lim = max(1, min(limits.max_children_per_run, limits.max_children_per_window))
-    if inf_cnt + requested_count > inf_lim:
-        raise ModelRetry(f"当前容器在途子代理数量已达上限（在途 {inf_cnt}，本次 {requested_count}，上限 {inf_lim}）。")
+    per_run, per_window = limits.max_children_per_run, limits.max_children_per_window
+    if per_run is None and per_window is None:
+        return
+    if per_run == 0:
+        raise DelegationLimitExceeded("父运行", 0, 0)
+    if per_run is not None:
+        used = await db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.parent_run_id == parent.id, AgentRun.is_deleted == 0)) or 0
+        if used + requested_count > per_run:
+            raise DelegationLimitExceeded("本轮派生子代理", per_run, used)
+    if per_window is not None:
+        # 不同父 Run 可能共享同一授权窗口，计数和派生需在同一事务内串行。
+        scope_key = subagent_slot_scope_key(parent.session_id, parent.space_id, parent.id)
+        await tx_advisory_lock(db, f"delegation_window:{scope_key}")
+        scope = same_container_clause(parent)
+        since = await user_turn_window_since(db, scope, parent)
+        used = (
+            await db.scalar(
+                select(func.count())
+                .select_from(AgentRun)
+                .where(scope, AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0, AgentRun.create_time >= since)
+            )
+            or 0
+        )
+        if used + requested_count > per_window:
+            raise DelegationLimitExceeded("当前用户轮次窗口累计子代理", per_window, used)
 
 
 def defer_delegation(
@@ -380,6 +380,3 @@ def format_delegation_resume_result(payload: Mapping[str, Any], resolution: Mapp
         body.update(is_error=bool(resolution.get("is_error", all_bad)), circuit_breaker_tripped=True, directive=DELEGATION_CIRCUIT_BREAKER_DIRECTIVE)
     verbose = waiting_human or tripped or wait_mode == "any" or pending or payload.get("tool_name") == AWAIT_SUBAGENTS_TOOL
     return dump_json(body) if verbose else dump_json(results)
-
-
-_enforce_subagent_quotas = enforce_subagent_quotas

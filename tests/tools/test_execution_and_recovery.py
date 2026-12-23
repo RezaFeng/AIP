@@ -4,14 +4,14 @@
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from pydantic import BaseModel, ValidationError as PydanticValidationError
 from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceBackend
 from pydantic_ai_harness.tool_output_limits import Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 import pytest
 from redis.exceptions import RedisError
@@ -176,10 +176,12 @@ class _InMemoryPolicyStore:
         self.policy = dict(policy)
         self.version = 1
 
-    async def read(self, _db: AsyncSession, _run: AgentRun) -> tuple[str, dict | None, int] | None:
+    async def read(self, db: AsyncSession, run: AgentRun) -> tuple[str, dict | None, int] | None:
+        del db, run
         return ("sess-test", dict(self.policy), self.version)
 
-    async def write(self, _db: AsyncSession, _run: AgentRun, _scope_id: str, expected_version: int, policy: dict) -> bool:
+    async def write(self, db: AsyncSession, run: AgentRun, scope_id: str, expected_version: int, policy: dict) -> bool:
+        del db, run, scope_id
         if expected_version != self.version:
             return False
         self.policy = dict(policy)
@@ -190,7 +192,21 @@ class _InMemoryPolicyStore:
 @pytest.mark.anyio
 async def test_uncertain_write_timeout_revokes_session_grant_and_raises_tool_failed(tmp_path: Path) -> None:
     """写工具超时/远端不确定异常撤销会话自动放行并抛 ToolFailed(delivery_uncertain=True)；未发送错误不撤权；RunConflictError 透传。"""
-    token = {"connection_id": 9, "remote_name": "create_order", "connection_tool_id": 99, "name": "下单"}
+    token = {
+        "grant_schema_version": 2,
+        "tool_name": "mcp_9_create_order",
+        "resource_type": "mcp_connection",
+        "resource_id": 9,
+        "tenant_id": 1,
+        "binding_version": "v1",
+        "principal_fingerprint": "user:1",
+        "credential_ref": "conn:9",
+        "boundary": {"scope_kind": "session"},
+        "connection_id": 9,
+        "remote_name": "create_order",
+        "connection_tool_id": 99,
+        "name": "下单",
+    }
     store = _InMemoryPolicyStore({"mode": SessionApprovalMode.ALLOW_TOOLS, "tools": [token]})
 
     async def _grant_provider(_db: AsyncSession, _run: AgentRun, _settings: RunRuntimeSettings) -> dict[str, dict]:
@@ -286,7 +302,16 @@ async def test_uncertain_write_timeout_revokes_session_grant_and_raises_tool_fai
             assert store.policy["mode"] == SessionApprovalMode.ASK
             assert store.policy["tools"] == []
 
-            # 3) RunConflictError 租约丢失继续向上传播，不被包装为 ToolFailed
+            # 3) RunConflictError 租约丢失继续向上传播，不被包装为 ToolFailed（使用无需审批的只读工具以绕过 UNKNOWN 写动作守卫与审批拦截）
+            read_tool = make_test_tool(
+                "probe_read",
+                lambda: asyncio.sleep(0),
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+            )
+            read_spec = resolved_toolset([read_tool]).tool_specs["probe_read"]
+
             async def _lease_lost(_args: dict) -> str:
                 raise RunConflictError("lease lost")
 
@@ -297,10 +322,10 @@ async def test_uncertain_write_timeout_revokes_session_grant_and_raises_tool_fai
                     owner_id=run.owner_id,
                     lease_token=claimed.lease_token or "",
                     settings=AppSettings(),
-                    call=ToolCallPart(tool_name="mcp_9_create_order", args={}, tool_call_id="c-conflict"),
+                    call=ToolCallPart(tool_name="probe_read", args={}, tool_call_id="c-conflict"),
                     args={},
                     handler=_lease_lost,
-                    spec=write_spec,
+                    spec=read_spec,
                     active_skill_allowed=None,
                     managed_tool_names=frozenset(),
                     session_allowed_names=frozenset(),
@@ -592,7 +617,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
     principal = build_execution_principal_from_run(run)
     binding = build_action_binding_payload(None, principal=principal, args={"id": "42"}, tool_name="mcp_1_write")
     payload = await handler.prepare_payload(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         "run-1",
         "cp-1",
         {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "preview": {"id": "42"}, "binding": binding}]},
@@ -611,7 +636,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
     )
     raw = {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "binding": binding}]}
     assert await handler.verify_checkpoint(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         "cp-1",
@@ -621,7 +646,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
     )
     # 缺少动作绑定的旧证据必须被拒绝
     assert not await handler.verify_checkpoint(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         "cp-1",
@@ -631,7 +656,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
     )
     # 任意关键标识不匹配均拒绝恢复
     assert not await handler.verify_checkpoint(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         "cp-other",
@@ -640,7 +665,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
         interrupt_allowed_names={"mcp_1_write"},
     )
     assert not await handler.verify_checkpoint(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         "cp-1",
@@ -649,7 +674,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
         interrupt_allowed_names={"mcp_1_write"},
     )
     assert not await handler.verify_checkpoint(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         "cp-1",
@@ -660,7 +685,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
 
     # validate_and_resolve 覆盖逐项决策与停止语义
     state_res, res_dict, _, stop_flag = await handler.validate_and_resolve(
-        None,  # type: ignore[arg-type]
+        cast(AsyncSession, None),
         run,
         interrupt,
         InterruptDecision.RESOLVE,
@@ -682,10 +707,10 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
     assert trunc_cap.per_tool.get("read_file") == ()
     assert trunc_cap.get_toolset() is None
 
-    ro_cap = SandboxWorkspaceCapability(ReadOnlyWorkspace(Workspace(object())))  # type: ignore[arg-type]
+    ro_cap = SandboxWorkspaceCapability(ReadOnlyWorkspace(Workspace(cast(WorkspaceBackend, object()))))
     assert isinstance(_build_tool_output_limits((ro_cap,)), _TruncateOnlyToolOutputLimits)
 
-    rw_cap = SandboxWorkspaceCapability(Workspace(object()))  # type: ignore[arg-type]
+    rw_cap = SandboxWorkspaceCapability(Workspace(cast(WorkspaceBackend, object())))
     spill_cap = _build_tool_output_limits((rw_cap,))
     assert isinstance(spill_cap, ToolOutputLimits) and not isinstance(spill_cap, _TruncateOnlyToolOutputLimits)
     assert spill_cap.over_tokens is True

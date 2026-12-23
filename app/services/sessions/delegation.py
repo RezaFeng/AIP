@@ -15,9 +15,10 @@ from uuid import uuid4
 from pydantic import BaseModel
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool, ToolDefinition
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.core.concurrency import SUBAGENT_SLOT_ACTIVE_STATES as SUBAGENT_SLOT_ACTIVE_STATES, subagent_slot_scope_key
 from app.core.custom_exception import CustomException
@@ -35,7 +36,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunToolAction
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SubagentRunSubmitIn
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
@@ -72,7 +73,7 @@ import app.services.tools.execution as _te
 
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
-_MAX_PARALLEL_SUBAGENTS_SLOT: PluginSlot[int] = PluginSlot("sessions.delegation.max_parallel_subagents", default=4)
+_MAX_PARALLEL_SUBAGENTS_SLOT: PluginSlot[int | None] = PluginSlot("sessions.delegation.max_parallel_subagents")
 _ARTIFACT_SETTINGS_SLOT: PluginSlot[ArtifactStorageSettings] = PluginSlot("sessions.delegation.artifact_settings")
 SpaceDelegationRosterProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[dict] | None]]
 _SPACE_DELEGATION_ROSTER_PROVIDER: PluginSlot[SpaceDelegationRosterProvider] = PluginSlot("sessions.delegation.space_roster_provider")
@@ -98,12 +99,12 @@ def register_space_delegation_provider(*, roster_provider: SpaceDelegationRoster
     _svc.SPACE_DELEGATION_TARGET_RESOLVER_SLOT.set(target_resolver)
 
 
-def set_max_parallel_subagents(value: int) -> None:
-    _MAX_PARALLEL_SUBAGENTS_SLOT.set(max(1, int(value)))
+def set_max_parallel_subagents(value: int | None) -> None:
+    _MAX_PARALLEL_SUBAGENTS_SLOT.set(value)
 
 
-def get_max_parallel_subagents() -> int:
-    return 4 if (val := _MAX_PARALLEL_SUBAGENTS_SLOT.get()) is None else int(val)
+def get_max_parallel_subagents() -> int | None:
+    return _MAX_PARALLEL_SUBAGENTS_SLOT.get()
 
 
 def set_delegation_artifact_settings(settings: ArtifactStorageSettings | None) -> None:
@@ -373,13 +374,11 @@ async def load_delegatable_roster(
     ]
 
 
-def build_delegation_prompt_fragment(
-    roster: list[dict], *, allow_ad_hoc: bool = True, mentioned_agent_ids: Sequence[int] = (), max_wave_size: int = _st.DEFAULT_MAX_SUBAGENTS_PER_WAVE
-) -> str:
+def build_delegation_prompt_fragment(roster: list[dict], *, allow_ad_hoc: bool = True, mentioned_agent_ids: Sequence[int] = ()) -> str:
     by_id = {int(i["id"]): i for i in roster}
     lines = [
         "# 子代理委派协议",
-        f"- 单次 `delegate_to_agent` 最多派发 {max(1, int(max_wave_size))} 个子任务；专职填 agent_id，临时子代理必填 role。",
+        "- 单次 `delegate_to_agent` 可批量提交独立任务。专职填 agent_id，临时子代理必填 role。",
         "- 同批普通工具先执行，再派发子任务。文件交付用 output_files 声明路径，批量续接用 send_message_to_subagent 的 tasks。",
         "- 有计划时用 plan_item_id 指向已就绪步骤。独立分支可一批提交，超出并发空位的任务自动排队补位。"
         "仍有后续批次时用 wait=any，保存 pending_run_ids 并用 await_subagents 收齐。",
@@ -799,6 +798,7 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
         (
             await db.scalars(
                 select(_Run)
+                .options(load_only(_Run.id, _Run.state, _Run.failure_code, _Run.request_key))
                 .where(scope, _Run.parent_run_id.is_not(None), _Run.is_deleted == 0, *([_Run.create_time >= win_since] if win_since else []))
                 .order_by(_Run.create_time, _Run.id)
             )
@@ -832,7 +832,7 @@ async def _require_active_parent_run(
         lim = _st.resolve_tool_context_delegation_limits(context, explicit_max_depth=effective_max_depth)
         max_d = await resolve_effective_max_delegation_depth(db, p, settings=context.settings, capability_max_depth=lim.max_depth)
         if await compute_run_delegation_depth(db, p) >= max_d:
-            raise ModelRetry(_DEPTH_LIMIT_MSG.format(max_d))
+            raise ModelRetry(_DEPTH_LIMIT_MSG.format(max_d)) from PermissionError()
     actor = await db.get(Admin, int(p.triggered_by_user_id or p.owner_id)) if check_actor else None
     if check_actor and (actor is None or actor.status != 1 or actor.is_deleted != 0):
         raise ModelRetry("当前用户状态不可用")
@@ -895,6 +895,13 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         by_id = {i.id: i for i in (await db.scalars(select(_Run).where(_Run.id.in_(cids)))).all()}
         term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
         pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
+        span.set_attributes(
+            {
+                "yp.delegation.active": sum(child.state in SUBAGENT_SLOT_ACTIVE_STATES for child in by_id.values()),
+                "yp.delegation.queued": sum(child.state == _RS.QUEUED for child in by_id.values()),
+                "yp.delegation.completed": sum(child.state == _RS.COMPLETED for child in by_id.values()),
+            }
+        )
         esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
         # 每个调用独立满足 all/any，父运行合并等待所有尚未满足的调用。
         groups = (intr.payload or {}).get("delegation_groups")
@@ -1108,7 +1115,8 @@ async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInte
 
 
 async def guard_subagent_claim_slot(db: AsyncSession, run: AgentRun) -> None:
-    if run.parent_run_id is None:
+    limit = get_max_parallel_subagents()
+    if run.parent_run_id is None or limit is None:
         return
     await tx_advisory_lock(db, subagent_slot_key(run.session_id, run.space_id, run.parent_run_id))
     stmt = (
@@ -1122,11 +1130,14 @@ async def guard_subagent_claim_slot(db: AsyncSession, run: AgentRun) -> None:
             _Run.state.in_(SUBAGENT_SLOT_ACTIVE_STATES),
         )
     )
-    if (await db.scalar(stmt) or 0) >= get_max_parallel_subagents():
+    if (await db.scalar(stmt) or 0) >= limit:
         raise _rl.RunConflictError("当前会话并行子代理执行槽位已满")
 
 
 def subagent_dispatch_blocked_predicate():
+    limit = get_max_parallel_subagents()
+    if limit is None:
+        return false()
     sib = _Run.__table__.alias("sibling_subagent_run")
     active = (
         select(func.count())
@@ -1144,7 +1155,7 @@ def subagent_dispatch_blocked_predicate():
         )
         .scalar_subquery()
     )
-    return and_(_Run.parent_run_id.is_not(None), active >= get_max_parallel_subagents())
+    return and_(_Run.parent_run_id.is_not(None), active >= limit)
 
 
 async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> str | None:
@@ -1683,6 +1694,7 @@ async def _run_delegation_tool(
         if created and extra.get("bump"):
             await _rsse.bump_blackboard_revision(session_id=extra["bump"][0], project_id=extra["bump"][1])
         cids = [c.id for c in dispatched]
+        span.set_attribute("yp.delegation.reused", not created)
         span.set_attribute("yp.delegation.task_count", len(cids))
         span.set_attribute("yp.delegation.child_run_ids", tuple(cids))
         if background:
@@ -1708,6 +1720,42 @@ async def _run_delegation_tool(
         raise _st.defer_delegation(cids, wait_mode, ctx.runtime.tool_call_id, side_effect_receipt=receipt)
 
 
+async def _active_duplicate_batch(db: AsyncSession, ctx: _tb.ToolContext, count: int) -> list[AgentRun]:
+    # 同一父运行锁内复用工具账本的入参摘要。已结束的批次允许有意重做。
+    if not ctx.runtime.action_id:
+        return []
+    action = await db.get(RunToolAction, ctx.runtime.action_id)
+    if action is None:
+        return []
+    previous = await db.scalar(
+        select(RunToolAction.result_ref)
+        .where(
+            RunToolAction.run_id == ctx.run_id,
+            RunToolAction.tool_name == action.tool_name,
+            RunToolAction.args_digest == action.args_digest,
+            RunToolAction.id != action.id,
+            RunToolAction.is_deleted == 0,
+            RunToolAction.state == _er.ToolActionState.SUCCEEDED,
+        )
+        .order_by(RunToolAction.create_time.desc(), RunToolAction.step_seq.desc())
+        .limit(1)
+    )
+    content = (previous or {}).get("content")
+    if not isinstance(content, str):
+        return []
+    try:
+        ids = [item["run_id"] for item in json.loads(content)["dispatched"]]
+    except (ValueError, TypeError, KeyError):
+        return []
+    if len(ids) != count:
+        return []
+    rows = await db.scalars(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.id.in_(ids), _Run.is_deleted == 0))
+    batch = {child.id: child for child in rows}
+    if len(batch) == count and any(child.state not in _rl.TERMINAL_STATES for child in batch.values()):
+        return [batch[run_id] for run_id in ids]
+    return []
+
+
 def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozenset[int] | None, allow_ad_hoc: bool) -> Tool[Any]:
     async def delegate_to_agent(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
         tasks: list[_st.DelegationTaskIn] = args["tasks"]
@@ -1715,21 +1763,24 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
         seed = ctx.runtime.tool_call_id or json.dumps(
             {"background": background, "wait": wait_mode, "tasks": [t.model_dump(mode="json") for t in tasks]}, sort_keys=True
         )
-        req_keys = [f"sub:{ctx.run_id}:{sha256(seed.encode()).hexdigest()[:24]}:{i}" for i in range(len(tasks))]
+        prefix = f"sub:{ctx.run_id}:{sha256(seed.encode()).hexdigest()[:24]}"
+        req_keys = [f"{prefix}:{i}" for i in range(len(tasks))]
 
         async def _tx(db: AsyncSession):
-            if existing := list(await db.scalars(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key.in_(req_keys)))):
-                by_key = {i.request_key: i for i in existing}
-                return None, [by_key[k] for k in req_keys if k in by_key], False, {}
             limits = _st.resolve_tool_context_delegation_limits(ctx)
             parent, actor = await _require_active_parent_run(
                 db, ctx, lock=True, check_actor=True, effective_max_depth=limits.max_depth, error_detail="当前主运行已失效或不允许继续委派"
             )
             assert actor is not None
+            existing = await db.scalars(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key.in_(req_keys)))
+            if by_key := {child.request_key: child for child in existing}:
+                if len(by_key) != len(req_keys):
+                    raise ModelRetry("委派回执与批次不一致")
+                return None, [by_key[k] for k in req_keys], False, {}
+            if background and (batch := await _active_duplicate_batch(db, ctx, len(tasks))):
+                return None, batch, False, {}
             if (cb := await evaluate_delegation_circuit_breaker(db, parent)) is not None:
                 return cb, [], False, {}
-            if len(tasks) > (max_wave := max(1, int(ctx.settings.run.max_subagents_per_wave))):
-                raise ModelRetry(f"单次 delegate_to_agent 最多派发 {max_wave} 个子任务（本次 {len(tasks)} 个）。")
             await _st.enforce_subagent_quotas(
                 db,
                 parent,
@@ -1820,9 +1871,8 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
 
         return await _run_delegation_tool(ctx, _tx, background=background, wait_mode=wait_mode, tool_name=DELEGATE_TO_AGENT_TOOL)
 
-    mw = max(1, int(context.settings.run.max_subagents_per_wave))
     desc = (
-        f"将最多 {mw} 个独立子任务合并到同一 tasks 数组并行委派。"
+        "将独立子任务合并到同一 tasks 数组，系统自动调度执行。"
         "默认等待全部结束，wait='any' 在任一子任务结束时返回。background=true 立即返回任务句柄，可用 await_subagents 等待结果。"
     )
 
@@ -1831,20 +1881,14 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
             parent = await db.get(_Run, context.run_id)
             if parent is None:
                 return definition
-            rows = await db.execute(
-                select(_Run.id, _Run.state).where(
-                    _same_run_container_clause(parent),
-                    _Run.parent_run_id.is_not(None),
-                    _Run.is_deleted == 0,
-                    _Run.state.not_in(_rl.TERMINAL_STATES),
-                )
-            )
-            states = dict(rows.all())
             items = (parent.task_list or {}).get("items", [])
-        limit = get_max_parallel_subagents()
-        busy = sum(state in SUBAGENT_SLOT_ACTIVE_STATES for state in states.values())
-        queued = sum(state == _RS.QUEUED for state in states.values())
-        facts = f"当前容器并发上限 {limit}，空位 {max(0, limit - busy)}，排队 {queued}。超出空位可排队。"
+            assigned_ids = {rid for item in items for rid in item.get("assigned_run_ids", [])}
+            active = (
+                set(await db.scalars(select(_Run.id).where(_Run.id.in_(assigned_ids), _Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES))))
+                if assigned_ids
+                else set()
+            )
+        facts = ""
         if not parent.space_id:
             facts += _ISOLATED_FILES
         schema = definition.parameters_json_schema
@@ -1857,13 +1901,13 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                 task["required"].append("plan_item_id")
                 task["properties"]["plan_item_id"] = {"type": "string", "enum": eligible, "description": "必填，选择对应的父计划步骤。"}
             blocked = blocked_steps(items)
-            assigned = [i["id"] for i in items if any(rid in states for rid in i.get("assigned_run_ids", []))]
+            assigned = [i["id"] for i in items if active.intersection(i.get("assigned_run_ids", []))]
             ready = [i["id"] for i in items if i["status"] == "pending" and i["id"] not in blocked and i["id"] not in assigned]
             facts += f"可启动 {ready}，已委派在途 {assigned}，依赖未满足 {sorted(blocked)}。指定 plan_item_id，避免重复派发。"
         return replace(definition, description=desc + facts, parameters_json_schema=schema)
 
     tool = _tb.make_native_tool(
-        sequential=True, name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
+        sequential=True, name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.DelegateToAgentIn, base_context=context
     )
     tool.prepare = prepare_delegation
     return tool
@@ -2015,10 +2059,10 @@ def make_send_message_to_subagent_tool(context: _tb.ToolContext) -> Tool[Any]:
 
     return _tb.make_native_tool(
         name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL,
-        description=f"续接已结束子代理。单条用 run_id 或 thread_id 和 message，批量用 tasks，最多 {context.settings.run.max_subagents_per_wave} 个不同线程。",
+        description="续接已结束子代理。单条用 run_id 或 thread_id 和 message，批量用 tasks 续接不同线程。",
         sequential=True,
         handler=send_message_to_subagent,
-        args_model=_st.followup_args_model(context.settings.run.max_subagents_per_wave),
+        args_model=_st.SendMessageToSubagentIn,
         base_context=context,
     )
 
@@ -2131,10 +2175,7 @@ class DelegationToolSource:
         cands = [i for i in roster if i["id"] in mset or _card_mode(i) != _DELEG_MODE_EXP]
         p_roster = list(cands[: _st.ROSTER_PROMPT_LIMIT])
         p_roster.extend(i for i in cands if i["id"] in mset and i["id"] not in {x["id"] for x in p_roster})
-        run_cfg = getattr(getattr(context, "settings", None), "run", None) or RunRuntimeSettings()
-        frag = build_delegation_prompt_fragment(
-            p_roster, allow_ad_hoc=allow_ad_hoc, mentioned_agent_ids=mentioned, max_wave_size=max(1, int(run_cfg.max_subagents_per_wave))
-        )
+        frag = build_delegation_prompt_fragment(p_roster, allow_ad_hoc=allow_ad_hoc, mentioned_agent_ids=mentioned)
         w, disp = _TE.WRITE, _AD.ORCHESTRATION_DISPATCH
         return (
             _spec(

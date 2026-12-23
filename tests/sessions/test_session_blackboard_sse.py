@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -127,7 +128,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="请核对 Q4 华东区账单差异并输出结论",
@@ -351,7 +352,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     display_name="竞品深度比对",
@@ -364,6 +365,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     peer_run,
                     RunState.INTERRUPTED,
                     now=shanghai_now(naive=True),
+                    checkpoint_id="ckpt-peer-1",
                     active_interrupt_kind=InterruptKind.TOOL_APPROVAL.value,
                 )
                 db.add(
@@ -451,7 +453,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="汇总当前项目进展与规范",
@@ -497,7 +499,7 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="执行流式任务",
@@ -623,7 +625,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="测试空闲短路",

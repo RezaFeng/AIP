@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,7 @@ def test_issue46_canonical_task_intent_and_single_enum_statuses() -> None:
 
 async def _seed_two_archived_tasks(env: Any, session_id: str) -> dict[str, Any]:
     """在会话中预置两个可显式恢复的历史任务档案（task-A 与 task-B），初始活动目标为 task-A。"""
-    initial_ledger = {
+    initial_ledger: dict[str, Any] = {
         "version": 2,
         "active_task_id": "task-A",
         "task_id": "task-A",
@@ -109,16 +110,17 @@ async def _seed_two_archived_tasks(env: Any, session_id: str) -> dict[str, Any]:
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.2,
+                agent_temperature=Decimal("0.2"),
                 agent_max_output_tokens=1024,
                 input_text=f"历史任务 {tid}",
                 request_key=f"seed-hist-{tid}",
             )
             hist_run.state = RunState.COMPLETED
             hist_run.active_thread_id = None
+            assert isinstance(rec["revision"], int)
             hist_run.task_list = {
                 "version": 1,
-                "revision": int(rec["revision"]),
+                "revision": rec["revision"],
                 "task_id": tid,
                 "task_status": str(rec["status"]),
                 "objective": rec["objective"],

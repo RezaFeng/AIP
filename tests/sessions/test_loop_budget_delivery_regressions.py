@@ -390,6 +390,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                         "wait": "all",
                     },
                 )
+            assert deferred_exc.value.metadata is not None
             child_ids = deferred_exc.value.metadata["payload"]["child_run_ids"]
             assert len(child_ids) == 1
             child_id = child_ids[0]

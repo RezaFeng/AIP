@@ -99,6 +99,7 @@ def test_lifecycle_records_first_started_at_and_preserves_across_resume() -> Non
                 claimed,
                 RunState.INTERRUPTED,
                 now=first_started_at + timedelta(seconds=5),
+                checkpoint_id="ckpt-timing-1",
                 lease_token=claimed.lease_token,
                 require_lease=True,
                 active_interrupt_kind=InterruptKind.TOOL_APPROVAL.value,

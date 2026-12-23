@@ -877,6 +877,7 @@ async def test_privilege_escalation_blocked_platform_revoke_model_self_grant_and
         with tenant_scope(t2_id):
             async with env.sessions.begin() as db:
                 t2_leader = await ensure_system_default_agent(db, owner_id=2, tenant_id=t2_id)
+                assert t2_leader is not None
                 t2_leader_id = t2_leader.id
 
         sw_t2_admin = await env.client.post("/api/v2/auth/switch-tenant", headers=env.auth("t2_admin"), json={"tenant_id": t2_id})

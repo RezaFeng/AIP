@@ -204,6 +204,7 @@ async def test_pydantic_ai_when_idle_on_deferred_pause_preserves_once() -> None:
             if Agent.is_call_tools_node(node):
                 run.enqueue("暂停期间补充说明", priority="when_idle")
             node = await run.next(node)
+        assert run.result is not None
         assert isinstance(run.result.output, DeferredToolRequests)
         paused_msgs = list(run.all_messages())
         assert run.pending_messages == []
@@ -212,6 +213,7 @@ async def test_pydantic_ai_when_idle_on_deferred_pause_preserves_once() -> None:
         node = run2.next_node
         while not Agent.is_end_node(node):
             node = await run2.next(node)
+        assert run2.result is not None
         assert run2.result.output == "resumed"
 
     assert extract_all_text(calls[1]).count("暂停期间补充说明") == 1

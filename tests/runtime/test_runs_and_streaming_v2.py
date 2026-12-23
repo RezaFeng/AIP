@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 import time
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -412,6 +413,9 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
 
         monkeypatch.setattr(sse_module, "verify_auth_session", _spied_verify)
 
+        def _as_text(chunk: str | bytes | memoryview) -> str:
+            return chunk if isinstance(chunk, str) else bytes(chunk).decode("utf-8")
+
         def _make_request(expires_at: float) -> SimpleNamespace:
             state = SimpleNamespace(
                 auth_session_id=session_id,
@@ -430,12 +434,12 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             assert actor is not None
             resp = await sse_module.build_run_stream(
                 run_id,
-                _make_request(time.time() + 300.0),  # type: ignore[arg-type]
+                cast(Any, _make_request(time.time() + 300.0)),
                 actor,
                 db,
             )
             iterator = resp.body_iterator.__aiter__()
-            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            first_chunk = _as_text(await asyncio.wait_for(iterator.__anext__(), timeout=2.0))
             assert "event: y-point.run-state" in first_chunk
             assert len(auth_calls) == 1
 
@@ -452,7 +456,7 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                     "protocolVersion": "1.0",
                 },
             )
-            frame_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            frame_chunk = _as_text(await asyncio.wait_for(iterator.__anext__(), timeout=2.0))
             assert f"id: {run_id}:1" in frame_chunk
             assert len(auth_calls) == 1
 
@@ -473,7 +477,7 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
                     "timestamp": int(time.time() * 1000),
                 },
             )
-            second_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            second_chunk = _as_text(await asyncio.wait_for(iterator.__anext__(), timeout=2.0))
             assert f"id: {run_id}:2" in second_chunk
             assert len(auth_calls) == 2
 
@@ -487,12 +491,12 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             assert actor is not None
             resp_exp = await sse_module.build_run_stream(
                 run_id,
-                _make_request(time.time() + 0.08),  # type: ignore[arg-type]
+                cast(Any, _make_request(time.time() + 0.08)),
                 actor,
                 db,
             )
             t0 = time.monotonic()
-            chunks = [chunk async for chunk in resp_exp.body_iterator]
+            chunks = [_as_text(chunk) async for chunk in resp_exp.body_iterator]
             elapsed = time.monotonic() - t0
             assert chunks and "event: y-point.run-state" in chunks[0]
             assert elapsed < 0.8
@@ -505,7 +509,7 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             assert actor is not None
             resp_already_exp = await sse_module.build_run_stream(
                 run_id,
-                _make_request(time.time() - 1.0),  # type: ignore[arg-type]
+                cast(Any, _make_request(time.time() - 1.0)),
                 actor,
                 db,
             )

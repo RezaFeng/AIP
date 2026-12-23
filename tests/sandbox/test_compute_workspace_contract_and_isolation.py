@@ -9,7 +9,7 @@ import hashlib
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -277,19 +277,19 @@ def test_default_delegation_card_workspace_mode_is_isolated_while_system_default
     assert normalize_delegation_card({"workspace_mode": "readonly"})["workspace_mode"] == AgentWorkspaceMode.READONLY.value
 
     leader = SimpleNamespace(is_system_default=True, owner_id=1, delegation_card={"delegation_mode": "disabled"})
-    assert resolve_direct_agent_workspace_mode(leader, owner_id=1) == AgentWorkspaceMode.SHARED.value  # type: ignore[arg-type]
+    assert resolve_direct_agent_workspace_mode(cast(AgentConfig, leader), owner_id=1) == AgentWorkspaceMode.SHARED.value
 
     specialist_default = SimpleNamespace(is_system_default=False, owner_id=1, delegation_card={})
-    assert resolve_direct_agent_workspace_mode(specialist_default, owner_id=1) == AgentWorkspaceMode.ISOLATED.value  # type: ignore[arg-type]
+    assert resolve_direct_agent_workspace_mode(cast(AgentConfig, specialist_default), owner_id=1) == AgentWorkspaceMode.ISOLATED.value
 
     specialist_shared = SimpleNamespace(
         is_system_default=False,
         owner_id=1,
         delegation_card={"workspace_mode": AgentWorkspaceMode.SHARED.value},
     )
-    assert resolve_direct_agent_workspace_mode(specialist_shared, owner_id=1) == AgentWorkspaceMode.SHARED.value  # type: ignore[arg-type]
+    assert resolve_direct_agent_workspace_mode(cast(AgentConfig, specialist_shared), owner_id=1) == AgentWorkspaceMode.SHARED.value
     # 跨所有者共享专职 Agent 仍隔离
-    assert resolve_direct_agent_workspace_mode(specialist_shared, owner_id=2) == AgentWorkspaceMode.ISOLATED.value  # type: ignore[arg-type]
+    assert resolve_direct_agent_workspace_mode(cast(AgentConfig, specialist_shared), owner_id=2) == AgentWorkspaceMode.ISOLATED.value
 
 
 @pytest.mark.slow

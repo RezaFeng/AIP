@@ -21,6 +21,8 @@ from opensandbox.manager import SandboxManager
 from opensandbox.models.execd import Execution, ExecutionHandlers, RunCommandOpts
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 from opensandbox.models.sandboxes import PVC, NetworkPolicy, SandboxFilter, Volume
+from opentelemetry import trace
+
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 import app.services.sandbox.compute as _sc
@@ -406,7 +408,9 @@ class OpenSandboxBackend:
         kw |= dict(timeout=tout, ready_timeout=rt, metadata=meta, connection_config=self._connection_config)
         sb: Sandbox | None = None
         try:
+            started = time.perf_counter()
             async with self._cold_start_sem:
+                trace.get_current_span().set_attribute("yp.sandbox.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
                 sb = await Sandbox.create(self._settings.image, **kw)
             await sb.files.create_directories([_WE(path="/workspace", mode=755), _WE(path="/input", mode=555), _WE(path="/skills", mode=555)])
             lim, ro, net = mount_plan.limits, mount_plan.workspace_mount.read_only, mount_plan.network_deny

@@ -95,14 +95,14 @@ def test_capability_whitelist_and_redaction() -> None:
     assert read_snap is not None and read_snap.content == {"toolCallId": "r1", "path": "docs/a.md"}
 
     search_snap = tracker.on_capability(
-        FilesSearchedEvent(tool_call_id="s1", path="app", root_dir="/w", pattern="TODO", search_kind="content", match_count=3, truncated=True)
+        FilesSearchedEvent(tool_call_id="s1", path="app", root_dir="/w", pattern="TODO", search_kind="grep", match_count=3, truncated=True)
     )
     assert search_snap is not None
     assert search_snap.content == {
         "toolCallId": "s1",
         "path": "app",
         "pattern": "TODO",
-        "searchKind": "content",
+        "searchKind": "grep",
         "matchCount": 3,
         "truncated": True,
     }

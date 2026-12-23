@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator, SchemaError
 from pydantic_core import from_json
 from loguru import logger
 from pydantic import ValidationError as PydanticValidationError
+from opentelemetry import trace
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
@@ -488,8 +489,12 @@ async def tool_execution_slot(
     ]
     try:
         async with _TOOL_CONCURRENCY_LIMITER.slots(buckets, wait_timeout_seconds=wait_budget, lease_ttl_seconds=float(timeout_seconds) + 30.0) as lease:
-            logger.info("tool_admission kind={} channel={} outcome=accepted elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
+            wait_ms = round((perf_counter() - started) * 1000)
+            trace.get_current_span().set_attribute("yp.tool.capacity_wait_ms", wait_ms)
+            logger.info("tool_admission kind={} channel={} outcome=accepted elapsed_ms={}", kind, channel, wait_ms)
             yield lease.token if lease is not None else ""
     except ConcurrencyLimitExceeded:
-        logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
+        wait_ms = round((perf_counter() - started) * 1000)
+        trace.get_current_span().set_attribute("yp.tool.capacity_wait_ms", wait_ms)
+        logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, wait_ms)
         raise ToolCapacityError("工具资源并发已满，请稍后重试") from None

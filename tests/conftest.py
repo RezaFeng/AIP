@@ -138,7 +138,7 @@ def _fast_bcrypt_gensalt(rounds: int = 4, prefix: bytes = b"2b") -> bytes:
     return _ORIG_BCRYPT_GENSALT(rounds=rounds, prefix=prefix)
 
 
-bcrypt.gensalt = _fast_bcrypt_gensalt
+setattr(bcrypt, "gensalt", _fast_bcrypt_gensalt)
 
 assemble_plugins(role="test")
 

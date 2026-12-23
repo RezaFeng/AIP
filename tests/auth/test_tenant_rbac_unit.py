@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Wave 1 Slice A 单元测试：多租户作用域、组织树边界、RBAC 子树权限与成员停用钩子。"""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,7 +78,7 @@ from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks
 
 
 @asynccontextmanager
-async def _unit_db(tmp_path: Path, name: str = "tenant-rbac.db") -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+async def _unit_db(tmp_path: Path, name: str = "tenant-rbac.db") -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     engine = create_test_sqlite_engine(tmp_path / name)
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:

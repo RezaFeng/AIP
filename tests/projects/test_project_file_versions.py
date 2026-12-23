@@ -360,9 +360,12 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
 
         # 校验自动归档锁定保留期，且内部文件未被锁定
         async with env.sessions() as db:
-            assert (await db.get(Artifact, main_summary_id)).expires_at is None
-            assert (await db.get(Artifact, child_csv_id)).expires_at is None
-            assert (await db.get(Artifact, internal_id)).expires_at is not None
+            main_summary = await db.get(Artifact, main_summary_id)
+            child_csv = await db.get(Artifact, child_csv_id)
+            internal = await db.get(Artifact, internal_id)
+            assert main_summary is not None and main_summary.expires_at is None
+            assert child_csv is not None and child_csv.expires_at is None
+            assert internal is not None and internal.expires_at is not None
 
             # 校验 RunContextProvider 注入版本与来源信息
             run_row = await db.get(AgentRun, main_run_id)
@@ -561,6 +564,7 @@ async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: 
             lease_token=lease_token,
             settings=AppSettings(),
         )
+        assert specs[1].factory is not None
         pin_tool = specs[1].factory(tool_ctx)
         pin_res = json.loads(
             await invoke_tool(

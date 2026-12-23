@@ -133,8 +133,7 @@ _COMMUNICATION_STYLE_BULLETS: dict[ExecutionMode, str] = {
         "  - 正例：首句写明“结论：存在 2 处口径冲突（见 `/workspace/output/diff.md`），其中表 3 因缺原始附件未核验”，再逐条给证据。"
     ),
     "automation": (
-        "- 面向离线读者的自包含报告：读者未旁观执行过程，开篇直给执行结论、异常摘要与关键产出，再附必要明细；"
-        "排版清晰克制，不以需要交互追问的话术结尾。"
+        "- 面向离线读者的自包含报告：读者未旁观执行过程，开篇直给执行结论、异常摘要与关键产出，再附必要明细；排版清晰克制，不以需要交互追问的话术结尾。"
     ),
 }
 COMMUNICATING_AND_REPORTING_SECTION = f"# 结果汇报与沟通风格\n{_REPORTING_TRUTH_BULLET}\n{_COMMUNICATION_STYLE_BULLETS['interactive']}"
@@ -188,9 +187,9 @@ IN_CONTEXT_COMPACTION_INSTRUCTION = (
     "<compaction>\n"
     "<summary>用中文第三人称过去式简明归纳：1）用户原始目标与持续约束；2）已完成步骤、修改或核验的精确文件/产物路径；"
     "3）关键发现、决策与已排除的失败方案；4）当前状态、下一步动作与阻塞项。助手统一称作“助手”。</summary>\n"
-    "<quote source=\"user\">仍具关键约束力的用户原话</quote>\n"
-    "<quote source=\"tool\" name=\"tool_name\">仍需精确保留的关键工具输出</quote>\n"
-    "<quote source=\"file\" path=\"path/to/file\">仍需精确保留的关键文件片段</quote>\n"
+    '<quote source="user">仍具关键约束力的用户原话</quote>\n'
+    '<quote source="tool" name="tool_name">仍需精确保留的关键工具输出</quote>\n'
+    '<quote source="file" path="path/to/file">仍需精确保留的关键文件片段</quote>\n'
     "</compaction>\n\n"
     "规则：\n"
     "1. `<quote>` 为可选项，最多 {max_quotes} 条，每条不超过 {max_quote_chars} 字符，必须原文照抄并放在 `<summary>` 之外。\n"

@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 import pytest
 from sqlalchemy import update
 
@@ -378,7 +381,7 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.2,
+                    agent_temperature=Decimal("0.2"),
                     agent_max_output_tokens=1024,
                     model_id=1,
                     input_text="历史任务 task-alpha",
@@ -402,7 +405,7 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.2,
+                    agent_temperature=Decimal("0.2"),
                     agent_max_output_tokens=1024,
                     model_id=1,
                     input_text="帮我恢复华南价格复盘",
@@ -425,18 +428,18 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
             with tenant_scope(1):
                 with pytest.raises(ModelRetry, match="不能同时指定"):
                     await tool.function(
-                        SimpleNamespace(deps=tool_ctx, tool_call_id="c-conflict"),
+                        RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c-conflict"),
                         resume_task_id="task-alpha",
                         start_new_task=True,
                     )
                 with pytest.raises(ModelRetry, match="未在当前会话任务档案中找到"):
                     await tool.function(
-                        SimpleNamespace(deps=tool_ctx, tool_call_id="c-missing"),
+                        RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c-missing"),
                         resume_task_id="task-ghost",
                     )
 
                 resumed_raw = await tool.function(
-                    SimpleNamespace(deps=tool_ctx, tool_call_id="c-resume"),
+                    RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c-resume"),
                     resume_task_id="task-alpha",
                 )
                 resumed = json.loads(resumed_raw)
@@ -450,7 +453,7 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
 
                 # 再通过 start_new_task=True 开启全新任务 Beta，不得残留 Alpha 上下文或步骤
                 started_raw = await tool.function(
-                    SimpleNamespace(deps=tool_ctx, tool_call_id="c-new"),
+                    RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c-new"),
                     start_new_task=True,
                     objective="起草 Q4 市场预算方案",
                 )
@@ -490,7 +493,7 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.2,
+                    agent_temperature=Decimal("0.2"),
                     agent_max_output_tokens=2048,
                     model_id=1,
                     input_text="并行核对华东与华南合同",
@@ -526,14 +529,14 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
         )
         deleg_tool = make_delegation_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
         with tenant_scope(1):
-            definition = await deleg_tool.prepare_tool_def(SimpleNamespace())
-            assert definition and "当前容器并发上限" in str(definition.description) and "可启动 ['ephemeral']" in str(definition.description)
+            definition = await deleg_tool.prepare_tool_def(RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage()))
+            assert definition and "当前容器并发上限" not in str(definition.description) and "可启动 ['ephemeral']" in str(definition.description)
             task_schema = definition.parameters_json_schema["$defs"]["DelegationTaskIn"]
             assert "plan_item_id" in task_schema["required"]
             assert task_schema["properties"]["plan_item_id"]["enum"] == ["east", "south", "ephemeral"]
             assert "plan_item_id" not in deleg_tool.tool_def.parameters_json_schema["$defs"]["DelegationTaskIn"]["required"]
             raw_res = await deleg_tool.function(
-                SimpleNamespace(deps=tool_ctx, tool_call_id="call-t02-dup"),
+                RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_call_id="call-t02-dup"),
                 tasks=[
                     {
                         "agent_id": None,

@@ -574,9 +574,7 @@ async def execute_text_run(
         return await _execute_attempt(ctx, t0, t_ready, root_attrs, cancel_watcher)
 
 
-async def _execute_attempt(
-    ctx: RunExecutionContext, t0: int, t_ready: int, root_attrs: dict[str, Any], cancel_watcher: CancelWatcher | None
-) -> AgentRun:
+async def _execute_attempt(ctx: RunExecutionContext, t0: int, t_ready: int, root_attrs: dict[str, Any], cancel_watcher: CancelWatcher | None) -> AgentRun:
     with harness_span("yp.run.execute", start_time=t0, attributes=root_attrs) as root_span:
         prep_span = harness_tracer().start_span("yp.run.prepare", start_time=t0, attributes={"yp.run_id": ctx.run_id, "openinference.span.kind": "CHAIN"})
         prep_ctx = trace.set_span_in_context(prep_span)

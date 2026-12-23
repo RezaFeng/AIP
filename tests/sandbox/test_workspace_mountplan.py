@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -23,8 +23,10 @@ from app.core.enums.tool import (
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.auth import Admin
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import ComputeBackend
 from app.services.sandbox.mounts import (
     WORKSPACE_MODE_MATRIX,
     SandboxConfigurationError,
@@ -263,7 +265,7 @@ async def test_backend_without_explicit_capabilities_is_rejected_without_signatu
         db.add(Admin(id=1, username="u1", password="x", role="admin"))
         db.add(_make_run("run-undec"))
 
-    manager = SandboxSessionManager(backend=_UndeclaredBackend(), owns_backend=False)  # type: ignore[arg-type]
+    manager = SandboxSessionManager(backend=cast(ComputeBackend, _UndeclaredBackend()), owns_backend=False)
     async with sessions() as db:
         run = await db.get(AgentRun, "run-undec")
         assert run is not None
@@ -307,7 +309,7 @@ async def test_tool_authorization_and_mount_plan_share_single_decision(tmp_path:
     ctx = ToolSourceContext(
         sessions=sessions,
         settings=settings,
-        model=fake_model,  # type: ignore[arg-type]
+        model=cast(ModelCatalog, fake_model),
         sandbox_manager=manager,
         policy_facts=facts,
     )

@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from loguru import logger
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -131,7 +131,7 @@ def _pick_next_fair_candidate(
     by_c: dict[str, int],
     t_cap: int | None,
     o_cap: int | None,
-    max_parallel: int,
+    max_parallel: int | None,
 ) -> _Candidate | None:
     """按老化有效优先级层 -> tenant 负载 -> owner 负载 -> container 负载 -> FIFO 选择下一条候选。"""
     eligible = [
@@ -139,7 +139,7 @@ def _pick_next_fair_candidate(
         for c in remaining
         if (t_cap is None or by_t.get(c.tid, 0) < t_cap)
         and (o_cap is None or by_o.get((c.tid, c.oid), 0) < o_cap)
-        and not (c.ckey and c.state == RunState.QUEUED and by_c.get(c.ckey, 0) >= max_parallel)
+        and not (max_parallel is not None and c.ckey and c.state == RunState.QUEUED and by_c.get(c.ckey, 0) >= max_parallel)
     ]
     if not eligible:
         return None
@@ -186,11 +186,11 @@ class DatabaseRunQueue:
         self,
         sessions: async_sessionmaker[AsyncSession],
         *,
-        max_parallel_subagents: int = 4,
+        max_parallel_subagents: int | None = None,
         policy: FairSchedulingPolicy | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._sessions, self._max_parallel, self._policy = sessions, max(1, int(max_parallel_subagents)), policy or FairSchedulingPolicy()
+        self._sessions, self._max_parallel, self._policy = sessions, max_parallel_subagents, policy or FairSchedulingPolicy()
         self._clock: Callable[[], datetime] = clock or (lambda: shanghai_now(naive=True))
 
     policy = property(lambda self: self._policy)
@@ -252,6 +252,12 @@ class DatabaseRunQueue:
                                 seen_ids.add(rid)
                                 cands.append(row)
 
+                    # 同租户的长批次也可能填满首屏，让较晚入队的用户参与本次公平选择。
+                    owners = {(r.tenant_id, r.owner_id) for r in cands}
+                    for row in (await db.execute(_build_scan(and_(queued_pred, tuple_(AgentRun.tenant_id, AgentRun.owner_id).not_in(owners))))).all():
+                        cands.append(row)
+                        seen_ids.add(str(row.id))
+
                 if include_approved:
                     ok_int = (
                         select(RunInterrupt.id)
@@ -271,7 +277,11 @@ class DatabaseRunQueue:
                 if not cands:
                     return []
                 ckeys = [subagent_slot_scope_key(r.session_id, r.space_id, r.parent_run_id) for r in cands if r.parent_run_id is not None]
-                if ckeys and is_pg:
+                # 跨 Worker 对显式上限的检查和领取共享同一事务锁。无管理上限时依赖行锁与 SKIP LOCKED。
+                if is_pg and (self._policy.max_in_flight_per_tenant is not None or self._policy.max_in_flight_per_owner is not None):
+                    for tenant_id in sorted({r.tenant_id for r in cands}):
+                        await tx_advisory_lock(db, f"worker_admission:tenant:{tenant_id}")
+                if self._max_parallel is not None and ckeys and is_pg:
                     for lk in sort_capacity_lock_keys([subagent_capacity_lock_key(k) for k in ckeys]):
                         await tx_advisory_lock(db, lk.advisory_name)
                 cnt_stmt = (
@@ -334,7 +344,7 @@ async def claim_next_run(
     *,
     include_approved: bool,
     exclude_ids: Collection[str] = (),
-    max_parallel_subagents: int = 4,
+    max_parallel_subagents: int | None = None,
     policy: FairSchedulingPolicy | None = None,
     worker_id: str | None = None,
     lease_seconds: int | None = None,

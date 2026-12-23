@@ -2,7 +2,7 @@
 """共享 API v2 极速测试底座：会话级 SQLite 模板库拷贝、密码哈希缓存与统一 HTTP/DB 夹具。"""
 
 import atexit
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -38,7 +38,7 @@ _AUTO_TENANT_ID: object = object()
 
 
 @contextmanager
-def isolated_auth_hooks() -> Iterator[None]:
+def isolated_auth_hooks() -> Generator[None, None, None]:
     """快照全部 auth 钩子注册表，清空以隔离单测并在退出时完整还原。"""
     import app.services.auth.hooks as _auth_hooks
 
@@ -75,7 +75,7 @@ def seed_model(
     context_window: int | None = 32768,
     creator_id: int = 1,
     add_provider: bool = True,
-    tenant_id: int | None = _AUTO_TENANT_ID,  # type: ignore[assignment]
+    tenant_id: int | None | object = _AUTO_TENANT_ID,
     published: bool = True,
     grant_to_tenant: bool = True,
 ) -> ModelCatalog:
@@ -84,6 +84,7 @@ def seed_model(
         scope = get_tenant_scope()
         resolved_tenant_id: int | None = scope.tenant_id if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None else 1
     else:
+        assert tenant_id is None or isinstance(tenant_id, int)
         resolved_tenant_id = tenant_id
 
     if add_provider:
@@ -229,7 +230,7 @@ async def v2_test_env(
     login_users: bool = True,
     monkeypatch: pytest.MonkeyPatch | None = None,
     sandbox_storage: bool = False,
-) -> AsyncIterator[V2TestEnv]:
+) -> AsyncGenerator[V2TestEnv, None]:
     """构建隔离 SQLite、ASGI 客户端与测试用户的公共 API v2 测试环境。"""
     if sandbox_storage:
         assert monkeypatch is not None, "启用 sandbox_storage 时必须传入 monkeypatch"

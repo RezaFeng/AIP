@@ -886,7 +886,7 @@ async def test_mcp_resolve_headers_rejects_mid_session_user_secret_revocation_an
                 wire_called = True
                 return "ok"
 
-            inner = getattr(bound_toolset, "wrapped", bound_toolset)
+            inner: Any = getattr(bound_toolset, "wrapped", bound_toolset)
             ctx = ToolContext(sessions, claimed.id, claimed.owner_id, claimed.lease_token or "", settings=settings)
             with bind_tool_context(ctx):
                 with pytest.raises(ToolNotSentError) as rot_err:
@@ -1127,10 +1127,9 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert policy.compact_on_request_min_tokens(4096) < 16_000
     assert policy.clamp_max_part_tokens(4096) < 50_000
 
-    # 24 / 48 子代理独立配额（单主 Run vs 人类轮次窗口）
     limits = resolve_delegation_limits()
-    assert limits.max_children_per_run == 24
-    assert limits.max_children_per_window == 48
+    assert limits.max_children_per_run is None
+    assert limits.max_children_per_window is None
     assert limits.max_depth == 2
 
     # standard (2C/2048MiB) vs heavy (4C/4096MiB) 沙箱档位与平台上限

@@ -606,6 +606,7 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 )
                 assert len(contributions) == 1
                 doc = contributions[0].documents[0]
+                assert doc.metadata is not None
                 assert doc.metadata["truncated"] is True
                 assert "开头核心概述：系统需按事件驱动解耦。" in doc.content
                 assert "结尾最终拍板结论：优先落地三阶段灰度方案。" in doc.content

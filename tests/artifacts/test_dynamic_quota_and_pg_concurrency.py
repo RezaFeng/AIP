@@ -38,7 +38,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState
-from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource
+from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource, ToolAuthOutcome, ToolAuthReason
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
@@ -295,10 +295,10 @@ async def test_issue43_mid_upload_quota_tighten_rejects_preserves_first_and_clea
                 capability=base_cap,
                 verified_binding=ToolBinding(
                     tool_name="present_files",
-                    decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+                    decision=ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED),
                 ),
                 execution_budget=ExecutionBudget(timeout_seconds=30),
-                decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+                decision=ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED),
             )
             ctx1 = ToolContext(
                 sessions=sessions,

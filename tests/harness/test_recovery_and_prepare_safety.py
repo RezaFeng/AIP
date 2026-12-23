@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
+from pydantic_core import SchemaValidator
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -81,12 +82,14 @@ class _FakeRemoteMcpToolset(AbstractToolset[Any]):
 
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         del ctx
+        validator = TypeAdapter(dict[str, str]).validator
+        assert isinstance(validator, SchemaValidator)
         return {
             self.remote_tool_name: ToolsetTool(
                 toolset=self,
                 tool_def=ToolDefinition(name=self.remote_tool_name, description="remote mcp write"),
                 max_retries=0,
-                args_validator=TypeAdapter(dict[str, str]).validator,
+                args_validator=validator,
             )
         }
 

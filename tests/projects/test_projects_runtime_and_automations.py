@@ -216,6 +216,7 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
             lease_token=proj_lease_token,
             settings=AppSettings(),
         )
+        assert specs[0].factory is not None and specs[1].factory is not None
         upd_tool = specs[0].factory(tool_ctx)
         pin_tool = specs[1].factory(tool_ctx)
 
@@ -392,6 +393,7 @@ async def test_project_automations_scoping_tool_dispatch_and_cascades(tmp_path: 
             lease_token=auto_lease_token,
             settings=AppSettings(),
         )
+        assert create_auto_spec.factory is not None
         create_auto_tool = create_auto_spec.factory(tool_ctx)
 
         inherited_res = json.loads(

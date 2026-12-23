@@ -228,28 +228,33 @@ class InMemoryRedisClient(AsyncRedis):
         self,
         name: Any,
         value: Any,
-        ex: int | float | None = None,
-        px: int | float | None = None,
+        ex: Any = None,
+        px: Any = None,
         nx: bool = False,
         xx: bool = False,
-        **_kwargs: Any,
-    ) -> bool:
+        keepttl: bool = False,
+        get: bool = False,
+        exat: Any = None,
+        pxat: Any = None,
+    ) -> Any:
+        del keepttl, exat, pxat
         key = _to_str(name)
         exists = self._has_key(key)
         if nx and exists:
-            return False
+            return None if get else False
         if xx and not exists:
-            return False
+            return None if get else False
+        prev = self._kv.get(key) if get else None
         self._kv[key] = _to_str(value)
         if px is not None:
-            self._set_expiry_ms(key, float(px))
+            self._set_expiry_ms(key, float(px.total_seconds() * 1000.0 if hasattr(px, "total_seconds") else px))
         elif ex is not None:
-            self._set_expiry_ms(key, float(ex) * 1000.0)
+            self._set_expiry_ms(key, float(ex.total_seconds() if hasattr(ex, "total_seconds") else ex) * 1000.0)
         else:
             self._expires_at.pop(key, None)
-        return True
+        return prev if get else True
 
-    async def setex(self, name: Any, time: int | float, value: Any) -> bool:  # noqa: A002
+    async def setex(self, name: Any, time: Any, value: Any) -> Any:  # noqa: A002
         return await self.set(name, value, ex=time)
 
     async def mget(self, keys: Iterable[Any], *args: Any) -> list[str | None]:
@@ -277,21 +282,52 @@ class InMemoryRedisClient(AsyncRedis):
                 removed += 1
         return removed
 
-    async def expire(self, name: Any, time: int | float, **_kwargs: Any) -> bool:  # noqa: A002
+    async def expire(
+        self,
+        name: Any,
+        time: Any,  # noqa: A002
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Any:
+        del nx, xx, gt, lt
         key = _to_str(name)
         if not self._has_key(key):
             return False
-        self._set_expiry_ms(key, float(time) * 1000.0)
+        secs = time.total_seconds() if hasattr(time, "total_seconds") else float(time)
+        self._set_expiry_ms(key, secs * 1000.0)
         return True
 
-    async def pexpire(self, name: Any, time: int | float, **_kwargs: Any) -> bool:  # noqa: A002
+    async def pexpire(
+        self,
+        name: Any,
+        time: Any,  # noqa: A002
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Any:
+        del nx, xx, gt, lt
         key = _to_str(name)
         if not self._has_key(key):
             return False
-        self._set_expiry_ms(key, float(time))
+        ms = time.total_seconds() * 1000.0 if hasattr(time, "total_seconds") else float(time)
+        self._set_expiry_ms(key, ms)
         return True
 
-    async def zadd(self, name: Any, mapping: Mapping[Any, Any], **_kwargs: Any) -> int:
+    async def zadd(
+        self,
+        name: Any,
+        mapping: Mapping[Any, Any],
+        nx: bool = False,
+        xx: bool = False,
+        ch: bool = False,
+        incr: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Any:
+        del nx, xx, ch, incr, gt, lt
         key = _to_str(name)
         self._purge_if_expired(key)
         bucket = self._zsets.setdefault(key, {})
@@ -348,7 +384,8 @@ class InMemoryRedisClient(AsyncRedis):
         self._purge_if_expired(hkey)
         return self._hashes.get(hkey, {}).get(_to_str(key))
 
-    async def hset(self, name: Any, key: Any = None, value: Any = None, mapping: Mapping[Any, Any] | None = None) -> int:
+    async def hset(self, name: Any, key: Any = None, value: Any = None, mapping: Mapping[Any, Any] | None = None, items: Any = None) -> int:
+        del items
         hkey = _to_str(name)
         self._purge_if_expired(hkey)
         bucket = self._hashes.setdefault(hkey, {})
@@ -460,12 +497,14 @@ class InMemoryRedisClient(AsyncRedis):
         self,
         name: Any,
         fields: Mapping[Any, Any],
-        id: str = "*",  # noqa: A002
+        id: Any = "*",  # noqa: A002
         maxlen: int | None = None,
         approximate: bool = True,
-        **_kwargs: Any,
-    ) -> str:
-        del approximate
+        nomkstream: bool = False,
+        minid: Any = None,
+        limit: int | None = None,
+    ) -> Any:
+        del approximate, nomkstream, minid, limit
         key = _to_str(name)
         self._purge_if_expired(key)
         stream = self._streams.setdefault(key, _StreamState())
@@ -488,7 +527,7 @@ class InMemoryRedisClient(AsyncRedis):
         self._notify_stream(key)
         return entry_id
 
-    async def xrange(self, name: Any, min: str = "-", max: str = "+", count: int | None = None) -> list[tuple[str, dict[str, str]]]:  # noqa: A002
+    async def xrange(self, name: Any, min: Any = "-", max: Any = "+", count: int | None = None) -> Any:  # noqa: A002
         key = _to_str(name)
         self._purge_if_expired(key)
         stream = self._streams.get(key)
@@ -499,7 +538,7 @@ class InMemoryRedisClient(AsyncRedis):
         matched = [(eid, dict(f)) for eid, f in stream.entries if lo <= _parse_stream_id(eid) <= hi]
         return matched[:count] if count is not None else matched
 
-    async def xrevrange(self, name: Any, max: str = "+", min: str = "-", count: int | None = None) -> list[tuple[str, dict[str, str]]]:  # noqa: A002
+    async def xrevrange(self, name: Any, max: Any = "+", min: Any = "-", count: int | None = None) -> Any:  # noqa: A002
         key = _to_str(name)
         self._purge_if_expired(key)
         stream = self._streams.get(key)
@@ -575,15 +614,15 @@ class InMemoryRedisClient(AsyncRedis):
             ps._queue.put_nowait({"type": "message", "channel": name, "data": payload})
         return len(subscribers)
 
-    def pubsub(self, **_kwargs: Any) -> _InMemoryPubSub:
+    def pubsub(self, **_kwargs: Any) -> Any:
         return _InMemoryPubSub(self)
 
-    def pipeline(self, transaction: bool = True, shard_hint: Any = None) -> _InMemoryPipeline:
+    def pipeline(self, transaction: bool = True, shard_hint: str | None = None) -> Any:
         del shard_hint
         return _InMemoryPipeline(self, transaction=transaction)
 
-    def register_script(self, script: str) -> _InMemoryScript:
-        return _InMemoryScript(self, script)
+    def register_script(self, script: Any) -> Any:
+        return _InMemoryScript(self, _to_str(script))
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         keys = [_to_str(k) for k in keys_and_args[:numkeys]]

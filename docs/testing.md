@@ -71,7 +71,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | Harness 执行循环、分级压缩、循环检测、Planning 与 AskUser | `tests/harness/` |
 | 原生 MCPToolset 连接、共享授权与调用治理 | `tests/mcp/` |
 | 供应商网关、分布式并发限流、熔断与轻探活 | `tests/providers/` |
-| Run 生命周期、V2 SSE / AG-UI 1.0 流、O(1) Pub/Sub 多路复用与 30s 鉴权复核、步骤快照与评测样本 | `tests/runs/` |
+| Run 生命周期、V2 SSE / AG-UI 1.0 流、O(1) Pub/Sub 多路复用与 30s 鉴权复核、步骤快照与评测样本 | `tests/runtime/` |
 | 双模沙箱、WorkspaceBackend 权限分级与 `/workspace/output/` 交付 | `tests/sandbox/` |
 | 会话生命周期、多 Worker 子代理委派与后台异步执行 | `tests/sessions/` |
 | Skill 不可变包与原生 `pydantic_ai_harness.Skills` 加载 | `tests/skills/` |

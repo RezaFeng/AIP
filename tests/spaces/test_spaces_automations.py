@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Any, cast
 from uuid import uuid4
 
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import RunContext
 import pytest
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -939,7 +941,7 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
         dispatch_tool = _make_dispatch_workspace_task_tool(tool_ctx)
         with pytest.raises(ModelRetry, match="自动任务专属会话"):
             await dispatch_tool.function(
-                None,
+                cast(RunContext[Any], None),
                 prompt="不要派发到自动任务会话",
                 agent_id=None,
                 session_id=auto_session.id,

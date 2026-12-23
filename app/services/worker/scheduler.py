@@ -16,6 +16,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings, read_worker_health_marker, resolve_worker_runtime_paths
+from app.core.telemetry import harness_span
 from app.core.tenant import unset_tenant_scope
 from app.models.run import AgentRun
 from app.services.runtime.streaming.bus import ProviderInvalidateCallback, WakeupChannel, WorkerWakeupSubscription
@@ -199,9 +200,19 @@ class WorkerRuntime:
                 while not self._drain_event.is_set():
                     if (slots := conc - len(self._running_runs)) > 0:
                         try:
-                            for c in await self._run_queue.claim_batch(
+                            claimed = await self._run_queue.claim_batch(
                                 slots, include_approved=True, exclude_ids=self._running_runs.values(), worker_id=self.worker_id
-                            ):
+                            )
+                            if claimed:
+                                with harness_span("yp.worker.dispatch") as span:
+                                    span.set_attributes(
+                                        {
+                                            "yp.worker.id": self.worker_id,
+                                            "yp.worker.claimed": len(claimed),
+                                            "yp.worker.utilization": (len(self._running_runs) + len(claimed)) / conc,
+                                        }
+                                    )
+                            for c in claimed:
                                 t = asyncio.create_task(
                                     execute_claimed_run(
                                         self._sessions,

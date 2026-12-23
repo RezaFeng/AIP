@@ -3,6 +3,7 @@
 
 import io
 from pathlib import Path
+from typing import Any, cast
 import zipfile
 
 from pydantic_ai.workspaces import WorkspaceReadOnlyError
@@ -297,7 +298,7 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
             sandbox_ctx = ToolSourceContext(
                 sessions=env.sessions,
                 model=loaded_model,
-                sandbox_manager=object(),  # type: ignore[arg-type]
+                sandbox_manager=cast(Any, object()),
                 settings=app_settings,
             )
             sandbox_caps = await source.capabilities(db, loaded_run, context=sandbox_ctx)

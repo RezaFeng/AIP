@@ -191,6 +191,7 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
                 snapshots = await snapshot_run_mcp_tools(db, run.id, agent_id=301, actor_id=2)
                 assert len(snapshots) == 1
                 assert snapshots[0].requires_approval is False
+                assert snapshots[0].approval_policy is not None
                 assert snapshots[0].approval_policy["constraints"] == []
 
             source = McpToolSource()
@@ -529,6 +530,7 @@ async def test_session_grants_and_space_privacy_for_public_per_user_connections(
             static_rows = await snapshot_run_mcp_tools(db, run_static.id, agent_id=305, actor_id=2)
             assert len(per_user_rows) == 1
             assert per_user_rows[0].requires_approval is True
+            assert per_user_rows[0].approval_policy is not None
             assert per_user_rows[0].approval_policy["constraints"] == []
             assert len(static_rows) == 1
 

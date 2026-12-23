@@ -9,14 +9,17 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 import shutil
 
+from opensandbox import Sandbox
 from PIL import Image
 import pytest
 from pydantic_ai import ModelRetry
+from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -26,7 +29,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxS
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.run import AgentMessageAttachment, AgentRunMessage
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import generated_max_bytes
@@ -52,7 +55,7 @@ from app.services.sandbox.lifecycle import (
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.bindings import make_worker_tool_resolver
-from app.services.tools.builtin.code_execution import _WaitingShell, code_execution_tool
+from app.services.tools.builtin.code_execution import _WaitingShell, _WaitingShellToolset, code_execution_tool
 from app.services.tools.builtin.workspace import (
     delete_workspace_file_tool,
     move_workspace_file_tool,
@@ -296,9 +299,9 @@ async def test_workspace_run_command_clamps_timeout_and_preserves_partial_output
     )()
     settings = AppSettings(code_sandbox=CodeSandboxSettings(timeout_seconds=300))
     ws_backend = SandboxWorkspaceBackend(
-        manager=_TimeoutManager(),  # type: ignore[arg-type]
-        sessions=None,  # type: ignore[arg-type]
-        run=run,  # type: ignore[arg-type]
+        manager=cast(SandboxSessionManager, _TimeoutManager()),
+        sessions=cast(async_sessionmaker[AsyncSession], None),
+        run=cast(AgentRun, run),
         settings=settings,
     )
     with pytest.raises(WorkspaceTimeoutError) as exc_info:
@@ -421,7 +424,7 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
         backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=claimed, settings=settings)
         shell_ctx = SimpleNamespace(workspace=wrap_run_workspace(backend))
         with pytest.raises(ModelRetry, match="无权挂载"):
-            await shell.run_command(shell_ctx, "ls /input", input_artifact_ids=["not-accessible"])
+            await cast(_WaitingShellToolset, shell).run_command(cast(RunContext[Any], shell_ctx), "ls /input", input_artifact_ids=["not-accessible"])
 
         async with sessions.begin() as db:
             art = await db.get(Artifact, "u-upload-1")
@@ -522,7 +525,7 @@ async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
                 agent_system_prompt="",
                 agent_temperature=Decimal("1"),
                 agent_max_output_tokens=1024,
-                agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
             )
             claimed = await claim_run(db, run.id)
 
@@ -611,7 +614,7 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
                     agent_system_prompt="输出简洁结论。",
                     agent_temperature=Decimal("0.1"),
                     agent_max_output_tokens=1024,
-                    agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
                 )
                 run_id = run.id
 
@@ -738,19 +741,25 @@ async def test_open_readable_file_falls_back_to_sandbox_stream_on_permission_err
         },
     )()
     ws_backend = SandboxWorkspaceBackend(
-        manager=_FakeManager(),  # type: ignore[arg-type]
-        sessions=None,  # type: ignore[arg-type]
-        run=run,  # type: ignore[arg-type]
+        manager=cast(SandboxSessionManager, _FakeManager()),
+        sessions=cast(async_sessionmaker[AsyncSession], None),
+        run=cast(AgentRun, run),
         settings=AppSettings(),
     )
     cap = SandboxWorkspaceCapability(wrap_run_workspace(ws_backend), backend=ws_backend)
 
     real_os_open = os.open
 
-    def _deny_target_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+    def _deny_target_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
         if path == "report.bin" or (isinstance(path, (str, Path)) and Path(path).name == "report.bin"):
             raise PermissionError(13, "Permission denied", str(path))
-        return real_os_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        return real_os_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr("app.services.sandbox.storage.os.open", _deny_target_open)
 
@@ -798,7 +807,7 @@ async def test_opensandbox_copy_file_to_local_streams_chunks_and_enforces_max_by
             deleted_paths.extend(paths)
 
     fake_sandbox = type("FakeSandbox", (), {"id": "sbx-stream-unit", "files": _FakeFiles()})()
-    inst = _OpenSandboxRemoteWorkspaceStorage(fake_sandbox)  # type: ignore[arg-type]
+    inst = _OpenSandboxRemoteWorkspaceStorage(cast(Sandbox, fake_sandbox))
 
     async def _fake_run_fs_helper(
         subcmd: str,

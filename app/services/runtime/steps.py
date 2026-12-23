@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
@@ -66,7 +66,7 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.db.session import tx_advisory_lock
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, RunWorkerHeartbeat, ThreadMessageChunk
 from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -944,13 +944,36 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         # Filter only the outbound schema. Resumed tool calls still need their original handlers.
         params = request_context.model_request_parameters
+        exposed = {tool.name for tool in params.function_tools}
+        hidden: set[str] = set()
         shell = ctx.deps.resolved_toolset.tool_specs.get("run_command")
-        if shell is None or shell.decision.is_denied or not any(t.name == "run_command" for t in params.function_tools):
+        if shell is not None and not shell.decision.is_denied and "run_command" in exposed:
+            allowed = ctx.deps.active_skill_allowed()
+            if allowed is None or "run_command" in allowed:
+                hidden.add("execute_python")
+        # 有尚未被 Worker 领取的整批工作时，收回新派发入口，等待或取消仍可用。
+        dispatch = {"delegate_to_agent", "send_message_to_subagent"}
+        if "await_subagents" in exposed and exposed.intersection(dispatch):
+            deps = ctx.deps
+            cutoff = shanghai_now(naive=True) - timedelta(seconds=deps.settings.worker.stale_seconds)
+            capacity = (
+                select(func.sum(RunWorkerHeartbeat.max_concurrency))
+                .where(RunWorkerHeartbeat.stopped_at.is_(None), RunWorkerHeartbeat.draining.is_(False), RunWorkerHeartbeat.last_seen_at >= cutoff)
+                .scalar_subquery()
+            )
+            queued = (
+                select(func.count())
+                .select_from(AgentRun)
+                .where(AgentRun.parent_run_id == deps.run_config.run_id, AgentRun.state == RunState.QUEUED, AgentRun.is_deleted == 0)
+                .scalar_subquery()
+            )
+            async with deps.sessions() as db:
+                backlogged = await db.scalar(select(queued >= func.coalesce(capacity, deps.settings.worker.run_concurrency)))
+            if backlogged:
+                hidden.update(dispatch)
+        if not hidden:
             return request_context
-        allowed = ctx.deps.active_skill_allowed()
-        if allowed is not None and "run_command" not in allowed:
-            return request_context
-        tools = [t for t in params.function_tools if t.name != "execute_python"]
+        tools = [t for t in params.function_tools if t.name not in hidden]
         return replace(request_context, model_request_parameters=replace(params, function_tools=tools))
 
     async def wrap_tool_execute(

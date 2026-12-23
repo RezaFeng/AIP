@@ -350,10 +350,11 @@ async def test_p1_11_resolve_run_policy_facts_full_assembly_narrowing_revocation
             assert gc_toolset.tool_specs["delegate_to_agent"].decision.reason == ToolAuthReason.DELEGATION_DEPTH_EXCEEDED
             # ToolRegistry.resolve 对被拒工具替换为阻断处理器，与 run_governed_tool_call 拒绝结果一致
             gc_delegate_tool = next(t for t in gc_toolset.tools if t.name == "delegate_to_agent")
+            from pydantic_ai.models.test import TestModel
             from pydantic_ai.tools import RunContext
             from pydantic_ai.usage import RunUsage
 
-            gc_tool_block_raw = await gc_delegate_tool.function(RunContext(deps=None, model=None, usage=RunUsage()))  # type: ignore[arg-type]
+            gc_tool_block_raw = await gc_delegate_tool.function(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
             gc_tool_block = json.loads(str(gc_tool_block_raw))
             assert gc_tool_block["blocked"] is True
             assert gc_tool_block["reason"] == ToolAuthReason.DELEGATION_DEPTH_EXCEEDED.value
@@ -748,13 +749,14 @@ async def test_p1_10_present_files_dynamic_tenant_relaxation_capped_and_tighteni
             present_tool = present_spec.factory(tool_ctx)
 
             async def _invoke_present(call_id: str, path: str) -> str:
+                from pydantic_ai.models.test import TestModel
                 from pydantic_ai.tools import RunContext as AgentRunContext
                 from pydantic_ai.usage import RunUsage
 
                 async def _handler(norm_args: dict[str, Any]) -> Any:
                     return await present_tool.function_schema.call(
                         norm_args,
-                        AgentRunContext(deps=None, model=None, usage=RunUsage(), tool_name="present_files", tool_call_id=call_id),  # type: ignore[arg-type]
+                        AgentRunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_name="present_files", tool_call_id=call_id),
                     )
 
                 return str(

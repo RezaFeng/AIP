@@ -15,13 +15,14 @@ from pydantic_ai_harness import AskUser
 from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane
 from app.core.context_budget import ContextFragment, ContextLayer, ProportionalContextBudgeter
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.model import ModelCapability, ModelKind, ProviderAuthType, ProviderKind
 from app.core.enums.run import InterruptDecision, InterruptKind, RunExecutionPhase, RunState
+from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -222,13 +223,13 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
     _wire_enricher: Any = _TestWireEnricher()
 
     async def _inbox_provider(
-        _db,
-        _run: AgentRun,
+        db: AsyncSession,
+        run: AgentRun,
         *,
         max_tokens: int | None = None,
-        artifact_settings: Any | None = None,
+        artifact_settings: ArtifactStorageSettings | None = None,
     ) -> list[dict[str, Any]]:
-        del max_tokens, artifact_settings
+        del db, run, max_tokens, artifact_settings
         nonlocal inbox_delivered_once
         if not inbox_delivered_once:
             inbox_delivered_once = True

@@ -103,10 +103,9 @@ _BOUNDS: dict[str, dict[str, Any]] = {
     "AGENT_MAX_TOOL_TIMEOUT_SECONDS": {"gt": 0},
     "AGENT_DEFAULT_MAX_OUTPUT_TOKENS": {"gt": 0},
     "MAX_DELEGATION_DEPTH": {"ge": 1, "le": 5},
-    "MAX_SUBAGENTS_PER_WAVE": {"ge": 1, "le": 16},
-    "MAX_SUBAGENTS_PER_TURN": {"ge": 1, "le": 128},
-    "MAX_SUBAGENTS_PER_SESSION_WINDOW": {"ge": 1, "le": 256},
-    "MAX_MAP_ITEMS_PER_CALL": {"ge": 1, "le": 64},
+    "MAX_PARALLEL_SUBAGENTS": {"ge": 1},
+    "MAX_SUBAGENTS_PER_TURN": {"ge": 0},
+    "MAX_SUBAGENTS_PER_SESSION_WINDOW": {"ge": 0},
     "MEMORY_RECALL_BUDGET_RATIO": {"gt": 0.0, "le": 1.0},
 }
 
@@ -219,10 +218,6 @@ def _validate_runtime_defaults(self: Any) -> Any:
         raise ValueError("必须满足 WORKER_CONTROL_POOL_TIMEOUT_SECONDS < WORKER_HEARTBEAT_SECONDS * 3 <= WORKER_STALE_SECONDS")
     if self.WORKER_MAINTENANCE_LEASE_SECONDS <= 30:
         raise ValueError("WORKER_MAINTENANCE_LEASE_SECONDS 必须严格大于 30 秒以避免双 Leader 重叠执行")
-    if not (self.MAX_SUBAGENTS_PER_WAVE <= self.MAX_SUBAGENTS_PER_TURN <= self.MAX_SUBAGENTS_PER_SESSION_WINDOW):
-        raise ValueError("必须满足 MAX_SUBAGENTS_PER_WAVE <= MAX_SUBAGENTS_PER_TURN <= MAX_SUBAGENTS_PER_SESSION_WINDOW")
-    if self.MAX_MAP_ITEMS_PER_CALL > self.MAX_SUBAGENTS_PER_TURN:
-        raise ValueError("必须满足 MAX_MAP_ITEMS_PER_CALL <= MAX_SUBAGENTS_PER_TURN")
     return self
 
 
@@ -233,6 +228,9 @@ BaseConfig: Any = cast(Any, create_model)(
         "normalize_optional_runtime_int": field_validator(
             "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS",
             "AGENT_DEFAULT_MAX_OUTPUT_TOKENS",
+            "MAX_PARALLEL_SUBAGENTS",
+            "MAX_SUBAGENTS_PER_TURN",
+            "MAX_SUBAGENTS_PER_SESSION_WINDOW",
             "RUN_ROOT_MAX_TOTAL_ACTIONS",
             "RUN_ROOT_MAX_MODEL_CALLS",
             "RUN_ROOT_MAX_TOTAL_TOKENS",

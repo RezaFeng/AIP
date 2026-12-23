@@ -7,7 +7,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -20,7 +20,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, write_bytes_blob
-from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.compute import ComputeBackend, ComputeInstanceStatus, SandboxExecResult
 from app.services.sandbox.mounts import (
     BackendCapabilities,
     MountPlan,
@@ -177,7 +177,7 @@ class _ControlledRemoteBackend:
     ) -> dict[str, int]:
         # 复用真实 OpenSandboxBackend.cleanup_provisioning_leak 的同源逻辑验证严格代次与标记过滤
         report = await OpenSandboxBackend.cleanup_provisioning_leak(
-            self,  # type: ignore[arg-type]
+            cast(OpenSandboxBackend, self),
             identity=identity,
             active_sandbox_id=active_sandbox_id,
         )
@@ -677,7 +677,7 @@ async def test_gc_and_cleanup_preserve_active_owner_metadata_mismatch_and_tenant
         async def kill_remote_sandbox(self, sandbox_id: str) -> None:
             killed_ids.append(sandbox_id)
 
-    report = await reconcile_orphan_sandboxes(sessions, backend=_FakeGcBackend(), settings=settings)
+    report = await reconcile_orphan_sandboxes(sessions, backend=cast(ComputeBackend, _FakeGcBackend()), settings=settings)
     assert report["orphans_killed"] == 0
     assert report["skipped_unproven"] == 2
     assert killed_ids == []

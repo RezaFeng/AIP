@@ -230,9 +230,10 @@ async def test_four_fault_points_produce_identical_final_outcome(
                 return "请在报告末尾补充核验声明"
             return None
 
-        async def _downstream_hook(db, completed_run, _completed_at, *, artifact_settings=None) -> None:
+        async def _downstream_hook(db, run, completed_at, *, artifact_settings=None) -> None:
+            del completed_at, artifact_settings
             nonlocal hook_saw_ready
-            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == completed_run.id, Artifact.is_deleted == 0))).all())
+            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.is_deleted == 0))).all())
             hook_saw_ready = bool(arts) and all(a.state == ArtifactState.READY for a in arts)
 
         hook_name = f"stage1d_observer_{mode}"
@@ -657,7 +658,7 @@ async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_worksp
             ws = wrap_run_workspace(backend, readonly=False)
             cap = SandboxWorkspaceCapability(ws, backend=backend)
             backend._acquired = True
-            return ResolvedToolset(tools=(), capabilities=(cap,))
+            return ResolvedToolset(tools=[], capabilities=(cap,))
 
         monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", _stage_then_cancel)
         try:

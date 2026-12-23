@@ -73,7 +73,7 @@ async def test_attempt_ref_cas_commit_step_and_rollback(tmp_path: Path) -> None:
             attempt = attempt_from_run(claimed)
 
         with pytest.raises(FrozenInstanceError):
-            attempt.epoch = 999  # type: ignore[misc]
+            attempt.epoch = 999  # ty: ignore[invalid-assignment]
 
         async with sessions.begin() as db:
             _, s1 = await enqueue_run_steering(db, run.id, 1, "steer-1")
@@ -100,7 +100,7 @@ async def test_attempt_ref_cas_commit_step_and_rollback(tmp_path: Path) -> None:
                 attempt,
                 snapshot_id=snap1_id,
                 expected_prev_checkpoint_id=None,
-                ack_steer_ids=[s1["id"]],
+                ack_steer_ids=[str(s1["id"])],
                 model_calls_delta=1,
                 total_tokens_delta=120,
             )
@@ -143,7 +143,7 @@ async def test_attempt_ref_cas_commit_step_and_rollback(tmp_path: Path) -> None:
                         bad_attempt,
                         snapshot_id=bad_snap_id,
                         expected_prev_checkpoint_id=prev_cp,
-                        ack_steer_ids=[s2["id"]],
+                        ack_steer_ids=[str(s2["id"])],
                         model_calls_delta=1,
                         total_tokens_delta=50,
                     )
@@ -321,7 +321,7 @@ async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> No
                     old_attempt,
                     snapshot_id=late_snap_id,
                     expected_prev_checkpoint_id=None,
-                    ack_steer_ids=[steer_item["id"]],
+                    ack_steer_ids=[str(steer_item["id"])],
                     model_calls_delta=1,
                     total_tokens_delta=999,
                 )

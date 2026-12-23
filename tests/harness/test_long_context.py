@@ -5,7 +5,7 @@ from decimal import Decimal
 import io
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from openpyxl import Workbook
 from pydantic import BaseModel
@@ -455,7 +455,7 @@ def _make_compaction_request(messages: list[Any], *, reason: str = "threshold") 
 
     return CompactionRequest(
         messages=messages,
-        conversation_request=_FakeConversationRequest(),  # type: ignore[arg-type]
+        conversation_request=cast(Any, _FakeConversationRequest()),
         reason=reason,  # type: ignore[arg-type]
     )
 

@@ -3,8 +3,10 @@
 
 from pathlib import Path
 import tomllib
+from typing import cast
 
 from opensandbox.models.sandboxes import NetworkPolicy
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import yaml
 
 from app.core.config import BaseConfig
@@ -94,11 +96,11 @@ def test_compose_and_opensandbox_template_use_isolated_custom_sandbox_network() 
 
 def test_code_execution_tool_description_reflects_network_policy() -> None:
     """execute_python 工具描述随 enable_network_deny_policy 动态切换，避免误导模型。"""
-    dummy_sessions = object()
+    dummy_sessions = cast(async_sessionmaker[AsyncSession], object())
 
     allow_settings = AppSettings(code_sandbox=CodeSandboxSettings(enable_network_deny_policy=False))
     allow_ctx = ToolContext(
-        sessions=dummy_sessions,  # type: ignore[arg-type]
+        sessions=dummy_sessions,
         run_id="r-allow",
         owner_id=1,
         lease_token="tok-allow",
@@ -111,7 +113,7 @@ def test_code_execution_tool_description_reflects_network_policy() -> None:
 
     deny_settings = AppSettings(code_sandbox=CodeSandboxSettings(enable_network_deny_policy=True))
     deny_ctx = ToolContext(
-        sessions=dummy_sessions,  # type: ignore[arg-type]
+        sessions=dummy_sessions,
         run_id="r-deny",
         owner_id=1,
         lease_token="tok-deny",

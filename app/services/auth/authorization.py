@@ -255,10 +255,10 @@ def _build_layer_caps(
 
 
 def _platform_limits(s: AppSettings) -> dict[str, Any]:
-    win, sb, art = max(1, int(s.run.max_subagents_per_session_window)), s.code_sandbox, s.artifact
+    win, sb, art = s.run.max_subagents_per_session_window, s.code_sandbox, s.artifact
     vals = (not bool(sb.enable_network_deny_policy), float(sb.platform_max_cpus), int(sb.platform_max_memory_mib), int(sb.timeout_seconds))
     art_v = (int(art.generated_max_bytes), int(art.owner_max_bytes), int(art.owner_max_files))
-    run_v = (max(1, int(s.run.max_delegation_depth)), win, min(max(1, int(s.run.max_subagents_per_turn)), win))
+    run_v = (max(1, int(s.run.max_delegation_depth)), win, _min_opt(s.run.max_subagents_per_turn, win))
     return dict(zip("net cpu mem timeout file_b total_b file_c max_d win per_run".split(), (*vals, *art_v, *run_v)))
 
 
@@ -278,10 +278,10 @@ async def _resolve_tenant_snap(db: AsyncSession, tid: int, s: AppSettings, *, li
         lim["cpu"] = min(lim["cpu"], float(rc))
     for k, lk, pos in (("sandbox_max_memory_mb", "mem", True), ("sandbox_max_timeout_seconds", "timeout", True), *((k, lk, False) for k, lk in _LIMIT_MAP)):
         if (rv := _opt_int(merged_q.get(k))) is not None and (not pos or rv > 0):
-            lim[lk] = min(lim[lk], rv)
+            lim[lk] = _min_opt(lim[lk], rv)
     raw_run = _opt_int(merged_q.get("max_children_per_run"))
     raw_run = _opt_int(merged_q.get("max_subagents_per_turn")) if raw_run is None else raw_run
-    lim["per_run"] = min(lim["per_run"], raw_run, lim["win"]) if raw_run is not None else min(lim["per_run"], lim["win"])
+    lim["per_run"] = _min_opt(_min_opt(lim["per_run"], raw_run), lim["win"])
     lim["raw_fb"], lim["raw_tb"], lim["raw_fc"] = (
         _opt_int(merged_q.get(k)) for k in ("artifact_max_file_bytes", "artifact_max_total_bytes", "artifact_max_file_count")
     )
@@ -427,8 +427,8 @@ async def _resolve_facts(
     for dt in (*domain_tiers, str(gn["access_tier"]) if "access_tier" in gn else None):
         scope_tier = _merge_tier(scope_tier, dt)
     for k, lk in _LIMIT_MAP:
-        lim[lk] = min(lim[lk], int(gn[k])) if k in gn else lim[lk]
-    lim["per_run"] = min(lim["per_run"], lim["win"], int(gn["max_children_per_run"])) if "max_children_per_run" in gn else min(lim["per_run"], lim["win"])
+        lim[lk] = _min_opt(lim[lk], int(gn[k])) if k in gn else lim[lk]
+    lim["per_run"] = _min_opt(_min_opt(lim["per_run"], gn.get("max_children_per_run")), lim["win"])
     lim["net"] = lim["net"] and bool(gn.get("sandbox_network_enabled", True))
     p_ws = _eff_ws(str(eff_run.workspace_mode or AgentWorkspaceMode.SHARED.value), delegation_workspace_mode=snap.ws_ceiling)
     p_ws = _eff_ws(p_ws, delegation_workspace_mode=str(gn["workspace_mode"])) if "workspace_mode" in gn else p_ws

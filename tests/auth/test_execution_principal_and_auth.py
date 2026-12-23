@@ -7,7 +7,7 @@ import asyncio
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic_ai.messages import ToolCallPart
@@ -114,9 +114,9 @@ def test_execution_principal_immutable_and_server_derived() -> None:
     assert principal.credential_subject_for(per_user=False) == 12
 
     with pytest.raises(FrozenInstanceError):
-        principal.effective_principal_id = 999  # type: ignore[misc]
+        principal.effective_principal_id = 999  # ty: ignore[invalid-assignment]
     with pytest.raises(FrozenInstanceError):
-        principal.resource_scope.space_id = "sp-hacked"  # type: ignore[misc]
+        principal.resource_scope.space_id = "sp-hacked"  # ty: ignore[invalid-assignment]
 
 
 def test_tool_spec_definition_binding_split_and_legacy_flags_deleted() -> None:
@@ -207,10 +207,10 @@ def test_compose_authorization_fail_closed_on_invalid_policy_for_read_and_write(
         encrypted_credentials=None,
     )
     read_tool = SimpleNamespace(id=1, connection_id=1, remote_name="list_orders", effect=ToolEffect.READ.value, enabled=True, is_deleted=0)
-    pol = mcp_approval_policy(bad_conn, effect=ToolEffect.READ.value, actor_id=10)
+    pol = mcp_approval_policy(cast(Any, bad_conn), effect=ToolEffect.READ.value, actor_id=10)
     assert pol["outcome"] == ToolAuthOutcome.DENY.value
     assert pol["reason"] == ToolAuthReason.INVALID_POLICY.value
-    callability = mcp_tool_callability(bad_conn, read_tool, actor_id=10)
+    callability = mcp_tool_callability(cast(Any, bad_conn), cast(Any, read_tool), actor_id=10)
     assert callability["status"] == ToolCallability.BLOCKED
     assert callability["reason"] == ToolBlockReason.ACCESS_DENIED
 

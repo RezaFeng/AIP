@@ -7,7 +7,7 @@ import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -65,7 +65,8 @@ from app.services.automations.tool_source import AutomationToolSource
 from app.services.harness.decisions import is_tracked_side_effect_tool
 from app.services.harness.state import HarnessState
 from app.services.memory.hooks import build_memory_deps
-from app.services.memory.protocols import MemoryRuntimeSettings
+from app.services.memory.protocols import MemoryRuntimeSettings, NullMemoryModelResolver
+import app.services.memory.service as memory_service
 from app.services.memory.service import configure_memory_runtime, memory_runtime_or_none
 from app.services.memory.tool_source import MemoryToolSource
 from app.services.projects.tool_source import ProjectToolSource
@@ -131,7 +132,12 @@ async def test_p0_3_held_call_ids_rechecked_when_policy_tightens_during_wait(tmp
     async with v2_test_env(tmp_path, db_name="p0-3-held.db", seed_default_model=True, seed_default_agent=True) as env:
         risky_calls: list[str] = []
         held_calls: list[str] = []
-        held_mode = {"decision": ToolAuthOutcome.ALLOW, "reason": ToolAuthReason.ALLOWED}
+
+        class _HeldMode(TypedDict):
+            decision: ToolAuthOutcome
+            reason: ToolAuthReason
+
+        held_mode: _HeldMode = {"decision": ToolAuthOutcome.ALLOW, "reason": ToolAuthReason.ALLOWED}
 
         async def _run_risky(_ctx: ToolContext, args: dict[str, Any]) -> str:
             risky_calls.append(str(args["target"]))
@@ -342,7 +348,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             )
             db.add(intr)
             await db.flush()
-            _, _, args_dig = canonicalize_tool_arguments({"target": "db-1"})
+            _, args_dig, _ = canonicalize_tool_arguments({"target": "db-1"})
             actions = await prepare_planned_tool_actions(
                 db,
                 tenant_id=int(claimed.tenant_id),
@@ -365,7 +371,8 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             await db.flush()
             attempt = attempt_from_run(claimed)
 
-        tool_obj = write_spec.factory(None)  # type: ignore[arg-type]
+        assert write_spec.factory is not None
+        tool_obj = write_spec.factory(cast(ToolContext, None))
         ts = resolved_toolset([tool_obj], tool_specs={"danger_write": write_spec}, interrupt_on={"danger_write": True})
         async with env.sessions() as db:
             run_row = await db.get(AgentRun, run.id)
@@ -407,7 +414,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
                 settings=AppSettings(),
                 call=ToolCallPart(tool_name="danger_write", args={"target": "db-1"}, tool_call_id="tc-auth-1"),
                 args={"target": "db-1"},
-                handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+                handler=lambda a: _run_write(cast(ToolContext, None), a),
                 spec=write_spec,
                 active_skill_allowed=None,
                 managed_tool_names=frozenset(),
@@ -473,7 +480,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             )
             db.add(intr_ok)
             await db.flush()
-            _, _, args_dig_ok = canonicalize_tool_arguments({"target": "db-ok"})
+            _, args_dig_ok, _ = canonicalize_tool_arguments({"target": "db-ok"})
             acts_ok = await prepare_planned_tool_actions(
                 db,
                 tenant_id=int(claimed_ok.tenant_id),
@@ -531,7 +538,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             settings=AppSettings(),
             call=ToolCallPart(tool_name="danger_write", args={"target": "db-ok"}, tool_call_id="tc-auth-ok"),
             args={"target": "db-ok"},
-            handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+            handler=lambda a: _run_write(cast(ToolContext, None), a),
             spec=write_spec,
             active_skill_allowed=None,
             managed_tool_names=frozenset(),
@@ -569,7 +576,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
                 tenant_id=int(claimed_pol.tenant_id),
             )
             claimed_pol.checkpoint_id = snap_pol.id
-            _, _, args_dig_pol = canonicalize_tool_arguments({"target": "db-tight"})
+            _, args_dig_pol, _ = canonicalize_tool_arguments({"target": "db-tight"})
             acts_pol = await prepare_planned_tool_actions(
                 db,
                 tenant_id=int(claimed_pol.tenant_id),
@@ -625,7 +632,7 @@ async def test_p1_6_recovery_verifies_interrupt_approval_evidence_for_authorized
             settings=AppSettings(),
             call=ToolCallPart(tool_name="danger_write", args={"target": "db-tight"}, tool_call_id="tc-pol-1"),
             args={"target": "db-tight"},
-            handler=lambda a: _run_write(None, a),  # type: ignore[arg-type]
+            handler=lambda a: _run_write(cast(ToolContext, None), a),
             spec=replace(
                 write_spec,
                 binding=replace(
@@ -787,7 +794,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
             ws = wrap_run_workspace(backend, readonly=False)
             cap = SandboxWorkspaceCapability(ws, backend=backend)
             backend._acquired = True
-            return ResolvedToolset(tools=(), capabilities=(cap,))
+            return ResolvedToolset(tools=[], capabilities=(cap,))
 
         monkeypatch.setattr(finalization_module, "publish_workspace_output_deliverables", _stage_then_cancel)
         try:
@@ -874,7 +881,7 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
                 env.sessions,
                 dialect_name="sqlite",
                 settings=MemoryRuntimeSettings(enabled=True),
-                model_resolver=None,
+                model_resolver=NullMemoryModelResolver(),
             )
         )
         try:
@@ -887,6 +894,9 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
             upd_proj_spec = next(s for s in proj_specs if s.name == "update_project_instructions")
             save_mem_spec = next(s for s in mem_specs if s.name == "save_memory")
             create_auto_spec = next(s for s in auto_specs if s.name == "create_automation")
+            assert upd_proj_spec.factory is not None
+            assert save_mem_spec.factory is not None
+            assert create_auto_spec.factory is not None
 
             # 2a) Denied AuthorizedInvocation -> 拒绝且零落库
             deny_decision = ToolAuthorizationDecision(
@@ -1015,6 +1025,9 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
             upd_auto_spec = next(s for s in auto_specs if s.name == "update_automation")
             tog_auto_spec = next(s for s in auto_specs if s.name == "toggle_automation")
             del_auto_spec = next(s for s in auto_specs if s.name == "delete_automation")
+            assert upd_auto_spec.factory is not None
+            assert tog_auto_spec.factory is not None
+            assert del_auto_spec.factory is not None
             with pytest.raises(RunConflictError):
                 await invoke_tool(
                     upd_auto_spec.factory(stale_ctx),
@@ -1037,7 +1050,10 @@ async def test_p1_3_and_p1_4_write_tools_lease_fence_authorized_invocation_and_v
                 auto_still = await db.get(Automation, created_auto_id)
                 assert auto_still is not None and auto_still.name == "合法自动化" and auto_still.is_deleted == 0
         finally:
-            configure_memory_runtime(prev_mem)
+            if prev_mem is not None:
+                configure_memory_runtime(prev_mem)
+            else:
+                memory_service._RUNTIME_SLOT.restore(None)
 
 
 @pytest.mark.anyio
@@ -1169,6 +1185,7 @@ async def test_p1_5_automation_create_rbac_api_and_runtime_capability(tmp_path: 
             runtime=ToolExecutionRuntime(authorized_invocation=space_inv),
             principal=space_principal,
         )
+        assert create_space_spec.factory is not None
         with pytest.raises(ModelRetry, match="群主或管理员"):
             await invoke_tool(
                 create_space_spec.factory(space_tool_ctx),
@@ -1299,7 +1316,7 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
             active_skill_allowed=None,
             managed_tool_names=frozenset(),
             session_allowed_names=frozenset(),
-            approved_call_ids=frozenset(),
+            approved_call_ids=set(),
             tool_call_semaphore=sem,
             tool_timeout_seconds=30,
             batch_size=1,
@@ -1327,7 +1344,7 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
             active_skill_allowed=None,
             managed_tool_names=frozenset(),
             session_allowed_names=frozenset(),
-            approved_call_ids=frozenset(),
+            approved_call_ids=set(),
             tool_call_semaphore=sem,
             tool_timeout_seconds=30,
             batch_size=1,
@@ -1351,7 +1368,7 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
                 active_skill_allowed=None,
                 managed_tool_names=frozenset(),
                 session_allowed_names=frozenset(),
-                approved_call_ids=frozenset(),
+                approved_call_ids=set(),
                 tool_call_semaphore=sem,
                 tool_timeout_seconds=30,
                 batch_size=1,

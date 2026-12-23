@@ -2,7 +2,7 @@
 """基于原生 Pydantic AI FunctionModel（双通 request/request_stream）与 TestModel 的轻量测试辅助。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import inspect
@@ -177,7 +177,7 @@ class ScriptedChatModel(FunctionModel):
             return ai_text("")
         if isinstance(item, BaseException):
             raise item
-        res = item(messages, model_settings, model_request_parameters) if callable(item) else item
+        res: Any = item(messages, model_settings, model_request_parameters) if callable(item) else item
         return await res if inspect.isawaitable(res) else res
 
     async def _fn(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -203,7 +203,7 @@ class ScriptedChatModel(FunctionModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
+    ) -> AsyncGenerator[StreamedResponse, None]:
         self._pending_meta = None
         async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
             if self._pending_meta is not None:

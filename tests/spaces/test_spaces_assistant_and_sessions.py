@@ -6,8 +6,10 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 from pathlib import Path
+from typing import Any, cast
 from uuid import uuid4
 
+from pydantic_ai.tools import RunContext
 import pytest
 from sqlalchemy import select, update
 
@@ -736,8 +738,9 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             await db.execute(update(AgentRun).where(AgentRun.id == alice_ctl_run_id).values(trigger_source=RunTriggerSource.AMBIENT.value))
             await db.commit()
             ambient_run = await db.get(AgentRun, alice_ctl_run_id)
+            assert ambient_run is not None
             model = await db.get(ModelCatalog, ambient_run.model_id)
-            assert ambient_run is not None and model is not None
+            assert model is not None
 
             ctx_src = ToolSourceContext(sessions=env.sessions, model=model, settings=AppSettings())
             space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
@@ -788,8 +791,10 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             )
             ro_resolved = await ro_resolver(db, ambient_run)
             ro_tools = {t.name: t for t in ro_resolved.tools}
-            upd_res = json.loads(await ro_tools["update_queued_workspace_task"].function(None, run_id=r1["run_id"], input_text="不应生效"))
+            upd_res = json.loads(
+                await ro_tools["update_queued_workspace_task"].function(cast(RunContext[Any], None), run_id=r1["run_id"], input_text="不应生效")
+            )
             assert upd_res["blocked"] is True and upd_res["reason"] == "read_only_permission"
 
-            cancel_res = json.loads(await ro_tools["cancel_workspace_task"].function(None, run_id=r1["run_id"]))
+            cancel_res = json.loads(await ro_tools["cancel_workspace_task"].function(cast(RunContext[Any], None), run_id=r1["run_id"]))
             assert cancel_res["blocked"] is True and cancel_res["reason"] == "read_only_permission"

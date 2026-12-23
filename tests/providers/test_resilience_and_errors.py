@@ -80,7 +80,7 @@ async def test_redis_zset_lease_concurrency_acquire_and_release(monkeypatch: pyt
     zsets: dict[str, dict[str, float]] = {}
 
     class _FakeRedis:
-        async def eval(self, _script: str, numkeys: int, *args: object) -> int:
+        async def eval(self, _script: str, numkeys: int, *args: str | float | int) -> int:
             assert numkeys == 1
             key = str(args[0])
             now_f = float(args[1])

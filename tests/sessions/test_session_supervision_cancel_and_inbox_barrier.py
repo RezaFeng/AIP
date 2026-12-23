@@ -219,19 +219,21 @@ async def test_session_cancel_endpoint_cancels_full_supervision_tree_and_expires
                     trigger_source=RunTriggerSource.USER_DIRECT.value,
                     execution_mode=RunExecutionMode.SYNC.value,
                 )
+                pending_ckpt_id = f"ckpt-{uuid4().hex[:8]}"
                 direct_interrupted = await claim_run(db, direct_interrupted.id)
                 direct_interrupted = await transition_run_state(
                     db,
                     direct_interrupted,
                     RunState.INTERRUPTED,
                     now=now,
+                    checkpoint_id=pending_ckpt_id,
                     active_interrupt_kind=InterruptKind.TOOL_APPROVAL,
                 )
                 pending_intr = RunInterrupt(
                     id=str(uuid4()),
                     run_id=direct_interrupted.id,
                     owner_id=2,
-                    checkpoint_id=f"ckpt-{uuid4().hex[:8]}",
+                    checkpoint_id=pending_ckpt_id,
                     kind=InterruptKind.TOOL_APPROVAL,
                     payload={"tool": "demo"},
                     state=InterruptState.PENDING,

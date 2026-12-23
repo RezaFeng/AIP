@@ -423,7 +423,8 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         del args
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
-        captured_metas.append(dict(kwargs.get("metadata") or {}))  # type: ignore[arg-type]
+        raw_meta = kwargs.get("metadata")
+        captured_metas.append(dict(raw_meta) if isinstance(raw_meta, dict) else {})
         try:
             await asyncio.sleep(0.05)
             return _FakeSandbox(f"sbx-sem-{len(captured_metas)}")

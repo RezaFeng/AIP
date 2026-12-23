@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 from pydantic_ai import PromptedOutput
@@ -20,6 +21,7 @@ from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceSenderType
 from app.core.enums.tool import BuiltinCapability
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.space import CollabMessage
 from app.services.sessions.service import create_space_topic_session
@@ -397,8 +399,8 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
     )
 
     _m1, out1 = _build_router_model_and_output(
-        model_no_so,
-        fake_provider,
+        cast(ModelCatalog, model_no_so),
+        cast(ProviderConnection, fake_provider),
         AmbientRouteOut,
         thinking_mode_raw=ModelThinkingMode.DISABLED.value,
     )
@@ -406,8 +408,8 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
     assert captured_calls[-1]["temperature"] == 0.0
 
     _m2, out2 = _build_router_model_and_output(
-        model_with_so,
-        fake_provider,
+        cast(ModelCatalog, model_with_so),
+        cast(ProviderConnection, fake_provider),
         AmbientRouteOut,
         thinking_mode_raw=ModelThinkingMode.MEDIUM.value,
     )

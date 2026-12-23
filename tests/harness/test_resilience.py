@@ -317,7 +317,7 @@ async def test_streamed_run_delivery_exposes_auto_published_artifacts_in_session
                 agent_system_prompt="",
                 agent_temperature=Decimal("1"),
                 agent_max_output_tokens=1024,
-                agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
             )
 
         async def resolve_tools(_db, active_run: AgentRun):

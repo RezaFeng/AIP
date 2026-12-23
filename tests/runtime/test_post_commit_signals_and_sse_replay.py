@@ -1,11 +1,12 @@
 """Stage 5A：事务提交与后置信号分离、纯函数 SSE 回放状态转换与并发/故障边界验证。"""
 
 import asyncio
+from decimal import Decimal
 import json
 from pathlib import Path
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import update
@@ -424,7 +425,7 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="dropped-notify",
@@ -451,13 +452,13 @@ async def test_sse_dropped_notification_recovers_from_pg_with_zero_drops(tmp_pat
                 assert actor is not None
                 resp = await sse_module.build_run_stream(
                     run_id,
-                    _make_fake_request(sid_row),  # type: ignore[arg-type]
+                    cast(Any, _make_fake_request(sid_row)),
                     actor,
                     db,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp.body_iterator:
-                    chunks.append(part if isinstance(part, str) else part.decode("utf-8"))
+                    chunks.append(part if isinstance(part, str) else bytes(part).decode("utf-8"))
         finally:
             await driver
 
@@ -491,7 +492,7 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="resume-and-dedup",
@@ -522,13 +523,13 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
             assert actor is not None
             resp1 = await sse_module.build_run_stream(
                 run_id,
-                _make_fake_request(auth_sid, disconnected_flag=disconnected),  # type: ignore[arg-type]
+                cast(Any, _make_fake_request(auth_sid, disconnected_flag=disconnected)),
                 actor,
                 db,
                 max_catchup_batch=3,
             )
             async for chunk in resp1.body_iterator:
-                text = chunk if isinstance(chunk, str) else chunk.decode("utf-8")
+                text = chunk if isinstance(chunk, str) else bytes(chunk).decode("utf-8")
                 part1_chunks.append(text)
                 if len(_parse_protocol_ids(part1_chunks)) >= 4:
                     disconnected["disconnected"] = True
@@ -552,14 +553,14 @@ async def test_sse_interleave_duplicate_broadcast_disconnect_resume_and_bounded_
             assert actor is not None
             resp2 = await sse_module.build_run_stream(
                 run_id,
-                _make_fake_request(auth_sid),  # type: ignore[arg-type]
+                cast(Any, _make_fake_request(auth_sid)),
                 actor,
                 db,
                 last_event_id=last_event_id,
                 max_catchup_batch=3,
             )
             async for chunk in resp2.body_iterator:
-                part2_chunks.append(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
+                part2_chunks.append(chunk if isinstance(chunk, str) else bytes(chunk).decode("utf-8"))
 
         part2_proto = _parse_protocol_ids(part2_chunks)
         combined = part1_proto + part2_proto
@@ -592,7 +593,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="parent-first",
@@ -608,7 +609,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="sync-child",
@@ -638,14 +639,14 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                 assert actor is not None
                 resp = await sse_module.build_run_stream(
                     parent_id,
-                    _make_fake_request(auth_sid),  # type: ignore[arg-type]
+                    cast(Any, _make_fake_request(auth_sid)),
                     actor,
                     db,
                     include_children=True,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp.body_iterator:
-                    chunks.append(part if isinstance(part, str) else part.decode("utf-8"))
+                    chunks.append(part if isinstance(part, str) else bytes(part).decode("utf-8"))
         finally:
             await driver
 
@@ -667,7 +668,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                     agent_id=1,
                     agent_config_version=1,
                     agent_system_prompt="",
-                    agent_temperature=0.3,
+                    agent_temperature=Decimal("0.3"),
                     agent_max_output_tokens=512,
                     model_id=1,
                     input_text="auth-revoke",
@@ -690,13 +691,13 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
                 assert actor is not None
                 resp_rev = await sse_module.build_run_stream(
                     run2_id,
-                    _make_fake_request(auth_sid),  # type: ignore[arg-type]
+                    cast(Any, _make_fake_request(auth_sid)),
                     actor,
                     db,
                     pg_poll_interval_seconds=0.05,
                 )
                 async for part in resp_rev.body_iterator:
-                    revoked_chunks.append(part if isinstance(part, str) else part.decode("utf-8"))
+                    revoked_chunks.append(part if isinstance(part, str) else bytes(part).decode("utf-8"))
         finally:
             await revoker
 

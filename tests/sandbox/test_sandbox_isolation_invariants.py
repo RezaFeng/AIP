@@ -123,6 +123,13 @@ class _FakeRemoteBackend:
         del scope_key, lock_registry
         return _FakeRemoteStorage(instance)
 
+    async def provision(self, mount_plan: Any, identity: Any = None, *, ttl_seconds: int = 1800) -> _FakeRemoteInstance:
+        del mount_plan, identity, ttl_seconds
+        raise NotImplementedError
+
+    async def aclose(self) -> None:
+        return None
+
 
 class _FakeLocalVolumeBackend:
     backend_name = "bwrap"

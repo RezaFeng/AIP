@@ -320,6 +320,7 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
         t1 = asyncio.create_task(sleeper(cancelled_1))
         t2 = asyncio.create_task(sleeper())
         mgr = BatchLeaseManager(sessions, cancel_poll_seconds=10.0)
+        assert c1.lease_token is not None and c2.lease_token is not None
         mgr.register(run_id=c1.id, lease_token=c1.lease_token, owner_id=1, model_id=None, agent_id=None, task=t1, lease_epoch=c1.lease_epoch)
         mgr.register(run_id=c2.id, lease_token=c2.lease_token, owner_id=1, model_id=None, agent_id=None, task=t2, lease_epoch=c2.lease_epoch)
         try:
@@ -328,11 +329,17 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
             assert cancelled == set()
             # 确认纯只读监督未递增业务 version
             async with sessions() as db:
-                assert (await db.get(AgentRun, c1.id)).version == v1_before
-                assert (await db.get(AgentRun, c2.id)).version == v2_before
+                r1 = await db.get(AgentRun, c1.id)
+                r2 = await db.get(AgentRun, c2.id)
+                assert r1 is not None and r2 is not None
+                assert r1.version == v1_before
+                assert r2.version == v2_before
 
             # 订阅控制流并触发 request_cancel 提交后排空信号 -> 亚秒级取消 t1
-            async with WorkerWakeupSubscription(on_cancel=mgr.cancel_run):
+            def _on_cancel(run_id: str) -> None:
+                mgr.cancel_run(run_id)
+
+            async with WorkerWakeupSubscription(on_cancel=_on_cancel):
                 started = time.monotonic()
                 async with sessions() as db:
                     await request_cancel(db, c1.id, 1)
@@ -473,7 +480,9 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
             )
             snap_id = str(uuid4())
             claimed.checkpoint_id = snap_id
+            from app.core.enums.run import CursorPhase
             from app.models.run import ThreadMessageChunk
+            from app.services.runtime.contracts import StepCursor
 
             payload_json = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart(content="最终补偿正文")])]).decode("utf-8")
             db.add(
@@ -491,10 +500,10 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
                     thread_id=run.thread_id,
                     run_id=run.id,
                     owner_id=1,
-                    node_name="completed",
+                    node_name="model",
                     step_index=1,
                     message_refs_json=[1],
-                    state_json={},
+                    state_json={"cursor": StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT).to_dict()},
                     metadata_json={"run_id": run.id, "tool_count": 5},
                 )
             )
@@ -548,7 +557,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
             finished.set()
             return "ok"
 
-        async def _dummy_tools(_db, _run, _lease, _ctx):
+        async def _dummy_tools(_db, _run):
             return []
 
         settings = AppSettings(worker=WorkerSettings(run_concurrency=2, drain_seconds=5, heartbeat_seconds=1.0, stale_seconds=30))

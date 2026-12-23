@@ -535,6 +535,7 @@ async def test_indexed_ag_ui_seq_single_track_and_batch_parity(tmp_path: Path) -
                 )
             )
             assert refreshed_row is not None
+            assert refreshed_row.details is not None
             assert refreshed_row.details["delta"] == "新版折叠文本"
 
 

@@ -8,9 +8,12 @@ from datetime import timedelta
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 import pytest
 from sqlalchemy import select
 
@@ -131,7 +134,7 @@ async def test_builtin_space_write_tools_follow_unified_three_tiers(tmp_path: Pa
             assert READ_ONLY_DESCRIPTION_SUFFIX in (tools_by_name["create_automation"].description or "")
             assert READ_ONLY_DESCRIPTION_SUFFIX not in (tools_by_name["list_automations"].description or "")
             refusal_raw = await tools_by_name["create_automation"].function(
-                None,
+                RunContext(deps=None, model=TestModel(), usage=RunUsage()),
                 name="日报",
                 prompt="汇总日报",
                 trigger_type="interval",
@@ -537,6 +540,6 @@ async def test_p2_space_agent_approval_policy_inherit_follows_space_default(tmp_
             owner_m = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 1))
             member_m = await db.scalar(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id == 2))
             assert space_obj is not None and sa_a1 is not None and owner_m is not None and member_m is not None
-            fake_run = SimpleNamespace(owner_id=2, triggered_by_user_id=2, automation_id=None)
+            fake_run = cast(AgentRun, SimpleNamespace(owner_id=2, triggered_by_user_id=2, automation_id=None))
             assert compute_space_run_access(space_obj, member_m, fake_run, sa_a1).can_approve is False
             assert compute_space_run_access(space_obj, owner_m, fake_run, sa_a1).can_approve is True

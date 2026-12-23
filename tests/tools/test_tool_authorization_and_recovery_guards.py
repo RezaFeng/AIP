@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -26,6 +28,7 @@ from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpUserCredential, RunMcpTool
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.services.runtime.execution import execute_text_run
@@ -173,7 +176,7 @@ async def test_2_p1_02_write_mode_execute_python_is_manual_and_failover_never_do
             ctx = ToolSourceContext(
                 sessions=sessions,
                 settings=AppSettings(code_sandbox=CodeSandboxSettings(enabled=True)),
-                model=type("_M", (), {"capability_overrides": {"tools": True}, "external_id": "m", "provider_kind": "openai_chat"})(),
+                model=cast(ModelCatalog, SimpleNamespace(capability_overrides={"tools": True}, external_id="m", provider_kind="openai_chat")),
                 policy_facts=await resolve_run_policy_facts(db, run),
             )
             specs = await src.specs(db, run, context=ctx)

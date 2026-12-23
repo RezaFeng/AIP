@@ -328,7 +328,9 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
         tool_ctx = ToolContext(sessions=env.sessions, run_id=main_run_id, owner_id=2, lease_token=lease)
 
         # 1. 派发同项目并行后台任务（自动新建会话）
-        dispatch_tool = spec_by_name["dispatch_workspace_task"].factory(tool_ctx)
+        dispatch_factory = spec_by_name["dispatch_workspace_task"].factory
+        assert dispatch_factory is not None
+        dispatch_tool = dispatch_factory(tool_ctx)
         dispatched = json.loads(
             await invoke_tool(
                 dispatch_tool,
@@ -342,7 +344,9 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
         assert dispatched["state"] == RunState.QUEUED.value
 
         # 2. 更新排队任务指令
-        update_tool = spec_by_name["update_queued_workspace_task"].factory(tool_ctx)
+        update_factory = spec_by_name["update_queued_workspace_task"].factory
+        assert update_factory is not None
+        update_tool = update_factory(tool_ctx)
         updated = json.loads(
             await invoke_tool(
                 update_tool,
@@ -388,12 +392,16 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
             assert doc.content in bb_json["rendered_prompt"]
 
         # 4. 列出工作区任务 & 取消排队任务
-        list_tool = spec_by_name["list_workspace_tasks"].factory(tool_ctx)
+        list_factory = spec_by_name["list_workspace_tasks"].factory
+        assert list_factory is not None
+        list_tool = list_factory(tool_ctx)
         listed = json.loads(await invoke_tool(list_tool, tool_ctx, {"active_only": True, "limit": 10}))
         assert listed["workspace_kind"] == "project"
         assert {t["run_id"] for t in listed["tasks"]} >= {main_run_id, bg_run_id}
 
-        cancel_tool = spec_by_name["cancel_workspace_task"].factory(tool_ctx)
+        cancel_factory = spec_by_name["cancel_workspace_task"].factory
+        assert cancel_factory is not None
+        cancel_tool = cancel_factory(tool_ctx)
         cancelled = json.loads(await invoke_tool(cancel_tool, tool_ctx, {"run_id": bg_run_id}))
         assert cancelled["cancelled"] is True
         assert cancelled["state"] == RunState.CANCELLED.value
@@ -465,6 +473,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
             assert "target=coordinator" in (handoff_spec.prompt_fragment or "")
 
         tool_ctx = ToolContext(sessions=env.sessions, run_id=run1_id, owner_id=2, lease_token=lease1)
+        assert handoff_spec.factory is not None
         handoff_tool = handoff_spec.factory(tool_ctx)
         result = json.loads(
             await invoke_tool(
@@ -620,7 +629,9 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
 
                 # 3. 空间子代理禁止显式 shared 工作区
                 del_ctx = ToolContext(sessions=env.sessions, run_id=claimed.id, owner_id=2, lease_token=claimed.lease_token)
-                delegate_tool = next(s for s in del_specs if s.name == "delegate_to_agent").factory(del_ctx)
+                delegate_factory = next(s for s in del_specs if s.name == "delegate_to_agent").factory
+                assert delegate_factory is not None
+                delegate_tool = delegate_factory(del_ctx)
             with pytest.raises(ModelRetry, match="禁止使用 shared"):
                 await invoke_tool(
                     delegate_tool,
@@ -640,7 +651,9 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
 
             # 4. 通过 SpaceWorkspaceAdapter 派发空间任务
             ws_ctx = ToolContext(sessions=env.sessions, run_id=claimed.id, owner_id=2, lease_token=claimed.lease_token)
-            dispatch_ws_tool = next(s for s in ws_specs if s.name == "dispatch_workspace_task").factory(ws_ctx)
+            dispatch_ws_factory = next(s for s in ws_specs if s.name == "dispatch_workspace_task").factory
+            assert dispatch_ws_factory is not None
+            dispatch_ws_tool = dispatch_ws_factory(ws_ctx)
             res = json.loads(await invoke_tool(dispatch_ws_tool, ws_ctx, {"prompt": "整理群内会议纪要", "topic_title": "会议纪要"}))
             assert res["run_id"] == "stub-space-run-1"
             assert len(stub.dispatched) == 1
@@ -707,6 +720,7 @@ async def test_personal_handoff_rejects_disabled_delegation_mode(tmp_path: Path)
             )
             assert len(specs) == 1
             handoff_ctx = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease)
+            assert specs[0].factory is not None
             handoff_tool = specs[0].factory(handoff_ctx)
 
         with pytest.raises(ModelRetry, match="不可作为转交目标"):

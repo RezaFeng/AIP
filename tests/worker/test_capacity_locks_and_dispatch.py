@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import json
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -60,6 +61,7 @@ from app.services.runtime.recovery import recover_orphaned_run
 from app.services.sessions.delegation import (
     SUBAGENT_SLOT_ACTIVE_STATES as DELEGATION_SLOT_STATES,
     register_delegation_plugins,
+    get_max_parallel_subagents,
     set_max_parallel_subagents,
     subagent_slot_key,
 )
@@ -125,7 +127,7 @@ def test_stage4d_ssot_slot_scope_states_lock_order_and_root_budget_tracker() -> 
 @pytest.mark.anyio
 async def test_stage4d_batch_lease_manager_post_close_callbacks_blocked() -> None:
     """Worker 停机关闭 BatchLeaseManager 后，任何延迟 register/cancel/tick 回调均直接拒写返回空。"""
-    mgr = BatchLeaseManager(sessions=None, cancel_poll_seconds=0.1)  # type: ignore[arg-type]
+    mgr = BatchLeaseManager(sessions=cast(Any, None), cancel_poll_seconds=0.1)
     await mgr.stop()
     assert mgr.is_closed is True
     dummy_task = asyncio.create_task(asyncio.sleep(0))
@@ -142,7 +144,6 @@ async def test_stage4d_batch_lease_manager_post_close_callbacks_blocked() -> Non
 async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_and_shutdown_fencing() -> None:
     """PG 16 屏障并发验证：2 Worker 抢最后 1 子代理槽、跨租户不互阻、父等释放解锁子、Webhook 并发串行准入与同键重送、停机接管旧写拒绝。"""
     register_delegation_plugins()
-    set_max_parallel_subagents(2)
     db_name = f"yp_stage4d_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
@@ -158,6 +159,8 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
 
     test_engine = create_async_engine(test_url, pool_size=12, max_overflow=4)
     sessions = async_sessionmaker(test_engine, expire_on_commit=False)
+    previous = get_max_parallel_subagents()
+    set_max_parallel_subagents(2)
     try:
         async with test_engine.begin() as conn:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
@@ -458,7 +461,7 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
                 )
                 assert active_cron_runs == 1
     finally:
-        set_max_parallel_subagents(4)
+        set_max_parallel_subagents(previous)
         await test_engine.dispose()
         async with admin_engine.connect() as conn:
             await conn.execute(

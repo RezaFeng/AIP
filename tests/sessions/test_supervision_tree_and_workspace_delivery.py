@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from pydantic_ai.exceptions import CallDeferred, ModelRetry
@@ -137,6 +137,7 @@ async def test_dispatch_workspace_task_cross_session_cancel_epoch_and_idempotenc
                 context=ToolSourceContext(sessions=env.sessions, model=model),
             )
             dispatch_spec = next(s for s in specs if s.name == "dispatch_workspace_task")
+            assert dispatch_spec.factory is not None
 
         # 1) 使用确定性 action_id 派发任务 #1（新目标会话 cancel_epoch=0，而发起会话 cancel_epoch=2）
         ctx_1 = ToolContext(
@@ -309,7 +310,7 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
 
         # 1) delegate_to_agent(background=False) 抛 CallDeferred 前必须登记 child_run_ids 回执
         spy_rt_1 = _SpyRuntime(tool_call_id="tc-del-sync")
-        ctx_1 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=spy_rt_1)
+        ctx_1 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=cast(Any, spy_rt_1))
         del_tool = make_delegation_tool(ctx_1, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
         with pytest.raises(CallDeferred) as exc_del:
             await invoke_tool(
@@ -333,7 +334,7 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
                 await complete_run(db, child.id, attempt_from_run(child), final_text="stage 1 ok")
 
         spy_rt_2 = _SpyRuntime(tool_call_id="tc-send-sync")
-        ctx_2 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=spy_rt_2)
+        ctx_2 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=cast(Any, spy_rt_2))
         send_tool = make_send_message_to_subagent_tool(ctx_2)
         with pytest.raises(CallDeferred) as exc_send:
             await invoke_tool(
@@ -628,6 +629,7 @@ async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoc
                 authorized_invocation=valid_inv,
             ),
         )
+        assert dispatch_spec.factory is not None
         dispatch_tool = dispatch_spec.factory(in_flight_ctx)
 
         # 2) 在进入 dispatch_workspace_task 写事务前，真实调用 cancel_agent_session_runs（Run -> cancel_requested，会话世代 2 -> 3）
@@ -756,7 +758,7 @@ async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoc
                 return {"run_id": "should-not-happen"}
 
         prev_adapter = get_space_workspace_adapter()
-        register_space_workspace_adapter(_SpySpaceAdapter())  # type: ignore[arg-type]
+        register_space_workspace_adapter(cast(Any, _SpySpaceAdapter()))
         try:
             sp_ctx = ToolContext(sessions=env.sessions, run_id=space_run_id, owner_id=2, lease_token="1:space-lease-ok")
             with pytest.raises(ModelRetry, match="已删除或已触发取消|取消世代已递增"):

@@ -9,12 +9,13 @@ import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 from botocore.exceptions import ClientError
-from fastapi import UploadFile
+from fastapi import Request, UploadFile
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v2 import artifacts as artifact_api
 from app.core.config import get_config
@@ -52,8 +53,8 @@ from tests.support.s3 import ORIGINAL_GET_S3_CLIENT, InMemoryS3Client
 from tests.support.v2 import create_test_sqlite_engine
 
 
-def _s3_settings(**overrides) -> ArtifactStorageSettings:
-    params = {
+def _s3_settings(**overrides: Any) -> ArtifactStorageSettings:
+    params: dict[str, Any] = {
         "s3_bucket": "private-test",
         "s3_endpoint_url": "http://127.0.0.1:9000",
         "s3_region": "us-east-1",
@@ -95,9 +96,9 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
         async with sessions() as db:
             response = await artifact_api.download_artifact_route(
                 uploaded.id,
-                request=SimpleNamespace(headers={}),
+                request=cast(Request, SimpleNamespace(headers={})),
                 disposition="attachment",
-                actor=SimpleNamespace(id=1),
+                actor=cast(Admin, SimpleNamespace(id=1)),
                 db=db,
             )
             body = b"".join([chunk async for chunk in response.body_iterator])
@@ -126,7 +127,7 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert fake_s3.exists("private-test", "other-service/" + "b" * 32)
 
         async with sessions() as db:
-            await artifact_api.delete_artifact_route(uploaded.id, actor=SimpleNamespace(id=1), db=db)
+            await artifact_api.delete_artifact_route(uploaded.id, actor=cast(Admin, SimpleNamespace(id=1)), db=db)
         assert not fake_s3.exists("private-test", f"y-point/artifacts/{uploaded.storage_key}")
 
         with monkeypatch.context() as patcher:
@@ -139,8 +140,10 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
             patcher.setattr(fake_s3, "delete_object", fail_delete)
             async with sessions() as db:
-                await artifact_api.delete_artifact_route(generated.id, actor=SimpleNamespace(id=1), db=db)
-                assert (await db.get(Artifact, generated.id)).state == "deleted"
+                await artifact_api.delete_artifact_route(generated.id, actor=cast(Admin, SimpleNamespace(id=1)), db=db)
+                deleted_artifact = await db.get(Artifact, generated.id)
+                assert deleted_artifact is not None
+                assert deleted_artifact.state == "deleted"
     finally:
         await engine.dispose()
 
@@ -227,6 +230,7 @@ async def test_gc_protects_active_pending_and_sandbox_namespace_and_active_delet
             db.add(Admin(id=1, username="owner", password="x", role=UserRole.USER, status=1, is_deleted=0))
             run = await create_run(db, 1, input_text="long running")
             claimed = await claim_run(db, run.id)
+            assert claimed.lease_token is not None
             up_art = await save_upload(b"in-use upload", 1, filename="inuse.txt", settings=settings)
             db.add(up_art)
             await db.flush()
@@ -287,6 +291,7 @@ async def test_quota_precheck_advisory_lock_and_enforcement(tmp_path: Path) -> N
             db.add(Admin(id=1, username="quota-user", password="x", role=UserRole.USER, status=1, is_deleted=0))
             run = await create_run(db, 1, input_text="quota-check")
             claimed = await claim_run(db, run.id)
+            assert claimed.lease_token is not None
 
         call_order: list[str] = []
         executed_sql: list[tuple[str, dict]] = []
@@ -318,7 +323,7 @@ async def test_quota_precheck_advisory_lock_and_enforcement(tmp_path: Path) -> N
 
                 return _Res()
 
-        await _lock_owner_quota(_FakePgSession(), 42)  # type: ignore[arg-type]
+        await _lock_owner_quota(cast(AsyncSession, _FakePgSession()), 42)
         assert len(executed_sql) == 1
         assert "pg_advisory_xact_lock" in executed_sql[0][0]
         assert "artifact_quota:" in executed_sql[0][0]
@@ -326,7 +331,7 @@ async def test_quota_precheck_advisory_lock_and_enforcement(tmp_path: Path) -> N
 
         call_order.clear()
         await enforce_owner_quota(
-            _FakePgSession(),  # type: ignore[arg-type]
+            cast(AsyncSession, _FakePgSession()),
             42,
             add_count=1,
             add_bytes=10,

@@ -228,6 +228,7 @@ async def test_model_references_and_atomic_replace_and_follow_conversation(tmp_p
                 assert a1 is not None
                 assert a1.default_model_id is None
                 assert a1.summary_model_id is None
+                assert a1.published_snapshot is not None
                 assert a1.published_snapshot["default_model_id"] is None
                 proj = await db.get(Project, proj_id)
                 assert proj is not None and proj.default_model_id is None

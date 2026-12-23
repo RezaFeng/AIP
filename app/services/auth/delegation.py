@@ -320,15 +320,15 @@ class ArtifactPublishLimits:
 @dataclass(frozen=True, slots=True)
 class DelegationLimits:
     max_depth: int
-    max_children_per_run: int
-    max_children_per_window: int
+    max_children_per_run: int | None
+    max_children_per_window: int | None
     allowed_builtin_capabilities: frozenset[str] | None = None
     allowed_target_agent_ids: frozenset[int] | None = None
     explicit_zero_budget: bool = False
 
     @property
     def is_exhausted(self) -> bool:
-        return self.explicit_zero_budget or min(self.max_depth, self.max_children_per_run, self.max_children_per_window) <= 0
+        return self.explicit_zero_budget or self.max_depth <= 0 or self.max_children_per_run == 0 or self.max_children_per_window == 0
 
 
 def _pos(v: int | None) -> int | None:
@@ -366,32 +366,30 @@ def resolve_artifact_publish_limits(
 def resolve_delegation_limits(
     *,
     max_delegation_depth: int = 2,
-    max_subagents_per_turn: int = 24,
-    max_subagents_per_session_window: int = 48,
+    max_subagents_per_turn: int | None = None,
+    max_subagents_per_session_window: int | None = None,
     policy_facts: ToolPolicyFacts | None = None,
     authorized_capability: Capability | None = None,
     explicit_max_depth: int | None = None,
 ) -> DelegationLimits:
     f = policy_facts
     depth = _min_nn(max(1, int(max_delegation_depth)), explicit_max_depth, f.max_delegation_depth if f else None) or 0
-    per_win, zero = max(1, int(max_subagents_per_session_window)), False
-    per_run = min(max(1, int(max_subagents_per_turn)), per_win)
+    per_win = _min_nn(None, max_subagents_per_session_window)
+    per_run = _min_nn(per_win, max_subagents_per_turn)
     builtins = frozenset(f.delegation_capabilities) if f and f.delegation_capabilities is not None else None
     targets: frozenset[int] | None = None
     for cap in _caps_for(f, authorized_capability, _CR.AGENT, _CO.DELEGATE):
         cm = cap.constraint_map()
         depth = _min_nn(depth, cm.get("max_depth")) or 0
-        for k in ("max_children_per_window", "max_subagent_budget", "max_children_per_run"):
-            if _is_int(v_raw := cm.get(k)):
-                per_run, zero = min(per_run, max(0, v_raw)), zero or v_raw <= 0
-                per_win = min(per_win, max(0, v_raw)) if k != "max_children_per_run" else per_win
+        per_win = _min_nn(per_win, cm.get("max_children_per_window"), cm.get("max_subagent_budget"))
+        per_run = _min_nn(per_run, per_win, cm.get("max_children_per_run"))
         if isinstance(rb := cm.get("allowed_builtin_capabilities"), (list, tuple, set, frozenset)):
             bs = frozenset(str(x) for x in rb if str(x).strip())
             builtins = bs if builtins is None else (builtins & bs)
         if isinstance(rt := cm.get("allowed_target_agent_ids"), (list, tuple, set, frozenset)):
             ts = frozenset(int(x) for x in rt if _is_int(x))
             targets = ts if targets is None else (targets & ts)
-    return DelegationLimits(depth, per_run, per_win, builtins, targets, zero)
+    return DelegationLimits(depth, per_run, per_win, builtins, targets, per_run == 0)
 
 
 def infer_tool_capability(

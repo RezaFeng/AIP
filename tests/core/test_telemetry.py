@@ -2,7 +2,8 @@
 """原生 Pydantic AI OTLP 遥测与统一分布式并发限流原语单元测试。"""
 
 import asyncio
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, cast
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -11,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 import pytest
 from pydantic_ai import Agent
 from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.settings import TelemetrySettings
@@ -55,7 +57,7 @@ def test_configure_telemetry_enables_native_pydantic_ai_instrumentation_and_shut
         )
         assert enabled is True
         inst = Agent._instrument_default
-        assert inst is not False
+        assert inst is not False and inst is not True
         assert inst.version == 5
         assert inst.include_content is False
         assert inst.include_binary_content is False
@@ -225,15 +227,15 @@ async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
             self.executed.append((str(stmt), params))
 
     pg_db, sq_db = _FakeDb("postgresql"), _FakeDb("sqlite")
-    assert is_postgres_session(pg_db) is True  # type: ignore[arg-type]
-    assert is_postgres_session(sq_db) is False  # type: ignore[arg-type]
-    await tx_advisory_lock(pg_db, "k1")  # type: ignore[arg-type]
-    await tx_advisory_lock(sq_db, "k1")  # type: ignore[arg-type]
+    assert is_postgres_session(cast(AsyncSession, pg_db)) is True
+    assert is_postgres_session(cast(AsyncSession, sq_db)) is False
+    await tx_advisory_lock(cast(AsyncSession, pg_db), "k1")
+    await tx_advisory_lock(cast(AsyncSession, sq_db), "k1")
     assert len(pg_db.executed) == 1 and pg_db.executed[0][1] == {"lock_key": "k1"}
     assert sq_db.executed == []
     stmt = select(1)
-    assert with_skip_locked(stmt, sq_db) is stmt  # type: ignore[arg-type]
-    assert with_skip_locked(stmt, pg_db) is not stmt  # type: ignore[arg-type]
+    assert with_skip_locked(stmt, cast(AsyncSession, sq_db)) is stmt
+    assert with_skip_locked(stmt, cast(AsyncSession, pg_db)) is not stmt
 
     app = FastAPI()
     register_exception_handlers(app, debug=False)
@@ -257,7 +259,7 @@ async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
 
 
 @pytest.fixture
-def span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+def span_exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=telemetry_mod.RunIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))

@@ -14,6 +14,7 @@ from typing import Any, Literal, TypeVar, cast
 import httpx
 import openai
 from openai.types import chat
+from opentelemetry import trace
 from pydantic_ai import ModelSettings, RequestUsage, RunContext
 from pydantic_ai.embeddings.openai import OpenAIEmbeddingModel, OpenAIEmbeddingSettings
 import pydantic_ai.exceptions as pe
@@ -452,6 +453,9 @@ class GatewayStreamedResponse(StreamedResponse):
                 if not got_any:
                     got_any, ttft = True, round((time.perf_counter() - started) * 1000)
                 yield cast(pm.ModelResponseStreamEvent, ev)
+            if ttft is not None:
+                elapsed = round((time.perf_counter() - started) * 1000)
+                trace.get_current_span().set_attributes({"yp.model.ttft_ms": ttft, "yp.model.stream_ms": elapsed - ttft})
             self._mn, self._pu, self._pn = inner.model_name or t.external_id, inner.provider_url or t.base_url, t.provider_kind
             for attr in _COPY_ATTRS:
                 setattr(self, attr, getattr(inner, attr))

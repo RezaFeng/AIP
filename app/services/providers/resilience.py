@@ -16,7 +16,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.concurrency import ConcurrencyLease, ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.model import UpstreamRetryOperation
-from app.core.telemetry import harness_tracer
+from app.core.telemetry import harness_span, harness_tracer
 from app.db.redis_client import get_redis_pool
 import app.services.providers.dialects as D
 from app.services.providers.dialects import RETRYABLE_HTTP_STATUSES as RETRYABLE_HTTP_STATUSES, retry_after_seconds as retry_after_seconds
@@ -185,8 +185,13 @@ async def guarded_target_slot(
     tk, pk = (f"ypoint:tenant:{int(tenant_id)}:conc" if tenant_id is not None else ""), f"ypoint:provider:conc:{provider_id}"
     kw, guard = {"wait_timeout_seconds": wait_timeout_seconds, "lease_ttl_seconds": lease_ttl_seconds}, TargetSlotGuard(is_probe, None)
     try:
-        guard.tenant_slot_token = await _REGISTRY.acquire_slot(tk, tenant_max_concurrency, **kw) if tk else None
-        guard.slot_token = await _REGISTRY.acquire_slot(pk, max_concurrency, **kw)
+        with harness_span("yp.model.capacity", attributes={"yp.provider.id": provider_id, "yp.model.id": model_id}) as span:
+            started = time.perf_counter()
+            try:
+                guard.tenant_slot_token = await _REGISTRY.acquire_slot(tk, tenant_max_concurrency, **kw) if tk else None
+                guard.slot_token = await _REGISTRY.acquire_slot(pk, max_concurrency, **kw)
+            finally:
+                span.set_attribute("yp.model.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
         yield guard
     finally:
         if not guard.succeeded and guard.is_probe:

@@ -2,6 +2,7 @@
 """验证运行队列索引调度、生命周期钩子、委派槽位拦截与 AG-UI 1.0 事件桥接。"""
 
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -51,7 +52,7 @@ from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
     register_ag_ui_delivery_hook,
 )
-from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
+from app.services.sessions.delegation import get_max_parallel_subagents, register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.execution import create_session_run
 from app.services.worker.admission import DatabaseRunQueue, claim_next_run
 from tests.support.ag_ui import validate_frames
@@ -307,20 +308,13 @@ async def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> Non
     """注册委派钩子后，同一父运行的并行子代理槽位上限与调度筛选保持完整。"""
     register_delegation_plugins()
     register_delegation_plugins()
-    set_max_parallel_subagents(2)
+    previous = get_max_parallel_subagents()
 
     engine, sessions = await _setup_db(tmp_path, "delegation_hooks.db")
+    set_max_parallel_subagents(2)
     try:
         lead_id = str(uuid4())
         async with sessions.begin() as db:
-            common = dict(
-                model_id=1,
-                agent_id=1,
-                agent_config_version=1,
-                agent_system_prompt="",
-                agent_temperature=0.1,
-                agent_max_output_tokens=None,
-            )
             p_runs = [
                 await create_run(
                     db,
@@ -328,7 +322,12 @@ async def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> Non
                     input_text="task",
                     thread_id=None,
                     parent_run_id=lead_id,
-                    **common,
+                    model_id=1,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("0.1"),
+                    agent_max_output_tokens=None,
                 )
                 for _ in range(3)
             ]
@@ -339,7 +338,7 @@ async def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> Non
                 await claim_run(db, p_runs[2].id)
         assert await claim_next_run(sessions, include_approved=False) is None
     finally:
-        set_max_parallel_subagents(4)
+        set_max_parallel_subagents(previous)
         await engine.dispose()
 
 

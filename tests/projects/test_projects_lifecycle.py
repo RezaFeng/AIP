@@ -421,8 +421,10 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         pruned_count, _ = await prune_artifacts(env.sessions)
         assert pruned_count >= 1
         async with env.sessions() as db:
-            assert (await db.get(Artifact, uploaded_id)).is_deleted == 0
-            assert (await db.get(Artifact, expired_unbound_id)).is_deleted == 1
+            uploaded_after_prune = await db.get(Artifact, uploaded_id)
+            expired_after_prune = await db.get(Artifact, expired_unbound_id)
+            assert uploaded_after_prune is not None and uploaded_after_prune.is_deleted == 0
+            assert expired_after_prune is not None and expired_after_prune.is_deleted == 1
 
         # 4) 跨项目共享引用：同时绑定到 p2 后，从 p1 解绑不释放保留期；从 p2 也解绑后恢复 TTL
         bind_p2 = await env.client.post(
@@ -436,12 +438,14 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         rem_p1 = await env.client.post(f"/api/v2/projects/{p1}/files/{p1_uploaded_file_id}/delete", headers=h1)
         assert rem_p1.status_code == 204
         async with env.sessions() as db:
-            assert (await db.get(Artifact, uploaded_id)).expires_at is None
+            uploaded_after_p1 = await db.get(Artifact, uploaded_id)
+            assert uploaded_after_p1 is not None and uploaded_after_p1.expires_at is None
 
         rem_p2 = await env.client.post(f"/api/v2/projects/{p2}/files/{p2_uploaded_file_id}/delete", headers=h1)
         assert rem_p2.status_code == 204
         async with env.sessions() as db:
-            assert (await db.get(Artifact, uploaded_id)).expires_at is not None
+            uploaded_after_p2 = await db.get(Artifact, uploaded_id)
+            assert uploaded_after_p2 is not None and uploaded_after_p2.expires_at is not None
 
         # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限（单次最多绑定 20 个）
         extra_ids = [await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x") for i in range(24)]

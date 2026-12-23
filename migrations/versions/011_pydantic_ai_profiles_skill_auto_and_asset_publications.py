@@ -41,9 +41,9 @@ def _now_shanghai() -> datetime:
 def _json_safe_number(value: object) -> float | None:
     if value is None:
         return None
-    if isinstance(value, Decimal):
+    if isinstance(value, (Decimal, int, float, str)):
         return float(value)
-    return float(value)  # type: ignore[arg-type]
+    return float(str(value))
 
 
 def _apply_pg_dual_rls(table_name: str) -> None:

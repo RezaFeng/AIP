@@ -291,7 +291,7 @@ class InMemoryS3Client:
         ServerSideEncryption: str | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
-        raw = Body.read() if hasattr(Body, "read") else bytes(Body)
+        raw = Body.read() if isinstance(Body, io.IOBase) else bytes(Body)
         extra_args = {"ServerSideEncryption": ServerSideEncryption} if ServerSideEncryption is not None else None
         obj = self._store_bytes(Bucket, Key, raw, operation="PutObject", extra_args=extra_args)
         return {"ETag": obj.etag, "ResponseMetadata": {"HTTPStatusCode": 200}}

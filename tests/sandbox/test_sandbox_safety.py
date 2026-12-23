@@ -5,10 +5,15 @@ from pathlib import Path
 import json
 import shutil
 from types import SimpleNamespace
+from typing import cast
 
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, ReadOnlyWorkspace, WorkspaceReadOnlyError, WorkspaceTimeoutError
 from pydantic_ai_harness import FileSystem, Shell
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
@@ -21,7 +26,7 @@ from app.models.sandbox import SandboxLease
 from app.services.harness.prompts import build_system_prompt
 from app.services.runtime.lifecycle import create_run
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend, _probe_bwrap_mode
-from app.services.sandbox.compute import SandboxExecResult
+from app.services.sandbox.compute import ComputeInstance, SandboxExecResult
 from app.services.sandbox.mounts import (
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
@@ -40,6 +45,7 @@ from app.services.sandbox.lifecycle import (
     _scope_has_other_runs,
     resolve_sandbox_scope,
 )
+from app.services.sandbox.storage import WorkspaceStorage
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
@@ -355,8 +361,8 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
         handle = ManagedSandboxHandle(
             lease_id=1,
             scope=resolve_sandbox_scope(run),
-            compute=SimpleNamespace(instance_id="fake-1"),  # type: ignore[arg-type]
-            storage=fake_storage,  # type: ignore[arg-type]
+            compute=cast(ComputeInstance, SimpleNamespace(instance_id="fake-1")),
+            storage=cast(WorkspaceStorage, fake_storage),
             synced_inputs={},
         )
 
@@ -379,7 +385,7 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
 
         mgr = _FakeManager()
         backend = SandboxWorkspaceBackend(
-            manager=mgr,  # type: ignore[arg-type]
+            manager=cast(SandboxSessionManager, mgr),
             sessions=env.sessions,
             run=run,
             settings=settings,
@@ -516,7 +522,7 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
 
             # 1) 可读取父 /workspace 文件，且可写 /tmp 临时文件
             res_read = await py_tool.function(
-                SimpleNamespace(deps=ctx, tool_call_id="c1"),
+                RunContext(deps=ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c1"),
                 code=(
                     "from pathlib import Path\n"
                     "Path('/tmp/scratch.txt').write_text('ok')\n"
@@ -530,7 +536,7 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
 
             # 2) Python open 写 /workspace 被内核 --ro-bind 物理拦截
             res_write = await py_tool.function(
-                SimpleNamespace(deps=ctx, tool_call_id="c2"),
+                RunContext(deps=ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c2"),
                 code="open('/workspace/hack.txt', 'w').write('bad')",
                 input_artifact_ids=None,
             )
@@ -539,7 +545,7 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
 
             # 3) 通过 subprocess 绕过 Shell 剥离也无法修改 /workspace
             res_subproc = await py_tool.function(
-                SimpleNamespace(deps=ctx, tool_call_id="c3"),
+                RunContext(deps=ctx, model=TestModel(), usage=RunUsage(), tool_call_id="c3"),
                 code=(
                     "import subprocess, sys\n"
                     "r = subprocess.run(['touch', '/workspace/hack2.txt'], capture_output=True, text=True)\n"
@@ -764,9 +770,9 @@ async def test_bwrap_timeout_error_omits_start_command_hint() -> None:
         tool_timeout_seconds=30,
     )
     ws_backend = SandboxWorkspaceBackend(
-        manager=_BwrapFakeMgr(),  # type: ignore[arg-type]
-        sessions=None,  # type: ignore[arg-type]
-        run=run,  # type: ignore[arg-type]
+        manager=cast(SandboxSessionManager, _BwrapFakeMgr()),
+        sessions=cast(async_sessionmaker[AsyncSession], None),
+        run=cast(AgentRun, run),
         settings=AppSettings(code_sandbox=CodeSandboxSettings(timeout_seconds=120)),
     )
     with pytest.raises(WorkspaceTimeoutError) as exc_info:

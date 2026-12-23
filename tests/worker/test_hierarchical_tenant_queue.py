@@ -223,6 +223,8 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
                 for idx in range(40):
                     r = await create_run(db, owner_id=1, input_text=f"flood-{idx}", automation_id="auto-flood")
                     r.create_time = base + timedelta(seconds=idx + 1)
+                later_owner = await create_run(db, owner_id=3, input_text="later", automation_id="auto-later")
+                later_owner.create_time = base + timedelta(seconds=99)
         # 租户 2 在队尾提交 1 条 P0 交互任务
         with tenant_scope(2):
             async with sessions.begin() as db:
@@ -239,12 +241,13 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
         event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
         try:
             queue = DatabaseRunQueue(sessions)
-            claimed = await queue.claim_batch(2, include_approved=False)
+            claimed = await queue.claim_batch(3, include_approved=False)
         finally:
             event.remove(engine.sync_engine, "before_cursor_execute", _before_exec)
 
         # 租户 2 的 P0 交互任务必须首条被认领
         assert claimed[0].run.id == t2_p0.id
+        assert {c.run.owner_id for c in claimed} == {1, 2, 3}
         assert len(captured) >= 2
         async with engine.connect() as connection:
             for sql, params in captured:

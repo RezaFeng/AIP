@@ -36,6 +36,7 @@ from app.services.memory.policy import write_memory
 from app.services.memory.protocols import (
     EmbeddingBatch,
     ExtractionSourceBatch,
+    MemoryEmbedder,
     MemoryExtractorBackend,
     MemoryProposalDraft,
     MemoryRuntimeSettings,
@@ -101,7 +102,7 @@ class StubResolver:
     """可编程模型解析器桩。"""
 
     extractor: MemoryExtractorBackend | None = None
-    embedder: StubEmbedder | None = None
+    embedder: MemoryEmbedder | None = None
     background_calls: list[bool] = field(default_factory=list)
 
     async def resolve(self, tenant_id: int, *, background: bool) -> ResolvedMemoryModels:

@@ -8,11 +8,13 @@ import hashlib
 from pathlib import Path
 import resource
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
+from opensandbox import Sandbox
 from opensandbox.models.execd import Execution, ExecutionLogs, OutputMessage
 import pytest
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from sqlalchemy import select
@@ -439,7 +441,7 @@ async def test_p1_9_opensandbox_input_and_readonly_workspace_hardening(
         kill=AsyncMock(),
         close=AsyncMock(),
     )
-    ro_inst = OpenSandboxComputeInstance(ro_remote, workspace_readonly=True, network_deny=True)  # type: ignore[arg-type]
+    ro_inst = OpenSandboxComputeInstance(cast(Sandbox, ro_remote), workspace_readonly=True, network_deny=True)
     await backend.seal_readonly_workspace(ro_inst)
     assert any("chmod -R a-w /workspace" in c for c in ro_cmds)
 
@@ -738,7 +740,7 @@ async def test_p1_11_shared_to_isolated_tightening_and_move_output_tracking(tmp_
             sandbox_manager=mgr,
         )
         move_tool = move_spec.factory(tool_ctx)
-        run_ctx = RunContext(deps=tool_ctx, model=None, usage=RunUsage(), tool_name="move_workspace_file", tool_call_id="c-move-1")  # type: ignore[arg-type]
+        run_ctx = RunContext(deps=tool_ctx, model=TestModel(), usage=RunUsage(), tool_name="move_workspace_file", tool_call_id="c-move-1")
         await move_tool.function_schema.call(
             {"source_path": "draft.md", "destination_path": "output/final.md", "overwrite": False},
             run_ctx,

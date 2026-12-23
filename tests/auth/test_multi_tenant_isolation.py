@@ -325,6 +325,7 @@ async def test_per_tenant_owner_leader_agent_and_cache_isolation(tmp_path: Path)
             async with env.sessions.begin() as db:
                 leader_t2 = await ensure_system_default_agent(db, owner_id=1)
 
+        assert leader_t1 is not None and leader_t2 is not None
         assert leader_t1.id != leader_t2.id
         assert leader_t1.tenant_id == 1
         assert leader_t2.tenant_id == t2_id
@@ -334,10 +335,12 @@ async def test_per_tenant_owner_leader_agent_and_cache_isolation(tmp_path: Path)
         # 再次调用命中缓存，返回各自租户对应的独立 ID，不串缓存
         with tenant_scope(1):
             async with env.sessions() as db:
-                assert (await ensure_system_default_agent(db, owner_id=1)).id == leader_t1.id
+                cached_t1 = await ensure_system_default_agent(db, owner_id=1)
+                assert cached_t1 is not None and cached_t1.id == leader_t1.id
         with tenant_scope(t2_id):
             async with env.sessions() as db:
-                assert (await ensure_system_default_agent(db, owner_id=1)).id == leader_t2.id
+                cached_t2 = await ensure_system_default_agent(db, owner_id=1)
+                assert cached_t2 is not None and cached_t2.id == leader_t2.id
 
 
 @pytest.mark.anyio
@@ -587,6 +590,7 @@ async def test_member_suspension_cascades_sessions_runs_automations_and_spaces(t
         with tenant_scope(1):
             async with env.sessions.begin() as db:
                 bob_agent = await ensure_system_default_agent(db, owner_id=2)
+                assert bob_agent is not None
                 db.add(
                     AgentRun(
                         id=run_id,
@@ -682,6 +686,7 @@ async def test_unauthenticated_inbound_webhook_cross_tenant_with_tenant_scope(tm
                     creator_id=1,
                 )
                 t2_agent = await ensure_system_default_agent(db, owner_id=1)
+                assert t2_agent is not None
 
         created = await env.client.post(
             "/api/v2/automations",

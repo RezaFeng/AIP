@@ -377,7 +377,7 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
                     assert by_aid[spec_id].session_id != spec_idle.id
 
                     # 校验 SSE 推送了 message.created 以及 2 条 run.state 事件
-                    seen_types: list[str] = []
+                    seen_types: list[str | None] = []
                     seen_run_ids: set[str] = set()
                     for _ in range(10):
                         frames = await sub.read(timeout=0.5)

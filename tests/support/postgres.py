@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 import os
 from pathlib import Path
@@ -196,7 +196,7 @@ async def isolated_postgres_db(
     max_overflow: int = 4,
     create_schema: bool = True,
     require_pg: bool = False,
-) -> AsyncIterator[tuple[AsyncEngine, async_sessionmaker[AsyncSession], str]]:
+) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession], str], None]:
     """创建并自动回收隔离临时 PostgreSQL 16 数据库（`finally` 中彻底 `dispose` + `DROP DATABASE`）。"""
     safe_prefix = _SAFE_DB_PREFIX_RE.sub("_", prefix.strip()).strip("_") or "yp_test"
     db_name = f"{safe_prefix[:40]}_{uuid4().hex[:10]}"

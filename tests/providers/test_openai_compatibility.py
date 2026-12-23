@@ -118,6 +118,8 @@ def test_reasoning_history_policy_and_sanitize_messages_preserves_in_turn() -> N
 
     # context.sanitize_messages_for_model 必须保留本轮 UserPromptPart 之后的 ThinkingPart 与 thought_signature，剥离前轮及私密 signature
     sanitized = sanitize_messages_for_model(messages)
+    assert isinstance(sanitized[1], ModelResponse)
+    assert isinstance(sanitized[3], ModelResponse)
     assert not any(isinstance(p, ThinkingPart) for p in sanitized[1].parts)
     assert "thought_signature" not in (sanitized[1].provider_details or {})
     assert "signature" not in (sanitized[1].provider_details or {})

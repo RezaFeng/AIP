@@ -1,6 +1,7 @@
 """Stage 5B：快照游标推进回收、分叉/归档保护边界、以及 10/100/1000 步快照累计成本实测。"""
 
 from datetime import timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 import time
@@ -55,7 +56,7 @@ async def _seed_terminal_run_with_steps(
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.3,
+                agent_temperature=Decimal("0.3"),
                 agent_max_output_tokens=512,
                 model_id=1,
                 input_text=f"input-{request_key}",
@@ -206,7 +207,7 @@ async def test_snapshot_step_scaling_benchmark_10_100_1000(tmp_path: Path) -> No
                         agent_id=1,
                         agent_config_version=1,
                         agent_system_prompt="",
-                        agent_temperature=0.3,
+                        agent_temperature=Decimal("0.3"),
                         agent_max_output_tokens=512,
                         model_id=1,
                         input_text=f"bench-{total_steps}",

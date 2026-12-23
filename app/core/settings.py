@@ -105,11 +105,9 @@ class RunRuntimeSettings:
     tool_call_wait_timeout_seconds: float = 30.0
     session_allow_all: bool = True
     force_tool_approval: bool = False  # noqa: E702
-    max_parallel_subagents: int = 4
-    max_subagents_per_wave: int = 8
-    max_map_items_per_call: int = 24  # noqa: E702
-    max_subagents_per_turn: int = 24
-    max_subagents_per_session_window: int = 48
+    max_parallel_subagents: int | None = None
+    max_subagents_per_turn: int | None = None
+    max_subagents_per_session_window: int | None = None
     max_delegation_depth: int = 2  # noqa: E702
     unknown_model_context_window: int = 32768
     root_max_total_actions: int | None = None  # noqa: E702

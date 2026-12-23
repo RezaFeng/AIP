@@ -536,6 +536,7 @@ async def test_inbox_atomic_ack_on_step_commit_and_preserved_on_model_crash(tmp_
                 payload={"name": "价格告警", "summary": "原油上涨 5%"},
                 coalesce_seconds=0.0,
             )
+            assert ev is not None
             ev_id = ev.id
 
         # 1) 模型调用抛异常 -> 收件箱事件必须仍保持 PENDING，不得提前标记 CONSUMED

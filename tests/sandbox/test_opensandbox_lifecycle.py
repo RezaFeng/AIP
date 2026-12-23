@@ -11,11 +11,13 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace
+from typing import cast
 
+from opensandbox import Sandbox
 from opensandbox.exceptions import SandboxApiException, SandboxException
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import yaml
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
@@ -468,10 +470,10 @@ async def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: P
 
 
 def test_tool_context_require_sandbox_manager_ssot_and_fail_fast() -> None:
-    dummy_sessions = object()
+    dummy_sessions = cast(async_sessionmaker[AsyncSession], object())
     injected_mgr = SandboxSessionManager(backend=_InMemorySandboxBackend())
     ctx_with_injected = ToolContext(
-        sessions=dummy_sessions,  # type: ignore[arg-type]
+        sessions=dummy_sessions,
         run_id="r-1",
         owner_id=1,
         lease_token="tok-1",
@@ -481,7 +483,7 @@ def test_tool_context_require_sandbox_manager_ssot_and_fail_fast() -> None:
     assert ctx_with_injected.with_call_id("call-1").require_sandbox_manager() is injected_mgr
 
     ctx_missing = ToolContext(
-        sessions=dummy_sessions,  # type: ignore[arg-type]
+        sessions=dummy_sessions,
         run_id="r-2",
         owner_id=1,
         lease_token="tok-2",
@@ -529,7 +531,7 @@ async def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Pat
                 observed_states_during_export.append(row.state.value if hasattr(row.state, "value") else str(row.state))
             return await orig_export_file(dest)
 
-        handle.storage.export_snapshot_tar_to_file = _spy_export_file  # type: ignore[method-assign]
+        setattr(handle.storage, "export_snapshot_tar_to_file", _spy_export_file)
 
         async with sessions.begin() as db:
             db_run = await db.get(AgentRun, claimed.id)
@@ -652,7 +654,7 @@ async def test_hibernate_preserves_active_container_when_export_fails(tmp_path: 
         async def _boom_export_file(_dest: Path) -> int:
             raise RuntimeError("S3 unavailable")
 
-        handle.storage.export_snapshot_tar_to_file = _boom_export_file  # type: ignore[method-assign]
+        setattr(handle.storage, "export_snapshot_tar_to_file", _boom_export_file)
 
         async with sessions.begin() as db:
             db_run = await db.get(AgentRun, claimed.id)
@@ -727,7 +729,7 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
                 remote_files.pop(p, None)
 
     fake_sandbox = SimpleNamespace(id="sbx-stream-unit", files=_FakeFiles())
-    inst = _OpenSandboxRemoteWorkspaceStorage(fake_sandbox, max_workspace_bytes=128, max_workspace_files=50)  # type: ignore[arg-type]
+    inst = _OpenSandboxRemoteWorkspaceStorage(cast(Sandbox, fake_sandbox), max_workspace_bytes=128, max_workspace_files=50)
 
     payload_archive = b"FAKE-TAR-GZ-STREAM-" * 5  # 95 bytes <= 128
 

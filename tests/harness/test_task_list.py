@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """验证原生 pydantic_ai_harness.Planning + RunPlanStore 持久化、终态收敛与跨轮任务清单继承。"""
 
+from decimal import Decimal
 from pathlib import Path
 
 from pydantic_ai.exceptions import ModelRetry
@@ -129,7 +130,7 @@ async def test_run_plan_store_crud_and_db_persistence(tmp_path: Path) -> None:
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 model_id=1,
             )
             claimed = await claim_run(db, run.id)
@@ -205,7 +206,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="你是执行助手。",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 model_id=1,
             )
             resolved = await resolver(db, run_ok)
@@ -262,7 +263,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_config_version=1,
                 thread_id="checkpoint-thread",
                 agent_system_prompt="你是执行助手。",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 agent_max_output_tokens=512,
                 model_id=1,
             )
@@ -302,7 +303,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_config_version=1,
                 thread_id="checkpoint-thread",
                 agent_system_prompt="你是执行助手。",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 agent_max_output_tokens=512,
                 model_id=1,
             )
@@ -336,7 +337,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 model_id=1,
             )
             c_to = await claim_run(db, r_to.id)
@@ -357,7 +358,7 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 model_id=1,
             )
             c_fl = await claim_run(db, r_fl.id)
@@ -432,7 +433,7 @@ async def test_run_plan_store_dag_guards_cleanup_and_concurrent_lost_update_prev
                 agent_id=1,
                 agent_config_version=1,
                 agent_system_prompt="",
-                agent_temperature=0.1,
+                agent_temperature=Decimal("0.1"),
                 model_id=1,
             )
             claimed = await claim_run(db, run.id)
