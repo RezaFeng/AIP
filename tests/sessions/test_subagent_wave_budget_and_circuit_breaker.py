@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -197,7 +198,7 @@ async def test_elastic_delegation_accepts_and_drains_five_batches(tmp_path: Path
         deps = SimpleNamespace(sessions=env.sessions, run_config=ctx, settings=ctx.settings, resolved_toolset=SimpleNamespace(tool_specs={}))
 
         async def exposed_tools():
-            prepared = await ToolGovernanceCapability().before_model_request(SimpleNamespace(deps=deps), request)
+            prepared = await ToolGovernanceCapability().before_model_request(cast(Any, SimpleNamespace(deps=deps)), request)
             return {tool.name for tool in prepared.model_request_parameters.function_tools}
 
         queue = DatabaseRunQueue(env.sessions)

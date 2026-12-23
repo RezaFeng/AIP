@@ -14,7 +14,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -42,7 +42,6 @@ from app.services.runtime.interrupts import (
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run, attempt_from_run
-from app.services.tools.definitions import ToolArgumentsError
 from app.services.sessions.delegation import (
     DELEGATE_TO_AGENT_TOOL,
     format_delegation_resume_result,
@@ -463,7 +462,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                 },
             )
 
-        # 2) 单波次超 4 个子任务被硬上限拦截；单波次 <=4 (4 个) 支持 wait="any" + model_tier + input_artifact_ids 跨子代理直通
+        # 2) 无单波次硬上限：10 个子任务直接放行并支持 wait="any" + model_tier + input_artifact_ids 跨子代理直通
         ten_tasks = [
             {
                 "role": f"worker-{i}",
@@ -474,23 +473,12 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             }
             for i in range(10)
         ]
-        with pytest.raises(ToolArgumentsError) as over_exc:
-            await invoke_tool(del_tool, ctx, {"tasks": ten_tasks, "wait": "any"})
-        over_payload = json.loads(str(over_exc.value))
-        assert over_payload["error"] == "invalid_tool_arguments"
-        assert over_payload["retryable"] is True
-        assert any(issue["path"] == "/tasks" and issue["rule"] == "too_long" for issue in over_payload["issues"])
-        async with env.sessions() as db:
-            rejected_children = await db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.parent_run_id == main_id))
-            assert rejected_children == 0
-
-        wave_tasks = ten_tasks[:4]
         with pytest.raises(CallDeferred) as del_exc:
-            await invoke_tool(del_tool, ctx, {"tasks": wave_tasks, "wait": "any"})
+            await invoke_tool(del_tool, ctx, {"tasks": ten_tasks, "wait": "any"})
         assert del_exc.value.metadata is not None
         payload_wave = del_exc.value.metadata["payload"]
         child_ids = payload_wave["child_run_ids"]
-        assert len(child_ids) == 4
+        assert len(child_ids) == 10
         assert payload_wave["wait_mode"] == "any"
 
         async with env.sessions() as db:
