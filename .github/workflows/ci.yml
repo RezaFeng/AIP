@@ -3,18 +3,165 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  backend-checks:
+  quality-gates:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Install Python dependencies
-        run: uv sync --frozen
-      - name: Run Ruff static checks
+        run: uv sync --locked --group dev
+      - name: Run Ruff lint checks
         run: uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
+      - name: Run Ruff format checks
+        run: uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
+      - name: Run ty static type checks
+        run: uv run ty check app docker sandbox migrations tests --exclude tests/test_architecture_imports.py
       - name: Run architecture, config SSOT, doc pointer, and metadata gates
         run: uv run pytest -q tests/test_architecture_imports.py
+      - name: Validate Docker Compose configurations
+        run: |
+          docker compose --env-file .env.example -f docker/docker-compose.yml config --quiet
+          docker compose --env-file .env.example -f docker/docker-compose.yml --profile sandbox --profile observability config --quiet
+          docker compose --env-file .env.example -f docker/docker-compose.yml -f docker/docker-compose.local.yml config --quiet
+
+  fast-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap and permit unprivileged user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install Python dependencies with local sandbox extras
+        run: uv sync --locked --group dev --extra local-sandbox
+      - name: Run fast offline test suite
+        run: uv run pytest -q -m "not e2e and not slow" --ignore=tests/test_architecture_imports.py
+
+  postgres-migrations-and-rls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: y_point
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d y_point"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      POSTGRESQL_HOSTNAME: "127.0.0.1"
+      POSTGRESQL_PORT: "5432"
+      POSTGRESQL_USERNAME: "postgres"
+      POSTGRESQL_PASSWORD: "password"
+      POSTGRESQL_DATABASE: "y_point"
+      YPOINT_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/y_point"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install Python dependencies
+        run: uv sync --locked --group dev
+      - name: Verify PostgreSQL 16 connectivity and required extensions
+        run: |
+          uv run python -c "
+          import asyncio, asyncpg
+          async def main():
+              conn = await asyncpg.connect(host='127.0.0.1', port=5432, user='postgres', password='password', database='y_point', timeout=10.0)
+              try:
+                  await conn.execute('CREATE EXTENSION IF NOT EXISTS vector')
+                  await conn.execute('CREATE EXTENSION IF NOT EXISTS pg_trgm')
+              finally:
+                  await conn.close()
+          asyncio.run(main())
+          "
+      - name: Run PostgreSQL migration, RLS, pgvector RRF, and concurrency tests
+        run: |
+          uv run pytest -q --junitxml=/tmp/pg-junit.xml \
+            tests/db/test_db_schema.py \
+            tests/db/test_migration_upgrades_and_pg_rls.py \
+            tests/memory/test_memory_pg_rrf.py \
+            tests/ops/test_deployment.py \
+            tests/ops/test_worker_isolation_and_db_roles.py \
+            "tests/artifacts/test_dynamic_quota_and_pg_concurrency.py::test_pg16_issue43_dual_connection_quota_race_concurrent_promote_and_lease_loss" \
+            "tests/sessions/test_root_budget_concurrency_and_handoff.py::test_pg_tool_turn_settles_and_releases_reserved_actions"
+      - name: Fail closed if any PostgreSQL test was skipped
+        run: |
+          uv run python -c "
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/pg-junit.xml').getroot()
+          suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
+          skipped = sum(int(s.attrib.get('skipped', 0)) for s in suites)
+          tests = sum(int(s.attrib.get('tests', 0)) for s in suites)
+          print(f'PostgreSQL junit summary: tests={tests}, skipped={skipped}')
+          assert tests > 0 and skipped == 0, f'Unexpected skipped PostgreSQL tests: skipped={skipped}, tests={tests}'
+          "
+
+  slow-and-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs:
+      - quality-gates
+      - fast-tests
+      - postgres-migrations-and-rls
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: y_point
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d y_point"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      POSTGRESQL_HOSTNAME: "127.0.0.1"
+      POSTGRESQL_PORT: "5432"
+      POSTGRESQL_USERNAME: "postgres"
+      POSTGRESQL_PASSWORD: "password"
+      POSTGRESQL_DATABASE: "y_point"
+      YPOINT_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/y_point"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap and permit unprivileged user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install Python dependencies with local sandbox extras
+        run: uv sync --locked --group dev --extra local-sandbox
+      - name: Run slow and end-to-end test suite
+        run: uv run pytest -q -m "e2e or slow"
