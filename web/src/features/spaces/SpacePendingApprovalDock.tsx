@@ -1,0 +1,194 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bot, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { runApi } from '@/api/chat';
+import type { SpaceRunSummary } from '@/api/spaces';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
+import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { approvalFromInterrupt } from '@/features/agent-runtime/reply';
+import { useRunObservations } from '@/features/agent-runtime/runObserver';
+import { isHumanInterrupt, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
+import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
+import { useSpaceCache } from './queries';
+import { ensureSpaceRunObserved } from './spaceLiveRuns';
+
+interface Props {
+  spaceId: string;
+  runs: SpaceRunSummary[];
+  onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
+}
+
+/**
+ * 筛选当前用户有权审批的待人工中断运行（主运行与幕后子代理去重并按创建时间升序）。
+ */
+export function selectApprovablePendingRuns(runs: SpaceRunSummary[]): SpaceRunSummary[] {
+  const map = new Map<string, SpaceRunSummary>();
+  const visit = (item: SpaceRunSummary) => {
+    if (
+      isHumanInterrupt(item.state, item.interrupt_kind) &&
+      item.can_current_user_approve === true &&
+      !map.has(item.run_id)
+    ) {
+      map.set(item.run_id, item);
+    }
+    for (const child of item.children ?? []) {
+      visit(child);
+    }
+  };
+  for (const run of runs) visit(run);
+
+  return [...map.values()].sort((a, b) => {
+    const diff = Date.parse(a.created_at) - Date.parse(b.created_at);
+    return Number.isFinite(diff) && diff !== 0 ? diff : a.run_id.localeCompare(b.run_id);
+  });
+}
+
+/**
+ * 协作群主窗口底部停靠审批坞：将当前用户有权审批的待人工确认运行下沉停靠至输入框上方，
+ * 支持无需打开右侧任务栏即可一键处置，并支持多条并发待审批快速切换。
+ */
+export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
+  const queryClient = useQueryClient();
+  const cache = useSpaceCache();
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+
+  const pendingRuns = useMemo(() => selectApprovablePendingRuns(runs), [runs]);
+
+  const activeIndex = useMemo(() => {
+    if (pendingRuns.length === 0) return -1;
+    if (selectedRunId) {
+      const idx = pendingRuns.findIndex((r) => r.run_id === selectedRunId);
+      if (idx !== -1) return idx;
+    }
+    return 0;
+  }, [pendingRuns, selectedRunId]);
+
+  const activeRun = activeIndex >= 0 ? pendingRuns[activeIndex] : undefined;
+  const activeRunId = activeRun?.run_id;
+
+  const liveApproval = useRunObservations((s) =>
+    activeRunId ? s.entries[activeRunId]?.reply.approval : undefined,
+  );
+
+  const interruptsQuery = useQuery({
+    queryKey: ['space-run-interrupts', activeRunId ?? ''],
+    queryFn: ({ signal }) => runApi.interrupts(activeRunId!, 'pending', signal),
+    enabled: Boolean(activeRunId),
+  });
+
+  const pendingInterrupt = useMemo(
+    () =>
+      (interruptsQuery.data ?? []).find(
+        (i) => i.state === 'pending' && isHumanInterrupt('interrupted', i.kind),
+      ),
+    [interruptsQuery.data],
+  );
+
+  const approval = useMemo(
+    () => (pendingInterrupt ? approvalFromInterrupt(pendingInterrupt) : liveApproval),
+    [liveApproval, pendingInterrupt],
+  );
+
+  const canApprove =
+    (pendingInterrupt?.can_current_user_approve ?? activeRun?.can_current_user_approve ?? false) ===
+    true;
+
+  const handleDecide = async (decision: ApprovalDecision) => {
+    if (!activeRun || !approval || !canApprove) return;
+    await resolveInterrupt(activeRun.run_id, approval.id, decision);
+    const startedMs = Date.parse(activeRun.started_at ?? activeRun.created_at);
+    ensureSpaceRunObserved(spaceId, activeRun.run_id, {
+      priority: true,
+      initialStartedAt: Number.isFinite(startedMs) ? startedMs : undefined,
+    });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['space-run-v2', activeRun.run_id] }),
+      queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', activeRun.run_id] }),
+      cache.refreshRuns(spaceId),
+      cache.refreshMessages(spaceId),
+      cache.refreshAutomations(spaceId),
+      cache.refreshList(),
+    ]);
+  };
+
+  const stepIndex = (delta: number) => {
+    if (pendingRuns.length <= 1 || activeIndex < 0) return;
+    const nextIdx = (activeIndex + delta + pendingRuns.length) % pendingRuns.length;
+    setSelectedRunId(pendingRuns[nextIdx]?.run_id ?? null);
+  };
+
+  const dockKey =
+    activeRun && approval && canApprove ? `${activeRun.run_id}-${approval.id}` : undefined;
+
+  return (
+    <ApprovalDock dockKey={dockKey} dataAttr={activeRun?.run_id} className="flex flex-col gap-1.5">
+      {activeRun && approval && canApprove && (
+        <>
+          <div className="flex items-center justify-between gap-2 px-1 text-xs">
+            <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
+                {activeRun.is_space_assistant ? (
+                  <Sparkles className="size-3" />
+                ) : (
+                  <Bot className="size-3" />
+                )}
+              </span>
+              <span className="truncate font-medium text-foreground">{activeRun.agent_name}</span>
+              <button
+                type="button"
+                onClick={() => onOpenTask(activeRun.run_id, activeRun.agent_name, 'warning')}
+                className="inline-flex shrink-0 cursor-pointer items-center text-xs font-medium text-primary hover:underline"
+              >
+                查看
+              </button>
+            </div>
+
+            {pendingRuns.length > 1 && (
+              <div className="flex shrink-0 items-center gap-1 text-muted-foreground tabular-nums">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="上一条待审批"
+                  onClick={() => stepIndex(-1)}
+                  className="size-5"
+                >
+                  <ChevronLeft className="size-3.5" />
+                </Button>
+                <span>
+                  {activeIndex + 1} / {pendingRuns.length}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="下一条待审批"
+                  onClick={() => stepIndex(1)}
+                  className="size-5"
+                >
+                  <ChevronRight className="size-3.5" />
+                </Button>
+              </div>
+            )}
+          </div>
+
+          <ApprovalCard
+            approval={approval}
+            onDecide={handleDecide}
+            headerBadge={
+              <Badge
+                variant="outline"
+                className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+              >
+                待你审批
+              </Badge>
+            }
+            identityNote={activeRun.execution_identity}
+          />
+        </>
+      )}
+    </ApprovalDock>
+  );
+}

@@ -1,0 +1,440 @@
+diff --git a/dist/docx-preview.js b/dist/docx-preview.js
+index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a7467aa10100 100644
+--- a/dist/docx-preview.js
++++ b/dist/docx-preview.js
+@@ -11584,7 +11584,7 @@ section.${c}>footer { z-index: 1; }
+ .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
+ .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
+ .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
+-.${c} table { border-collapse: collapse; }
++.${c} table { border-collapse: collapse; max-width: 100%; box-sizing: border-box; }
+ .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
+ .${c} p { margin: 0pt; min-height: 1em; }
+ .${c} .${c}-paragraph-frame > p { margin: 0; }
+@@ -11751,7 +11751,8 @@ section.${c}>footer { z-index: 1; }
+                     selector = this.scopeDocumentStyleSelector(selector);
+                     if (defautStyles[style.target] == style)
+                         selector = `.${this.className} ${style.target}, ` + selector;
+-                    styleText += this.styleToString(selector, subStyle.values);
++                    const scopedSelector = selector.replace(/\bspan\b(?![.:#\[])/g, `span:where(:not(.${this.className}-font-eastasia))`);
++                    styleText += this.styleToString(scopedSelector, subStyle.values);
+                 }
+             }
+             return [
+@@ -14807,6 +14808,43 @@ section.${c}>footer { z-index: 1; }
+                 elem.cssStyle ?? (elem.cssStyle = {});
+                 elem.cssStyle["table-layout"] = "fixed";
+             }
++            if (this.tableCellPositions.length === 0) {
++                const parsePt = (v) => (typeof v === "string" && /^-?\d+(?:\.\d+)?pt$/i.test(v.trim()) ? parseFloat(v) : null);
++                const props = this.currentSectionProps;
++                let pageW = parsePt(props?.pageSize?.width);
++                const pageH = parsePt(props?.pageSize?.height);
++                if (props?.pageSize?.orientation === "landscape" && pageW != null && pageH != null && pageW < pageH)
++                    pageW = pageH;
++                const marginL = (parsePt(props?.pageMargins?.left) ?? 0) + (parsePt(props?.pageMargins?.gutter) ?? 0);
++                const marginR = parsePt(props?.pageMargins?.right) ?? 0;
++                const availablePt = pageW != null ? pageW - marginL - marginR : null;
++                if (availablePt != null && availablePt > 60) {
++                    const colWidths = (elem.columns ?? []).map((c) => parsePt(c.width));
++                    const allColsPt = colWidths.length > 0 && colWidths.every((w) => w != null && w > 0);
++                    const colSumPt = allColsPt ? colWidths.reduce((a, b) => a + b, 0) : 0;
++                    const tblW = parsePt(elem.cssStyle?.width) ?? 0;
++                    const effectivePt = Math.max(colSumPt, tblW);
++                    if (effectivePt > availablePt + 0.5) {
++                        const scale = availablePt / effectivePt;
++                        elem.cssStyle ?? (elem.cssStyle = {});
++                        elem.cssStyle.width = "100%";
++                        if (allColsPt) {
++                            elem.columns = elem.columns.map((c, idx) => ({
++                                ...c,
++                                width: `${((colWidths[idx] / colSumPt) * 100).toFixed(4)}%`,
++                            }));
++                        }
++                        for (const row of elem.children ?? []) {
++                            for (const cell of row.children ?? []) {
++                                const cw = parsePt(cell.cssStyle?.width);
++                                if (cw != null) {
++                                    cell.cssStyle = { ...cell.cssStyle, width: `${(cw * scale).toFixed(2)}pt` };
++                                }
++                            }
++                        }
++                    }
++                }
++            }
+             this.tableCellPositions.push(this.currentCellPosition);
+             this.tableVerticalMerges.push(this.currentVerticalMerge);
+             this.currentVerticalMerge = {};
+@@ -15818,21 +15856,127 @@ section.${c}>footer { z-index: 1; }
+             options.renderComments = state.enabled;
+         return options;
+     }
++    const MAX_DOCX_PARSE_CACHE = 6;
++    const docxParseCache = new Map();
++    function hashDocxBytes(data) {
++        let bytes = null;
++        if (data instanceof ArrayBuffer)
++            bytes = new Uint8Array(data);
++        else if (ArrayBuffer.isView(data))
++            bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
++        if (!bytes)
++            return null;
++        const len = bytes.byteLength;
++        let h1 = 0x811c9dc5;
++        let h2 = 0x01000193 ^ len;
++        const words = len >>> 2;
++        const view = new DataView(bytes.buffer, bytes.byteOffset, len);
++        for (let i = 0; i < words; i++) {
++            const w = view.getUint32(i << 2, true);
++            h1 = Math.imul(h1 ^ w, 0x01000193);
++            h2 = Math.imul(h2 ^ ((w << 13) | (w >>> 19)), 0x85ebca6b);
++        }
++        for (let i = words << 2; i < len; i++) {
++            const b = bytes[i];
++            h1 = Math.imul(h1 ^ b, 0x01000193);
++            h2 = Math.imul(h2 ^ b, 0x85ebca6b);
++        }
++        return `${len}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
++    }
++    function collectDocxFontNames(doc) {
++        const names = new Set();
++        const add = (value) => {
++            if (typeof value === "string" && value.trim())
++                names.add(value.trim());
++        };
++        for (const f of doc?.fontTablePart?.fonts ?? []) {
++            add(f?.name);
++            add(f?.altName);
++        }
++        const fontScheme = doc?.themePart?.theme?.fontScheme;
++        for (const group of [fontScheme?.majorFont, fontScheme?.minorFont]) {
++            if (!group)
++                continue;
++            add(group.latin);
++            add(group.ea);
++            add(group.cs);
++            if (group.fonts && typeof group.fonts === "object") {
++                for (const v of Object.values(group.fonts))
++                    add(v);
++            }
++        }
++        for (const style of doc?.stylesPart?.styles ?? []) {
++            for (const sub of style?.styles ?? []) {
++                add(sub?.values?.["font-family"]);
++                add(sub?.values?.["--docx-latin-font-family"]);
++            }
++        }
++        const stack = [];
++        if (doc?.documentPart?.body)
++            stack.push(doc.documentPart.body);
++        for (const n of doc?.footnotesPart?.notes ?? [])
++            stack.push(n);
++        for (const n of doc?.endnotesPart?.notes ?? [])
++            stack.push(n);
++        for (const p of doc?.parts ?? []) {
++            if (p?.rootElement)
++                stack.push(p.rootElement);
++        }
++        while (stack.length > 0) {
++            const node = stack.pop();
++            if (!node || typeof node !== "object")
++                continue;
++            if (node.cssStyle) {
++                add(node.cssStyle["font-family"]);
++                add(node.cssStyle["--docx-latin-font-family"]);
++            }
++            if (Array.isArray(node.children)) {
++                for (let i = node.children.length - 1; i >= 0; i--)
++                    stack.push(node.children[i]);
++            }
++        }
++        return Array.from(names);
++    }
+     function parseAsync(data, userOptions) {
+         const ops = resolveOptions(userOptions);
+         assertViewerLicense("docx", ops.licenseToken);
+         assertNonEmptyDocxInput(data);
+-        if (shouldUseWorker(ops)) {
+-            return parseAsyncInWorker(data, ops).catch(err => {
+-                if (!ops.workerFallback)
+-                    throw err;
+-                if (ops.debug)
+-                    console.warn("docx-preview: worker parsing failed; falling back to main thread", err);
+-                const fallbackOps = { ...ops, useWorker: false };
+-                return parseAsyncMainThread(data, fallbackOps);
+-            });
+-        }
+-        return parseAsyncMainThread(data, ops);
++        const contentHash = hashDocxBytes(data);
++        const cacheKey = contentHash
++            ? `${contentHash}|${ops.ignoreWidth ? 1 : 0}|${ops.hideWebHiddenContent ? 1 : 0}|${ops.ignoreLastRenderedPageBreak ? 1 : 0}`
++            : null;
++        if (cacheKey && docxParseCache.has(cacheKey)) {
++            const cached = docxParseCache.get(cacheKey);
++            docxParseCache.delete(cacheKey);
++            docxParseCache.set(cacheKey, cached);
++            return Promise.resolve(cached);
++        }
++        const runParse = () => {
++            if (shouldUseWorker(ops)) {
++                return parseAsyncInWorker(data, ops).catch(err => {
++                    if (!ops.workerFallback)
++                        throw err;
++                    if (ops.debug)
++                        console.warn("docx-preview: worker parsing failed; falling back to main thread", err);
++                    const fallbackOps = { ...ops, useWorker: false };
++                    return parseAsyncMainThread(data, fallbackOps);
++                });
++            }
++            return parseAsyncMainThread(data, ops);
++        };
++        return runParse().then(doc => {
++            if (cacheKey && doc) {
++                if (docxParseCache.has(cacheKey))
++                    docxParseCache.delete(cacheKey);
++                else if (docxParseCache.size >= MAX_DOCX_PARSE_CACHE) {
++                    const oldestKey = docxParseCache.keys().next().value;
++                    if (oldestKey !== undefined)
++                        docxParseCache.delete(oldestKey);
++                }
++                docxParseCache.set(cacheKey, doc);
++            }
++            return doc;
++        });
+     }
+     function parseAsyncMainThread(data, ops) {
+         assertNonEmptyDocxInput(data);
+@@ -15852,6 +15996,13 @@ section.${c}>footer { z-index: 1; }
+         const generation = beginLayoutGeneration(bodyContainer);
+         const doc = await parseAsync(data, ops);
+         assertLayoutGeneration(bodyContainer, generation, false);
++        if (typeof CustomEvent === "function" && bodyContainer?.dispatchEvent) {
++            bodyContainer.dispatchEvent(new CustomEvent("nw-docx-fonts", {
++                bubbles: true,
++                composed: true,
++                detail: { fonts: collectDocxFontNames(doc) },
++            }));
++        }
+         resolveAutomaticReviewOptions(doc, ops, userOptions);
+         const nodes = await renderDocument(doc, ops);
+         assertLayoutGeneration(bodyContainer, generation, false);
+diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
+index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a8824600c5a4e7 100644
+--- a/dist/docx-preview.mjs
++++ b/dist/docx-preview.mjs
+@@ -11580,7 +11580,7 @@ section.${c}>footer { z-index: 1; }
+ .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
+ .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
+ .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
+-.${c} table { border-collapse: collapse; }
++.${c} table { border-collapse: collapse; max-width: 100%; box-sizing: border-box; }
+ .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
+ .${c} p { margin: 0pt; min-height: 1em; }
+ .${c} .${c}-paragraph-frame > p { margin: 0; }
+@@ -11747,7 +11747,8 @@ section.${c}>footer { z-index: 1; }
+                 selector = this.scopeDocumentStyleSelector(selector);
+                 if (defautStyles[style.target] == style)
+                     selector = `.${this.className} ${style.target}, ` + selector;
+-                styleText += this.styleToString(selector, subStyle.values);
++                const scopedSelector = selector.replace(/\bspan\b(?![.:#\[])/g, `span:where(:not(.${this.className}-font-eastasia))`);
++                styleText += this.styleToString(scopedSelector, subStyle.values);
+             }
+         }
+         return [
+@@ -14803,6 +14804,43 @@ section.${c}>footer { z-index: 1; }
+             elem.cssStyle ?? (elem.cssStyle = {});
+             elem.cssStyle["table-layout"] = "fixed";
+         }
++        if (this.tableCellPositions.length === 0) {
++            const parsePt = (v) => (typeof v === "string" && /^-?\d+(?:\.\d+)?pt$/i.test(v.trim()) ? parseFloat(v) : null);
++            const props = this.currentSectionProps;
++            let pageW = parsePt(props?.pageSize?.width);
++            const pageH = parsePt(props?.pageSize?.height);
++            if (props?.pageSize?.orientation === "landscape" && pageW != null && pageH != null && pageW < pageH)
++                pageW = pageH;
++            const marginL = (parsePt(props?.pageMargins?.left) ?? 0) + (parsePt(props?.pageMargins?.gutter) ?? 0);
++            const marginR = parsePt(props?.pageMargins?.right) ?? 0;
++            const availablePt = pageW != null ? pageW - marginL - marginR : null;
++            if (availablePt != null && availablePt > 60) {
++                const colWidths = (elem.columns ?? []).map((c) => parsePt(c.width));
++                const allColsPt = colWidths.length > 0 && colWidths.every((w) => w != null && w > 0);
++                const colSumPt = allColsPt ? colWidths.reduce((a, b) => a + b, 0) : 0;
++                const tblW = parsePt(elem.cssStyle?.width) ?? 0;
++                const effectivePt = Math.max(colSumPt, tblW);
++                if (effectivePt > availablePt + 0.5) {
++                    const scale = availablePt / effectivePt;
++                    elem.cssStyle ?? (elem.cssStyle = {});
++                    elem.cssStyle.width = "100%";
++                    if (allColsPt) {
++                        elem.columns = elem.columns.map((c, idx) => ({
++                            ...c,
++                            width: `${((colWidths[idx] / colSumPt) * 100).toFixed(4)}%`,
++                        }));
++                    }
++                    for (const row of elem.children ?? []) {
++                        for (const cell of row.children ?? []) {
++                            const cw = parsePt(cell.cssStyle?.width);
++                            if (cw != null) {
++                                cell.cssStyle = { ...cell.cssStyle, width: `${(cw * scale).toFixed(2)}pt` };
++                            }
++                        }
++                    }
++                }
++            }
++        }
+         this.tableCellPositions.push(this.currentCellPosition);
+         this.tableVerticalMerges.push(this.currentVerticalMerge);
+         this.currentVerticalMerge = {};
+@@ -15814,21 +15852,127 @@ function resolveAutomaticReviewOptions(document, options, userOptions) {
+         options.renderComments = state.enabled;
+     return options;
+ }
++const MAX_DOCX_PARSE_CACHE = 6;
++const docxParseCache = new Map();
++function hashDocxBytes(data) {
++    let bytes = null;
++    if (data instanceof ArrayBuffer)
++        bytes = new Uint8Array(data);
++    else if (ArrayBuffer.isView(data))
++        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
++    if (!bytes)
++        return null;
++    const len = bytes.byteLength;
++    let h1 = 0x811c9dc5;
++    let h2 = 0x01000193 ^ len;
++    const words = len >>> 2;
++    const view = new DataView(bytes.buffer, bytes.byteOffset, len);
++    for (let i = 0; i < words; i++) {
++        const w = view.getUint32(i << 2, true);
++        h1 = Math.imul(h1 ^ w, 0x01000193);
++        h2 = Math.imul(h2 ^ ((w << 13) | (w >>> 19)), 0x85ebca6b);
++    }
++    for (let i = words << 2; i < len; i++) {
++        const b = bytes[i];
++        h1 = Math.imul(h1 ^ b, 0x01000193);
++        h2 = Math.imul(h2 ^ b, 0x85ebca6b);
++    }
++    return `${len}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
++}
++function collectDocxFontNames(doc) {
++    const names = new Set();
++    const add = (value) => {
++        if (typeof value === "string" && value.trim())
++            names.add(value.trim());
++    };
++    for (const f of doc?.fontTablePart?.fonts ?? []) {
++        add(f?.name);
++        add(f?.altName);
++    }
++    const fontScheme = doc?.themePart?.theme?.fontScheme;
++    for (const group of [fontScheme?.majorFont, fontScheme?.minorFont]) {
++        if (!group)
++            continue;
++        add(group.latin);
++        add(group.ea);
++        add(group.cs);
++        if (group.fonts && typeof group.fonts === "object") {
++            for (const v of Object.values(group.fonts))
++                add(v);
++        }
++    }
++    for (const style of doc?.stylesPart?.styles ?? []) {
++        for (const sub of style?.styles ?? []) {
++            add(sub?.values?.["font-family"]);
++            add(sub?.values?.["--docx-latin-font-family"]);
++        }
++    }
++    const stack = [];
++    if (doc?.documentPart?.body)
++        stack.push(doc.documentPart.body);
++    for (const n of doc?.footnotesPart?.notes ?? [])
++        stack.push(n);
++    for (const n of doc?.endnotesPart?.notes ?? [])
++        stack.push(n);
++    for (const p of doc?.parts ?? []) {
++        if (p?.rootElement)
++            stack.push(p.rootElement);
++    }
++    while (stack.length > 0) {
++        const node = stack.pop();
++        if (!node || typeof node !== "object")
++            continue;
++        if (node.cssStyle) {
++            add(node.cssStyle["font-family"]);
++            add(node.cssStyle["--docx-latin-font-family"]);
++        }
++        if (Array.isArray(node.children)) {
++            for (let i = node.children.length - 1; i >= 0; i--)
++                stack.push(node.children[i]);
++        }
++    }
++    return Array.from(names);
++}
+ function parseAsync(data, userOptions) {
+     const ops = resolveOptions(userOptions);
+     assertViewerLicense("docx", ops.licenseToken);
+     assertNonEmptyDocxInput(data);
+-    if (shouldUseWorker(ops)) {
+-        return parseAsyncInWorker(data, ops).catch(err => {
+-            if (!ops.workerFallback)
+-                throw err;
+-            if (ops.debug)
+-                console.warn("docx-preview: worker parsing failed; falling back to main thread", err);
+-            const fallbackOps = { ...ops, useWorker: false };
+-            return parseAsyncMainThread(data, fallbackOps);
+-        });
+-    }
+-    return parseAsyncMainThread(data, ops);
++    const contentHash = hashDocxBytes(data);
++    const cacheKey = contentHash
++        ? `${contentHash}|${ops.ignoreWidth ? 1 : 0}|${ops.hideWebHiddenContent ? 1 : 0}|${ops.ignoreLastRenderedPageBreak ? 1 : 0}`
++        : null;
++    if (cacheKey && docxParseCache.has(cacheKey)) {
++        const cached = docxParseCache.get(cacheKey);
++        docxParseCache.delete(cacheKey);
++        docxParseCache.set(cacheKey, cached);
++        return Promise.resolve(cached);
++    }
++    const runParse = () => {
++        if (shouldUseWorker(ops)) {
++            return parseAsyncInWorker(data, ops).catch(err => {
++                if (!ops.workerFallback)
++                    throw err;
++                if (ops.debug)
++                    console.warn("docx-preview: worker parsing failed; falling back to main thread", err);
++                const fallbackOps = { ...ops, useWorker: false };
++                return parseAsyncMainThread(data, fallbackOps);
++            });
++        }
++        return parseAsyncMainThread(data, ops);
++    };
++    return runParse().then(doc => {
++        if (cacheKey && doc) {
++            if (docxParseCache.has(cacheKey))
++                docxParseCache.delete(cacheKey);
++            else if (docxParseCache.size >= MAX_DOCX_PARSE_CACHE) {
++                const oldestKey = docxParseCache.keys().next().value;
++                if (oldestKey !== undefined)
++                    docxParseCache.delete(oldestKey);
++            }
++            docxParseCache.set(cacheKey, doc);
++        }
++        return doc;
++    });
+ }
+ function parseAsyncMainThread(data, ops) {
+     assertNonEmptyDocxInput(data);
+@@ -15848,6 +15992,13 @@ async function renderAsync(data, bodyContainer, styleContainer, userOptions) {
+     const generation = beginLayoutGeneration(bodyContainer);
+     const doc = await parseAsync(data, ops);
+     assertLayoutGeneration(bodyContainer, generation, false);
++    if (typeof CustomEvent === "function" && bodyContainer?.dispatchEvent) {
++        bodyContainer.dispatchEvent(new CustomEvent("nw-docx-fonts", {
++            bubbles: true,
++            composed: true,
++            detail: { fonts: collectDocxFontNames(doc) },
++        }));
++    }
+     resolveAutomaticReviewOptions(doc, ops, userOptions);
+     const nodes = await renderDocument(doc, ops);
+     assertLayoutGeneration(bodyContainer, generation, false);

@@ -1,0 +1,182 @@
+import { Boxes } from 'lucide-react';
+import { useState } from 'react';
+import { useSearchParams } from 'react-router';
+import type { Model, Provider } from '@/api/models';
+import { breakpoints } from '@/app/breakpoints';
+import { EmptyState } from '@/components/EmptyState';
+import { PageHeader, PageShell } from '@/components/PageShell';
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { usePermissions } from '@/features/auth/permissions';
+import { useMinWidth } from '@/hooks/useMediaQuery';
+import { useTouchHorizontalSwipe } from '@/hooks/useTouchHorizontalSwipe';
+import { ImportModelsDrawer } from './ImportModelsDrawer';
+import { ModelEditDrawer } from './ModelEditDrawer';
+import { ModelGrantDrawer } from './ModelGrantDrawer';
+import { ModelTable } from './ModelTable';
+import { ProviderDrawer } from './ProviderDrawer';
+import { ProviderTable } from './ProviderTable';
+import { useModels, useProviders } from './queries';
+
+type Tab = 'models' | 'providers';
+
+const tabKeys = ['models', 'providers'] as const;
+
+type Overlay =
+  | { type: 'provider'; provider?: Provider }
+  | { type: 'import'; providerId?: number }
+  | { type: 'model'; model: Model }
+  | { type: 'grant'; modelId: number };
+
+const guideSteps = ['添加供应商', '多选接入模型', '配置单位授权'];
+
+export function ModelManagementPage() {
+  const [params, setParams] = useSearchParams();
+  const { canManageProvider } = usePermissions();
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
+  const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
+  const [overlay, setOverlay] = useState<Overlay>();
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [sessionKey, setSessionKey] = useState(0);
+  const providers = useProviders();
+  const models = useModels();
+
+  const openOverlay = (next: Overlay) => {
+    setOverlay(next);
+    setOverlayOpen(true);
+    setSessionKey((k) => k + 1);
+  };
+
+  const allProviders = providers.data ?? [];
+  const allModels = models.data ?? [];
+  const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
+
+  const setTab = (key: Tab) => setParams(key === 'models' ? {} : { tab: key }, { replace: true });
+  const tabIndex = tabKeys.indexOf(tab);
+  const swipeHandlers = useTouchHorizontalSwipe({
+    enabled: !isLaptopUp && !isEmpty,
+    onSwipeLeft:
+      tabIndex >= 0 && tabIndex < tabKeys.length - 1
+        ? () => setTab(tabKeys[tabIndex + 1])
+        : undefined,
+    onSwipeRight: tabIndex > 0 ? () => setTab(tabKeys[tabIndex - 1]) : undefined,
+  });
+
+  const grantTarget =
+    overlay?.type === 'grant' ? allModels.find((m) => m.id === overlay.modelId) : undefined;
+
+  const primaryAction = canManageProvider ? (
+    tab === 'models' ? (
+      <Button type="button" onClick={() => openOverlay({ type: 'import' })}>
+        接入模型
+      </Button>
+    ) : (
+      <Button type="button" onClick={() => openOverlay({ type: 'provider' })}>
+        添加供应商
+      </Button>
+    )
+  ) : null;
+
+  const headerActions = !isEmpty && primaryAction ? primaryAction : undefined;
+
+  return (
+    <PageShell className="min-h-full touch-pan-y" {...swipeHandlers}>
+      <PageHeader title="模型管理" actions={headerActions} />
+
+      <Tabs value={tab} onValueChange={(key) => setTab(key as Tab)} className="gap-4">
+        <TabsList variant="line">
+          <TabsTrigger value="models">模型列表</TabsTrigger>
+          <TabsTrigger value="providers">供应商</TabsTrigger>
+        </TabsList>
+
+        {isEmpty ? (
+          <OnboardingEmptyState
+            canCreate={canManageProvider}
+            onStart={() => openOverlay({ type: 'provider' })}
+          />
+        ) : (
+          <>
+            <TabsContent value="models">
+              <ModelTable
+                models={allModels}
+                allModels={allModels}
+                providers={allProviders}
+                loading={models.isPending}
+                onEdit={(model) => openOverlay({ type: 'model', model })}
+                onGrant={(model) => openOverlay({ type: 'grant', modelId: model.id })}
+              />
+            </TabsContent>
+            <TabsContent value="providers">
+              <ProviderTable
+                providers={allProviders}
+                models={allModels}
+                loading={providers.isPending}
+                onEdit={(provider) => openOverlay({ type: 'provider', provider })}
+                onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
+              />
+            </TabsContent>
+          </>
+        )}
+      </Tabs>
+
+      <ProviderDrawer
+        open={overlayOpen && overlay?.type === 'provider'}
+        provider={overlay?.type === 'provider' ? overlay.provider : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ImportModelsDrawer
+        open={overlayOpen && overlay?.type === 'import'}
+        providerId={overlay?.type === 'import' ? overlay.providerId : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ModelEditDrawer
+        open={overlayOpen && overlay?.type === 'model'}
+        model={overlay?.type === 'model' ? overlay.model : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ModelGrantDrawer
+        open={overlayOpen && overlay?.type === 'grant' && Boolean(grantTarget)}
+        model={grantTarget}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+    </PageShell>
+  );
+}
+
+function OnboardingEmptyState({ canCreate, onStart }: { canCreate: boolean; onStart: () => void }) {
+  return (
+    <EmptyState
+      className="py-24"
+      icon={
+        <span className="inline-flex size-16 items-center justify-center rounded-xl bg-[var(--nw-primary-subtle)] text-primary">
+          <Boxes className="size-8" />
+        </span>
+      }
+      title="还没有接入模型"
+      description="添加供应商后自动获取模型列表，多选接入并配置参数，再按单位或组织开放授权。"
+      action={
+        <div className="mt-2 flex flex-col items-center gap-4">
+          <ol className="flex flex-wrap justify-center gap-5 text-sm text-foreground">
+            {guideSteps.map((step, index) => (
+              <li key={step} className="flex items-center gap-2">
+                <span className="font-mono text-xs font-medium text-primary">
+                  {String(index + 1).padStart(2, '0')}
+                </span>
+                <span>{step}</span>
+              </li>
+            ))}
+          </ol>
+          {canCreate && (
+            <Button type="button" onClick={onStart}>
+              添加供应商
+            </Button>
+          )}
+        </div>
+      }
+    />
+  );
+}

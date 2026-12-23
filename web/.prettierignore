@@ -1,0 +1,5 @@
+dist
+pnpm-lock.yaml
+public/file-viewer
+public/office-fonts
+src/api/schema.generated.ts
