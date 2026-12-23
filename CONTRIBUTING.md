@@ -4,7 +4,7 @@
 
 ## 提交问题与需求
 
-通过仓库的 [Issues](https://github.com/ExileLine/y-point/issues) 描述问题或建议。报告问题时尽量提供：
+通过仓库的 [Issues](https://github.com/RezaFeng/AIP/issues) 描述问题或建议。报告问题时尽量提供：
 
 - 使用的提交或版本、操作系统、Python / Docker 版本及部署方式。
 - 最小复现步骤、预期行为和实际结果。
@@ -40,7 +40,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 | `app/services/<domain>` | 按 16 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`automations`、`harness`、`mcp`、`memory`、`projects`、`providers`、`runtime`、`sandbox`、`sessions`、`skills`、`spaces`、`tools`、`worker`）。 |
 | `app/core` | 12-Factor 配置（`app/core/config.py`）、冻结领域配置快照（`app/core/settings.py`）、分布式并发限流（`app/core/concurrency.py`）、原生 OTLP 遥测（`app/core/telemetry.py`）、鉴权加解密与按域拆分的 `app/core/enums/`。 |
 | `app/models`、`app/db` | 按领域聚合根收拢的业务模型（单层扁平）与异步数据库/Redis 连接。 |
-| `migrations` | Alembic 迁移脚本（单一基线 `migrations/versions/001_initial.py`）与结构对比。 |
+| `migrations` | Alembic 线性迁移链（`migrations/versions/001_initial.py` 至 `migrations/versions/026_child_output_files.py`，覆盖 53 张业务表）与结构校验。 |
 | `docker` | 全部容器资产：`docker/Dockerfile`、`docker/Dockerfile.code-sandbox`、`docker/docker-compose.yml`、`docker/docker-compose.local.yml` 以及入口/探针/预检脚本与 `docker/opensandbox.toml.example`。 |
 | `sandbox` | 代码沙箱 Python 依赖、字体配置与辅助脚本（供 `docker/Dockerfile.code-sandbox` 构建）。 |
 | `tests` | 分层测试套件、架构守卫（`tests/test_architecture_imports.py`）、离线内存 S3 桩（`tests/support/s3.py`）与公共夹具（`tests/support/v2.py`）。 |
@@ -64,7 +64,9 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 ```bash
 uv run pytest -q tests/test_architecture_imports.py
 uv run pytest -q -m "not e2e and not slow"
+uv run ty check app docker sandbox migrations tests --exclude tests/test_architecture_imports.py
 uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
+uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 uv run alembic check
 ```
 
