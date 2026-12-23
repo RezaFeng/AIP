@@ -5,8 +5,9 @@ FROM ${UV_IMAGE} AS uv
 
 # 依赖构建阶段：按锁文件安装生产依赖，裁剪 botocore 非 S3 定义、测试目录与字节码并 strip .so 符号。
 FROM ${PYTHON_IMAGE} AS dependencies
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update -o Acquire::Retries=3 \
     && apt-get install -y --no-install-recommends -o Acquire::Retries=3 binutils \
     && rm -rf /var/lib/apt/lists/*
@@ -28,7 +29,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # 根文件系统准备阶段：安装最小运行库、创建非特权用户并清理文档/缓存/未用标准库。
 FROM ${PYTHON_IMAGE} AS rootfs-prep
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com
+RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update -o Acquire::Retries=3 \
     && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
       ca-certificates libstdc++6 binutils \

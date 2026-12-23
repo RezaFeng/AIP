@@ -11,7 +11,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && python -c "import numpy, pandas, scipy, matplotlib, PIL, openpyxl, docx, pptx, reportlab, fitz, pdfplumber, bs4, httpx, requests, yaml"
 
 FROM ${PYTHON_IMAGE} AS rootfs-prep
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com
+RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update -o Acquire::Retries=3 \
     && apt-get install -y --no-install-recommends \
       fontconfig \
