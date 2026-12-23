@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 460" width="1120" height="460" role="img" aria-label="单次运行生命周期与断线续传">
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --teal: #0d9488;
+      --teal-bg: #f0fdfa;
+      --teal-border: #5eead4;
+      --indigo: #4f46e5;
+      --indigo-bg: #eef2ff;
+      --indigo-border: #a5b4fc;
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-border: #fcd34d;
+      --rose: #be123c;
+      --rose-bg: #fff1f2;
+      --rose-border: #fda4af;
+      --green: #047857;
+      --green-bg: #ecfdf5;
+      --green-border: #6ee7b7;
+      --arrow: #64748b;
+      --zone: #f1f5f9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --surface: #111827;
+        --border: #334155;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --teal: #2dd4bf;
+        --teal-bg: #0f2928;
+        --teal-border: #115e59;
+        --indigo: #818cf8;
+        --indigo-bg: #1e1b4b;
+        --indigo-border: #3730a3;
+        --amber: #fbbf24;
+        --amber-bg: #29200d;
+        --amber-border: #92400e;
+        --rose: #fb7185;
+        --rose-bg: #2c1018;
+        --rose-border: #9f1239;
+        --green: #34d399;
+        --green-bg: #08271d;
+        --green-border: #065f46;
+        --arrow: #94a3b8;
+        --zone: #0f172a;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+    .title { font-size: 18px; font-weight: 700; fill: var(--text); }
+    .subtitle { font-size: 12px; fill: var(--muted); }
+    .zone-label { font-size: 11px; font-weight: 700; fill: var(--muted); }
+    .card-title { font-size: 13px; font-weight: 700; fill: var(--text); }
+    .card-sub { font-size: 11px; fill: var(--muted); }
+    .edge-label { font-size: 11px; font-weight: 600; fill: var(--muted); }
+    .bg-rect { fill: var(--bg); }
+    .zone { fill: var(--zone); stroke: var(--border); stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.4; }
+    .card-teal { fill: var(--teal-bg); stroke: var(--teal-border); stroke-width: 1.5; }
+    .card-indigo { fill: var(--indigo-bg); stroke: var(--indigo-border); stroke-width: 1.5; }
+    .card-amber { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 1.5; }
+    .card-rose { fill: var(--rose-bg); stroke: var(--rose-border); stroke-width: 1.4; }
+    .card-green { fill: var(--green-bg); stroke: var(--green-border); stroke-width: 1.5; }
+    .line { stroke: var(--arrow); stroke-width: 1.6; fill: none; }
+    .line-amber { stroke: var(--amber); stroke-width: 1.6; fill: none; }
+    .line-green { stroke: var(--green); stroke-width: 1.6; fill: none; }
+    .line-dash { stroke: var(--teal); stroke-width: 1.6; fill: none; stroke-dasharray: 5 4; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--arrow)"/>
+    </marker>
+    <marker id="a-amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--amber)"/>
+    </marker>
+    <marker id="a-grn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)"/>
+    </marker>
+    <marker id="a-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--teal)"/>
+    </marker>
+  </defs>
+
+  <rect class="bg-rect" x="0" y="0" width="1120" height="460" rx="16"/>
+  <text class="title" x="32" y="38">单次运行如何推进，以及卡住或断线时怎么恢复</text>
+  <text class="subtitle" x="32" y="59">每个关键步骤先写检查点再继续，暂停等待外部事件时马上腾出 Worker 槽位</text>
+
+  <!-- Main horizontal pipeline -->
+  <rect class="zone" x="28" y="84" width="1064" height="172" rx="14"/>
+  <text class="zone-label" x="44" y="106">主执行链路</text>
+
+  <rect class="card-teal" x="48" y="132" width="166" height="90" rx="12"/>
+  <text class="card-title" x="131" y="162" text-anchor="middle">1. 受理并排队</text>
+  <text class="card-sub" x="131" y="182" text-anchor="middle">按 Idempotency-Key 去重</text>
+  <text class="card-sub" x="131" y="199" text-anchor="middle">写入 queued，提交后再通知</text>
+
+  <rect class="card-indigo" x="258" y="132" width="176" height="90" rx="12"/>
+  <text class="card-title" x="346" y="162" text-anchor="middle">2. 公平认领</text>
+  <text class="card-sub" x="346" y="182" text-anchor="middle">转交 &gt; 交互 &gt; 子任务 &gt; 后台</text>
+  <text class="card-sub" x="346" y="199" text-anchor="middle">签发租约与递增纪元防抢写</text>
+
+  <rect class="card-indigo" x="478" y="132" width="194" height="90" rx="12"/>
+  <text class="card-title" x="575" y="162" text-anchor="middle">3. 推理与调工具</text>
+  <text class="card-sub" x="575" y="182" text-anchor="middle">动态分配上下文并防死循环</text>
+  <text class="card-sub" x="575" y="199" text-anchor="middle">工具写操作先落账单再执行</text>
+
+  <rect class="card" x="716" y="132" width="166" height="90" rx="12"/>
+  <text class="card-title" x="799" y="162" text-anchor="middle">4. 存检查点</text>
+  <text class="card-sub" x="799" y="182" text-anchor="middle">增量追加消息分块</text>
+  <text class="card-sub" x="799" y="199" text-anchor="middle">快照只存引用与步骤游标</text>
+
+  <rect class="card-green" x="926" y="132" width="146" height="90" rx="12"/>
+  <text class="card-title" x="999" y="162" text-anchor="middle">5. 交付结果</text>
+  <text class="card-sub" x="999" y="182" text-anchor="middle">发布正式交付文件</text>
+  <text class="card-sub" x="999" y="199" text-anchor="middle">原子提交 completed</text>
+
+  <!-- Main arrows -->
+  <path class="line" d="M 214 177 L 256 177" marker-end="url(#a)"/>
+  <path class="line" d="M 434 177 L 476 177" marker-end="url(#a)"/>
+  <path class="line" d="M 672 177 L 714 177" marker-end="url(#a)"/>
+  <path class="line-green" d="M 882 177 L 924 177" marker-end="url(#a-grn)"/>
+  <!-- Loop back from step 4 to step 3 -->
+  <path class="line" d="M 799 132 L 799 112 L 575 112 L 575 130" marker-end="url(#a)"/>
+  <text class="edge-label" x="687" y="108" text-anchor="middle">还有下一步</text>
+
+  <!-- Interrupt & Recovery lane -->
+  <rect class="zone" x="28" y="280" width="664" height="122" rx="14"/>
+  <text class="zone-label" x="44" y="302">暂停让位与崩溃恢复</text>
+
+  <rect class="card-amber" x="258" y="318" width="214" height="68" rx="12"/>
+  <text class="card-title" x="365" y="346" text-anchor="middle">暂停挂起 (interrupted)</text>
+  <text class="card-sub" x="365" y="366" text-anchor="middle">审批 / 提问 / 等子任务 / 定时 / 回调</text>
+
+  <rect class="card-rose" x="498" y="318" width="174" height="68" rx="12"/>
+  <text class="card-title" x="585" y="346" text-anchor="middle">异常或取消兜底</text>
+  <text class="card-sub" x="585" y="366" text-anchor="middle">未超恢复次数从检查点续跑</text>
+
+  <rect class="card" x="48" y="318" width="184" height="68" rx="12"/>
+  <text class="card-title" x="140" y="346" text-anchor="middle">中途引导 (Steer)</text>
+  <text class="card-sub" x="140" y="366" text-anchor="middle">步间把新补充的指令并入上下文</text>
+
+  <!-- Dual-track SSE box -->
+  <rect class="zone" x="716" y="280" width="376" height="122" rx="14"/>
+  <text class="zone-label" x="732" y="302">实时流与刷新续传</text>
+
+  <rect class="card-teal" x="736" y="318" width="160" height="68" rx="11"/>
+  <text class="card-title" x="816" y="346" text-anchor="middle">Redis 实时流</text>
+  <text class="card-sub" x="816" y="366" text-anchor="middle">低延迟推送逐字输出</text>
+
+  <rect class="card-teal" x="916" y="318" width="156" height="68" rx="11"/>
+  <text class="card-title" x="994" y="346" text-anchor="middle">数据库权威回放</text>
+  <text class="card-sub" x="994" y="366" text-anchor="middle">按 Last-Event-ID 补齐</text>
+
+  <!-- Down/up arrows -->
+  <path class="line-amber" d="M 550 222 L 550 264 L 410 264 L 410 316" marker-end="url(#a-amb)"/>
+  <text class="edge-label" x="476" y="258" text-anchor="middle">需等待并释放槽位</text>
+  <path class="line-amber" d="M 326 318 L 326 224" marker-end="url(#a-amb)"/>
+  <text class="edge-label" x="282" y="272" text-anchor="middle">信号到达后重领</text>
+
+  <path class="line" d="M 612 222 L 612 316" marker-end="url(#a)"/>
+  <path class="line-dash" d="M 140 318 L 140 270 L 512 270 L 512 224" marker-end="url(#a-teal)"/>
+  <path class="line-dash" d="M 799 222 L 799 316" marker-end="url(#a-teal)"/>
+  <path class="line-dash" d="M 896 352 L 914 352" marker-start="url(#a-teal)" marker-end="url(#a-teal)"/>
+
+  <text class="subtitle" x="32" y="434">每 30 秒复核一次订阅权限，内存中顺带检查令牌是否过期；终态运行的中间检查点默认保留 7 天后由维护任务自动清理。</text>
+</svg>

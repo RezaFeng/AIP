@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 460" width="1120" height="460" role="img" aria-label="多 Agent 弹性委派与隔离工作区交付">
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --teal: #0d9488;
+      --teal-bg: #f0fdfa;
+      --teal-border: #5eead4;
+      --indigo: #4f46e5;
+      --indigo-bg: #eef2ff;
+      --indigo-border: #a5b4fc;
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-border: #fcd34d;
+      --green: #047857;
+      --green-bg: #ecfdf5;
+      --green-border: #6ee7b7;
+      --arrow: #64748b;
+      --zone: #f1f5f9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --surface: #111827;
+        --border: #334155;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --teal: #2dd4bf;
+        --teal-bg: #0f2928;
+        --teal-border: #115e59;
+        --indigo: #818cf8;
+        --indigo-bg: #1e1b4b;
+        --indigo-border: #3730a3;
+        --amber: #fbbf24;
+        --amber-bg: #29200d;
+        --amber-border: #92400e;
+        --green: #34d399;
+        --green-bg: #08271d;
+        --green-border: #065f46;
+        --arrow: #94a3b8;
+        --zone: #0f172a;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+    .title { font-size: 18px; font-weight: 700; fill: var(--text); }
+    .subtitle { font-size: 12px; fill: var(--muted); }
+    .zone-label { font-size: 11px; font-weight: 700; fill: var(--muted); }
+    .card-title { font-size: 13px; font-weight: 700; fill: var(--text); }
+    .card-sub { font-size: 11px; fill: var(--muted); }
+    .edge-label { font-size: 11px; font-weight: 600; fill: var(--muted); }
+    .bg-rect { fill: var(--bg); }
+    .zone { fill: var(--zone); stroke: var(--border); stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.4; }
+    .card-teal { fill: var(--teal-bg); stroke: var(--teal-border); stroke-width: 1.5; }
+    .card-indigo { fill: var(--indigo-bg); stroke: var(--indigo-border); stroke-width: 1.5; }
+    .card-amber { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 1.5; }
+    .card-green { fill: var(--green-bg); stroke: var(--green-border); stroke-width: 1.5; }
+    .line { stroke: var(--arrow); stroke-width: 1.6; fill: none; }
+    .line-teal { stroke: var(--teal); stroke-width: 1.8; fill: none; }
+    .line-indigo { stroke: var(--indigo); stroke-width: 1.8; fill: none; }
+    .line-green { stroke: var(--green); stroke-width: 1.8; fill: none; }
+  </style>
+  <defs>
+    <marker id="ma" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--arrow)"/>
+    </marker>
+    <marker id="mt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--teal)"/>
+    </marker>
+    <marker id="mi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--indigo)"/>
+    </marker>
+    <marker id="mg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)"/>
+    </marker>
+  </defs>
+
+  <rect class="bg-rect" x="0" y="0" width="1120" height="460" rx="16"/>
+  <text class="title" x="32" y="38">多 Agent 弹性委派：隔离执行、让位休眠与收件箱批量唤醒</text>
+  <text class="subtitle" x="32" y="59">每个子任务默认拥有独立工作区，避免并行改写冲突；父任务不占着槽位原地死等</text>
+
+  <!-- Left: Parent run -->
+  <rect class="zone" x="28" y="88" width="218" height="302" rx="14"/>
+  <text class="zone-label" x="44" y="110">主控 Agent (depth 0)</text>
+
+  <rect class="card-indigo" x="46" y="132" width="182" height="90" rx="12"/>
+  <text class="card-title" x="137" y="162" text-anchor="middle">拆解并派发任务</text>
+  <text class="card-sub" x="137" y="182" text-anchor="middle">不设单批硬上限</text>
+  <text class="card-sub" x="137" y="199" text-anchor="middle">可指定模型档位与输出结构</text>
+
+  <rect class="card-amber" x="46" y="264" width="182" height="96" rx="12"/>
+  <text class="card-title" x="137" y="294" text-anchor="middle">挂起并释放槽位</text>
+  <text class="card-sub" x="137" y="314" text-anchor="middle">校验等待关系无环防死锁</text>
+  <text class="card-sub" x="137" y="331" text-anchor="middle">状态记为 interrupted</text>
+  <text class="card-sub" x="137" y="347" text-anchor="middle">取消时连带中止整棵子树</text>
+
+  <!-- Middle: Isolated subagents -->
+  <rect class="zone" x="286" y="88" width="320" height="302" rx="14"/>
+  <text class="zone-label" x="302" y="110">跨 Worker 并行子任务 (最大深度 2)</text>
+
+  <rect class="card-teal" x="306" y="128" width="280" height="72" rx="12"/>
+  <text class="card-title" x="446" y="156" text-anchor="middle">子任务 A · 独立 /workspace</text>
+  <text class="card-sub" x="446" y="177" text-anchor="middle">只读 /input 附件 · 产出报告草稿</text>
+
+  <rect class="card-teal" x="306" y="216" width="280" height="72" rx="12"/>
+  <text class="card-title" x="446" y="244" text-anchor="middle">子任务 B · 独立 /workspace</text>
+  <text class="card-sub" x="446" y="265" text-anchor="middle">遇到写操作审批时向父任务冒泡提醒</text>
+
+  <rect class="card-teal" x="306" y="304" width="280" height="72" rx="12"/>
+  <text class="card-title" x="446" y="332" text-anchor="middle">子任务 N · 公平排队领取</text>
+  <text class="card-sub" x="446" y="353" text-anchor="middle">超过 16,000 字的回复自动存为文件</text>
+
+  <!-- Right: Delivery & Inbox -->
+  <rect class="zone" x="646" y="88" width="446" height="302" rx="14"/>
+  <text class="zone-label" x="662" y="110">无冲突交付与批量唤醒</text>
+
+  <rect class="card" x="668" y="132" width="200" height="106" rx="12"/>
+  <text class="card-title" x="768" y="164" text-anchor="middle">交付文件归档</text>
+  <text class="card-sub" x="768" y="185" text-anchor="middle">每个子任务单独目录</text>
+  <text class="card-sub" x="768" y="203" text-anchor="middle">output/subagents/&lt;id&gt;/</text>
+  <text class="card-sub" x="768" y="220" text-anchor="middle">登记为不可变正式文件</text>
+
+  <rect class="card-indigo" x="668" y="264" width="200" height="96" rx="12"/>
+  <text class="card-title" x="768" y="294" text-anchor="middle">会话收件箱</text>
+  <text class="card-sub" x="768" y="314" text-anchor="middle">写入完成 / 失败通知</text>
+  <text class="card-sub" x="768" y="331" text-anchor="middle">同一批完成的子任务合并</text>
+  <text class="card-sub" x="768" y="347" text-anchor="middle">只唤醒父任务一次</text>
+
+  <rect class="card-green" x="904" y="192" width="166" height="118" rx="12"/>
+  <text class="card-title" x="987" y="228" text-anchor="middle">主控恢复汇总</text>
+  <text class="card-sub" x="987" y="250" text-anchor="middle">读取各子任务结论</text>
+  <text class="card-sub" x="987" y="268" text-anchor="middle">直接引用已交付文件</text>
+  <text class="card-sub" x="987" y="286" text-anchor="middle">向用户输出最终答复</text>
+
+  <!-- Connections -->
+  <path class="line-indigo" d="M 228 177 L 304 164" marker-end="url(#mi)"/>
+  <path class="line-indigo" d="M 228 177 L 304 252" marker-end="url(#mi)"/>
+  <path class="line-indigo" d="M 228 177 L 304 340" marker-end="url(#mi)"/>
+  <path class="line" d="M 137 222 L 137 262" marker-end="url(#ma)"/>
+
+  <path class="line-teal" d="M 586 164 L 666 182" marker-end="url(#mt)"/>
+  <path class="line-teal" d="M 586 252 L 666 300" marker-end="url(#mt)"/>
+  <path class="line-teal" d="M 586 340 L 666 322" marker-end="url(#mt)"/>
+
+  <path class="line-green" d="M 868 186 L 902 232" marker-end="url(#mg)"/>
+  <path class="line-green" d="M 868 312 L 902 272" marker-end="url(#mg)"/>
+
+  <!-- Feedback arc to resume parent -->
+  <path class="line-indigo" d="M 768 360 L 768 380 L 137 380 L 137 362" marker-end="url(#mi)"/>
+  <text class="edge-label" x="452" y="405" text-anchor="middle">收件箱事件到期后 CAS 唤醒主控，无需轮询也不占着槽位空转</text>
+
+  <text class="subtitle" x="32" y="436">除后台委派外，Loom 还支持同伴转交（移交整棵在途子树）与公开任务看板（新建独立会话并支持完成后回调通知）。</text>
+</svg>

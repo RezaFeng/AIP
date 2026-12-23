@@ -1,0 +1,191 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="Loom 系统架构总览">
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --text: #0f172a;
+      --muted: #475569;
+      --teal: #0d9488;
+      --teal-bg: #f0fdfa;
+      --teal-border: #5eead4;
+      --indigo: #4f46e5;
+      --indigo-bg: #eef2ff;
+      --indigo-border: #a5b4fc;
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-border: #fcd34d;
+      --slate-zone: #f1f5f9;
+      --arrow: #64748b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --surface: #111827;
+        --surface-soft: #1e293b;
+        --border: #334155;
+        --border-strong: #475569;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --teal: #2dd4bf;
+        --teal-bg: #0f2928;
+        --teal-border: #115e59;
+        --indigo: #818cf8;
+        --indigo-bg: #1e1b4b;
+        --indigo-border: #3730a3;
+        --amber: #fbbf24;
+        --amber-bg: #29200d;
+        --amber-border: #92400e;
+        --slate-zone: #0f172a;
+        --arrow: #94a3b8;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+    .title { font-size: 18px; font-weight: 700; fill: var(--text); }
+    .subtitle { font-size: 12px; fill: var(--muted); }
+    .zone-label { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; fill: var(--muted); }
+    .card-title { font-size: 13.5px; font-weight: 700; fill: var(--text); }
+    .card-sub { font-size: 11.5px; fill: var(--muted); }
+    .edge-label { font-size: 11px; font-weight: 600; fill: var(--muted); }
+    .bg-rect { fill: var(--bg); }
+    .zone { fill: var(--slate-zone); stroke: var(--border); stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.4; }
+    .card-teal { fill: var(--teal-bg); stroke: var(--teal-border); stroke-width: 1.5; }
+    .card-indigo { fill: var(--indigo-bg); stroke: var(--indigo-border); stroke-width: 1.5; }
+    .card-amber { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 1.4; }
+    .line { stroke: var(--arrow); stroke-width: 1.6; fill: none; }
+    .line-teal { stroke: var(--teal); stroke-width: 1.8; fill: none; }
+    .line-indigo { stroke: var(--indigo); stroke-width: 1.8; fill: none; }
+    .line-dash { stroke: var(--arrow); stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
+    .pill { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--arrow)"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--teal)"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--indigo)"/>
+    </marker>
+  </defs>
+
+  <rect class="bg-rect" x="0" y="0" width="1120" height="560" rx="16"/>
+  <text class="title" x="32" y="38">Loom 系统总览</text>
+  <text class="subtitle" x="32" y="59">接入层只收发请求与实时事件，长任务、模型推理和工具调用全部交给独立 Worker 执行</text>
+
+  <!-- Zones -->
+  <rect class="zone" x="28" y="84" width="196" height="270" rx="14"/>
+  <text class="zone-label" x="44" y="106">接入端与客户端</text>
+
+  <rect class="zone" x="256" y="84" width="230" height="270" rx="14"/>
+  <text class="zone-label" x="272" y="106">API 与后台执行进程</text>
+
+  <rect class="zone" x="518" y="84" width="268" height="270" rx="14"/>
+  <text class="zone-label" x="534" y="106">共享状态与存储</text>
+
+  <rect class="zone" x="818" y="84" width="274" height="390" rx="14"/>
+  <text class="zone-label" x="834" y="106">外部模型、工具与隔离沙箱</text>
+
+  <!-- Bottom note zone -->
+  <rect class="zone" x="28" y="380" width="758" height="94" rx="14"/>
+  <text class="zone-label" x="44" y="402">核心可靠性约定</text>
+
+  <!-- Client cards -->
+  <rect class="card" x="46" y="128" width="160" height="82" rx="12"/>
+  <text class="card-title" x="126" y="159" text-anchor="middle">前端工作台</text>
+  <text class="card-sub" x="126" y="180" text-anchor="middle">nashu-aip / Web 端</text>
+  <text class="card-sub" x="126" y="196" text-anchor="middle">对话、审批、任务看板</text>
+
+  <rect class="card" x="46" y="236" width="160" height="82" rx="12"/>
+  <text class="card-title" x="126" y="267" text-anchor="middle">API / Webhook 调用方</text>
+  <text class="card-sub" x="126" y="288" text-anchor="middle">只用 GET / POST</text>
+  <text class="card-sub" x="126" y="304" text-anchor="middle">支持幂等键防重复提交</text>
+
+  <!-- Process cards -->
+  <rect class="card-teal" x="274" y="128" width="194" height="82" rx="12"/>
+  <text class="card-title" x="371" y="158" text-anchor="middle">FastAPI 服务</text>
+  <text class="card-sub" x="371" y="179" text-anchor="middle">登录鉴权、参数校验、文件上传</text>
+  <text class="card-sub" x="371" y="195" text-anchor="middle">推送 SSE 事件流与控制取消</text>
+
+  <rect class="card-indigo" x="274" y="236" width="194" height="92" rx="12"/>
+  <text class="card-title" x="371" y="264" text-anchor="middle">独立 Worker</text>
+  <text class="card-sub" x="371" y="284" text-anchor="middle">按优先级和租约领任务</text>
+  <text class="card-sub" x="371" y="300" text-anchor="middle">驱动纯推理循环与后台作业池</text>
+  <text class="card-sub" x="371" y="316" text-anchor="middle">定时任务派发与过期回收</text>
+
+  <!-- Storage cards -->
+  <rect class="card" x="538" y="122" width="228" height="68" rx="11"/>
+  <text class="card-title" x="652" y="150" text-anchor="middle">PostgreSQL 16 (主库)</text>
+  <text class="card-sub" x="652" y="170" text-anchor="middle">53 张 loom_* 表 · 租户 RLS · pgvector</text>
+
+  <rect class="card" x="538" y="204" width="228" height="64" rx="11"/>
+  <text class="card-title" x="652" y="231" text-anchor="middle">Redis 7.4 (实时层)</text>
+  <text class="card-sub" x="652" y="251" text-anchor="middle">逐字流缓存 · 唤醒通知 · 并发租约</text>
+
+  <rect class="card" x="538" y="282" width="228" height="60" rx="11"/>
+  <text class="card-title" x="652" y="307" text-anchor="middle">S3 对象存储 (RustFS / 云端)</text>
+  <text class="card-sub" x="652" y="326" text-anchor="middle">附件、交付物、技能包与沙箱快照</text>
+
+  <!-- Right capability cards -->
+  <rect class="card" x="838" y="122" width="234" height="68" rx="11"/>
+  <text class="card-title" x="955" y="149" text-anchor="middle">多模型网关</text>
+  <text class="card-sub" x="955" y="169" text-anchor="middle">Chat / Responses / Embedding / Rerank</text>
+
+  <rect class="card-teal" x="838" y="206" width="234" height="72" rx="11"/>
+  <text class="card-title" x="955" y="234" text-anchor="middle">隔离代码沙箱</text>
+  <text class="card-sub" x="955" y="254" text-anchor="middle">OpenSandbox 容器 / 本地 bwrap</text>
+  <text class="card-sub" x="955" y="270" text-anchor="middle">业务容器不挂宿主 docker.sock</text>
+
+  <rect class="card" x="838" y="294" width="234" height="68" rx="11"/>
+  <text class="card-title" x="955" y="321" text-anchor="middle">技能包与共享 MCP</text>
+  <text class="card-sub" x="955" y="341" text-anchor="middle">只读 ZIP 技能 · x-agent-* 签名透传</text>
+
+  <rect class="card-amber" x="838" y="378" width="234" height="72" rx="11"/>
+  <text class="card-title" x="955" y="405" text-anchor="middle">可选追踪看板 (OTLP)</text>
+  <text class="card-sub" x="955" y="425" text-anchor="middle">Arize Phoenix (:6006)</text>
+  <text class="card-sub" x="955" y="441" text-anchor="middle">不配置地址时零开销关闭</text>
+
+  <!-- Reliability strip -->
+  <rect class="card" x="46" y="414" width="224" height="46" rx="10"/>
+  <text class="card-sub" x="158" y="441" text-anchor="middle">等待审批或子任务时立刻腾出 Worker 槽位</text>
+
+  <rect class="card" x="288" y="414" width="230" height="46" rx="10"/>
+  <text class="card-sub" x="403" y="441" text-anchor="middle">写操作先记账再执行，断电重启也能核对</text>
+
+  <rect class="card" x="536" y="414" width="232" height="46" rx="10"/>
+  <text class="card-sub" x="652" y="441" text-anchor="middle">所有协议头与事件名采用通用 agent 命名</text>
+
+  <!-- Arrows -->
+  <path class="line-teal" d="M 206 168 L 272 168" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)"/>
+  <path class="line" d="M 206 277 L 240 277 L 240 185 L 272 185" marker-end="url(#arr)"/>
+
+  <!-- API <-> Storage -->
+  <path class="line" d="M 468 156 L 536 156" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path class="line-teal" d="M 468 184 L 502 184 L 502 224 L 536 224" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)"/>
+  <path class="line-dash" d="M 468 198 L 490 198 L 490 302 L 536 302" marker-end="url(#arr)"/>
+
+  <!-- Worker <-> Storage -->
+  <path class="line-indigo" d="M 468 256 L 510 256 L 510 172 L 536 172" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <path class="line-indigo" d="M 468 274 L 536 244" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <path class="line" d="M 468 298 L 536 318" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- Worker -> External capabilities via right spine -->
+  <path class="line-indigo" d="M 766 156 L 802 156 L 802 242 L 836 242" marker-end="url(#arr-indigo)"/>
+  <path class="line" d="M 802 156 L 836 156" marker-end="url(#arr)"/>
+  <path class="line" d="M 802 242 L 802 328 L 836 328" marker-end="url(#arr)"/>
+  <path class="line-dash" d="M 802 328 L 802 414 L 836 414" marker-end="url(#arr)"/>
+
+  <!-- Edge pill labels -->
+  <rect class="pill" x="210" y="136" width="58" height="20" rx="10"/>
+  <text class="edge-label" x="239" y="150" text-anchor="middle">HTTP/SSE</text>
+
+  <rect class="pill" x="480" y="132" width="46" height="20" rx="10"/>
+  <text class="edge-label" x="503" y="146" text-anchor="middle">事务</text>
+
+  <text class="subtitle" x="32" y="514">阅读提示：浏览器大文件上传直接 PUT 到 S3 预签名地址，不经过 API 进程内存；多实例 API 共享同一条 Redis 频道推送 SSE，刷新页面后从 PostgreSQL 补齐历史帧。</text>
+  <text class="subtitle" x="32" y="536">Loom · Apache/MIT 生态后端 · 基于 Pydantic AI 2.81 与 pydantic-ai-harness 0.81</text>
+</svg>
