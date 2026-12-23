@@ -1,11 +1,10 @@
 import {
   transition as motionTransition,
-  ReducedMotionConfig,
+  toCssTiming,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
 import { X } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   lazy,
   Suspense,
@@ -299,19 +298,11 @@ interface DesktopWorkspaceDrawerProps {
   renderDrawer: () => ReactNode;
 }
 
-function DesktopWorkspaceDrawer(props: DesktopWorkspaceDrawerProps) {
-  return (
-    <ReducedMotionConfig remount>
-      <DesktopWorkspaceDrawerInner {...props} />
-    </ReducedMotionConfig>
-  );
-}
-
 /**
- * 桌面端右侧工作区滑出抽屉：与左侧对话列表抽屉保持一致的滑出/收回动效；
- * 外层平滑裁剪宽度，内层保持固定宽度平移，避免动画期间抽屉内文本反复折行重排。
+ * 桌面端右侧工作区推拉抽屉：采用 Animate UI Sidebar.Gap 同源的原生 CSS width 过渡，
+ * 弹出时平滑推动中间对话区同步压缩，内层保持固定宽度不折行，零 JS 逐帧开销且全程保持原生清晰文字渲染。
  */
-function DesktopWorkspaceDrawerInner({
+function DesktopWorkspaceDrawer({
   open,
   storedWidth,
   containerRef,
@@ -330,16 +321,12 @@ function DesktopWorkspaceDrawerInner({
   const latestWidthRef = useRef(width);
 
   const reduce = useShouldReduceMotion();
-  const [prevOpen, setPrevOpen] = useState(open);
-  const [entering, setEntering] = useState(false);
-  if (prevOpen !== open) {
-    setPrevOpen(open);
-    setEntering(open && !reduce);
+  const timing = toCssTiming(useTempoTransition(motionTransition.collapse));
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) {
+    setMounted(true);
   }
-  const enter = useTempoTransition(motionTransition.sheet);
-  const leave = useTempoTransition(motionTransition.dismiss);
-  const fade = useTempoTransition(motionTransition.fade);
-  const instant = motionTransition.instant;
+  const showContent = open || (!reduce && mounted);
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -377,51 +364,51 @@ function DesktopWorkspaceDrawerInner({
     onWidthCommit(next);
   };
 
-  const hiddenX = reduce ? 0 : '100%';
-
   return (
-    <AnimatePresence mode="popLayout" initial={false}>
-      {open && (
-        <motion.div
-          key={panelId}
-          data-slot="workspace-drawer-panel"
-          style={{ width }}
-          initial={{ opacity: reduce ? 0 : 1, x: hiddenX }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={{
-            opacity: reduce ? 0 : 1,
-            x: hiddenX,
-            transition: dragging ? instant : reduce ? fade : leave,
-          }}
-          transition={dragging ? instant : reduce ? fade : enter}
-          onAnimationComplete={() => {
-            if (entering && open) setEntering(false);
-          }}
-          className={cn(
-            'z-20 flex h-full shrink-0 overflow-hidden border-l border-border bg-background',
-            entering ? 'absolute inset-y-0 right-0 shadow-[var(--nw-drawer-shadow)]' : 'relative',
-          )}
-        >
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整工作区宽度"
-            aria-valuemin={MIN_DRAWER_WIDTH}
-            aria-valuemax={MAX_DRAWER_WIDTH}
-            aria-valuenow={width}
-            tabIndex={0}
-            data-dragging={dragging || undefined}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={finishDrag}
-            onPointerCancel={finishDrag}
-            onKeyDown={handleKeyDown}
-            className="absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize outline-none select-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1 after:w-px after:bg-transparent after:transition-colors hover:after:bg-[var(--nw-primary-border)] focus-visible:after:bg-primary data-[dragging=true]:after:bg-primary"
-          />
-          <div className="h-full w-full overflow-hidden">{renderDrawer()}</div>
-        </motion.div>
+    <div
+      data-slot="workspace-drawer-panel"
+      data-panel-id={panelId}
+      data-state={open ? 'open' : 'closed'}
+      aria-hidden={!open || undefined}
+      inert={!open || undefined}
+      style={{
+        width: open ? width : 0,
+        transitionProperty: dragging || reduce ? 'none' : 'width',
+        transitionDuration: dragging || reduce ? '0ms' : `${timing.duration}ms`,
+        transitionTimingFunction: timing.easing,
+      }}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && event.propertyName === 'width' && !open) {
+          setMounted(false);
+        }
+      }}
+      className={cn(
+        'relative flex h-full shrink-0 overflow-hidden bg-background',
+        showContent && 'border-l border-border',
       )}
-    </AnimatePresence>
+    >
+      {open && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整工作区宽度"
+          aria-valuemin={MIN_DRAWER_WIDTH}
+          aria-valuemax={MAX_DRAWER_WIDTH}
+          aria-valuenow={width}
+          tabIndex={0}
+          data-dragging={dragging || undefined}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onKeyDown={handleKeyDown}
+          className="absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize outline-none select-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1 after:w-px after:bg-transparent after:transition-colors hover:after:bg-[var(--nw-primary-border)] focus-visible:after:bg-primary data-[dragging=true]:after:bg-primary"
+        />
+      )}
+      <div style={{ width }} className="h-full shrink-0 overflow-hidden">
+        {showContent ? renderDrawer() : null}
+      </div>
+    </div>
   );
 }
 

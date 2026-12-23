@@ -1,6 +1,6 @@
 import {
   transition as motionTransition,
-  ReducedMotionConfig,
+  toCssTiming,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
@@ -233,19 +233,11 @@ interface DrawerProps {
   onWidthCommit: (width: number) => void;
 }
 
-function DesktopConversationsDrawer(props: DrawerProps) {
-  return (
-    <ReducedMotionConfig remount>
-      <DesktopConversationsDrawerInner {...props} />
-    </ReducedMotionConfig>
-  );
-}
-
 /**
- * 桌面端左侧对话列表抽屉：进入对话或切换展开/收起时使用与 Sheet 一致的左缘推入/收回动效；
- * 外层裁剪宽度占位、内层固定宽滑块平移，避免动画过程挤压内部文字折行，并保持右侧工作区持续挂载。
+ * 桌面端左侧对话列表抽屉：采用 Animate UI Sidebar.Gap 同源的原生 CSS width 推拉过渡，
+ * 内层固定宽度避免挤压折行，零 JS 逐帧动画开销且保持文字原生清晰。
  */
-function DesktopConversationsDrawerInner({
+function DesktopConversationsDrawer({
   hidden,
   storedWidth,
   containerRef,
@@ -257,18 +249,7 @@ function DesktopConversationsDrawerInner({
   const latestWidthRef = useRef(width);
 
   const reduce = useShouldReduceMotion();
-  const [prevHidden, setPrevHidden] = useState(hidden);
-  const [entering, setEntering] = useState(false);
-  if (prevHidden !== hidden) {
-    setPrevHidden(hidden);
-    setEntering(!hidden && !reduce);
-  }
-  const enter = useTempoTransition(motionTransition.sheet);
-  const leave = useTempoTransition(motionTransition.dismiss);
-  const fade = useTempoTransition(motionTransition.fade);
-  const instant = motionTransition.instant;
-
-  const hiddenX = reduce ? 0 : '-100%';
+  const timing = toCssTiming(useTempoTransition(motionTransition.collapse));
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -306,39 +287,23 @@ function DesktopConversationsDrawerInner({
     onWidthCommit(next);
   };
 
-  const floating = hidden || entering;
-
   return (
     <>
-      {/* 滑入/滑出阶段浮层纯 GPU transform 平移，落地后单次并排停靠，无白边空洞也不触发主区逐帧重排 */}
       <div
         data-slot="conversations-panel"
         aria-hidden={hidden || undefined}
         inert={hidden || undefined}
-        style={{ width: floating ? 0 : width }}
-        className="relative h-full shrink-0"
+        style={{
+          width: hidden ? 0 : width,
+          transitionProperty: dragging || reduce ? 'none' : 'width',
+          transitionDuration: dragging || reduce ? '0ms' : `${timing.duration}ms`,
+          transitionTimingFunction: timing.easing,
+        }}
+        className="relative h-full shrink-0 overflow-hidden"
       >
-        <motion.div
-          style={{ width }}
-          initial={false}
-          animate={{
-            opacity: hidden && reduce ? 0 : 1,
-            x: hidden ? hiddenX : 0,
-          }}
-          transition={dragging ? instant : reduce ? fade : hidden ? leave : enter}
-          onAnimationComplete={() => {
-            if (entering && !hidden) setEntering(false);
-          }}
-          className={
-            hidden
-              ? 'pointer-events-none absolute inset-y-0 left-0 z-20 h-full shadow-[var(--nw-drawer-shadow)]'
-              : entering
-                ? 'absolute inset-y-0 left-0 z-20 h-full shadow-[var(--nw-drawer-shadow)]'
-                : 'relative z-20 h-full'
-          }
-        >
+        <div style={{ width }} className="h-full shrink-0">
           <ConversationList />
-        </motion.div>
+        </div>
       </div>
 
       {!hidden && (
