@@ -24,7 +24,7 @@ import { cn } from '@/lib/utils';
 import { SetupAdminForm } from './SetupAdminForm';
 import { useAuthBootstrap } from './useCurrentUser';
 
-const REMEMBERED_KEY = 'nashu.rememberedAccount';
+const REMEMBERED_KEY = 'loom.rememberedAccount';
 const SETUP_QUERY_KEY = ['auth-setup'] as const;
 const CAROUSEL_INTERVAL_MS = 6_000;
 

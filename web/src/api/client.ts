@@ -11,13 +11,6 @@ export interface Page<T> {
   page_size: number;
 }
 
-/** 时间线与事件流游标分页统一响应结构。 */
-export interface CursorPage<T> {
-  items: T[];
-  next_cursor: string | null;
-  has_more: boolean;
-}
-
 export interface ValidationIssue {
   loc?: (string | number)[];
   field?: string;
@@ -87,7 +80,7 @@ export function buildQuery(
 type SessionMessage = 'logout' | 'session-updated' | 'tenant-switched';
 
 const sessionChannel =
-  typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('nashu:auth');
+  typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('loom:auth');
 
 let sessionGeneration = 0;
 let refreshing: Promise<boolean> | null = null;

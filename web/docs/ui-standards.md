@@ -27,7 +27,7 @@
 | 选择 / 切换 / 勾选   | `select`、`combobox`、`checkbox`、`switch`、`radio-group`、`toggle`、`toggle-group` | 单选下拉、可搜索多选、复选、开关与切换组                              |
 | 弹窗 / 确认 / 抽屉   | `dialog`、`alert-dialog`、`sheet`                                                   | 破坏性确认优先用平台 `ConfirmDialog`；侧栏详情或编辑抽屉用 `sheet`    |
 | 菜单 / 右键 / 提示   | `dropdown-menu`、`context-menu`、`tooltip`                                          | `TooltipProvider` 已在 `src/app/App.tsx` 全局挂载，**禁止重复引入**   |
-| 分栏 / 折叠 / 分隔   | `tabs`、`collapsible`、`separator`、`resizable`、`sidebar`                          | 标准标签页、折叠面板与可拖拽双/三栏布局                               |
+| 分栏 / 折叠 / 分隔   | `tabs`、`collapsible`、`separator`、`sidebar`                                       | 标准标签页、折叠面板与双栏侧栏布局                                    |
 | 反馈 / 占位 / 徽章   | `alert`、`badge`、`avatar`、`skeleton`、`sonner`                                    | 提示条、状态徽章、头像、骨架屏与全局 Toast                            |
 | 数据表格 / 分页      | `table`、`pagination`                                                               | 业务列表页优先用上层封装 `ResponsiveTable` 与 `PaginationBar`         |
 
@@ -65,7 +65,7 @@
 | 模型切换 / 导航 / 回底 | `ModelPicker`、`TurnNav`、`ScrollToBottom` | 与 `ChatHeader`、`Composer`、侧栏协调排版                                                                         |
 
 3. **对话架构约束（防闪烁 / 防抖动）**：
-   - `/chat` 与 `/chat/:agentId/:sessionId` 共用持续挂载的 `ChatWorkspace` / `ChatConversation`，确保新建对话发送首条消息时输入框可做平滑合成层下沉过渡（WAAPI FLIP），避免路由切换卸载重挂导致的骨架屏闪烁。
+   - `/chat` 与 `/chat/:sessionId` 共用持续挂载的 `ChatWorkspace` / `ChatConversation`，确保新建对话发送首条消息时输入框可做平滑合成层下沉过渡（WAAPI FLIP），避免路由切换卸载重挂导致的骨架屏闪烁。
    - 传给 `Thread` 的 `components`（`THREAD_COMPONENTS`）必须在模块级声明，保持引用稳定，避免父组件重渲染导致消息树重挂载。
    - 空态不渲染占高度的空建议槽（`ThreadSuggestions` 等空节点须 `return null` 或不参与 `flex` gap 计算），避免输入首字符时输入框上下跳动。
    - 多文件附件条通过 `data-slot="composer-attachments"` 配合 `max-h-40 overflow-y-auto`，保证超出 3 个文件可滚动查看；发送后适配器需清理内部附件状态。
@@ -173,12 +173,12 @@
 
 [eslint.config.js](../eslint.config.js) 与 [eslint-rules/ui-standards.js](../eslint-rules/ui-standards.js) 已将下列高确定性约束设为报错级规则（`pnpm lint` 时自动阻断）：
 
-| 规则                                  | 拦截内容                                                                                                                                               | 正确替代方案                                                                                    |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `no-restricted-imports`               | `@radix-ui/*`、`radix-ui`、`framer-motion`、非白名单直导 `motion/react`、`ShimmeringText`/`SlidingNumber`/`Highlight`                                  | `@/components/ui/*`、Animate UI `toCssTiming` 原生 CSS / WAAPI、静态 `tabular-nums` 与 `hover:` |
-| `nashu/no-direct-base-ui`             | 业务代码中直接导入 `@base-ui/*`                                                                                                                        | 复用 `src/components/ui/*`（仅 `ui/` 内部可引用 `@base-ui/*`）                                  |
-| `nashu/no-duplicate-tooltip-provider` | 在 `App.tsx` / `tooltip.tsx` 之外导入 `TooltipProvider`                                                                                                | `App.tsx` 已全局包裹，直接使用 `Tooltip` / `TooltipTrigger` 即可                                |
-| `nashu/no-crypto-random-uuid`         | `src/utils/id.ts` 之外调用 `crypto.randomUUID()`                                                                                                       | `randomUuid()`（`@/utils/id`）                                                                  |
-| `nashu/no-navigator-clipboard`        | `src/utils/clipboard.ts` 之外访问 `navigator.clipboard`                                                                                                | `copyText()` / `copyTableContent()` / `<CopyActionButton />`                                    |
-| `nashu/no-eslint-disable`             | 任何 `eslint-disable*` 注释（含未使用的 disable 指令检查）                                                                                             | 从根源修复问题，不屏蔽校验                                                                      |
-| `nashu/no-forbidden-tailwind`         | `transition-all`、`!important`/`!` 修饰符、`dark:`、原始调色板色、硬编码色/阴影、`rounded-[Npx]`、`active:scale-90`、`backdrop-blur*`、`will-change-*` | 使用具体过渡属性、半透明纯色背景、`src/styles/global.css` 语义变量与标准阶梯类名                |
+| 规则                                         | 拦截内容                                                                                                                                               | 正确替代方案                                                                                    |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `no-restricted-imports`                      | `@radix-ui/*`、`radix-ui`、`framer-motion`、非白名单直导 `motion/react`、`ShimmeringText`/`SlidingNumber`/`Highlight`                                  | `@/components/ui/*`、Animate UI `toCssTiming` 原生 CSS / WAAPI、静态 `tabular-nums` 与 `hover:` |
+| `ui-standards/no-direct-base-ui`             | 业务代码中直接导入 `@base-ui/*`                                                                                                                        | 复用 `src/components/ui/*`（仅 `ui/` 内部可引用 `@base-ui/*`）                                  |
+| `ui-standards/no-duplicate-tooltip-provider` | 在 `App.tsx` / `tooltip.tsx` 之外导入 `TooltipProvider`                                                                                                | `App.tsx` 已全局包裹，直接使用 `Tooltip` / `TooltipTrigger` 即可                                |
+| `ui-standards/no-crypto-random-uuid`         | `src/utils/id.ts` 之外调用 `crypto.randomUUID()`                                                                                                       | `randomUuid()`（`@/utils/id`）                                                                  |
+| `ui-standards/no-navigator-clipboard`        | `src/utils/clipboard.ts` 之外访问 `navigator.clipboard`                                                                                                | `copyText()` / `copyTableContent()` / `<CopyActionButton />`                                    |
+| `ui-standards/no-eslint-disable`             | 任何 `eslint-disable*` 注释（含未使用的 disable 指令检查）                                                                                             | 从根源修复问题，不屏蔽校验                                                                      |
+| `ui-standards/no-forbidden-tailwind`         | `transition-all`、`!important`/`!` 修饰符、`dark:`、原始调色板色、硬编码色/阴影、`rounded-[Npx]`、`active:scale-90`、`backdrop-blur*`、`will-change-*` | 使用具体过渡属性、半透明纯色背景、`src/styles/global.css` 语义变量与标准阶梯类名                |

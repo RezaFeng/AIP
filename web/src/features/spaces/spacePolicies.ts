@@ -189,12 +189,6 @@ export const SPACE_DEFAULT_APPROVAL_OPTIONS: readonly ApprovalPolicyOption<Space
     { value: 'agent_owner', label: SPACE_DEFAULT_APPROVAL_LABELS.agent_owner },
   ];
 
-/** 群成员 AI员工写操作审批人策略（四选一：跟随群默认 + 三种具体策略）。 */
-export const SPACE_APPROVAL_POLICY_LABELS: Record<SpaceApprovalPolicy, string> = {
-  inherit: '跟随群默认',
-  ...SPACE_DEFAULT_APPROVAL_LABELS,
-};
-
 export const SPACE_APPROVAL_POLICY_OPTIONS: readonly ApprovalPolicyOption<SpaceApprovalPolicy>[] = [
   { value: 'inherit', label: '跟随群默认' },
   ...SPACE_DEFAULT_APPROVAL_OPTIONS,

@@ -38,7 +38,6 @@ export const router = createBrowserRouter([
           { path: 'spaces', element: null },
           { path: 'spaces/:spaceId', element: null },
           { path: ':sessionId', element: null },
-          { path: ':agentId/:sessionId', element: null },
         ],
       },
       {

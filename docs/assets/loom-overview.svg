@@ -97,7 +97,7 @@
   <!-- Client cards -->
   <rect class="card" x="46" y="128" width="160" height="82" rx="12"/>
   <text class="card-title" x="126" y="159" text-anchor="middle">前端工作台</text>
-  <text class="card-sub" x="126" y="180" text-anchor="middle">nashu-aip / Web 端</text>
+  <text class="card-sub" x="126" y="180" text-anchor="middle">web/ 统一前端工作台</text>
   <text class="card-sub" x="126" y="196" text-anchor="middle">对话、审批、任务看板</text>
 
   <rect class="card" x="46" y="236" width="160" height="82" rx="12"/>

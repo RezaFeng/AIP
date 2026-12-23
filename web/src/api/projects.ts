@@ -9,7 +9,6 @@ export type ProjectDeleteInput = components['schemas']['ProjectDeleteIn'];
 export type ProjectPage = components['schemas']['ProjectPageOut'];
 export type ProjectFile = components['schemas']['ProjectFileOut'];
 export type ProjectFileBindInput = components['schemas']['ProjectFileBindIn'];
-export type WorkspaceFileSourceType = components['schemas']['WorkspaceFileSource'];
 
 export interface ProjectListParams {
   archived?: boolean;

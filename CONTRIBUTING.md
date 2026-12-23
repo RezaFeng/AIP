@@ -1,12 +1,12 @@
 # 参与贡献
 
-Loom 是纯后端 AI Agent 运行平台（FastAPI API + 独立 Worker），前端工作台维护在外部仓库 `nashu-aip`。开始修改前建议先看 [项目首页](README.md) 和 [文档总览](docs/README.md)。
+Loom 是前后端统一单仓 AI Agent 平台（FastAPI API + 独立 Worker + `web/` 前端工作台）。开始修改前建议先看 [项目首页](README.md) 和 [文档总览](docs/README.md)。
 
 ## 提问题与建议
 
 通过 [Issues](https://github.com/RezaFeng/AIP/issues) 提交问题或需求，尽量附上：
 
-- 代码提交号、操作系统、Python / Docker 版本和部署方式。
+- 代码提交号、操作系统、Python / Node / Docker 版本和部署方式。
 - 最小复现步骤、预期行为和实际结果。
 - 脱敏后的错误类型、HTTP 状态、Run ID 或关键日志片段。
 
@@ -22,8 +22,9 @@ uv sync --locked --group dev
 uv run alembic upgrade head
 uv run python -m app.ops create-admin admin
 
-uv run uvicorn app.main:app --host 0.0.0.0 --port 7769 --reload
+uv run uvicorn app.main:app --host 0.0.0.0 --port 18080 --reload
 uv run python -m app.worker
+pnpm --dir web install --frozen-lockfile && pnpm --dir web dev
 ```
 
 主要目录说明：
@@ -34,8 +35,9 @@ uv run python -m app.worker
 | `app/services/<domain>` | 16 个业务域：`agents`、`artifacts`、`auth`、`automations`、`harness`、`mcp`、`memory`、`projects`、`providers`、`runtime`、`sandbox`、`sessions`、`skills`、`spaces`、`tools`、`worker`。 |
 | `app/core` | 配置加载、冻结配置对象、分布式限流、OTLP 追踪、安全与枚举。 |
 | `app/models`、`app/db` | 53 张 `loom_*` 业务模型（单层扁平）与异步数据库、Redis 连接。 |
+| `web` | 统一前端工作台（React 19 + Vite 8 + Tailwind CSS v4 + shadcn/ui + assistant-ui）。 |
 | `migrations` | Alembic 单一初始基线 `migrations/versions/001_initial.py` 与索引校验辅助。 |
-| `docker` | API/Worker 与沙箱 Dockerfile、两份 Compose 配置、预检与探针脚本。 |
+| `docker` | `Dockerfile`、`Dockerfile.web` 与沙箱 `Dockerfile.code-sandbox`、Nginx 同源反代、Compose 编排与预检探针脚本。 |
 | `sandbox` | 沙箱 Python 依赖、字体与安全文件助手 `sandbox/loom_fs.py`。 |
 | `tests` | 分层测试、公共夹具 `tests/support/v2.py` 与架构守卫 `tests/test_architecture_imports.py`。 |
 | `docs` | 架构与领域文档、`docs/assets/` SVG 配图和 `docs/adr/` 决策记录。 |
@@ -47,8 +49,9 @@ uv run python -m app.worker
 - 跨模块枚举按领域放 `app/core/enums/<domain>.py`；新增环境变量统一登记在 `app/core/config.py`、`.env.example` 与 `app/core/settings.py`，由入口层注入服务层，服务层不直接调用 `get_config()`。
 - Schema 字段写中文 `description` 与 `examples`；ORM 表和列写中文注释。
 - 模型之间除 `base.py` 外不互相导入；所有 `__init__.py` 保持空白，不做重导出；禁止跨模块导入私有符号、函数内延迟导入或循环依赖。
-- 仅支持 PostgreSQL（生产）与 SQLite（本地和测试）。
-- 跨仓库协议头、SSE 事件名保持通用 `agent` / `x-agent-` 命名；全仓禁止新增旧品牌前缀（由架构测试自动拦截）。
+- 生产与本地运行均使用 PostgreSQL 16（离线快速单测使用隔离 SQLite 夹具）。
+- 协议响应头、SSE 事件名与 MCP 透传头保持通用 `agent` / `x-agent-` 命名；全仓禁止新增旧品牌前缀（由架构测试自动拦截）。
+- 变更 API 契约或 SSE 事件时，同步更新 `web/src/api/` 并执行 `pnpm --dir web gen:api`。
 
 ## 提交前验证
 
@@ -59,6 +62,10 @@ uv run ty check app docker sandbox migrations tests
 uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 uv run alembic check
+
+pnpm --dir web typecheck
+pnpm --dir web lint
+pnpm --dir web build
 ```
 
 涉及表结构改动时验证升级和降级往返；跨边界改动或发布前补跑 `slow` 和 `e2e` 用例。详见 [数据库迁移与测试](docs/testing.md)。

@@ -1,5 +1,5 @@
 /**
- * 南枢前端规范本地 ESLint 插件（零额外依赖）。
+ * Loom 前端规范本地 ESLint 插件（零额外依赖）。
  * 约束组件导入来源、非安全上下文 API、eslint-disable 及高确定性 Tailwind 反模式。
  */
 
@@ -123,7 +123,7 @@ const noEslintDisable = {
 const noForbiddenTailwind = {
   meta: {
     type: 'problem',
-    docs: { description: '校验 Tailwind 类名是否符合南枢设计规范' },
+    docs: { description: '校验 Tailwind 类名是否符合平台设计规范' },
     schema: [
       {
         type: 'object',

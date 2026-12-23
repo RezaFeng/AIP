@@ -18,7 +18,7 @@ export const catalogKeys = {
   sessionModels: ['session-models'],
 };
 
-/** 系统默认主控助手配置（取代 ADR 0001 前端自建“南枢助手”）。 */
+/** 系统默认主控助手配置。 */
 export const useDefaultAgent = () =>
   useQuery({
     queryKey: catalogKeys.defaultAgent,

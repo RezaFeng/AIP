@@ -113,15 +113,8 @@ interface PendingDraft {
  */
 export function ChatWorkspace() {
   const navigate = useNavigate();
-  const { agentId, sessionId } = useParams<{ agentId?: string; sessionId?: string }>();
+  const { sessionId } = useParams<{ sessionId?: string }>();
   const sessionQuery = useSession(sessionId);
-
-  // 兼容旧版 /chat/:agentId/:sessionId 书签链接，静默规范化为 /chat/:sessionId
-  useEffect(() => {
-    if (agentId && sessionId) {
-      void navigate(`/chat/${sessionId}`, { replace: true });
-    }
-  }, [agentId, sessionId, navigate]);
 
   const [viewState, setViewState] = useState<ViewState>(() => ({
     lastSessionId: sessionId,

@@ -38,7 +38,7 @@ export const useUiStore = create<UiState>()(
       setDesktopNotificationsEnabled: (enabled) => set({ desktopNotificationsEnabled: enabled }),
     }),
     {
-      name: 'nashu.ui',
+      name: 'loom.ui',
       // 新增的栏位在旧的本地存储中没有宽度，按默认值补齐
       merge: (persisted, current) => {
         const saved = persisted as Partial<UiState>;

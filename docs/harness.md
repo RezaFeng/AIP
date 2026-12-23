@@ -55,4 +55,4 @@ flowchart LR
 - 纯推理层（零 DB/ORM）：[app/services/harness/](../app/services/harness/)（`driver.py`、`context.py`、`decisions.py`、`prompts.py`、`state.py`）
 - 比例预算与压缩参数：[app/core/context_budget.py](../app/core/context_budget.py)
 - 运行时步骤接入：[app/services/runtime/steps.py](../app/services/runtime/steps.py)
-- 常用配置：`UNKNOWN_MODEL_CONTEXT_WINDOW`（`32768`）、`STAGNATION_WINDOW_STEPS`（`4`）、`STAGNATION_STRIKE2_WINDOW_STEPS`（`3`）、`STAGNATION_ERROR_COLLISION_THRESHOLD`（`3`）
+- 常用配置：`UNKNOWN_MODEL_CONTEXT_WINDOW`（`32768`）、`RUNTIME_RECURSION_LIMIT`（`9999`）

@@ -58,7 +58,7 @@ function fallbackPath(pathname: string): string | null {
     if (matchPath(pattern, pathname)) return fallback;
   }
   if (matchPath('/chat/spaces', pathname)) return null;
-  if (matchPath('/chat/:sessionId', pathname) || matchPath('/chat/:agentId/:sessionId', pathname)) {
+  if (matchPath('/chat/:sessionId', pathname)) {
     return '/chat';
   }
   return null;

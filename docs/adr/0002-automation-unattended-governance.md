@@ -12,4 +12,4 @@ Automation **Runs** execute headlessly without a live user watching, so we strip
 
 - Interactive root chats can safely create and manage automations with a human confirmation card (`RunInterrupt`) showing the parsed Chinese schedule and next fire times before persisting.
 - Users can choose per-automation between `wait_approval` (with revocable **Standing Grants**), `deny_unapproved` (never blocks in `INTERRUPTED`), or explicit `auto_approve` (still bounded by deployment `force_tool_approval`).
-- Webhook automations created in chat return only the automation ID and metadata; plaintext secrets are generated and shown once exclusively through the Automation management API (consumed by external frontends such as `nashu-aip`).
+- Webhook automations created in chat return only the automation ID and metadata; plaintext secrets are generated and shown once exclusively through the Automation management API (consumed by the web console).

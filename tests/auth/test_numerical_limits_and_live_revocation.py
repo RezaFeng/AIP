@@ -1112,7 +1112,6 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert DEFAULT_CONTEXT_WINDOW == 32_768
     assert RunRuntimeSettings().unknown_model_context_window == 32_768
     assert MAX_PROTOCOL_INPUT_CHARS == 256_000
-    assert RunRuntimeSettings().default_root_max_total_actions is None
     assert RunRuntimeSettings().root_max_total_actions is None
     assert RootBudgetSnapshot().max_total_actions is None
     assert RootBudgetSnapshot().remaining is None

@@ -261,7 +261,7 @@ async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
         assert sse.status_code == 200
         assert sse.headers["content-type"].startswith("text/event-stream")
 
-        # 3. OpenAPI v2 仅含 GET/POST，满足新前端 nashu-aip 完整路由契约且已清理退役路由
+        # 3. OpenAPI v2 仅含 GET/POST，满足前端完整路由契约且已清理退役路由
         spec_resp = await client.get("/api/v2/openapi.json")
         assert spec_resp.status_code == 200
         spec = spec_resp.json()

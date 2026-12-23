@@ -47,12 +47,12 @@ export default tseslint.config(
     linterOptions: { reportUnusedDisableDirectives: 'error' },
     plugins: {
       'react-hooks': reactHooks,
-      nashu: uiStandardsPlugin,
+      'ui-standards': uiStandardsPlugin,
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
-      'nashu/no-eslint-disable': 'error',
-      'nashu/no-forbidden-tailwind': 'error',
+      'ui-standards/no-eslint-disable': 'error',
+      'ui-standards/no-forbidden-tailwind': 'error',
       'no-restricted-imports': [
         'error',
         {
@@ -73,35 +73,38 @@ export default tseslint.config(
   {
     files: ['src/components/ui/**/*.{ts,tsx}'],
     rules: {
-      'nashu/no-forbidden-tailwind': ['error', { allowDark: true, allowArbitraryRadius: true }],
+      'ui-standards/no-forbidden-tailwind': [
+        'error',
+        { allowDark: true, allowArbitraryRadius: true },
+      ],
     },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/components/ui/**'],
     rules: {
-      'nashu/no-direct-base-ui': 'error',
+      'ui-standards/no-direct-base-ui': 'error',
     },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/app/App.tsx', 'src/components/ui/tooltip.tsx'],
     rules: {
-      'nashu/no-duplicate-tooltip-provider': 'error',
+      'ui-standards/no-duplicate-tooltip-provider': 'error',
     },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/utils/id.ts'],
     rules: {
-      'nashu/no-crypto-random-uuid': 'error',
+      'ui-standards/no-crypto-random-uuid': 'error',
     },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/utils/clipboard.ts'],
     rules: {
-      'nashu/no-navigator-clipboard': 'error',
+      'ui-standards/no-navigator-clipboard': 'error',
     },
   },
   // 仅允许 FLIP layoutId 滑块、AnimatePresence 退场与官方 Animate UI 图标文件使用 motion/react

@@ -70,8 +70,6 @@ def test_config_ssot_and_cross_layer_timing_invariants() -> None:
     assert from_cfg.code_sandbox.max_concurrent_creates == 2
 
     with pytest.raises(ValidationError):
-        BaseConfig(_env_file=(), WORKER_CONTROL_POOL_TIMEOUT_SECONDS=15.0, WORKER_HEARTBEAT_SECONDS=5.0)
-    with pytest.raises(ValidationError):
         BaseConfig(_env_file=(), WORKER_HEARTBEAT_SECONDS=20.0, WORKER_STALE_SECONDS=45)
     with pytest.raises(ValidationError):
         BaseConfig(_env_file=(), WORKER_MAINTENANCE_LEASE_SECONDS=30)

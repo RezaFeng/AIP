@@ -21,7 +21,7 @@ interface SpaceSnapshot {
 
 const POLL_INTERVAL_MS = 8_000;
 const BASE_TITLE = '元贝';
-const PROMPTED_SESSION_KEY = 'nashu.desktopNotifyPrompted';
+const PROMPTED_SESSION_KEY = 'loom.desktopNotifyPrompted';
 
 /**
  * 全局协作群消息监听（挂在 AppLayout，覆盖全站任意页面与后台标签页）：

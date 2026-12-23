@@ -90,10 +90,13 @@ uv run alembic upgrade head
 uv run python -m app.ops create-admin admin
 
 # 终端 1：API 服务
-uv run uvicorn app.main:app --host 0.0.0.0 --port 7769 --reload
+uv run uvicorn app.main:app --host 0.0.0.0 --port 18080 --reload
 
 # 终端 2：独立 Worker
 uv run python -m app.worker
+
+# 终端 3：前端开发服务（http://127.0.0.1:5180）
+pnpm --dir web install --frozen-lockfile && pnpm --dir web dev
 ```
 
 提交前常用检查（完整 CI 说明见 [数据库迁移与测试](docs/testing.md)）：

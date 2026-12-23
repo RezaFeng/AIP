@@ -35,7 +35,7 @@ export function renderMermaid(source: string): Promise<string | null> {
       const mermaid = await loadMermaid();
       if (!(await mermaid.parse(source, { suppressErrors: true }))) return null;
       sequence += 1;
-      const { svg } = await mermaid.render(`nashu-mermaid-${sequence}`, source);
+      const { svg } = await mermaid.render(`loom-mermaid-${sequence}`, source);
       return svg;
     });
     queue = result.catch(() => undefined);

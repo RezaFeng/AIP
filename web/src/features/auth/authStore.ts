@@ -1,12 +1,5 @@
 import { create } from 'zustand';
 
-// 清理旧版 localStorage 持久化令牌（v2 改为 HttpOnly Cookie + 内存态短期访问令牌）
-try {
-  localStorage.removeItem('nashu.auth');
-} catch {
-  // 忽略隐私模式或存储禁用错误
-}
-
 export type AuthStatus = 'checking' | 'authenticated' | 'anonymous';
 
 interface AuthState {

@@ -20,7 +20,6 @@ export type TenantMemberPage = Schemas['TenantMemberPageOut'];
 export type TenantMemberAddInput = Schemas['TenantMemberAddIn'];
 export type TenantMemberUpdateInput = Schemas['TenantMemberUpdateIn'];
 export type TenantMemberStatus = Schemas['TenantMemberStatus'];
-export type MemberOrgAffiliation = Schemas['MemberOrgAffiliationOut'];
 export type MemberOrgAffiliationInput = Schemas['MemberOrgAffiliationItemIn'];
 
 export type TenantRole = Schemas['RoleOut'];

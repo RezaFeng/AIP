@@ -1,11 +1,9 @@
 import type {
   Automation,
-  AutomationApprovalPolicy,
   AutomationCreateInput,
   AutomationCreateResult,
   AutomationDispatch,
   AutomationDispatchState,
-  AutomationTriggerType,
   AutomationUpdateInput,
   WebhookSecretRotateResult,
 } from './automations';
@@ -63,8 +61,6 @@ type SpaceAutomationCreateResult = AutomationCreateResult;
 type SpaceAutomationUpdateInput = AutomationUpdateInput;
 type SpaceAutomationDispatch = AutomationDispatch;
 export type SpaceAutomationDispatchState = AutomationDispatchState;
-export type SpaceAutomationApprovalPolicy = AutomationApprovalPolicy;
-export type SpaceTriggerType = AutomationTriggerType;
 
 type SpaceStreamEventType =
   | 'message.created'

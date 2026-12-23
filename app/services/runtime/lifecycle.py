@@ -287,7 +287,7 @@ async def create_run(
         or not 1 <= root_max_total_actions <= MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND
     ):
         raise ValueError(f"root_max_total_actions 必须为 None 或位于 [1, {MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND}]")
-    is_root, cfg_actions = parent_run_id is None, eff.root_max_total_actions if eff.root_max_total_actions is not None else eff.default_root_max_total_actions
+    is_root, cfg_actions = parent_run_id is None, eff.root_max_total_actions
     eff_actions = root_max_total_actions if root_max_total_actions is not None else cfg_actions
     eff_calls = root_max_model_calls if root_max_model_calls is not None else eff.root_max_model_calls
     eff_tokens = root_max_total_tokens if root_max_total_tokens is not None else eff.root_max_total_tokens
@@ -442,10 +442,6 @@ async def get_accessible_run(db: AsyncSession, run_id: str, actor_id: int) -> tu
 async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> list[AgentRunMessage]:
     await get_owned_run(db, run_id, owner_id)
     return list((await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run_id).order_by(AgentRunMessage.id))).all())
-
-
-async def cancel_queued_run(db: AsyncSession, run: AgentRun, *, now: datetime, failure_code: str) -> AgentRun:
-    return await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code=failure_code)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:

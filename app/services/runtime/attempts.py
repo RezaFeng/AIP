@@ -185,10 +185,6 @@ def queue_blackboard_revision(db: AsyncSession, *, session_id: str | None = None
         bag.blackboard_scopes.append(pair)
 
 
-def clear_post_commit_signals(db: AsyncSession) -> None:
-    db.info.pop("_post_commit_signals", None)
-
-
 def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
     return bag if isinstance(bag := db.info.pop("_post_commit_signals", None), PostCommitSignals) else PostCommitSignals()
 

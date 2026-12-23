@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from pydantic_ai.messages import BinaryContent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, ThinkingPart, UserPromptPart
-from pydantic_ai_harness.compaction import estimate_context_tokens, estimate_token_count
+from pydantic_ai.messages import BinaryContent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ThinkingPart, UserPromptPart
+from pydantic_ai_harness.compaction import estimate_token_count
 
 from app.core.context_budget import (
     DEFAULT_CONTEXT_WINDOW,
@@ -71,38 +71,6 @@ def _msg_cost(msg: ModelMessage) -> tuple[int, int]:
                 elif isinstance(item, ImageUrl):
                     img += _IMAGE_URL_TOKENS
     return _MSG_FRAMING_TOKENS + estimate_token_count([t]), img
-
-
-def estimate_wire_request_input_tokens(messages: Sequence[ModelMessage], *, system_prompt: str = "", model_request_parameters: Any = None) -> int:
-    """估算真实出站请求输入 Token。"""
-    seen: set[str] = set()
-    has_inst, img = False, 0
-    for m in messages:
-        if isinstance(m, ModelRequest):
-            if isinstance(inst := getattr(m, "instructions", None), str) and inst:
-                seen.add(inst)
-                has_inst = True
-            has_inst = has_inst or any(isinstance(p, SystemPromptPart) for p in m.parts)
-        img += _msg_cost(m)[1]
-    sys_tok = 0
-    tool_defs: list[Any] = []
-    if model_request_parameters is not None:
-        for p in getattr(model_request_parameters, "instruction_parts", None) or ():
-            if (txt := str(getattr(p, "content", "") or "")) and txt not in seen:
-                seen.add(txt)
-                sys_tok += estimate_tokens(txt)
-                has_inst = True
-        tool_defs.extend(getattr(model_request_parameters, "function_tools", None) or ())
-        tool_defs.extend(getattr(model_request_parameters, "output_tools", None) or ())
-    if not has_inst and system_prompt:
-        sys_tok += estimate_tokens(system_prompt)
-    return (
-        sys_tok
-        + estimate_context_tokens(messages, model_request_parameters=model_request_parameters)
-        + len(messages) * _MSG_FRAMING_TOKENS
-        + img
-        + (estimate_tool_schemas_tokens(tool_defs) if tool_defs else 0)
-    )
 
 
 def _render_input_fragment(frag: ContextFragment) -> ModelRequest:

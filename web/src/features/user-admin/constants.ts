@@ -143,9 +143,6 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
 ];
 
-export const permissionLabel = (code: string): string =>
-  PERMISSION_LABELS[code as PermissionCode] ?? code;
-
 export interface ResolvedMemberRole {
   binding: RoleBinding;
   role: TenantRole;

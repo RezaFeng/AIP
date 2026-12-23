@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""验证纯后端 Docker Compose 布局、preflight/healthcheck 脚本与 12-Factor 配置加载。"""
+"""验证统一前后端 Docker Compose 布局、preflight/healthcheck 脚本与 12-Factor 配置加载。"""
 
 import asyncio
 from datetime import timedelta

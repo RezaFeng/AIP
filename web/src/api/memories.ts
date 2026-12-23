@@ -4,7 +4,6 @@ import type { components } from './schema.generated';
 
 export type MemoryScopeKind = components['schemas']['MemoryScopeKind'];
 export type MemoryScopeTarget = components['schemas']['MemoryScopeTargetIn'];
-export type MemoryScope = components['schemas']['MemoryScopeOut'];
 export type MemoryKind = components['schemas']['MemoryKind'];
 export type MemoryItemState = components['schemas']['MemoryItemState'];
 export type MemoryItemOrigin = components['schemas']['MemoryItemOrigin'];

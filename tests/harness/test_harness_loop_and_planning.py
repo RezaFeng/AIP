@@ -509,7 +509,7 @@ async def test_native_detect_loops_nudges_without_false_positives(tmp_path: Path
                 ai_text("已停止交替调用"),
             ],
         )
-        osc_settings = AppSettings(run=RunRuntimeSettings(stagnation_window_steps=20, stagnation_strike2_window_steps=20))
+        osc_settings = AppSettings()
         osc_done = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
         assert osc_done.state == RunState.COMPLETED
         osc_txt = _seen_loop_text(osc_model)

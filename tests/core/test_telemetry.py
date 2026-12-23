@@ -182,9 +182,7 @@ def test_settings_config_ssot_and_context_visibility_scope() -> None:
     from app.core.settings import AppSettings
 
     assert BaseConfig(_env_file=()).to_app_settings() == AppSettings()
-    assert BaseConfig(_env_file=(), RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS=150).to_run_runtime_settings().root_max_total_actions == 150
-    cfg_both = BaseConfig(_env_file=(), RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS=150, RUN_ROOT_MAX_TOTAL_ACTIONS=300)
-    assert cfg_both.to_run_runtime_settings().root_max_total_actions == 300
+    assert BaseConfig(_env_file=(), RUN_ROOT_MAX_TOTAL_ACTIONS=300).to_run_runtime_settings().root_max_total_actions == 300
 
     scope = ContextVisibilityScope(
         tenant_id=1,

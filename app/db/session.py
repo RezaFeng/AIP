@@ -4,7 +4,7 @@ from typing import Any, Literal, TypeVar
 
 from loguru import logger
 from sqlalchemy import event, inspect, or_, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.schema import Table
@@ -211,23 +211,6 @@ engine = create_async_engine(
     pool_timeout=15.0,
 )
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-
-
-def create_control_plane_sessionmaker(
-    *,
-    pool_timeout: float = 5.0,
-    database_url: str | None = None,
-) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None:
-    resolved_url = database_url or project_config.database_url
-    lower_url = resolved_url.lower()
-    is_sqlite = lower_url.startswith("sqlite")
-    if is_sqlite and (":memory:" in lower_url or lower_url.rstrip("/") in {"sqlite+aiosqlite:", "sqlite:"}):
-        return None
-    kwargs: dict[str, Any] = {"pool_pre_ping": True, "pool_recycle": 3600, "echo": False, "hide_parameters": True}
-    if not is_sqlite:
-        kwargs.update(pool_size=1, max_overflow=1, pool_timeout=float(pool_timeout))
-    ctrl_engine = create_async_engine(resolved_url, **kwargs)
-    return ctrl_engine, async_sessionmaker(ctrl_engine, expire_on_commit=False, class_=AsyncSession)
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:

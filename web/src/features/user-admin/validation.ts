@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import type { UserRole } from '@/api/users';
-import { MAX_ORG_DEPTH } from './constants';
 
 export const USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{2,63}$/;
 export const TENANT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
@@ -104,8 +103,6 @@ export const orgUnitMoveSchema = z.object({
   newParentId: z.string().min(1, '请选择新的上级组织'),
 });
 export type OrgUnitMoveFormValues = z.infer<typeof orgUnitMoveSchema>;
-
-export const MAX_ORG_DEPTH_MESSAGE = `组织架构层级不能超过 ${MAX_ORG_DEPTH} 层`;
 
 const employeeNoSchema = z.string().trim().max(64, '最多 64 个字');
 const positionTitleSchema = z.string().trim().max(64, '最多 64 个字');

@@ -4,7 +4,7 @@
 - P1-05：acquire_action_dispatch 锁内复核监督根（含 PG16 双连接正反 ID 顺序转交与派发交错）
 - P1-08：同步委派 CallDeferred 台账 SUCCEEDED 后、等待快照落盘前崩溃恢复（零重复派发、零空回执提前续跑）
 - P1-09：审批动作绑定 TTL 与中断 TTL 严格同步 + 动作过期/缺 expires_at 在写会话放行前 409 拒批
-- P1-01 对接钩子 + 南枢前端 tool_reconciliation AG-UI 帧 / 刷新恢复 / 拒绝普通 approve 载荷契约
+- P1-01 对接钩子 + 前端 tool_reconciliation AG-UI 帧 / 刷新恢复 / 拒绝普通 approve 载荷契约
 """
 
 from __future__ import annotations
@@ -1114,7 +1114,7 @@ async def test_finalization_calls_isolated_workspace_commit_only_after_completed
 
 
 # ---------------------------------------------------------------------------
-# Item 5B：南枢联动契约（tool_reconciliation SSE 帧 + GET /runs/{id} 刷新恢复 + 拦截普通批准 + 合法对账）
+# Item 5B：前后端联动契约（tool_reconciliation SSE 帧 + GET /runs/{id} 刷新恢复 + 拦截普通批准 + 合法对账）
 # ---------------------------------------------------------------------------
 
 

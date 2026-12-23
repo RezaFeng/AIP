@@ -151,7 +151,7 @@ async def test_user_question_interrupt_list_get_and_resolve(tmp_path: Path):
 async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
     tmp_path: Path,
 ):
-    """验证 GET /api/v2/runs/{id}/stream?include_children=true 输出完整 nashu-aip SSE 线契约与 Last-Event-ID 续传。"""
+    """验证 GET /api/v2/runs/{id}/stream?include_children=true 输出完整前端 SSE 线契约与 Last-Event-ID 续传。"""
     async with v2_test_env(
         tmp_path,
         db_name="runs-sse.db",

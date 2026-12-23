@@ -31,8 +31,6 @@ class ArtifactStorageSettings:
     generated_max_bytes: int = 100 * 1024**2
     attachment_context_max_bytes: int = 20 * 1024**2  # noqa: E702
     upload_presign_ttl_seconds: int = 900
-    mcp_result_max_per_run: int = 20
-    is_dev: bool = True  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,10 +75,6 @@ class McpSettings:
     force_approval: bool = False  # noqa: E702
     result_max_bytes: int = 8 * 1024**2
     result_preview_bytes: int = 32768  # noqa: E702
-    session_idle_seconds: int = 300
-    session_max_seconds: int = 3600  # noqa: E702
-    session_max_per_run: int = 8
-    session_max_per_worker: int = 64  # noqa: E702
     session_allow_all: bool = True
     secret_key: str = "change-me"  # noqa: E702
 
@@ -97,8 +91,6 @@ class RunRuntimeSettings:
     agent_default_tool_timeout_seconds: int = 120
     agent_max_tool_timeout_seconds: int = 3600  # noqa: E702
     agent_default_max_output_tokens: int | None = None
-    model_retry_max_attempts: int = 1
-    model_retry_delay_seconds: float = 1.0  # noqa: E702
     tool_call_global_limit: int = 32
     tool_call_user_limit: int = 8
     tool_call_run_limit: int = 4  # noqa: E702
@@ -114,11 +106,6 @@ class RunRuntimeSettings:
     root_max_model_calls: int | None = None
     root_max_total_tokens: int | None = None  # noqa: E702
     max_pending_unknown_model_ops: int = DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS  # noqa: E702
-    stagnation_window_steps: int = 4
-    stagnation_strike2_window_steps: int = 3  # noqa: E702
-    stagnation_error_collision_threshold: int = 3
-    stagnation_min_window_tokens: int = 200  # noqa: E702
-    default_root_max_total_actions = property(lambda self: self.root_max_total_actions)
     tool_call_concurrency = property(lambda self: min(self.tool_call_run_limit, self.tool_call_user_limit, self.tool_call_global_limit))
 
     def __post_init__(self) -> None:
@@ -136,8 +123,6 @@ class WorkerSettings:
     drain_seconds: int = 75
     heartbeat_seconds: float = 5.0
     stale_seconds: int = 45  # noqa: E702
-    max_loop_lag_seconds: float = 180.0
-    control_pool_timeout_seconds: float = 5.0  # noqa: E702
     cancel_grace_seconds: int = 30
     cancel_poll_seconds: float = 10.0
     max_recovery_attempts: int = 3  # noqa: E702

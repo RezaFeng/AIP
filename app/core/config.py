@@ -27,7 +27,7 @@ _SETTINGS_MAP: dict[str, tuple[type[Any], str, dict[str, str]]] = {
     "artifact": (
         _s.ArtifactStorageSettings,
         "ARTIFACT_",
-        {"attachment_context_max_bytes": "ATTACHMENT_CONTEXT_MAX_BYTES", "mcp_result_max_per_run": "MCP_RESULT_MAX_PER_RUN", "is_dev": "IS_DEV"},
+        {"attachment_context_max_bytes": "ATTACHMENT_CONTEXT_MAX_BYTES"},
     ),
     "code_sandbox": (
         _s.CodeSandboxSettings,
@@ -55,8 +55,6 @@ _SETTINGS_MAP: dict[str, tuple[type[Any], str, dict[str, str]]] = {
             "recursion_limit": "RUNTIME_RECURSION_LIMIT",
             "stream_flush_interval_ms": "RUN_STREAM_FLUSH_INTERVAL_MS",
             "stream_flush_max_chars": "RUN_STREAM_FLUSH_MAX_CHARS",
-            "model_retry_max_attempts": "AGENT_MODEL_CONNECTION_MAX_RETRIES",
-            "model_retry_delay_seconds": "AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS",
             "session_allow_all": "MCP_SESSION_ALLOW_ALL",
             "force_tool_approval": "MCP_FORCE_APPROVAL",
             "root_max_total_actions": "RUN_ROOT_MAX_TOTAL_ACTIONS",
@@ -81,11 +79,7 @@ _SETTINGS_MAP: dict[str, tuple[type[Any], str, dict[str, str]]] = {
     "memory": (_s.MemorySettings, "MEMORY_", {}),
 }
 _BOUNDS: dict[str, dict[str, Any]] = {
-    "RUN_ROOT_MAX_TOTAL_ACTIONS": {
-        "ge": 1,
-        "le": 100_000,
-        "validation_alias": AliasChoices("RUN_ROOT_MAX_TOTAL_ACTIONS", "RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS"),
-    },  # noqa: E501
+    "RUN_ROOT_MAX_TOTAL_ACTIONS": {"ge": 1, "le": 100_000},
     "RUN_ROOT_MAX_MODEL_CALLS": {"ge": 1, "le": 100_000},
     "RUN_ROOT_MAX_TOTAL_TOKENS": {"ge": 1, "le": 100_000_000},
     "RUN_MAX_PENDING_UNKNOWN_MODEL_OPS": {"ge": 1, "le": 100_000},
@@ -93,8 +87,6 @@ _BOUNDS: dict[str, dict[str, Any]] = {
     "WORKER_DRAIN_SECONDS": {"ge": 1, "le": 600},
     "WORKER_HEARTBEAT_SECONDS": {"gt": 0.0, "le": 60.0},
     "WORKER_STALE_SECONDS": {"ge": 15, "le": 600},
-    "WORKER_MAX_LOOP_LAG_SECONDS": {"ge": 15.0, "le": 600.0},
-    "WORKER_CONTROL_POOL_TIMEOUT_SECONDS": {"gt": 0.0, "le": 30.0},
     "WORKER_MAINTENANCE_LEASE_SECONDS": {"ge": 10, "le": 300},
     "RUNTIME_RECURSION_LIMIT": {"ge": 1},
     "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS": {"gt": 0},
@@ -140,8 +132,6 @@ class _BaseConfigCore(BaseSettings):
     SECRET_KEY: str = _D.run.secret_key
     CREDENTIAL_ENCRYPTION_KEY: str = ""
     DEBUG: bool = True
-    RUN_HOST: str = "0.0.0.0"
-    RUN_PORT: int = 8000
     ALLOW_ORIGINS: list[str] = ["*"]
     ALLOW_CREDENTIALS: bool = False
     ALLOW_METHODS: list[str] = ["GET", "POST", "OPTIONS", "HEAD"]
@@ -214,8 +204,8 @@ def _validate_runtime_defaults(self: Any) -> Any:
         maximum = "AGENT_MAX_OUTPUT_TOKENS" if name == "MAX_OUTPUT_TOKENS" else f"AGENT_MAX_{name}"
         if (default := getattr(self, f"AGENT_DEFAULT_{name}")) is not None and default > getattr(self, maximum):
             raise ValueError(f"AGENT_DEFAULT_{name} 不能超过 {maximum}")
-    if not (self.WORKER_CONTROL_POOL_TIMEOUT_SECONDS < self.WORKER_HEARTBEAT_SECONDS * 3 <= self.WORKER_STALE_SECONDS):
-        raise ValueError("必须满足 WORKER_CONTROL_POOL_TIMEOUT_SECONDS < WORKER_HEARTBEAT_SECONDS * 3 <= WORKER_STALE_SECONDS")
+    if not (self.WORKER_HEARTBEAT_SECONDS * 3 <= self.WORKER_STALE_SECONDS):
+        raise ValueError("必须满足 WORKER_HEARTBEAT_SECONDS * 3 <= WORKER_STALE_SECONDS")
     if self.WORKER_MAINTENANCE_LEASE_SECONDS <= 30:
         raise ValueError("WORKER_MAINTENANCE_LEASE_SECONDS 必须严格大于 30 秒以避免双 Leader 重叠执行")
     return self

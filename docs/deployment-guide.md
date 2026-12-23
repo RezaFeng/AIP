@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-本手册说明如何用 Docker Compose 在本机或 Linux 内网服务器一键部署 Loom 统一前后端（API + 独立 Worker + Web 前端）。所有容器配置放在 `docker/` 目录，环境变量集中放在仓库根目录的 `.env` 文件。前端工作台 `nashu-aip` 单独部署后对接本服务。
+本手册说明如何用 Docker Compose 在本机或 Linux 内网服务器一键部署 Loom 统一前后端（API + 独立 Worker + Web 前端）。所有容器配置放在 `docker/` 目录，环境变量集中放在仓库根目录的 `.env` 文件。
 
 ## 1. 需要什么前提
 
@@ -56,8 +56,6 @@ ARTIFACT_S3_SECRET_ACCESS_KEY=<独立S3密钥>
 LOOM_BIND_IP=0.0.0.0
 LOOM_WEB_PORT=5180
 LOOM_HTTP_PORT=18080
-# 前端经纯 HTTP 访问且使用 Cookie 会话时设为 False：
-# STREAM_COOKIE_SECURE=False
 ```
 
 生成随机密钥与 Fernet 密钥：
