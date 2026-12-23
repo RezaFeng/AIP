@@ -528,6 +528,10 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
         with tenant_scope(1):
             definition = await deleg_tool.prepare_tool_def(SimpleNamespace())
             assert definition and "当前容器并发上限" in str(definition.description) and "可启动 ['ephemeral']" in str(definition.description)
+            task_schema = definition.parameters_json_schema["$defs"]["DelegationTaskIn"]
+            assert "plan_item_id" in task_schema["required"]
+            assert task_schema["properties"]["plan_item_id"]["enum"] == ["east", "south", "ephemeral"]
+            assert "plan_item_id" not in deleg_tool.tool_def.parameters_json_schema["$defs"]["DelegationTaskIn"]["required"]
             raw_res = await deleg_tool.function(
                 SimpleNamespace(deps=tool_ctx, tool_call_id="call-t02-dup"),
                 tasks=[

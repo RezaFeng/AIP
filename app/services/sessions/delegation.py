@@ -3,6 +3,7 @@
 
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -379,6 +380,7 @@ def build_delegation_prompt_fragment(
     lines = [
         "# 子代理委派协议",
         f"- 单次 `delegate_to_agent` 最多派发 {max(1, int(max_wave_size))} 个子任务；专职填 agent_id，临时子代理必填 role。",
+        "- delegate_to_agent 须独占一次工具调用批次。先完成输入文件准备，下一轮再批量委派。按已声明的工作区能力直接开展任务。",
         "- 有计划时用 plan_item_id 指向已就绪步骤。独立分支可一批提交，超出并发空位的任务自动排队补位。"
         "仍有后续批次时用 wait=any，保存 pending_run_ids 并用 await_subagents 收齐。",
         "- 子代理看不到完整会话历史。简报应包含独立执行所需的目标、输入、工作区边界和验收要求。",
@@ -395,8 +397,21 @@ def build_delegation_prompt_fragment(
     return "\n".join(lines)
 
 
-def _format_child_input(task: _st.DelegationTaskIn, user_message: str, *, passed_artifacts: Sequence[Any] = ()) -> str:
+def _eligible_plan_ids(items: Sequence[Mapping[str, Any]]) -> list[str]:
+    blocked = blocked_steps(items)
+    return [i["id"] for i in items if i["status"] in ("pending", "in_progress", "failed") and i["id"] not in blocked]
+
+
+_ISOLATED_FILES = (
+    "个人会话的 isolated 工作区继承父工作区文件，写入只在本副本生效。"
+    "需要回传的文件放在 /workspace/output/ 或用 present_files 显式交付，主控按返回的产物接收。"
+)
+
+
+def _format_child_input(task: _st.DelegationTaskIn, user_message: str, *, isolated: bool = False, passed_artifacts: Sequence[Any] = ()) -> str:
     hdr = f"任务目标：{task.task}\n执行要求：{task.instruction}\n" + (f"预期交付：{task.deliverable}\n" if task.deliverable else "")
+    if isolated:
+        hdr += _ISOLATED_FILES + "\n"
     if passed_artifacts:
         hdr += f"上游直通输入产物：{_artifact_refs(passed_artifacts)}\n"
     if task.output_schema is not None:
@@ -1701,8 +1716,7 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                 delegation_limits=limits,
             )
             items = (parent.task_list or {}).get("items", [])
-            blocked = blocked_steps(items)
-            eligible = [i["id"] for i in items if i["status"] in ("pending", "in_progress", "failed") and i["id"] not in blocked]
+            eligible = _eligible_plan_ids(items)
             for task in tasks:
                 if task.plan_item_id is None and len(eligible) == 1:
                     task.plan_item_id = eligible[0]
@@ -1760,7 +1774,8 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                     c_sp, c_src, c_prompt, c_caps, c_name = child_spec
                     sk: dict[str, Any] = {"parent": parent, "actor_id": actor.id, "actor_name": actor.username, "specialist": c_sp, "source_run": c_src}
                     sk |= {"adhoc_prompt": c_prompt, "adhoc_caps": c_caps, "display_name": c_name, "request_key": req_keys[idx], "workspace_mode": mode}
-                    sk |= {"text_input": _format_child_input(item, user_msg, passed_artifacts=extra), "trigger_source": _TS.DELEGATION.value}
+                    child_input = _format_child_input(item, user_msg, isolated=mode == _ISO and not is_space, passed_artifacts=extra)
+                    sk |= {"text_input": child_input, "trigger_source": _TS.DELEGATION.value}
                     sk |= {"execution_mode": exec_mode, "thread_id": None, "artifacts": c_arts, "context_ids": ctx_ids, "require_mcp_approval": None}
                     sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "model_tier": item.model_tier, "tier_model_cache": tier_cache}
                     child = await _spawn_child_run(db, **sk, max_delegation_depth_override=limits.max_depth)
@@ -1806,12 +1821,22 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
         busy = sum(state in SUBAGENT_SLOT_ACTIVE_STATES for state in states.values())
         queued = sum(state == _RS.QUEUED for state in states.values())
         facts = f"当前容器并发上限 {limit}，空位 {max(0, limit - busy)}，排队 {queued}。超出空位可排队。"
+        if not parent.space_id:
+            facts += _ISOLATED_FILES
+        schema = definition.parameters_json_schema
         if items:
+            eligible = _eligible_plan_ids(items)
+            if len(eligible) > 1:
+                # 仅修改本次发送的契约，执行时仍在父 Run 锁内按最新计划复核。
+                schema = deepcopy(schema)
+                task = schema["$defs"][_st.DelegationTaskIn.__name__]
+                task["required"].append("plan_item_id")
+                task["properties"]["plan_item_id"] = {"type": "string", "enum": eligible, "description": "必填，选择对应的父计划步骤。"}
             blocked = blocked_steps(items)
             assigned = [i["id"] for i in items if any(rid in states for rid in i.get("assigned_run_ids", []))]
             ready = [i["id"] for i in items if i["status"] == "pending" and i["id"] not in blocked and i["id"] not in assigned]
             facts += f"可启动 {ready}，已委派在途 {assigned}，依赖未满足 {sorted(blocked)}。指定 plan_item_id，避免重复派发。"
-        return replace(definition, description=desc + facts)
+        return replace(definition, description=desc + facts, parameters_json_schema=schema)
 
     tool = _tb.make_native_tool(
         name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
@@ -1942,7 +1967,7 @@ def make_send_message_to_subagent_tool(context: _tb.ToolContext) -> Tool[Any]:
 
     return _tb.make_native_tool(
         name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL,
-        description="向同会话已结束子代理发送追问或下一阶段指令。",
+        description="单独调用，每批仅可追问一个已结束的子代理，不能与其他工具混用。多个独立新任务用 delegate_to_agent 批量派发。",
         handler=send_message_to_subagent,
         args_model=_st.SendMessageToSubagentIn,
         base_context=context,
