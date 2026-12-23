@@ -87,6 +87,7 @@ _FS_ENTRIES = tuple(
 _NATIVE_FS_TOOL_NAMES = tuple(e.model_name for e in _FS_ENTRIES[:8])
 
 
+WorkspaceDeliveryCheck = DeliveryCheck[Literal["bytes", "rendered_pages", "han_characters"]]
 HAN_RUN = re.compile(r"[一-鿿]+")
 
 
@@ -111,8 +112,8 @@ class DeliveryVerifier:
     def __init__(self) -> None:
         self.pages: dict[tuple[str, str], int] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self.published: dict[str, dict[str, int]] = {}
-        self.failures: dict[str, str] = {}
+        # 每个路径仅保留最近一次发布的实测值或失败原因，避免旧成功遮蔽新失败。
+        self.results: dict[str, dict[str, int] | str] = {}
 
     async def _measure_pages(self, ws: Workspace, source: str, local: Path, digest: str, *, sandbox: bool) -> int:
         suffix = Path(source).suffix.lower()
@@ -134,36 +135,40 @@ class DeliveryVerifier:
 
     async def measure(self, ws: Workspace, source: str, local: Path, stat: tuple[int, str], checks: list[DeliveryCheck], *, sandbox: bool) -> dict[str, int]:
         facts = {"bytes": stat[0]}
+        if not checks:
+            return facts
+        requested = {check.metric for check in checks}
         suffix = Path(source).suffix.lower()
         with harness_span("yp.delivery.verify", attributes={"yp.delivery.format": suffix}) as span:
-            if suffix in {".docx", ".pdf"}:
+            if "rendered_pages" in requested and suffix in {".docx", ".pdf"}:
                 try:
                     facts["rendered_pages"] = await self._measure_pages(ws, source, local, stat[1], sandbox=sandbox)
                 except (WorkspaceError, _sm.SandboxExecutionError, OSError, ValueError):
                     span.set_attribute("yp.delivery.pages_unverified", True)
-            if suffix in {".txt", ".md", ".markdown"} or any(c.metric == "han_characters" for c in checks):
+            if "han_characters" in requested:
                 try:
                     facts["han_characters"] = await asyncio.to_thread(_han_count, local)
                 except UnicodeDecodeError:
                     pass
             span.set_attributes({f"yp.delivery.{name}": value for name, value in facts.items()})
             errors = check_values(checks, facts)
-            span.set_attribute("yp.delivery.status", "failed" if errors else "passed" if checks else "measured")
+            span.set_attribute("yp.delivery.status", "failed" if errors else "passed")
             if errors:
-                self.failures[source] = "；".join(errors)
-                raise ValueError(self.failures[source])
+                reason = "；".join(errors)
+                self.results[source] = reason
+                raise ValueError(reason)
             return facts
 
     def pending(self, snapshot: dict[str, Any] | None) -> list[str]:
-        if snapshot and snapshot.get("inherited_from_run_id") and not (self.published or self.failures):
+        if snapshot and snapshot.get("inherited_from_run_id") and not self.results:
             return []
         missing = []
         for raw in (snapshot or {}).get("delivery_checks", []):
             check = DeliveryCheck.model_validate(raw)
-            if check.path not in self.published:
-                detail = self.failures.get(check.path, "尚未通过 present_files 发布验收")
-                missing.append(f"{check.path} {detail}")
-            elif errors := check_values([check], self.published[check.path]):
+            result = self.results.get(check.path, "尚未通过 present_files 发布验收")
+            if isinstance(result, str):
+                missing.append(f"{check.path} {result}")
+            elif errors := check_values([check], result):
                 missing.append(f"{check.path} {errors[0]}")
         return list(dict.fromkeys(missing))
 
@@ -188,15 +193,10 @@ class UnrecoverableWorkspaceDeliverableError(RuntimeError):
     pass
 
 
-def delivery_report(capabilities: Sequence[AbstractCapability[Any]], snapshot: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+def pending_delivery_checks(capabilities: Sequence[AbstractCapability[Any]], snapshot: dict[str, Any] | None) -> list[str]:
     cap = _extract_ws_cap(capabilities)
     verifier = cap.verifier if isinstance(cap, _DeliveryWorkspace) else DeliveryVerifier()
-    pages = []
-    for path, facts in verifier.published.items():
-        if Path(path).suffix.lower() in {".pdf", ".docx"}:
-            count = facts.get("rendered_pages")
-            pages.append(f"{Path(path).name} 实测 {count} 页" if count else f"{Path(path).name} 页数未能实测")
-    return verifier.pending(snapshot), pages
+    return verifier.pending(snapshot)
 
 
 def is_readonly_workspace_run(run: AgentRun, *, delegation_workspace_mode: str | None = None) -> bool:
@@ -424,6 +424,8 @@ async def _try_publish_file(
     catch_unexpected: bool = False,
     verifier: DeliveryVerifier | None = None,
 ) -> tuple[dict[str, Any] | None, bool, str | None, str | None]:
+    verifier = verifier or DeliveryVerifier()
+    verifier.results[ws_path] = "文件尚未成功发布"
     try:
         if not _ac.is_generated_filename_allowed(fname := PurePosixPath(ws_path).name) or (known_size is not None and known_size <= 0):
             raise _ac.ArtifactValidationError(
@@ -435,13 +437,11 @@ async def _try_publish_file(
         async with _open_publishable_file(ws, cap, ws_path, max_bytes=max_b) as readable:
             checks = [DeliveryCheck.model_validate(raw) for raw in (run.task_list or {}).get("delivery_checks", []) if raw["path"] == ws_path]
             stat = await asyncio.to_thread(_as.hash_local_file, readable)
-            verifier = verifier or DeliveryVerifier()
             facts = await verifier.measure(ws, ws_path, readable, stat, checks, sandbox=cap is not None and cap.manager is not None)
 
             def verified(item: dict[str, Any]) -> dict[str, Any]:
-                verifier.failures.pop(ws_path, None)
-                verifier.published[ws_path] = facts
-                return {**item, "sha256": stat[1], "measurements": facts}
+                verifier.results[ws_path] = facts
+                return {**item, "sha256": stat[1], **({"measurements": facts} if checks else {})}
 
             if (prior_sources and prior_digests and source_path in prior_sources) or source_path in by_src or source_path in sess_srcs:
                 if same_run_ready and (source_path, stat[1]) in same_run_ready:
@@ -741,6 +741,7 @@ def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.Sandb
             except (FileNotFoundError, PermissionError, OSError, _sm.SandboxExecutionError, ValueError) as exc:
                 err = f"工作区文件不存在：{rel}" if isinstance(exc, FileNotFoundError) else f"读取文件元信息失败：{exc}"
             if err is not None:
+                verifier.results[ws_path] = err
                 failed.append({"path": ws_path, "reason": err})
                 continue
             item, reused, sha, err = await _try_publish_file(
@@ -769,11 +770,7 @@ def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.Sandb
                 published.append({**item, "workspace_path": ws_path})
         if not published and failed:
             raise ModelRetry("交付文件发布失败：" + "；".join(f"{it['path']}: {it['reason']}" for it in failed))
-        result: dict[str, Any] = {"published": published, "failed": failed}
-        counts = [item["measurements"]["han_characters"] for item in published if "han_characters" in item["measurements"]]
-        if counts:
-            result["text_totals"] = {"files": len(counts), "han_characters": sum(counts)}
-        return json.dumps(result, ensure_ascii=False)
+        return json.dumps({"published": published, "failed": failed}, ensure_ascii=False)
 
     return _tb.make_native_tool(
         name="present_files",
@@ -782,27 +779,6 @@ def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.Sandb
         args_model=_PresentFilesArgs,
         base_context=context,
     )
-
-
-def _edit_failure_hint(message: str, args: dict[str, Any], raw: bytes) -> str:
-    match = re.match(r"(?:replacement (\d+)|old_text) (?:not found|found \d+ times) in ", message)
-    if not match:
-        return ""
-    index = int(match[1] or 1)
-    edits = args.get("replacements")
-    old = edits[index - 1].old_text if edits else args["old_text"]
-    version = hashlib.sha256(raw).hexdigest()[:12]
-    trace.get_current_span().set_attributes({"yp.file.failed_replacement": index, "yp.file.hash": version})
-    # 仅返回原文件定位信息，正文读取仍走 read_file 的授权路径。
-    anchors = [line.strip()[:60] for line in old.splitlines() if line.strip()][:3]
-    hits = []
-    for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
-        if any(anchor in line for anchor in anchors):
-            hits.append(number)
-            if len(hits) == 3:
-                break
-    location = f" Candidate original lines: {hits}." if hits else ""
-    return f" Failed replacement {index}. Original hash:{version}.{location} Read the affected range before retrying."
 
 
 class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
@@ -825,47 +801,28 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
             definition = replace(
                 edit.tool_def,
                 parameters_json_schema=batch,
-                description="Apply one or more exact replacements to a file in order. Each old_text must match exactly once. All replacements commit together.",
+                description=(
+                    "Edit an existing text file. Group related changes to the same file in one replacements array. "
+                    "Each old_text must match exactly once after earlier replacements. Include enough context to identify a unique match. "
+                    "Pass expected_hash from a previous file operation to reject stale edits. "
+                    "All edits commit together and return the updated file hash."
+                ),
             )
             tools["edit_file"] = replace(edit, tool_def=definition)
         return tools
 
     async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
-        if name not in ("write_file", "edit_file", "file_info"):
-            return await super().call_tool(name, tool_args, ctx, tool)
-        reads: list[bytes] = []
-        written: list[bytes] = []
-        with _sw.observe_file_io(reads.append, written.append):
-            try:
-                result = await self._write_with_parents(name, tool_args, ctx, tool)
-            except ModelRetry as exc:
-                if name == "edit_file" and reads and (hint := _edit_failure_hint(exc.message, tool_args, reads[0])):
-                    raise ModelRetry(exc.message + hint) from exc.__cause__
-                raise
-        data = reads if name == "file_info" and "binary: False" in result else written
-        if not data:
-            return result
-        text = data[-1].decode("utf-8", errors="replace")
-        han = sum(match.end() - match.start() for match in HAN_RUN.finditer(text))
-        span = trace.get_current_span()
-        span.set_attributes({"yp.file.chars": len(text), "yp.file.han_chars": han, "yp.file.bytes": len(data[-1])})
         if name == "edit_file":
             edits = tool_args.get("replacements") or [Replacement(old_text=tool_args["old_text"], new_text=tool_args["new_text"])]
             new_chars = sum(len(edit.new_text) for edit in edits)
-            span.set_attributes(
+            trace.get_current_span().set_attributes(
                 {
                     "yp.file.replacements": len(edits),
                     "yp.file.new_chars": new_chars,
                     "yp.file.delta_chars": new_chars - sum(len(edit.old_text) for edit in edits),
+                    "yp.file.args_format": "batch" if tool_args.get("replacements") else "legacy",
                 }
             )
-            span.set_attribute("yp.file.args_format", "batch" if tool_args.get("replacements") else "legacy")
-            result = f"{result} Replacements: {len(edits)}."
-        if name in ("edit_file", "file_info"):
-            result = f"{result} File total: {len(text)} chars."
-        return f"{result} {han} Han characters (U+4E00–U+9FFF)."
-
-    async def _write_with_parents(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
         try:
             return await super().call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:

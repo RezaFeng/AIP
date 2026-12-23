@@ -156,8 +156,9 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_normal_run(t
 
         assert result.state == RunState.COMPLETED
         assert [outcome for outcome, _ in observed_returns] == ["success", "success"]
-        assert "15 Han characters" in observed_returns[0][1]
-        assert "10 Han characters" in observed_returns[1][1]
+        assert "[hash:" in observed_returns[0][1]
+        assert "[hash:" in observed_returns[1][1]
+        assert all("Han characters" not in content for _, content in observed_returns)
         assert observed_write_desc and "parent" in observed_write_desc[0].lower()
 
         ws = _make_ws(manager, env.sessions, result, settings)
@@ -271,7 +272,7 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
         async with env.sessions() as db:
             acts = list((await db.scalars(select(RunToolAction).where(RunToolAction.run_id == run.id))).all())
         assert [(a.tool_call_id, a.state) for a in acts] == [("c-rec-write", ToolActionState.SUCCEEDED.value)]
-        assert "13 Han characters" in recovered_returns[0][1]
+        assert "[hash:" in recovered_returns[0][1]
 
 
 @pytest.mark.anyio
@@ -429,8 +430,7 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                     ]
                 )
             if step == 2:
-                assert "13 Han characters" in str(returns[-1].content)
-                assert "hash:" in str(returns[-1].content)
+                assert "[hash:" in str(returns[-1].content)
                 return ai_tool_calls(
                     [
                         {
@@ -462,7 +462,7 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                     ]
                 )
             assert len(returns) == 4
-            assert "18 Han characters" in str(returns[-1].content)
+            assert "[hash:" in str(returns[-1].content)
             return ai_text("编辑纠偏完成")
 
         result = await execute_text_run(
@@ -481,7 +481,6 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         assert mismatch_feedback["error"] == RunCallFailure.INVALID_ARGUMENTS.value
         assert mismatch_feedback["retryable"] is True
         assert "replacement 2 not found" in mismatch_feedback["message"]
-        assert "Original hash:" in mismatch_feedback["message"]
         assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述附录😊甲乙丙\n- 条目B：保持不变\n"
 
 
@@ -553,6 +552,10 @@ async def test_docx_checks_reuse_render_only_for_same_digest(tmp_path: Path, mon
     verifier = DeliveryVerifier()
     ws = AsyncMock(spec=Workspace)
     check = DeliveryCheck(path="/workspace/book.docx", metric="rendered_pages", minimum=950, maximum=1050)
+    await verifier.measure(ws, check.path, tmp_path, (1, "plain"), [], sandbox=True)
+    size = DeliveryCheck(path=check.path, metric="bytes", minimum=1)
+    await verifier.measure(ws, check.path, tmp_path, (1, "plain"), [size], sandbox=True)
+    render.assert_not_awaited()
     for _ in range(2):
         with pytest.raises(ValueError, match="实测 496"):
             await verifier.measure(ws, check.path, tmp_path, (1, "original"), [check], sandbox=True)
@@ -560,3 +563,26 @@ async def test_docx_checks_reuse_render_only_for_same_digest(tmp_path: Path, mon
     facts = await verifier.measure(ws, check.path, tmp_path, (1, "revised"), [check], sandbox=True)
     assert facts["rendered_pages"] == 993
     assert render.await_count == 2
+    snapshot = {"delivery_checks": [check.model_dump()]}
+    verifier.results[check.path] = facts
+    assert verifier.pending(snapshot) == []
+    with pytest.raises(ValueError, match="实测 496"):
+        await verifier.measure(ws, check.path, tmp_path, (1, "original"), [check], sandbox=True)
+    assert "实测 496" in verifier.pending(snapshot)[0]
+    assert render.await_count == 2
+
+
+def test_delivery_checks_survive_plan_updates_and_retries() -> None:
+    from pydantic_ai.exceptions import ModelRetry
+    from app.schemas.task_list import prepare_resumed_task_list
+    from app.services.tools.builtin.workspace import WorkspaceDeliveryCheck
+    from app.services.tools.execution import _patch_ctx
+
+    rule = WorkspaceDeliveryCheck(path="/workspace/report.md", metric="bytes", minimum=10)
+    base = _patch_ctx({}, {"delivery_checks": [rule]})
+    resumed = prepare_resumed_task_list(base)
+    assert resumed is not None
+    assert _patch_ctx(resumed, {"delivery_checks": [], "objective": "继续"})["delivery_checks"] == base["delivery_checks"]
+    assert _patch_ctx(base, {"delivery_checks": [rule]}) == base
+    with pytest.raises(ModelRetry):
+        _patch_ctx(base, {"delivery_checks": [rule.model_copy(update={"minimum": 1})]})

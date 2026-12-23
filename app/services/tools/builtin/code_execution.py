@@ -139,7 +139,10 @@ class _WaitingShellToolset(ShellToolset[Any]):
     async def run_command(
         self, ctx: RunContext[Any], command: str, *, timeout_seconds: float | None = None, input_artifact_ids: _InputIds | None = None
     ) -> str:
-        """Run a shell command in /workspace. Use write_file then python script.py for long or reusable scripts.
+        """Execute a non-interactive shell command in the sandbox workspace.
+
+        Run programs, scripts, builds or tests. Commands can modify workspace files.
+        Returns command output and execution status, subject to sandbox time and output limits.
 
         Args:
             command: Shell command to execute.

@@ -70,7 +70,7 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import acknowledge_cancel, request_cancel
 from app.services.runtime.steps import RunExecutionContext, persist_closed_interrupted_snapshot, set_run_execution_phase
 import app.services.tools.builtin.workspace as workspace_tools
-from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, delivery_report, publish_workspace_output_deliverables
+from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, pending_delivery_checks, publish_workspace_output_deliverables
 from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
 from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item, list_run_non_settled_actions
 
@@ -451,11 +451,8 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
             step_index=outcome.step_index,
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
-    outstanding, pages = delivery_report(ctx.resolved_toolset.capabilities, active.task_list)
-    if outstanding:
+    if outstanding := pending_delivery_checks(ctx.resolved_toolset.capabilities, active.task_list):
         final_text = "交付验收未通过。\n\n" + "\n".join(f"- {reason}" for reason in outstanding)
-    if pages:
-        final_text = f"{final_text.rstrip()}\n\n" + "\n".join(f"> {page}" for page in pages)
     if skipped:
         final_text = f"{final_text.rstrip()}\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布：\n" + "\n".join(
             f"> - `{i.get('filename', '')}`：{i.get('reason', '校验未通过')}" for i in skipped

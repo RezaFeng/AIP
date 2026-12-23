@@ -3,7 +3,7 @@
 from collections import deque
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -125,9 +125,9 @@ class TaskListItemOut(BaseModel):
     deliverable_artifact_ids: list[str] = Field(default_factory=list, description="关联交付物 ID 列表", examples=[["550e8400-e29b-41d4-a716-446655440010"], []])
 
 
-class DeliveryCheck(BaseModel, extra="forbid"):
+class DeliveryCheck[Metric: str](BaseModel, extra="forbid"):
     path: str = Field(min_length=1, max_length=1024, description="最终交付文件的 /workspace 绝对路径", examples=["/workspace/output/report.pdf"])
-    metric: Literal["rendered_pages", "han_characters", "bytes"] = Field(description="实测指标", examples=["rendered_pages"])
+    metric: Metric = Field(description="交付物实测指标", examples=["bytes"])
     minimum: int = Field(ge=1, description="用户要求的下限，精确值时与 maximum 相同", examples=[10])
     maximum: int | None = Field(default=None, ge=1, description="验收上限", examples=[12])
 

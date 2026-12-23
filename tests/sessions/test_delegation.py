@@ -5,10 +5,11 @@ from decimal import Decimal
 import inspect
 import json
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
@@ -65,34 +66,19 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
     assert "with_for_update()" in body_src
 
     # 1. PG 咨询锁分支验证
-    executed_locks: list[tuple[str, dict]] = []
+    pg = Mock(spec=AsyncSession)
+    pg.bind.dialect.name = "postgresql"
+    pg.get.return_value = None
+    await delegation_mod._resolve_ready_delegation(pg, "parent-x", delegation_mod.shanghai_now(naive=True))
+    pg.execute.assert_awaited_once()
+    stmt, params = pg.execute.await_args.args
+    assert "pg_advisory_xact_lock" in str(stmt)
+    assert params == {"lock_key": "delegation:parent-x"}
 
-    class PgFakeDb:
-        bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
-
-        async def execute(self, stmt, params=None):
-            executed_locks.append((str(stmt), dict(params or {})))
-            return SimpleNamespace()
-
-        async def scalar(self, *_args, **_kwargs):
-            return RunState.COMPLETED
-
-        async def get(self, *_args, **_kwargs):
-            return None
-
-    await delegation_mod._resolve_ready_delegation(PgFakeDb(), "parent-x", delegation_mod.shanghai_now(naive=True))  # type: ignore[arg-type]
-    assert len(executed_locks) == 1
-    assert "pg_advisory_xact_lock" in executed_locks[0][0]
-    assert executed_locks[0][1] == {"lock_key": "delegation:parent-x"}
-
-    executed_locks.clear()
-
-    class PgSlotFakeDb(PgFakeDb):
-        async def scalar(self, *_args, **_kwargs):
-            return 0
-
-    await guard_subagent_claim_slot(PgSlotFakeDb(), AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1"))  # type: ignore[arg-type]
-    assert executed_locks[0][1] == {"lock_key": "subagent_slot:parent:parent-x"}
+    pg.execute.reset_mock()
+    pg.scalar.return_value = 0
+    await guard_subagent_claim_slot(pg, AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1"))
+    assert pg.execute.await_args.args[1] == {"lock_key": "subagent_slot:parent:parent-x"}
 
     # 2. guard_subagent_claim_slot 严格拦截超额并发
     prev_limit = get_max_parallel_subagents()
@@ -665,7 +651,7 @@ async def test_delegate_to_specialist_without_default_model_inherits_parent_mode
                     "description": "覆冰日报与线路融冰分析",
                     "system_prompt": "你是输配电生产助手",
                     "default_model_id": None,
-                    "delegation_card": {"delegation_mode": "auto", "when_to_use": "覆冰分析与日报生成"},
+                    "delegation_card": {"delegation_mode": "auto_routable", "when_to_use": "覆冰分析与日报生成"},
                 },
             )
         ).json()
@@ -682,7 +668,7 @@ async def test_delegate_to_specialist_without_default_model_inherits_parent_mode
                     "description": "测试失效绑定不静默偷换",
                     "system_prompt": "你是测试专职",
                     "default_model_id": 1,
-                    "delegation_card": {"delegation_mode": "auto", "when_to_use": "失效模型校验"},
+                    "delegation_card": {"delegation_mode": "auto_routable", "when_to_use": "失效模型校验"},
                 },
             )
         ).json()

@@ -31,7 +31,7 @@ from app.services.tools.bindings import (
     make_native_tool as make_native_tool,
 )
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
-from app.services.tools.builtin.workspace import WorkspaceToolSource
+from app.services.tools.builtin.workspace import WorkspaceDeliveryCheck, WorkspaceToolSource
 from app.services.tools.definitions import (
     TOOL_SEARCH_CATALOG_ENTRY,
     AuthorizedInvocation as AuthorizedInvocation,
@@ -193,10 +193,19 @@ def _patch_ctx(base: Mapping[str, Any], kw: Mapping[str, Any]) -> dict[str, Any]
     }
     merged = _tl.merge_task_ledger_context(base, patch)
     if (checks := kw.get("delivery_checks")) is not None:
-        if checks:
-            merged["delivery_checks"] = [check.model_dump(exclude_none=True) for check in checks]
-        else:
-            merged.pop("delivery_checks", None)
+        # 同一任务的交付约束独立于可重写的执行计划，重复提交保持幂等。
+        registered = list(merged.get("delivery_checks", ()))
+        for check in checks:
+            rule = check.model_dump(exclude_none=True)
+            if rule in registered:
+                continue
+            if any(item["path"] == check.path and item["metric"] == check.metric for item in registered):
+                raise ModelRetry("该文件指标已有验收范围，请遵循已登记的约束。")
+            registered.append(rule)
+        if len(registered) > 20:
+            raise ModelRetry("同一任务最多登记 20 项交付约束。")
+        if registered:
+            merged["delivery_checks"] = registered
     for k in ("constraints", "acceptance_criteria"):
         if k in patch and not patch[k]:
             merged.pop(k, None)
@@ -459,8 +468,8 @@ class _UpdateTaskContextArgs(BaseModel):
     objective: str | None = Field(default=None, max_length=800, description="长期任务最终业务目标")
     constraints: list[str] | None = Field(default=None, max_length=16, description="必须持续遵守的业务约束列表")
     acceptance_criteria: list[str] | None = Field(default=None, max_length=16, description="长期任务验收条件列表")
-    delivery_checks: list[_tl.DeliveryCheck] | None = Field(
-        default=None, max_length=20, description="记录用户要求的最终文件实测范围，页数用 DOCX/PDF 渲染页数，汉字数用 UTF-8 文本。更新时提供完整列表。"
+    delivery_checks: list[WorkspaceDeliveryCheck] | None = Field(
+        default=None, max_length=20, description="按用户明确要求追加交付文件的量化约束，同一任务已登记的约束不能覆盖或清空。"
     )
     decisions: list[str] | None = Field(default=None, max_length=16, description="新增或已确认的关键决策")
     evidence: list[_TaskEvidenceEntryIn] | None = Field(default=None, max_length=16, description="新增的关键证据与交付物引用")
