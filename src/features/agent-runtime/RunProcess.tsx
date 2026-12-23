@@ -514,7 +514,12 @@ export const RunProcess = memo(function RunProcess({
             {hasSubagents && (
               <div className="flex flex-col gap-2">
                 {shown.subagents.map((sub) => (
-                  <SubagentCard key={sub.id} subagent={sub} callLabel={callLabel} />
+                  <SubagentCard
+                    key={sub.id}
+                    subagent={sub}
+                    callLabel={callLabel}
+                    skipOffscreen={shown.subagents.length > 8}
+                  />
                 ))}
               </div>
             )}
@@ -556,12 +561,14 @@ function areRunProcessPropsEqual(
   return Boolean(answerOf(a)) === Boolean(answerOf(b));
 }
 
-function SubagentCard({
+const SubagentCard = memo(function SubagentCard({
   subagent,
   callLabel,
+  skipOffscreen,
 }: {
   subagent: SubagentReply;
   callLabel: (name: string) => string;
+  skipOffscreen?: boolean;
 }) {
   const { openSubagent } = useChatActions();
   const [open, setOpen] = useState(false);
@@ -574,7 +581,10 @@ function SubagentCard({
     <Collapsible
       open={open}
       onOpenChange={(next) => hasDetail && setOpen(next)}
-      className="rounded-md border border-border bg-card"
+      className={cn(
+        'rounded-md border border-border bg-card',
+        skipOffscreen && !open && 'nw-cv-step',
+      )}
     >
       <div className="flex items-center gap-1 pr-2">
         <CollapsibleTrigger
@@ -670,7 +680,7 @@ function SubagentCard({
       )}
     </Collapsible>
   );
-}
+});
 
 function ReasoningText({ text, follow }: { text: string; follow: boolean }) {
   const box = useRef<HTMLParagraphElement>(null);

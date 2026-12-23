@@ -262,8 +262,7 @@ function DesktopConversationsDrawerInner({
   const fade = useTempoTransition(motionTransition.fade);
   const instant = motionTransition.instant;
 
-  const shownTransform = 'translateX(0%)';
-  const hiddenTransform = reduce ? shownTransform : 'translateX(-100%)';
+  const hiddenX = reduce ? 0 : '-100%';
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -303,28 +302,31 @@ function DesktopConversationsDrawerInner({
 
   return (
     <>
-      <motion.div
+      {/* 宽度占位单次切换（不逐帧动画 width），仅对滑块做纯 GPU transform 平移，避免右侧展开思考过程时逐帧重排 */}
+      <div
         data-slot="conversations-panel"
         aria-hidden={hidden || undefined}
-        inert={hidden}
-        initial={{ width: hidden || !reduce ? 0 : width }}
-        animate={{ width: hidden ? 0 : width }}
-        transition={dragging || reduce ? instant : hidden ? leave : enter}
-        className="relative h-full shrink-0 overflow-hidden"
+        inert={hidden || undefined}
+        style={{ width: hidden ? 0 : width }}
+        className="relative h-full shrink-0"
       >
         <motion.div
           style={{ width }}
-          initial={{ opacity: 0, transform: hiddenTransform }}
+          initial={false}
           animate={{
             opacity: hidden ? 0 : 1,
-            transform: hidden ? hiddenTransform : shownTransform,
+            x: hidden ? hiddenX : 0,
           }}
           transition={dragging ? instant : reduce ? fade : hidden ? leave : enter}
-          className="h-full"
+          className={
+            hidden
+              ? 'pointer-events-none absolute inset-y-0 left-0 z-20 h-full will-change-transform'
+              : 'relative z-20 h-full will-change-transform'
+          }
         >
           <ConversationList />
         </motion.div>
-      </motion.div>
+      </div>
 
       {!hidden && (
         <div

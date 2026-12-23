@@ -335,9 +335,6 @@ function DesktopWorkspaceDrawerInner({
   const fade = useTempoTransition(motionTransition.fade);
   const instant = motionTransition.instant;
 
-  const shownTransform = 'translateX(0%)';
-  const hiddenTransform = reduce ? shownTransform : 'translateX(100%)';
-
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -374,20 +371,24 @@ function DesktopWorkspaceDrawerInner({
     onWidthCommit(next);
   };
 
+  const hiddenX = reduce ? 0 : '100%';
+
   return (
-    <AnimatePresence initial={false}>
+    <AnimatePresence mode="popLayout" initial={false}>
       {open && (
         <motion.div
           key={panelId}
           data-slot="workspace-drawer-panel"
-          initial={{ width: reduce ? width : 0 }}
-          animate={{ width }}
+          style={{ width }}
+          initial={{ opacity: 0, x: hiddenX }}
+          animate={{ opacity: 1, x: 0 }}
           exit={{
-            width: reduce ? width : 0,
-            transition: dragging || reduce ? instant : leave,
+            opacity: 0,
+            x: hiddenX,
+            transition: dragging ? instant : reduce ? fade : leave,
           }}
-          transition={dragging || reduce ? instant : enter}
-          className="relative flex h-full shrink-0 overflow-hidden border-l border-border bg-background"
+          transition={dragging ? instant : reduce ? fade : enter}
+          className="relative z-20 flex h-full shrink-0 overflow-hidden border-l border-border bg-background will-change-transform"
         >
           <div
             role="separator"
@@ -405,20 +406,7 @@ function DesktopWorkspaceDrawerInner({
             onKeyDown={handleKeyDown}
             className="absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize outline-none select-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1 after:w-px after:bg-transparent after:transition-colors hover:after:bg-[var(--nw-primary-border)] focus-visible:after:bg-primary data-[dragging=true]:after:bg-primary"
           />
-          <motion.div
-            style={{ width }}
-            initial={{ opacity: 0, transform: hiddenTransform }}
-            animate={{ opacity: 1, transform: shownTransform }}
-            exit={{
-              opacity: 0,
-              transform: hiddenTransform,
-              transition: reduce ? fade : leave,
-            }}
-            transition={dragging ? instant : reduce ? fade : enter}
-            className="h-full shrink-0 overflow-hidden"
-          >
-            {renderDrawer()}
-          </motion.div>
+          <div className="h-full w-full overflow-hidden">{renderDrawer()}</div>
         </motion.div>
       )}
     </AnimatePresence>
