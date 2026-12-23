@@ -200,9 +200,12 @@ export function useChatCache() {
           mentionedAgents?: MentionedAgent[];
           agentId?: number | null;
           agentName?: string | null;
+          startedAt?: number;
         },
       ) => {
         const nowIso = new Date().toISOString();
+        const startedIso =
+          input.startedAt !== undefined ? new Date(input.startedAt).toISOString() : nowIso;
         client.setQueryData<SessionMessagesPage>(chatKeys.messages(sessionId), (prev) => {
           if (!prev) return prev;
           if (prev.items.some((item) => item.run_id === runId && item.role === 'user')) {
@@ -217,7 +220,7 @@ export function useChatCache() {
             reasoning_content: '',
             partial_content: '',
             created_at: nowIso,
-            run_started_at: nowIso,
+            run_started_at: startedIso,
             run_state: 'running',
             agent_id: input.agentId ?? null,
             agent_name: input.agentName ?? null,

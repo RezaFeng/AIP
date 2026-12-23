@@ -1,6 +1,7 @@
 import type { ThreadMessageLike } from '@assistant-ui/react';
 import { terminalStates, type FileRef, type RunState } from '@/api/chat';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
+import { isHumanInterrupt } from './subagentStatus';
 
 export type ChatEntry =
   | { kind: 'user'; turn: Turn }
@@ -8,6 +9,7 @@ export type ChatEntry =
 
 export interface ProcessPartData {
   reply: Reply;
+  showWhilePending?: boolean;
 }
 
 export interface NoticePartData {
@@ -139,26 +141,30 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
 
   const { turn, reply, queuedBehindActive } = entry;
   const finished = terminalStates.has(reply.state);
+  const answer = answerOf(reply);
+  const steps = processSteps(reply);
+  const isQueuedBanner =
+    Boolean(queuedBehindActive) && reply.state === 'queued' && steps.length === 0 && !answer.trim();
+  const showWhilePending =
+    !finished &&
+    !isQueuedBanner &&
+    !answer.trim() &&
+    !isHumanInterrupt(reply.state, reply.interruptKind);
   const parts: NonNullable<Exclude<ThreadMessageLike['content'], string>[number]>[] = [];
 
   if (
-    processSteps(reply).length > 0 ||
+    steps.length > 0 ||
     reply.subagents.length > 0 ||
+    showWhilePending ||
     (finished && (reply.elapsedMs !== undefined || Boolean(reply.replayable)))
   ) {
     parts.push({
       type: 'data-turn-process',
       id: `process-${reply.runId}`,
-      data: { reply } satisfies ProcessPartData,
+      data: { reply, showWhilePending } satisfies ProcessPartData,
     });
   }
-  const answer = answerOf(reply);
-  if (
-    queuedBehindActive &&
-    reply.state === 'queued' &&
-    processSteps(reply).length === 0 &&
-    !answer.trim()
-  ) {
+  if (isQueuedBanner) {
     parts.push({
       type: 'data-turn-queued',
       id: `queued-${reply.runId}`,

@@ -60,7 +60,11 @@ function phaseInfo(
   steps: Step[],
   callLabel: (name: string) => string,
   thinking: boolean,
+  pendingThinking = false,
 ): PhaseInfo {
+  if (pendingThinking) {
+    return { status: '正在思考', full: '正在思考' };
+  }
   const isSystemWait = isSystemWaitInterrupt(reply.state, reply.interruptKind);
   if (reply.state !== 'running' && !isSystemWait) {
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
@@ -98,7 +102,7 @@ function phaseInfo(
     const label = callLabel(call.call.name);
     return { status: '正在调用', separator: '', subject: label, full: `正在调用${label}` };
   }
-  if (thinking) {
+  if (thinking || (!steps.length && !reply.subagents.length && !answerOf(reply))) {
     return { status: '正在思考', full: '正在思考' };
   }
   const activeTask = reply.taskList?.items?.find((item) => item.status === 'in_progress');
@@ -185,9 +189,11 @@ function liveStatusLine(
 export const RunProcess = memo(function RunProcess({
   reply,
   defaultOpen = false,
+  showWhilePending = false,
 }: {
   reply: Reply;
   defaultOpen?: boolean;
+  showWhilePending?: boolean;
 }) {
   const callLabel = useCallLabel();
   const finished = terminalStates.has(reply.state);
@@ -212,7 +218,10 @@ export const RunProcess = memo(function RunProcess({
     !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(shown);
 
   const expandable = steps.length > 0 || hasSubagents || needsReplay;
-  if (!expandable && (!finished || shown.elapsedMs === undefined)) return null;
+  const pendingThinking = Boolean(showWhilePending) && !finished && !expandable && !answerOf(shown);
+  if (!expandable && !pendingThinking && (!finished || shown.elapsedMs === undefined)) {
+    return null;
+  }
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
   const failed = calls.filter((c) => c.status === 'failed').length;
@@ -225,8 +234,8 @@ export const RunProcess = memo(function RunProcess({
     setUserKeys([...next]);
   };
 
-  const phase = phaseInfo(shown, steps, callLabel, thinking);
-  const liveHint = !open ? liveStatusLine(shown, steps, callLabel, thinking) : null;
+  const phase = phaseInfo(shown, steps, callLabel, thinking, pendingThinking);
+  const liveHint = !open && expandable ? liveStatusLine(shown, steps, callLabel, thinking) : null;
   const isWaitingInterrupt = isHumanInterrupt(shown.state, shown.interruptKind);
   const metaItems: Array<{ key: string; node: ReactNode }> = [];
   if (calls.length > 0) {
@@ -531,10 +540,11 @@ export const RunProcess = memo(function RunProcess({
 }, areRunProcessPropsEqual);
 
 function areRunProcessPropsEqual(
-  prev: { reply: Reply; defaultOpen?: boolean },
-  next: { reply: Reply; defaultOpen?: boolean },
+  prev: { reply: Reply; defaultOpen?: boolean; showWhilePending?: boolean },
+  next: { reply: Reply; defaultOpen?: boolean; showWhilePending?: boolean },
 ): boolean {
   if (prev.defaultOpen !== next.defaultOpen) return false;
+  if (prev.showWhilePending !== next.showWhilePending) return false;
   const a = prev.reply;
   const b = next.reply;
   if (a === b) return true;

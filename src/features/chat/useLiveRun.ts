@@ -9,7 +9,7 @@ import {
   type MentionedAgent,
   type RunState,
 } from '@/api/chat';
-import { ApiError } from '@/api/client';
+import { ApiError, localTimeToServerMs } from '@/api/client';
 import { emptyReply } from '@/features/agent-runtime/reply';
 import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import {
@@ -116,6 +116,7 @@ export function useLiveRun(
           return;
         }
 
+        const submittedAt = localTimeToServerMs(Date.now());
         let stream;
         try {
           stream = await submitMessage(sessionId, input, {
@@ -135,14 +136,20 @@ export function useLiveRun(
           content: input.text,
           attachments,
           mentionedAgents,
+          startedAt: submittedAt,
           ...directAgent,
         });
-        void trackRun(sessionId, { ...emptyReply(stream.runId), ...directAgent }, stream, {
-          onFinish: finish,
-          onResource,
-          onSubagentChange,
-          onBlackboard,
-        });
+        void trackRun(
+          sessionId,
+          { ...emptyReply(stream.runId), ...directAgent, startedAt: submittedAt },
+          stream,
+          {
+            onFinish: finish,
+            onResource,
+            onSubagentChange,
+            onBlackboard,
+          },
+        );
         void cache.refreshConversations();
       });
     },

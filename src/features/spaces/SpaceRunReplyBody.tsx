@@ -14,7 +14,6 @@ import {
   type Reply as ChatReply,
 } from '@/features/agent-runtime/reply';
 import { RunProcess } from '@/features/agent-runtime/RunProcess';
-import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
 
 export interface SpaceLiveRunSnapshot {
   reply: ChatReply;
@@ -165,11 +164,9 @@ export function SpaceRunReplyBody({
         <PinnedTaskList taskList={reply.taskList} defaultOpen className="mx-0 mb-0" />
       )}
 
-      <RunProcess key={runProcessKey} reply={reply} />
+      <RunProcess key={runProcessKey} reply={reply} showWhilePending={showThinking} />
 
       {showQueued && queuedBanner}
-
-      {showThinking && <ThinkingIndicator startedAt={reply.startedAt} />}
 
       {answerText && <Markdown content={answerText} streaming={streaming} />}
 

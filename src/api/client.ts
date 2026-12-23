@@ -107,6 +107,11 @@ export function serverTimeToLocalMs(serverMs: number): number {
   return serverMs + serverClockOffsetMs;
 }
 
+/** 将本机毫秒时间戳换算为服务端时钟基准，与 serverTimeToLocalMs 互逆，供提交瞬间写入初始 startedAt。 */
+export function localTimeToServerMs(localMs: number): number {
+  return localMs - serverClockOffsetMs;
+}
+
 const tenantListeners = new Set<() => void>();
 
 /** 订阅活动单位变化（本标签页切换、其他标签页切换或令牌被动换发）。 */

@@ -21,6 +21,7 @@ import {
   type SubagentThreadTurn,
   type TaskListSnapshot,
 } from '@/api/chat';
+import { localTimeToServerMs } from '@/api/client';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
 import { Alert, AlertTitle } from '@/components/ui/alert';
@@ -488,7 +489,12 @@ export function SubagentTab({
             mentionedAgents: [],
             createTime: optimisticTurn.createdAt,
           },
-          reply: emptyReply(optimisticTurn.runId),
+          reply: {
+            ...emptyReply(optimisticTurn.runId),
+            startedAt: Number.isFinite(Date.parse(optimisticTurn.createdAt))
+              ? localTimeToServerMs(Date.parse(optimisticTurn.createdAt))
+              : undefined,
+          },
         },
       ];
     }

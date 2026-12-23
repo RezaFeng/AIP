@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { FileRef, RunStream } from '@/api/chat';
+import { localTimeToServerMs } from '@/api/client';
 import { emptyReply, type Reply } from '@/features/agent-runtime/reply';
 import {
   isObserving,
@@ -63,12 +64,13 @@ export function trackSubagentRun(
   callbacks: SubagentLiveCallbacks,
 ) {
   setOptimistic(threadId, optimisticTurn);
+  const startedAt = localTimeToServerMs(Date.parse(optimisticTurn.createdAt) || Date.now());
   observeRun(stream.runId, {
     group: 'subagent',
     maxInGroup: MAX_CONCURRENT_SUBAGENT_STREAMS,
     evictOldestInGroup: true,
     includeChildren: false,
-    initialReply: emptyReply(stream.runId),
+    initialReply: { ...emptyReply(stream.runId), startedAt },
     initialStream: stream,
     bind: { key: threadBindingKey(threadId), scope: sessionId, unbindOnSettle: true },
     callbacks: {

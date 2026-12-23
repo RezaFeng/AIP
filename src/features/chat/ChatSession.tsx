@@ -12,7 +12,7 @@ import {
   type SessionRewindResult,
   type ThinkingMode,
 } from '@/api/chat';
-import { ApiError } from '@/api/client';
+import { ApiError, localTimeToServerMs } from '@/api/client';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -557,6 +557,7 @@ function ChatConversation({
         .map((e) => ({ id: e.id, name: e.name }));
       const directAgent =
         mentioned.length === 1 ? { agentId: mentioned[0].id, agentName: mentioned[0].name } : {};
+      const submittedAt = localTimeToServerMs(Date.now());
       const optimisticTurn: Turn = {
         runId: draftRunId,
         question: {
@@ -566,7 +567,7 @@ function ChatConversation({
           mentionedAgents: mentioned,
           createTime: new Date().toISOString(),
         },
-        reply: { ...emptyReply(draftRunId), ...directAgent },
+        reply: { ...emptyReply(draftRunId), ...directAgent, startedAt: submittedAt },
       };
 
       setPendingDraft({ session: null, title, turn: optimisticTurn });
@@ -576,20 +577,25 @@ function ChatConversation({
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
-        void trackRun(created.id, { ...emptyReply(stream.runId), ...directAgent }, stream, {
-          onFinish: () =>
-            Promise.all([
-              cache.refreshSession(created.id),
-              cache.refreshConversations(),
-              projectCache.refreshAll(),
-            ]),
-          onResource: () => {
-            void cache.refreshFiles(created.id);
-            void projectCache.refreshAll();
+        void trackRun(
+          created.id,
+          { ...emptyReply(stream.runId), ...directAgent, startedAt: submittedAt },
+          stream,
+          {
+            onFinish: () =>
+              Promise.all([
+                cache.refreshSession(created.id),
+                cache.refreshConversations(),
+                projectCache.refreshAll(),
+              ]),
+            onResource: () => {
+              void cache.refreshFiles(created.id);
+              void projectCache.refreshAll();
+            },
+            onSubagentChange: () => void cache.refreshSubagents(created.id),
+            onBlackboard: (snapshot) => cache.putBlackboard(created.id, snapshot),
           },
-          onSubagentChange: () => void cache.refreshSubagents(created.id),
-          onBlackboard: (snapshot) => cache.putBlackboard(created.id, snapshot),
-        });
+        );
         const submittedSession: Session = { ...created, version: created.version + 1 };
         cache.putSession(submittedSession);
         if (!unmountedRef.current) {

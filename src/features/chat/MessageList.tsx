@@ -188,7 +188,13 @@ export const AssistantTurnMessage = memo(function AssistantTurnMessage() {
               switch (part.name) {
                 case 'turn-process': {
                   const data = part.data as ProcessPartData;
-                  return <RunProcess key={data.reply.runId} reply={data.reply} />;
+                  return (
+                    <RunProcess
+                      key={data.reply.runId}
+                      reply={data.reply}
+                      showWhilePending={data.showWhilePending}
+                    />
+                  );
                 }
                 case 'turn-queued': {
                   const data = part.data as QueuedPartData;

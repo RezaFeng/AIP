@@ -630,7 +630,7 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
     failureCode: run.failure_code ?? reply.failureCode,
     taskList: run.task_list ?? reply.taskList,
     approval: keepApproval ? reply.approval : undefined,
-    startedAt: parseIsoMs(run.started_at) ?? reply.startedAt,
+    startedAt: reply.startedAt ?? parseIsoMs(run.started_at) ?? parseIsoMs(run.created_at),
     finishedAt: run.finished_at ?? reply.finishedAt,
     elapsedMs:
       run.elapsed_ms ??
