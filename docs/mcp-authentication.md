@@ -4,6 +4,28 @@
 
 本规范定义接入 Y-Point 平台的外部共享 MCP 服务端（如 `elink-mcp`、`cecw-browser-mcp` 及后续所有多用户共享 MCP 服务）必须遵循的通道鉴权、调用者身份签名透传、远端个人绑定与错误契约标准。接口定义与核心实现以 [app/api/v2/mcp_connections.py](../app/api/v2/mcp_connections.py)、[app/schemas/mcp_connection.py](../app/schemas/mcp_connection.py)、[app/core/enums/mcp.py](../app/core/enums/mcp.py)、[app/services/mcp/client.py](../app/services/mcp/client.py)、[app/services/mcp/connections.py](../app/services/mcp/connections.py)、[app/services/mcp/policy.py](../app/services/mcp/policy.py) 与 [app/services/mcp/tool_source.py](../app/services/mcp/tool_source.py) 为唯一真相源。
 
+```mermaid
+sequenceDiagram
+    participant U as "用户 / 浏览器"
+    participant Y as "Y-Point (API / Worker)"
+    participant M as "外部共享 MCP 服务"
+
+    rect rgb(240, 244, 248)
+        Note over Y,M: "阶段 A：工具发现与目录同步（无用户上下文）"
+        Y->>M: "tools/list (连接主密钥 + x-y-point-purpose: discovery)"
+        M-->>Y: "校验主密钥后仅放行元数据发现"
+    end
+
+    rect rgb(245, 248, 242)
+        Note over U,M: "阶段 B：个人绑定与运行态调用（完整 v2 签名）"
+        U->>Y: "GET/POST /api/v2/mcp-connections/{id}/binding*"
+        Y->>M: "GET /bindings/status 或 POST /bindings/pair|authorize (主密钥 + v2 签名)"
+        M-->>Y: "验签后按 user_id 返回绑定状态或配对码/授权链接"
+        Y->>M: "tools/call (主密钥或 4A 令牌 + x-y-point-signature: v2=...)"
+        M-->>Y: "验签并通过防重放校验后执行并返回结果"
+    end
+```
+
 ## 1. 传输边界与身份绑定模式选型
 
 Y-Point 仅支持 **Streamable HTTP** 传输协议（`transport = "streamable_http"`），不支持本地 stdio 或已下线的旧版 SSE 传输。连接地址经 `normalize_mcp_endpoint_url` 规范化：`pairing_code` 与 `oauth_redirect` 模式会自动补齐或收敛至 `/mcp` 后缀，其他模式在路径为空或 `/` 时默认补齐为 `/mcp`。

@@ -2,37 +2,50 @@
 
 [项目首页](../README.md) · [快速开始](../README.md#快速开始) · [贡献指南](../CONTRIBUTING.md)
 
-命令与源码路径以仓库根目录为准。接口字段查运行实例的 `/docs` 或 `/api/v2/openapi.json`，配置项查 [.env.example](../.env.example) 和 `app/core/config.py`。
+命令与源码路径以仓库根目录为准。接口字段以运行实例的 `/docs` 或 `/api/v2/openapi.json` 为准，配置项以 [.env.example](../.env.example) 与 [app/core/config.py](../app/core/config.py) 为准。
 
-## 从这里开始
-
-| 任务 | 入口 |
-| --- | --- |
-| 用 Docker 部署、配置网关或离线查看 Swagger | [部署手册](deployment-guide.md) |
-| 启动 API、Worker 和 RustFS | [本地开发](local-development.md) · [阶段 4 推理与调度](runtime-plan-4.md) |
-| 调整运行限额与遥测 | [配置与运行限额](configuration.md) |
-| 定位服务域、插件装配与回滚矩阵 | [架构与核心业务](architecture.md) |
-| 排查对话故障、安排整改与发布验收 | [对话稳定性整改与验收清单](runtime-acceptance-checklist.md) |
-| 迁移数据库、选择测试范围 | [数据库迁移与测试](testing.md) · [运行内核整改总览与阶段 0](runtime-plan-0.md) |
-
-## 核心运行与扩展专题
+## 快速上手与运维
 
 | 任务 | 入口 |
 | --- | --- |
-| 管理账号、供应商和模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
-| 排查队列、SSE、审批、委派与分叉 | [Run、会话与实时恢复](runs-and-sessions.md) · [阶段 1 运行生命周期](runtime-plan-1.md) |
-| 配置沙箱、工具权限和 MCP | [独立沙箱与工具架构](sandbox-architecture-spec-261209.md) |
-| 开发共享 MCP 服务、验签与个人绑定 | [共享 MCP 鉴权与身份协议](mcp-authentication.md) · [阶段 2 授权与工具执行](runtime-plan-2.md) |
-| 发布、加载或回滚技能 | [Skill 不可变包](skills.md) |
-| 上传、提取、下载与发布文件 | [文件存储与附件](artifacts.md) · [阶段 3 工作区与沙箱](runtime-plan-3.md) |
-| 跨会话共享个人资料和成果 | [单人项目工作区](projects.md) |
-| 排查群消息路由、群助手与权限 | [多人协作空间](spaces.md) |
-| 配置定时任务、Webhook 与审批 | [Agent 自动化](automations.md) |
-| 多租户五维长期记忆、检索与审核 | [多租户五维记忆](memory.md) · [阶段 5 派生数据与运维](runtime-plan-5.md) |
+| 用 Docker 部署、配置反向代理与离线 Swagger | [部署手册](deployment-guide.md) |
+| 启动本地 API、Worker、PostgreSQL、Redis 与 RustFS | [本地开发](local-development.md) |
+| 调整运行限额、弹性委派与 OTLP 遥测 | [配置与运行限额](configuration.md) |
+| 执行数据库迁移、CI 门禁与分层测试 | [数据库迁移与测试](testing.md) |
 
-## 架构决策记录
+## 总体架构与运行内核
+
+| 领域 | 入口 |
+| --- | --- |
+| 分层 DAG、16 业务域、插件装配与数值治理矩阵 | [架构与核心业务](architecture.md) |
+| 运行状态机、Worker 调度、增量快照、断线重连与 AG-UI 流 | [运行内核与分布式 Worker](runtime-and-worker.md) |
+| 纯推理驱动、L0–L5 比例上下文预算与循环停滞治理 | [纯推理 Harness 与上下文预算](harness.md) |
+| 会话生命周期、弹性子代理监督树、反应式收件箱与转交 | [会话与多 Agent 编排](sessions-and-orchestration.md) |
+
+## 认证、模型、工具与沙箱
+
+| 领域 | 入口 |
+| --- | --- |
+| 多租户认证、RBAC、能力代数收窄与动作绑定审批 | [认证、权限与治理](auth-and-governance.md) |
+| 多模型目录、三车道 QoS 背压、客户端池与故障转移 | [模型网关与供应商韧性](providers-and-models.md) |
+| 工具动态装配、副作用操作台账与 MCP 运行时治理 | [工具装配与 MCP 治理](tools-and-mcp.md) |
+| 外部共享 MCP 服务端接入、`v2` 签名透传与 `/bindings/*` | [共享 MCP 鉴权与身份协议](mcp-authentication.md) |
+| 算存分离双模沙箱（OpenSandbox / bwrap）、挂载计划与交付 | [沙箱与工作区架构](sandbox-and-workspace.md) |
+| Skill 不可变 ZIP 包仓库与原生渐进披露 | [Skill 不可变包与原生加载](skills.md) |
+
+## 工作区、记忆与自动化
+
+| 领域 | 入口 |
+| --- | --- |
+| 纯 S3 预签名两阶段直传、多模态提取与交付物发布 | [文件存储与附件](artifacts.md) |
+| 个人项目指令、派生黑板与版本化参考文件 | [单人项目工作区](projects.md) |
+| 协作空间时间线、异步路由、群黑板与权限收窄 | [多人协作空间](spaces.md) |
+| 多租户五维长期记忆、双路 RRF 检索与审核 | [多租户五维长期记忆](memory.md) |
+| 定时与 Webhook 触发、幂等派发与无人值守治理 | [Agent 自动化](automations.md) |
+
+## 架构决策记录（ADR）
 
 - [0001 数据库调度器](adr/0001-automation-scheduler-architecture.md)
 - [0002 无人值守治理](adr/0002-automation-unattended-governance.md)
-- [0003 遥测与回放](adr/0003-observability-and-replay.md)
+- [0003 原生 OTLP 遥测与检查点回放](adr/0003-observability-and-replay.md)
 - [0004 协作空间与多话题编排](adr/0004-collab-space-multi-agent-architecture.md)

@@ -14,14 +14,14 @@ Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话�
 
 | 能力 | 说明 |
 | --- | --- |
-| [多模型网关](docs/authentication-and-models.md) | 接入对话、向量和重排模型，支持跨实例限流、熔断与故障转移。 |
-| [会话与多 Agent 编排](docs/runs-and-sessions.md) | 持久化对话，支持排队、委派、转交、模型切换、步骤分叉与断线恢复。 |
+| [多模型网关](docs/providers-and-models.md) | 接入对话、向量和重排模型，支持跨实例限流、熔断与故障转移。 |
+| [会话与多 Agent 编排](docs/sessions-and-orchestration.md) | 持久化对话，支持排队、委派、转交、模型切换、步骤分叉与断线恢复。 |
 | [单人项目](docs/projects.md)与[协作空间](docs/spaces.md) | 跨会话共享资料，按话题并行工作，在任务面板跟进进度和审批。 |
-| [沙箱与工具](docs/sandbox-architecture-spec-261209.md) | 通过 bwrap 或 OpenSandbox 执行代码，加载技能、连接 MCP 并发布交付物。 |
+| [沙箱与工具](docs/sandbox-and-workspace.md) | 通过 bwrap 或 OpenSandbox 执行代码，加载技能、连接 MCP 并发布交付物。 |
 | [无人值守自动化](docs/automations.md) | 按时间或 Webhook 触发任务，管理写操作授权、失败熔断与站内通知。 |
 | [遥测](docs/configuration.md) | 通过 OTLP 发送追踪数据，可选用本地 Arize Phoenix 查看。 |
 
-架构与业务边界详见 [架构与核心业务](docs/architecture.md) 和 [Run、会话与实时恢复](docs/runs-and-sessions.md)。
+架构与业务边界详见 [架构与核心业务](docs/architecture.md) 和 [Run、会话与实时恢复](docs/sessions-and-orchestration.md)。
 
 ## 快速开始
 
@@ -102,8 +102,8 @@ flowchart LR
 | --- | --- |
 | 安装、开发与部署 | [部署手册](docs/deployment-guide.md) · [本地开发](docs/local-development.md) · [配置与运行限额](docs/configuration.md) |
 | 架构与核心业务 | [架构与核心业务](docs/architecture.md) |
-| 认证、模型与对话 | [认证、授权与模型配置](docs/authentication-and-models.md) · [Run、会话与实时恢复](docs/runs-and-sessions.md) |
-| 沙箱、技能、产物、工作区与自动化 | [独立沙箱与工具架构规范](docs/sandbox-architecture-spec-261209.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [单人项目工作区](docs/projects.md) · [多人多 Agent 协作空间](docs/spaces.md) · [Agent 自动化](docs/automations.md) |
+| 认证、模型与对话 | [认证、授权与模型配置](docs/providers-and-models.md) · [Run、会话与实时恢复](docs/sessions-and-orchestration.md) |
+| 沙箱、技能、产物、工作区与自动化 | [独立沙箱与工具架构规范](docs/sandbox-and-workspace.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [单人项目工作区](docs/projects.md) · [多人多 Agent 协作空间](docs/spaces.md) · [Agent 自动化](docs/automations.md) |
 | 测试与贡献 | [数据库迁移与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
 ## 使用边界

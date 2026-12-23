@@ -4,6 +4,26 @@
 
 私有文件上传、元数据查询、流式下载与删除接口以 [app/api/v2/artifacts.py](../app/api/v2/artifacts.py) 和 [app/schemas/artifact.py](../app/schemas/artifact.py) 为唯一真相源；6 个平铺领域模块位于 [app/services/artifacts/](../app/services/artifacts/)（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`），存储参数定义见 [app/core/config.py](../app/core/config.py)。
 
+```mermaid
+sequenceDiagram
+    participant C as "客户端 (nashu-aip / API)"
+    participant A as "FastAPI (app/api/v2/artifacts.py)"
+    participant DB as "PostgreSQL (配额锁与元数据)"
+    participant S3 as "纯 S3 对象存储"
+    participant W as "Worker / 沙箱"
+
+    C->>A: "POST /api/v2/artifacts/uploads/init"
+    A->>DB: "advisory lock 占位配额并写入 PENDING"
+    A-->>C: "201 upload_url (SigV4 PUT 预签名)"
+    C->>S3: "HTTP PUT 字节流直传"
+    C->>A: "POST /api/v2/artifacts/uploads/{id}/complete"
+    A->>S3: "HeadObject + 64 KiB 流式下载至 /tmp"
+    A->>DB: "校验 SHA-256 与魔数通过后原子转正 READY"
+    W->>S3: "按需只读水合至 /input/ 或读取 BinaryContent"
+    W->>S3: "present_files / /workspace/output/ 幂等发布交付物"
+    W->>DB: "写入 READY 记录与 ARTIFACT_PUBLISHED 事件"
+```
+
 ## 1. 纯 S3 私有对象存储、预签名两阶段直传与配额契约
 
 - **100% 纯 S3 对象存储（零本地持久化盘）**：[app/services/artifacts/blob.py](../app/services/artifacts/blob.py) 统一基于进程级池化 `boto3` 客户端（显式启用 SigV4 与 path-style 寻址）直连 S3 兼容对象存储（`docker/docker-compose.yml` 默认内置 Apache 2.0 协议的 **RustFS** `rustfs/rustfs:latest`，提供 `9000` S3 API 与 `9001` Web 控制台；生产可直接通过 `.env` 切换为企业外部 Ceph RGW / 华为云 OBS / 阿里云 OSS 等 S3 兼容服务）。所有文件正文按命名空间（`artifacts`、`sandbox_snapshots`）与随机 32 位十六进制 `storage_key` 存放，绝不按用户文件名建目录，也不把二进制正文写入消息表或 SSE。
@@ -11,9 +31,9 @@
   1. `POST /api/v2/artifacts/uploads/init`（`201`）：校验文件名/扩展名、单文件大小上限与所有者配额（PostgreSQL `pg_advisory_xact_lock` 串行扣减占位），写入 `UPLOAD/PENDING` 占位记录并返回短期 SigV4 预签名直传地址（`upload_url`、`method: "PUT"`、`headers`、`expires_at`、`max_bytes`）。预签名有效期由 `ARTIFACT_UPLOAD_PRESIGN_TTL_SECONDS` 控制（默认 900 秒），对外域名由 `ARTIFACT_S3_PUBLIC_ENDPOINT_URL` 控制（留空时回退当前请求 origin 或内部 endpoint）。
   2. 客户端携带返回 `headers` 直接向 `upload_url` 发起 `PUT` 直传字节流至对象存储，彻底绕开 API 进程内存与反向代理请求体瓶颈，天然适配多实例水平扩容。
   3. `POST /api/v2/artifacts/uploads/{artifact_id}/complete`（`200`）：执行 `HeadObject` 检查并按 64 KiB 流式下载至容器 `/tmp` 磁盘卷计算 SHA-256 与魔数/格式深度校验（完成后在 `finally` 中立即删除临时文件）。校验通过后原子转正为 `READY`（幂等重复调用直接返回已就绪元数据）；若校验失败（坏魔数、空文件、实际大小越限或配额不足），自动标记记录为 `DELETED` 并删除 S3 未提交对象。
-  4. 项目工作区与协作空间均复用上述私有上传链路，上传就绪后再通过 `POST /api/v2/projects/{project_id}/files` 或 `POST /api/v2/spaces/{space_id}/files` 批量绑定 `artifact_ids`（单次上限 `MAX_UPLOAD_FILES = 20`）；旧 multipart 入口 `POST /api/v2/artifacts` 及 `/files/upload` 已移除。
+  4. 项目工作区与协作空间均复用上述私有上传链路，上传就绪后再通过 `POST /api/v2/projects/{project_id}/files` 或 `POST /api/v2/spaces/{space_id}/files` 批量绑定 `artifact_ids`（单次上限 `MAX_UPLOAD_FILES = 20`）。
 - **自动建桶与 Bucket CORS 自动配置**：`ensure_s3_bucket` 与 `ensure_s3_bucket_cors` 在容器启动预检（`docker/preflight.py`）时幂等检查并自动创建配置的 `ARTIFACT_S3_BUCKET`，同时按 `ALLOW_ORIGINS` 幂等下发桶级 CORS 规则（允许 `PUT` / `GET` / `HEAD`、放行全部请求头并暴露 `ETag` 响应头，缓存 3600 秒；若外部托管 S3 不支持或无权配置 CORS 则记录告警不阻断启动）。
-- **L1 派生缓存与单次流式读取**：[app/services/artifacts/derived.py](../app/services/artifacts/derived.py) 维护进程内字节预算 LRU（L1，已移除 S3 `derived/` L2 派生缓存）：未命中时经单次流式 `read_blob`（256 KiB 分块边读边校验大小与 SHA-256 并缓存 ETag）读取，命中前经 `verify_blob_integrity`（S3 `HeadObject` ETag 快路径）检出同长篡改。
+- **L1 派生缓存与单次流式读取**：[app/services/artifacts/derived.py](../app/services/artifacts/derived.py) 维护进程内字节预算 LRU（L1）：未命中时经单次流式 `read_blob`（256 KiB 分块边读边校验大小与 SHA-256 并缓存 ETag）读取，命中前经 `verify_blob_integrity`（S3 `HeadObject` ETag 快路径）检出同长篡改。
 - **配额与过期回收（SSOT）**：单次附件/绑定文件数上限统一由 `MAX_UPLOAD_FILES = 20` 定义并通过 `GET /api/v2/platform/runtime-limits` 下发；按所有者强校验普通文档单文件上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 100 MiB）、图片单文件上限（`ARTIFACT_IMAGE_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 10 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 5000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）。独立 Worker 定时运维任务 `prune_artifacts` 既回收到期正式文件与各命名空间孤儿对象，也自动清理超时未完成的 `UPLOAD/PENDING` 占位记录及其 S3 残留对象。
 - **授权流式读取**：
   - `GET /api/v2/artifacts/{artifact_id}/content` 逐次复核所有权、状态与有效期，支持 `Range`（`206 Partial Content`）、`ETag`（`304 Not Modified`）与 `disposition=attachment|inline`，响应设置 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`；仅 `SAFE_INLINE_MEDIA_TYPES`（PDF/安全图片/纯文本/JSON/YAML/CSV）允许 `inline`，`.html`/`.svg`/压缩包与未知二进制一律强制降级为 `attachment` 防止存储型 XSS。

@@ -4,6 +4,17 @@
 
 Skill 接口契约与字段校验以 [app/api/v2/skills.py](../app/api/v2/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；4 个平铺领域模块位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
 
+```mermaid
+flowchart LR
+    ZIP["标准 Skill ZIP (SKILL.md + references/scripts/assets)"] --> SEC["parse_skill_zip 纵深安全校验 (防炸弹/符号链接/穿越)"]
+    SEC --> S3["S3 不可变版本存储 (v1..vN) + SHA-256 本地缓存"]
+    S3 --> VER["O(1) current_version 回滚与 Agent 绑定升级"]
+    VER -->|"启用沙箱 (主路径)"| MNT["只读水合 /skills/<name>/ (operator 级)"]
+    VER -->|"无沙箱回退"| MEM["_MountedSkillPackagesBackend 只读视图"]
+    MNT --> HAR["pydantic_ai_harness.Skills 渐进披露"]
+    MEM --> HAR
+```
+
 ## 1. 不可变标准 ZIP 包仓库
 
 - **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 与可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附带 `references/`、`scripts/` 与 `assets/`。导入解包支持最多 5 层单一外层包裹目录自动剥离直至命中 `SKILL.md`，并自动忽略 `__MACOSX`、`__pycache__`、`*.pyc`、`*.pyo`、`.DS_Store`、`._*`、`Thumbs.db`、`desktop.ini` 等系统与编译缓存杂项；落盘后统一重打包为单根 `<skill-name>/SKILL.md`。可通过 `GET /api/v2/skills/template` 下载入门模板 ZIP。

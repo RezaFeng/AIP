@@ -75,7 +75,7 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d
 docker compose --env-file .env -f docker/docker-compose.yml ps
 ```
 
-启动顺序：`db` 与 `rustfs` 健康 -> `migrate` 执行预检（自动确保 S3 桶存在）并运行 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）后退出 0 -> `redis` 健康 -> `api` 与 `worker` 就绪。RustFS 默认同时在 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web Console）提供服务。
+启动顺序：`db` 与 `rustfs` 健康 -> `migrate` 执行预检（自动确保 S3 桶存在）并运行 `alembic upgrade head`（Alembic 线性迁移链 `001`..`026`）后退出 0 -> `redis` 健康 -> `api` 与 `worker` 就绪。RustFS 默认同时在 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web Console）提供服务。
 
 ## 3. 创建首位管理员
 
@@ -125,7 +125,7 @@ docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up
 
 开启 `--profile sandbox` 时，Compose 会自动创建独立的自定义桥接网络 `y-point-sandbox`（可通过 `YPOINT_SANDBOX_NETWORK` 覆盖，默认 `enable_icc=false`）。沙箱默认配置 `SANDBOX_NETWORK_DENY_DEFAULT=False`，接入 `y-point-sandbox` 后经 Docker 内嵌 DNS `127.0.0.11` 继承宿主机 DNS 与出网策略，同时与 `backend` 内部服务及沙箱间横向直连隔离；如需严格断网隔离，请在 `.env` 中设置 `SANDBOX_NETWORK_DENY_DEFAULT=True` 并将 `opensandbox.toml` 的 `[docker].network_mode` 改回 `"bridge"`（OpenSandbox 1.3.0 的 egress sidecar 仅支持 `"bridge"` 模式）。
 
-业务容器 `api` 与 `worker` 始终不挂载宿主 `/var/run/docker.sock`、不安装 `docker-cli`，控制面/数据面分离设计详见 [独立沙箱与工具架构规范](sandbox-architecture-spec-261209.md)。
+业务容器 `api` 与 `worker` 始终不挂载宿主 `/var/run/docker.sock`、不安装 `docker-cli`，控制面/数据面分离设计详见 [沙箱与工作区架构](sandbox-and-workspace.md)。
 
 ### 启用离线 Arize Phoenix 遥测（`--profile observability`）
 

@@ -6,6 +6,20 @@
 
 核心决策记录见 [ADR-0001](adr/0001-automation-scheduler-architecture.md) 与 [ADR-0002](adr/0002-automation-unattended-governance.md)。
 
+```mermaid
+flowchart LR
+    T1["once / cron / interval (Leader 定时扫表)"] --> SLOT["(automation_id, slot_key) v1 幂等去重"]
+    T2["Inbound Webhook (Token / HMAC v2)"] --> SLOT
+    SLOT --> GOV["无人值守治理 (剥离 AskUser)"]
+    GOV --> P1["wait_approval (Standing Grant 常驻放行)"]
+    GOV --> P2["deny_unapproved (拒绝未放行写操作)"]
+    GOV --> P3["auto_approve (仍受 force_approval 约束)"]
+    P1 --> RUN["AgentRun (fresh / reuse 专属会话)"]
+    P2 --> RUN
+    P3 --> RUN
+    RUN --> OUT["站内收件箱 / 空间时间线播报"]
+```
+
 ## 1. 模块边界
 
 - `app/models/automation.py`：持久化 `yp_automation` 与 `yp_automation_dispatch` 表（仅 `app/services/automations/` 与 `app/models/` 可访问）。

@@ -38,7 +38,7 @@ cp .env.example .env
 
 ## 3. 初始化数据库与管理员
 
-应用单一基线迁移（`migrations/versions/001_initial.py`）并创建首位管理员（已有管理员时跳过第二条命令）：
+应用 Alembic 线性迁移链（`migrations/versions/001_initial.py` 至 `migrations/versions/026_child_output_files.py`）并创建首位管理员（已有管理员时跳过第二条命令）：
 
 ```bash
 uv run alembic upgrade head

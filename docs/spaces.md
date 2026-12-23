@@ -1,8 +1,27 @@
 # 多人协作空间
 
-[文档总览](README.md) · [架构决策](adr/0004-collab-space-multi-agent-architecture.md) · [运行与委派](runs-and-sessions.md)
+[文档总览](README.md) · [架构决策](adr/0004-collab-space-multi-agent-architecture.md) · [会话与多 Agent 编排](sessions-and-orchestration.md)
 
 成员共享时间线、任务面板和群文件。每个话题使用独立会话，同一话题按线程排队。个人会话列表不展示空间话题。
+
+```mermaid
+sequenceDiagram
+    participant M as "空间成员"
+    participant API as "post_space_message (timeline.py)"
+    participant DB as "PostgreSQL (yp_collab_message / Run)"
+    participant W as "Worker (space_routing 作业池)"
+    participant R as "Router 模型"
+    participant BB as "SpaceBlackboardSnapshot & SSE"
+
+    M->>API: "发言 (mention_* / 引用 / 普通讨论)"
+    API->>DB: "写事务分配 seq，派发确定性目标"
+    API->>DB: "不确定目标写 routing_state=pending"
+    API-->>M: "201 消息已持久化"
+    W->>DB: "FOR UPDATE SKIP LOCKED 认领pending路由"
+    W->>R: "锁外调用路由模型判断话题归属/环境响应"
+    W->>DB: "CAS 复核未撤回并幂等 launch_space_task_run"
+    W->>BB: "更新 topic_digest_json 与发布 blackboard.updated"
+```
 
 ## 发言与路由
 
