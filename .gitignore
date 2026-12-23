@@ -245,3 +245,10 @@ __marimo__/
 /AGENTS.md
 /.tmp/
 /graphify-out/
+
+# Frontend workspace (web/)
+web/node_modules/
+web/dist/
+web/.vite/
+web/*.local
+web/public/file-viewer/
