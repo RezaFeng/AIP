@@ -330,6 +330,12 @@ function DesktopWorkspaceDrawerInner({
   const latestWidthRef = useRef(width);
 
   const reduce = useShouldReduceMotion();
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [entering, setEntering] = useState(false);
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    setEntering(open && !reduce);
+  }
   const enter = useTempoTransition(motionTransition.sheet);
   const leave = useTempoTransition(motionTransition.dismiss);
   const fade = useTempoTransition(motionTransition.fade);
@@ -380,15 +386,21 @@ function DesktopWorkspaceDrawerInner({
           key={panelId}
           data-slot="workspace-drawer-panel"
           style={{ width }}
-          initial={{ opacity: 0, x: hiddenX }}
+          initial={{ opacity: reduce ? 0 : 1, x: hiddenX }}
           animate={{ opacity: 1, x: 0 }}
           exit={{
-            opacity: 0,
+            opacity: reduce ? 0 : 1,
             x: hiddenX,
             transition: dragging ? instant : reduce ? fade : leave,
           }}
           transition={dragging ? instant : reduce ? fade : enter}
-          className="relative z-20 flex h-full shrink-0 overflow-hidden border-l border-border bg-background will-change-transform"
+          onAnimationComplete={() => {
+            if (entering && open) setEntering(false);
+          }}
+          className={cn(
+            'z-20 flex h-full shrink-0 overflow-hidden border-l border-border bg-background',
+            entering ? 'absolute inset-y-0 right-0 shadow-[var(--nw-drawer-shadow)]' : 'relative',
+          )}
         >
           <div
             role="separator"

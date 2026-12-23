@@ -179,7 +179,7 @@ export function ConversationList() {
           initial={false}
           animate={{ x: isCollab ? '-50%' : '0%' }}
           transition={reduce ? motionTransition.instant : trackTransition}
-          className="flex h-full w-[200%] will-change-transform"
+          className="flex h-full w-[200%]"
         >
           <div
             aria-hidden={isCollab || undefined}

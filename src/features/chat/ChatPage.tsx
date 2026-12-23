@@ -257,6 +257,12 @@ function DesktopConversationsDrawerInner({
   const latestWidthRef = useRef(width);
 
   const reduce = useShouldReduceMotion();
+  const [prevHidden, setPrevHidden] = useState(hidden);
+  const [entering, setEntering] = useState(false);
+  if (prevHidden !== hidden) {
+    setPrevHidden(hidden);
+    setEntering(!hidden && !reduce);
+  }
   const enter = useTempoTransition(motionTransition.sheet);
   const leave = useTempoTransition(motionTransition.dismiss);
   const fade = useTempoTransition(motionTransition.fade);
@@ -300,28 +306,35 @@ function DesktopConversationsDrawerInner({
     onWidthCommit(next);
   };
 
+  const floating = hidden || entering;
+
   return (
     <>
-      {/* 宽度占位单次切换（不逐帧动画 width），仅对滑块做纯 GPU transform 平移，避免右侧展开思考过程时逐帧重排 */}
+      {/* 滑入/滑出阶段浮层纯 GPU transform 平移，落地后单次并排停靠，无白边空洞也不触发主区逐帧重排 */}
       <div
         data-slot="conversations-panel"
         aria-hidden={hidden || undefined}
         inert={hidden || undefined}
-        style={{ width: hidden ? 0 : width }}
+        style={{ width: floating ? 0 : width }}
         className="relative h-full shrink-0"
       >
         <motion.div
           style={{ width }}
           initial={false}
           animate={{
-            opacity: hidden ? 0 : 1,
+            opacity: hidden && reduce ? 0 : 1,
             x: hidden ? hiddenX : 0,
           }}
           transition={dragging ? instant : reduce ? fade : hidden ? leave : enter}
+          onAnimationComplete={() => {
+            if (entering && !hidden) setEntering(false);
+          }}
           className={
             hidden
-              ? 'pointer-events-none absolute inset-y-0 left-0 z-20 h-full will-change-transform'
-              : 'relative z-20 h-full will-change-transform'
+              ? 'pointer-events-none absolute inset-y-0 left-0 z-20 h-full shadow-[var(--nw-drawer-shadow)]'
+              : entering
+                ? 'absolute inset-y-0 left-0 z-20 h-full shadow-[var(--nw-drawer-shadow)]'
+                : 'relative z-20 h-full'
           }
         >
           <ConversationList />
