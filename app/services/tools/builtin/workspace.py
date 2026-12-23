@@ -62,6 +62,10 @@ _C = _sm.SandboxExecutionConstraints
 READONLY_INPUT_ERROR = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
 READONLY_SKILLS_ERROR = "/skills 为只读技能包目录，请将生成或修改后的文件写入 /workspace"
 WORKSPACE_OUTPUT_DIR, MAX_AUTO_PUBLISH_DELIVERABLES = "/workspace/output", 20
+_PRESENT_FILES_DESCRIPTION = (
+    "将已生成的文件发布给用户下载。多个相关文件可一次提交，主文件放在首位。"
+    "只提交需要交付给用户的文件，跳过临时文件和中间产物。返回已发布的文件和发布失败的原因。"
+)
 _WORKSPACE_ALLOWED_PATTERNS = ("workspace", "workspace/**", "input", "input/**", "skills", "skills/**")
 _WORKSPACE_READONLY_PATTERNS = ("input", "input/**", "skills", "skills/**", "**/.pydantic-ai-harness/**")
 _FS_ENTRIES = tuple(
@@ -77,7 +81,7 @@ _FS_ENTRIES = tuple(
         ("create_directory", "创建工作区目录", "在会话沙箱 /workspace 内创建目录"),
         ("delete_workspace_file", "删除工作区文件", "删除会话沙箱 /workspace 中的指定文件（拒绝操作只读 /input 与 /skills）"),
         ("move_workspace_file", "移动工作区文件", "在会话沙箱 /workspace 内移动或重命名指定文件（拒绝操作只读 /input 与 /skills）"),
-        ("present_files", "发布交付文件", "将 /workspace 中指定的一个或多个最终成果文件立即发布为用户可下载交付物"),
+        ("present_files", "发布交付文件", _PRESENT_FILES_DESCRIPTION),
     )
 )
 _NATIVE_FS_TOOL_NAMES = tuple(e.model_name for e in _FS_ENTRIES[:8])
@@ -619,7 +623,7 @@ class _MoveWorkspaceFileArgs(BaseModel):
 
 
 class _PresentFilesArgs(BaseModel):
-    paths: list[str] = Field(min_length=1, max_length=MAX_AUTO_PUBLISH_DELIVERABLES, description="待发布给用户下载的文件路径列表（每次最多 20 个）")
+    paths: list[str] = Field(min_length=1, max_length=MAX_AUTO_PUBLISH_DELIVERABLES, description="/workspace 下的文件路径列表，支持绝对路径和相对路径。")
 
 
 async def _run_ws_op(
@@ -773,7 +777,7 @@ def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.Sandb
 
     return _tb.make_native_tool(
         name="present_files",
-        description="按任务 delivery_checks 验收并发布 /workspace 最终文件。返回实测页数或文本汉字数，缺少页数时不可用字数估算代替实测。",
+        description=_PRESENT_FILES_DESCRIPTION,
         handler=present_files,
         args_model=_PresentFilesArgs,
         base_context=context,
