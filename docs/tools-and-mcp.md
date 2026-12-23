@@ -1,82 +1,79 @@
-# 工具装配与 MCP 治理
+# 工具装配与 MCP
 
-[文档总览](README.md) · [总体架构](architecture.md) · [认证、权限与治理](auth-and-governance.md) · [共享 MCP 鉴权协议](mcp-authentication.md)
+[文档总览](README.md) · [认证、权限与治理](auth-and-governance.md) · [共享 MCP 鉴权](mcp-authentication.md)
 
-工具域（[app/services/tools/](../app/services/tools/)）与 MCP 域（[app/services/mcp/](../app/services/mcp/)）负责多源工具动态装配、CJK 延迟工具搜索、副作用操作台账、三级并发控制以及 Streamable HTTP 远端 MCP 权限治理。MCP 管理接口见 [app/api/v2/mcp_connections.py](../app/api/v2/mcp_connections.py)。
+让大模型直接调用外部写接口风险很高：可能重复扣款、被敏感返回值污染日志、或者一个几百 KB 的查询结果把上下文直接塞满。Loom 让每一次工具调用都走同一条受控管道，先检查权限和并发，再记账本、执行、脱敏并按需把超大结果转存成文件。
 
-## 受控工具调用与副作用操作台账
+## 一次工具调用经过哪些关卡
 
 ```mermaid
 sequenceDiagram
-    participant M as "Harness 模型步"
-    participant G as "ToolGovernanceCapability"
-    participant A as "authorize_tool_dispatch"
-    participant L as "Redis ZSET 三级并发锁"
-    participant B as "根任务预算与 操作台账"
-    participant H as "Tool Handler / 远端 MCP"
+    participant M as "模型发起工具调用"
+    participant G as "权限与策略检查"
+    participant L as "三级并发锁 (Redis)"
+    participant T as "工具操作账本"
+    participant E as "本地工具或远端 MCP"
     participant S as "S3 溢出转存"
 
-    M->>G: "发起 ToolCallPart"
-    G->>A: "校验最新政策事实与能力交集"
-    alt "需人工审批"
-        A-->>G: "REQUIRE_APPROVAL"
-        G-->>M: "持久化 action + RunInterrupt 挂起"
-    else "拒绝 / 只读拦截"
-        A-->>G: "DENY"
-        G-->>M: "返回结构化拒答 JSON"
+    M->>G: "请求调用工具与参数"
+    alt "需要人工审批"
+        G-->>M: "记账并挂起，展示审批卡片"
+    else "被拒绝或处于只读档位"
+        G-->>M: "直接返回拒绝说明"
     else "允许执行"
-        G->>L: "获取 GLOBAL=32 / USER=8 / RUN=4 租约"
-        G->>B: "预留根预算并写入 loom_run_tool_action (dispatching)"
-        G->>H: "执行工具 (含 effective_tool_timeout)"
-        H-->>G: "原始返回 / 异常"
-        G->>B: "结算操作台账 (succeeded / failed / unknown)"
+        G->>L: "获取全局 32 / 用户 8 / 运行 4 租约"
+        G->>T: "写入 dispatching 并预留预算"
+        G->>E: "带超时执行工具"
+        E-->>G: "返回结果或错误"
+        G->>T: "结算状态: succeeded / failed / unknown"
         G->>L: "释放并发租约"
         opt "结果超过 10,000 tokens"
-            G->>S: "溢出转存为文件并回传摘要与路径"
+            G->>S: "转存为文件，只回传摘要与路径"
         end
-        G-->>M: "脱敏后 ToolReturnPart"
+        G-->>M: "脱敏后交还模型"
     end
 ```
 
-- **操作台账状态机**：[app/services/tools/invocation.py](../app/services/tools/invocation.py) 在 `loom_run_tool_action` 中记录每次工具调用的状态（`prepared`、`waiting_approval`、`authorized`、`rejected`、`dispatching`、`succeeded`、`failed`、`unknown`）与失败处置语义（`not_sent`、`remote_persistent_failure`、`uncertain`），支撑崩溃恢复判定、批处理幂等去重与审计追溯。
-- **敏感脱敏与大结果溢出**：[app/services/tools/definitions.py](../app/services/tools/definitions.py) 在落盘事件预览与返回上下文前对敏感键名执行脱敏（`redact_sensitive_value`）；超长工具输出按阈值自动溢出转存为受控文件，避免单次大返回撑爆上下文窗口。
+- **先记账再执行**：每次调用都会在 `loom_run_tool_action` 记录状态（`prepared`、`waiting_approval`、`authorized`、`rejected`、`dispatching`、`succeeded`、`failed`、`unknown`）和失败原因。崩溃恢复时能分清“根本没发出去”“对方明确拒绝”还是“结果不明”，不会盲目重复执行有副作用的操作。
+- **敏感脱敏与大结果转存**：写入事件预览和回传模型前会自动脱敏密钥字段；超过 `10,000` tokens 的返回会存成文件，避免撑爆对话窗口。
 
-## 内置与领域 ToolSource 目录
+## 内置与业务工具来源
 
-运行装配阶段通过 [app/services/tools/bindings.py](../app/services/tools/bindings.py) 聚合所有已注册的 `ToolSource` 插件：
+运行时会按当前场景动态装配下列工具，没开启的能力不暴露给模型：
 
-| ToolSource | 所在模块 | 挂载条件与能力 |
+| 工具来源 | 什么时候挂载 | 提供什么能力 |
 | --- | --- | --- |
-| `CodeExecutionToolSource` | [app/services/tools/builtin/code_execution.py](../app/services/tools/builtin/code_execution.py) | 启用沙箱时挂载无状态 `execute_python` / `run_command` |
-| `WorkspaceToolSource` | [app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) | 挂载 `/workspace` 读写、`present_files` 显式交付与删除工具 |
-| `_NativePlanningToolSource` | [app/services/tools/execution.py](../app/services/tools/execution.py) | 提供多步计划清单读写（`RunPlanStore`） |
-| `_NativeAskUserToolSource` | [app/services/tools/execution.py](../app/services/tools/execution.py) | 交互式运行开放 `ask_user_question`；自动化无头运行自动剥离 |
-| `SkillToolSource` | [app/services/skills/tool_source.py](../app/services/skills/tool_source.py) | 仅本轮挂载 Skill 时按需激活原生 `pydantic_ai_harness.Skills` |
-| `McpToolSource` | [app/services/mcp/tool_source.py](../app/services/mcp/tool_source.py) | 挂载获授权且健康的远端 MCP 工具（支持 CJK 延迟检索） |
-| `DelegationToolSource` | [app/services/sessions/delegation.py](../app/services/sessions/delegation.py) | 授权且未耗尽委派深度时挂载子代理委派、等待、追问与取消工具 |
-| `WorkspaceTaskToolSource` | [app/services/sessions/delegation.py](../app/services/sessions/delegation.py) | 向个人项目/默认工作区主控或群助手开放台前任务看板工具 |
-| `HandoffToolSource` | [app/services/sessions/delegation.py](../app/services/sessions/delegation.py) | 支持专职 Agent 同伴转交并迁移在途监督树 |
-| `ProjectToolSource` | [app/services/projects/tool_source.py](../app/services/projects/tool_source.py) | 仅项目内交互式主运行开放指令更新与文件置顶（人工审批） |
-| `AutomationToolSource` | [app/services/automations/tool_source.py](../app/services/automations/tool_source.py) | 仅交互式主运行开放自动化管理（防递归；环境感知仅只读） |
-| `MemoryToolSource` | [app/services/memory/tool_source.py](../app/services/memory/tool_source.py) | 提供 `search_memory`（只读）与受策略门禁约束的 `save_memory` |
+| 代码执行 | 启用沙箱 | 无状态 Python 与 Shell 命令执行 |
+| 工作区文件 | 启用工作区 | `/workspace` 读写、`present_files` 发布与删除 |
+| 计划清单 | 常规运行 | 多步任务计划维护 |
+| 向用户提问 | 仅交互运行 | 主动向人提问（无人值守自动化自动去掉） |
+| 技能包 | 本轮挂载了 Skill | 按需读取 `SKILL.md` 和参考文件 |
+| 远端 MCP | 有授权且健康的连接 | 远端工具，支持中文关键词延迟检索 |
+| 子代理委派 | 允许委派且未达深度上限 | 派发、等待、追问、取消子任务 |
+| 任务看板 | 项目、默认工作区或群助手 | 创建和管理公开可见的任务会话 |
+| 同伴转交 | 支持转交的专职场景 | 把任务和在途子任务移交给其他 Agent |
+| 项目工具 | 项目内交互主运行 | 更新项目指令、置顶文件（需审批） |
+| 自动化工具 | 交互主运行 | 管理定时/Webhook 任务（环境感知模式仅只读） |
+| 长期记忆 | 开启记忆 | `search_memory` 检索与受策略约束的 `save_memory` |
 
-## MCP Streamable HTTP 运行时治理
+## 远端 MCP 怎么管控读写权限
 
 ```mermaid
 flowchart TD
-    CONN["MCP 连接 (Streamable HTTP)"] --> MODE["tool_schema_mode: static / dynamic (hash 复核)"]
-    MODE --> HINT["readOnlyHint 分类 (未声明或 false 一律视为 write)"]
-    HINT --> TIER["四层档位单调收窄"]
-    TIER --> L1["Connection 档位上限"]
-    L1 --> L2["ResourceGrant 授权"]
-    L2 --> L3["AgentBinding 覆盖"]
-    L3 --> L4["CollabSpace / ambient 档位"]
-    L4 --> EFF["生效档位: read_only < controlled_write < auto_approve"]
-    EFF -->|"read_only"| RO["工具保持可见；写操作执行层直接拒绝"]
-    EFF -->|"controlled_write"| CW["只读放行；写操作挂起人工审批"]
-    EFF -->|"auto_approve"| AA["读写放行 (仍受 force_approval 约束)"]
+    C["Streamable HTTP 远端 MCP"] --> M["校验工具 Schema 哈希 (static / dynamic)"]
+    M --> H["按 readOnlyHint 划分读写 (未声明一律按写处理)"]
+    H --> T["四层权限取最低: 连接 ∩ 授权 ∩ Agent 绑定 ∩ 空间"]
+    T -->|"read_only"| RO["工具可见；写调用在执行前直接拒绝"]
+    T -->|"controlled_write"| CW["只读放行；写调用必须人工审批"]
+    T -->|"auto_approve"| AA["读写放行 (仍受部署级强制审批约束)"]
 ```
 
-- **Schema 漂移保护**：`static` 模式下运行期校验远端工具快照 `compute_mcp_schema_hash`；`dynamic` 模式按需实时同步并仍受工具数量与字节限额约束（默认 128 个 / 256 KiB）。
-- **个人隔离与静态共享守卫**：[app/services/mcp/policy.py](../app/services/mcp/policy.py) 区分 `per-user` 隔离连接与纯静态共享连接；非所有者调用纯静态共享连接的写工具时自动附加 `untrusted_shared_tool` 强制人工审批约束，而 `per-user` 连接始终透传真实触发人身份并遵循四层档位收窄。
-- **外部接入协议**：`v2` HMAC 签名canonical 格式、测试向量、发现/运行隔离与 `/bindings/*` 个人绑定接口规范详见 [共享 MCP 鉴权与身份协议](mcp-authentication.md)。
+Loom 只支持 Streamable HTTP 传输。如果是大家共用静态密钥的纯共享连接，非所有者调用写工具时会自动要求人工审批；而启用了 `per-user` 身份透传或个人绑定的连接，始终带着真实触发人的签名身份请求远端，直接按四层档位管控。接入规范见 [共享 MCP 鉴权](mcp-authentication.md)。
+
+## 源码与配置速查
+
+- 路由：[app/api/v2/mcp_connections.py](../app/api/v2/mcp_connections.py)
+- 工具模块：[app/services/tools/](../app/services/tools/)（`definitions.py`、`bindings.py`、`invocation.py`、`execution.py`、`builtin/`）
+- MCP 模块：[app/services/mcp/](../app/services/mcp/)（`connections.py`、`client.py`、`bindings.py`、`policy.py`、`tool_source.py`）
+- 主要表：`loom_run_tool_action`、`loom_mcp_connection`、`loom_mcp_connection_tool`、`loom_mcp_user_credential`、`loom_run_mcp_tool`
+- 常用配置：`TOOL_CALL_GLOBAL_LIMIT`（`32`）、`TOOL_CALL_USER_LIMIT`（`8`）、`TOOL_CALL_RUN_LIMIT`（`4`）、`MCP_TOOL_SCHEMA_MODE`（`static`）、`MCP_FORCE_APPROVAL`、`MCP_RESULT_MAX_BYTES`

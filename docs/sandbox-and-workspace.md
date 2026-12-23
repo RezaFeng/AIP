@@ -1,45 +1,47 @@
-# 沙箱与工作区架构
+# 沙箱与工作区
 
-[文档总览](README.md) · [总体架构](architecture.md) · [部署手册](deployment-guide.md) · [文件存储与附件](artifacts.md)
+[文档总览](README.md) · [部署手册](deployment-guide.md) · [文件存储](artifacts.md)
 
-沙箱域（[app/services/sandbox/](../app/services/sandbox/)）采用**控制面/数据面分离**与**算存彻底解耦**设计，在隔离执行环境中运行 Python 与 Shell 命令，并通过流式 S3 工作区快照支撑跨 Worker 恢复。镜像定义见 [docker/Dockerfile.code-sandbox](../docker/Dockerfile.code-sandbox)，容器内安全文件助手见 [sandbox/loom_fs.py](../sandbox/loom_fs.py)。
+让 Agent 跑 Python 和 Shell 命令时，如果直接把宿主机的 `docker.sock` 挂进业务容器，权限风险太大；但如果把工作区绑死在某一台 Worker 的磁盘上，下次任务换到另一台机器恢复时文件就全丢了。Loom 把计算后端和文件存储彻底分开：业务容器不碰 `docker.sock`，空闲工作区打包存入 S3，任意节点都能随时拉起恢复。
 
-## 控制面与双计算后端拓扑
+## 控制面与两种计算后端
 
 ```mermaid
 flowchart TD
-    WRK["独立 Worker (无 docker.sock, 无 docker-cli)"] --> CB["ComputeBackend 抽象 (compute.py)"]
-    CB -->|"SANDBOX_BACKEND=opensandbox / auto"| OS["OpenSandboxBackend (backends/opensandbox.py)"]
-    CB -->|"SANDBOX_BACKEND=bwrap / auto"| BW["LocalBwrapBackend (backends/bwrap.py)"]
-    OS --> CTL["OpenSandbox 控制面 (:8090)"]
-    CTL --> NET["隔离桥接网络 loom-sandbox (enable_icc=false)"]
-    NET --> POOL["无持久卷预热容器池 (loom-code-sandbox:1)"]
-    BW --> NS["Linux bubblewrap (user / pid / ipc / net 命名空间)"]
-    WRK <-->|"流式 tar.gz 快照"| S3["纯 S3 对象存储 (sandbox_snapshots/)"]
-    POOL -.->|"stdin/stdout 文件助手 loom_fs.py"| WRK
+    W["独立 Worker (无 docker.sock, 无 docker-cli)"] --> B{"选择沙箱后端 (auto)"}
+    B -->|"容器部署"| OS["OpenSandbox 控制面 (:8090)"]
+    OS --> NET["隔离桥接网络 loom-sandbox (禁容器间直连)"]
+    NET --> POOL["无持久卷预热容器池"]
+    B -->|"Linux 本机无 Docker"| BW["bubblewrap (user / pid / ipc / net 隔离)"]
+    W <-->|"空闲休眠与恢复 (tar.gz)"| S3["纯 S3 对象存储"]
 ```
 
-- **后端自动选择**：[app/services/sandbox/lifecycle.py](../app/services/sandbox/lifecycle.py) 支持 `opensandbox`（容器部署推荐）、`bwrap`（Linux 本地无 Docker 隔离）与 `auto`（优先 OpenSandbox，其次本地 `bwrap`）。业务容器 `api` 与 `worker` 全程不挂载宿主机 `docker.sock`、不安装 `docker-cli`。
-- **网络隔离边界**：Compose `--profile sandbox` 创建自定义桥接网络 `loom-sandbox`（`enable_icc=false`），隔离沙箱间横向直连与对内部 `backend` 服务的访问；启用 `SANDBOX_NETWORK_DENY_DEFAULT=True` 时可进一步切断默认出网。
-- **预热池与无状态 Python**：每次 `execute_python` 以独立无状态进程执行，不跨调用泄漏全局变量；会话级连续性统一通过 `/workspace/` 文件持久化与 S3 休眠快照实现。
+- **默认自动选择**：配置 `SANDBOX_BACKEND=auto` 时优先连 OpenSandbox，连不上或本地开发时回退到 Linux `bubblewrap`。
+- **网络隔离**：Docker Compose `--profile sandbox` 创建独立的 `loom-sandbox` 网络（`enable_icc=false`），沙箱之间以及沙箱到内部后端服务都不能直连。需要完全断网时设置 `SANDBOX_NETWORK_DENY_DEFAULT=True`。
+- **无状态 Python**：每次 `execute_python` 都起独立进程，不残留上一次的全局变量；跨调用要留东西统一写进 `/workspace/`。
 
-## 虚拟挂载层级与算力档位
+## 挂载目录与资源档位
 
 ```mermaid
 flowchart LR
-    SK["/skills/<name>/ (operator 只读, 不占配额)"] --> INST["沙箱实例 (MountPlan)"]
-    IN["/input/ (附件 + 项目/群共享文件, 默认上限 50 MiB)"] --> INST
-    WS["/workspace/ (可写工作区, 1 GiB / 5000 文件)"] --> INST
-    INST --> TIER{"输入体量 >= 5 MiB?"}
-    TIER -->|"否"| STD["standard: 2.0C / 2048 MiB"]
-    TIER -->|"是"| HVY["heavy: 4.0C / 4096 MiB"]
-    STD --> PROM["present_files 或 /workspace/output/ 自动发布"]
-    HVY --> PROM
-    PROM --> SUB["隔离子代理命名空间: output/subagents/<id[:8]>/"]
-    SUB --> ART["正式交付物 (ArtifactState.READY)"]
+    SK["/skills/<name>/ (只读技能，不占配额)"] --> BOX["隔离沙箱实例"]
+    IN["/input/ (附件与共享文件，默认上限 50 MiB)"] --> BOX
+    WS["/workspace/ (可写目录，1 GiB / 5,000 文件)"] --> BOX
+    BOX --> TIER{"输入 >= 5 MiB?"}
+    TIER -->|"否"| STD["standard: 2C / 2 GiB"]
+    TIER -->|"是"| HVY["heavy: 4C / 4 GiB"]
+    STD --> PUB["present_files 或 /workspace/output/ 自动发布"]
+    HVY --> PUB
+    PUB --> OUT["子任务隔离路径: output/subagents/<id>/"]
 ```
 
-- **安全构建身份与策略收窄重建**：[app/services/sandbox/mounts.py](../app/services/sandbox/mounts.py) 定义 `ProvisioningIdentity` 与 `MountPlan`。算力上限按 `平台上限 ∩ 租户配额 ∩ 主体/委托能力 ∩ narrow_code_sandbox_settings` 逐层收窄；当复用实例的资源规格或网络策略高于当前收窄契约时，强制销毁重建而非带病复用。
-- **路径与配额守卫**：[app/services/sandbox/storage.py](../app/services/sandbox/storage.py) 与 [app/services/sandbox/workspace.py](../app/services/sandbox/workspace.py) 对虚拟路径严格执行越权与穿越拦截（`parse_sandbox_virtual_path`、`validate_sandbox_relpath`）；`WorkspaceBackend` 区分 `readonly`（禁止写入与命令修改）、`isolated`（隔离子代理默认模式）与 `shared`（仅同会话授权共享，协作空间禁用子代理 `shared`），并约束 `/workspace/` 容量上限（`1 GiB`）与文件数上限（`5,000`）。
-- **并发与租约回收**：`CodeSandboxSettings` 默认控制 `max_active_containers=8`、`max_concurrent_creates=2`、`idle_ttl_seconds=1200` 与 `provisioning_stale_seconds=120`，超时或孤儿实例由生命周期回收机制释放并导出最终快照至 S3。
-- **无冲突文件交付**：隔离子代理产出的正式交付物统一归档至父工作区无冲突路径 `output/subagents/<child_run_id[:8]>/` 并同步登记不可变 `Artifact`，支持父运行与前端直接读取或再次加工。
+- **策略变严就重建**：计算实例带有构建身份和资源规格记录。如果复用时发现租户配额或网络策略已经收紧，系统不会带着旧的高配实例继续跑，而是销毁后按新限制重建。
+- **路径与模式约束**：所有虚拟路径都会拦截 `..` 穿越和符号链接逃逸。工作区支持 `readonly`（禁止写入）、`isolated`（隔离子代理默认）和 `shared`（同会话显式共享，协作空间禁止子代理使用 `shared`）。
+- **无冲突文件交付**：隔离子代理产出的交付物会放到父工作区下的独立目录 `output/subagents/<child_run_id[:8]>/`，并同时登记为正式文件。
+
+## 源码与配置速查
+
+- 核心模块：[app/services/sandbox/](../app/services/sandbox/)（`compute.py`、`mounts.py`、`storage.py`、`workspace.py`、`lifecycle.py`、`backends/opensandbox.py`、`backends/bwrap.py`）
+- 镜像与辅助脚本：[docker/Dockerfile.code-sandbox](../docker/Dockerfile.code-sandbox)、[sandbox/loom_fs.py](../sandbox/loom_fs.py)
+- 主要表：`loom_sandbox_lease`
+- 常用配置：`SANDBOX_BACKEND`（`auto`）、`CODE_SANDBOX_IMAGE`（`loom-code-sandbox:1`）、`CODE_SANDBOX_TIMEOUT_SECONDS`（`300`，上限 `1800`）、`SANDBOX_IDLE_TTL_SECONDS`（`1200`）、`CODE_SANDBOX_MAX_ACTIVE_CONTAINERS`（`8`）

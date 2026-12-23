@@ -1,99 +1,66 @@
-# 运行内核与分布式 Worker
+# 运行内核与 Worker
 
-[文档总览](README.md) · [总体架构](architecture.md) · [纯推理 Harness](harness.md) · [会话与多 Agent 编排](sessions-and-orchestration.md)
+[文档总览](README.md) · [架构总览](architecture.md) · [推理循环与上下文预算](harness.md) · [会话与多 Agent 编排](sessions-and-orchestration.md)
 
-运行内核（[app/services/runtime/](../app/services/runtime/)）与分布式执行器（[app/services/worker/](../app/services/worker/)）共同负责任务的持久化排队、租约认领、单步推进、中断挂起、异常恢复、终态收口与双轨 AG-UI 1.0 实时事件流。HTTP 入口见 [app/api/v2/runs.py](../app/api/v2/runs.py)。
+直接在 HTTP 请求里跑 Agent 很容易出问题：用户刷新一下页面或者后端发个版，长任务就断了；要是任务卡在人工审批或等待子任务上，执行线程还会被一直占着。Loom 把请求受理和任务执行拆开，让每次运行都落库排队、按步存检查点、遇等待就让位、断线后按序号补齐事件。
 
-## Run 状态机与中断让位
+![运行生命周期与断线续传](assets/loom-run-flow.svg)
 
-`RunState` 与 `InterruptKind` 定义于 [app/core/enums/run.py](../app/core/enums/run.py)，状态转换由 [app/services/runtime/attempts.py](../app/services/runtime/attempts.py)、[app/services/runtime/lifecycle.py](../app/services/runtime/lifecycle.py) 与 [app/services/runtime/finalization.py](../app/services/runtime/finalization.py) 通过乐观锁与租约 CAS 严格保护：
+## 状态怎么流转
 
 ```mermaid
 stateDiagram-v2
-    [*] --> QUEUED: "create_run 事务落盘"
-    QUEUED --> RUNNING: "DatabaseRunQueue 认领 + mint_lease_token"
-    QUEUED --> CANCELLED: "cancel_queued_run"
-    RUNNING --> INTERRUPTED: "持久化 RunInterrupt 并释放执行槽位"
-    INTERRUPTED --> RUNNING: "中断已解决 + 重新认领"
-    INTERRUPTED --> CANCELLED: "取消 / 父树级联取消"
-    RUNNING --> COMPLETED: "finalize_run + 交付物晋升"
-    RUNNING --> FAILED: "不可恢复错误 / 预算耗尽"
-    RUNNING --> TIMED_OUT: "执行 / 工具 / 模型超时"
-    RUNNING --> CANCELLED: "CancelWatcher 检测到取消请求"
-    COMPLETED --> [*]
-    FAILED --> [*]
-    TIMED_OUT --> [*]
-    CANCELLED --> [*]
+    [*] --> queued: "提交请求 (幂等校验)"
+    queued --> running: "Worker 认领并签发租约"
+    queued --> cancelled: "排队期间取消"
+    running --> interrupted: "需要审批 / 提问 / 等子任务 / 定时 / 回调"
+    interrupted --> running: "收到结果后重新认领"
+    interrupted --> cancelled: "用户或父任务取消"
+    running --> completed: "发布文件并标记完成"
+    running --> failed: "不可恢复错误或预算耗尽"
+    running --> timed_out: "模型 / 工具 / 执行超时"
+    running --> cancelled: "检测到取消信号"
 ```
 
-运行进入 `INTERRUPTED` 后立即释放 Worker 槽位，避免等待人工审批、外部信号或长程子代理阻塞并发执行。内置中断处理器由 [app/services/runtime/interrupts.py](../app/services/runtime/interrupts.py) 注册：
+任务进入 `interrupted` 后马上释放 Worker 槽位，不会堵住其他人的任务。目前支持 6 类暂停原因：写操作人工审批（`tool_approval`）、向用户提问（`user_question`）、等待子任务完成（`delegation`）、定时休眠（`timer`）、等待外部系统回调（`external_event`）以及模型停滞求助（`stagnation_alert`）。
 
-- `tool_approval`：工具或写操作人工审批确认（携带参数摘要绑定防止恢复期篡改）。
-- `user_question`：原生 `AskUser` 提问交互。
-- `delegation`：同步或 `await_subagents` 等待子运行完成，子运行终态经反应式收件箱或完成监听唤醒父运行。
-- `timer`：定时休眠等待，到期由维护任务自动恢复。
-- `external_event`：等待外部系统回调，由 `POST /api/v2/runs/events/{correlation_key}` 幂等唤醒。
-- `stagnation_alert`：语义停滞二级检测触发的安全挂起确认。
-
-## Worker 多池调度与租约围栏
-
-[app/worker.py](../app/worker.py) 装配 `WorkerRuntime`（[app/services/worker/scheduler.py](../app/services/worker/scheduler.py)），在同一进程内协调主 Run 调度、四个独立后台作业池、心跳监控与集群 Leader 维护循环：
+## Worker 怎么选任务、防抢写
 
 ```mermaid
 flowchart TD
-    WAKE["Redis WakeupChannel (loom:stream:notify)"] --> WR["WorkerRuntime (app/services/worker/scheduler.py)"]
-    WR --> Q["DatabaseRunQueue (admission.py)"]
-    Q -->|"handoff > P0 > P1 > P2 + aging"| EXEC["execute_claimed_run (executor.py)"]
-    EXEC --> LEASE["BatchLeaseManager (lease_epoch / lease_token CAS)"]
-    EXEC --> RT["execute_text_run (runtime/execution.py)"]
-
-    WR --> P1["BackgroundJobPool: space_routing"]
-    WR --> P2["BackgroundJobPool: session_inbox"]
-    WR --> P3["BackgroundJobPool: memory_extract"]
-    WR --> P4["BackgroundJobPool: memory_index"]
-
-    WR --> HB["WorkerHeartbeatLoop (monitor.py)"]
-    HB --> MARK["实例隔离健康/就绪标记 (JSON)"]
-    WR --> MAINT["Leader MaintenanceScheduler (maintenance.py)"]
-    MAINT --> M1["自动化到期派发"]
-    MAINT --> M2["过期/孤儿 Run 恢复"]
-    MAINT --> M3["7 天中间快照冷热 GC"]
-    MAINT --> M4["过期产物与孤儿对象清理"]
+    SIG["收到唤醒通知或定时扫描"] --> Q["从队列挑选待执行任务"]
+    Q --> ORDER["优先级: 转交 > 交互 > 子任务 > 后台"]
+    ORDER --> AGE["等待每满 180 秒自动升一级防饿死"]
+    AGE --> LOCK["签发 lease_token 并递增 lease_epoch"]
+    LOCK --> RUN["执行任务并定时续租"]
+    RUN --> POOLS["独立后台池: 群路由 / 收件箱 / 记忆提炼 / 向量索引"]
+    RUN --> MAINT["单主维护: 定时任务 / 恢复孤儿 / 清理旧快照与过期文件"]
 ```
 
-- **公平准入与防饥饿**：`DatabaseRunQueue` 按 `handoff (0) > P0_INTERACTIVE (1) > P1_SYNC_SUBAGENT (2) > P2_BACKGROUND (3)` 分层，每等待 `aging_step_seconds=180.0` 自动提升有效优先级；当首轮扫描窗口（`32..256`）填满时额外补扫高优任务、未出现租户及未出现用户，防止长批次洪峰遮蔽较晚入队的交互请求。PostgreSQL 下仅在配置了显式租户/用户/容器并发上限时加 `tx_advisory_lock`，无管理上限时依赖行锁与 `FOR UPDATE SKIP LOCKED`。
-- **双保险租约与失权拦截**：每次认领生成新 `lease_token` 并递增 `lease_epoch`；`BatchLeaseManager` 周期性续租并监听取消信号。所有步骤提交、事件追加与终态写入均带 `attempt_where_clauses` 校验，旧 Worker 失权后无法覆写新主状态。
-- **实例隔离探针与优雅排空**：每个 Worker 拥有独立运行目录、`health.json`（JSON 格式）与就绪标记。收到 `SIGTERM` 时立即撤销就绪态，等待在途任务与后台池在 `drain_seconds=75` 内排空。
+当首轮扫描窗口（默认 `32..256` 条）被某一个租户的后台大批量任务塞满时，队列会额外补扫高优任务、其他租户和其他用户的待办，避免新进来的正常对话被挤在后面。
 
-## 增量检查点与双轨 AG-UI 实时流
+PostgreSQL 下，只有管理员显式设置了租户、用户或容器并发上限时才加事务咨询锁；留空时直接依赖行锁和 `SKIP LOCKED`。每次认领都会递增 `lease_epoch`，旧 Worker 就算卡死后恢复，写库时也会因为纪元不匹配被拒绝，不会覆盖新 Worker 的结果。收到 `SIGTERM` 后，Worker 会立刻撤掉就绪标记，并在 `75` 秒内把手头任务排空再退出。
 
-```mermaid
-sequenceDiagram
-    participant RT as "Runtime 步骤循环 (steps.py)"
-    participant DB as "PostgreSQL (chunks / snapshots / events)"
-    participant AG as "AGUIEventBridge (streaming/ag_ui.py)"
-    participant RD as "Redis (Stream + Pub/Sub)"
-    participant SSE as "SSE 连接 (streaming/sse.py)"
-    participant C as "客户端"
+## 断线怎么无缝续传
 
-    RT->>DB: "追加不可变消息至 loom_thread_message_chunk"
-    RT->>DB: "写入 RunStepSnapshot (message_refs_json + StepCursor v1)"
-    RT->>AG: "推送高频 token / reasoning 增量"
-    AG->>RD: "写入 Redis Stream (live frames)"
-    AG->>DB: "结构边界折叠写入 loom_agent_run_event (连续 ag_ui_seq)"
-    AG->>RD: "发布 Pub/Sub 唤醒信号"
-    C->>SSE: "GET /api/v2/runs/{id}/stream (Last-Event-ID / after)"
-    SSE->>RD: "先订阅共享频道，再读高水位去重"
-    SSE->>DB: "缺口重放 + 30s 周期鉴权复核"
-    SSE-->>C: "连续 AG-UI 1.0 事件帧"
-```
+逐字输出的增量帧频率很高，全部写进数据库既慢又浪费空间。Loom 走两条通道配合：
 
-- **增量分块快照**：不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `loom_thread_message_chunk`，`RunStepSnapshot` 保存 `message_refs_json` 引用与 `StepCursor`（`version=1`，`phase` 覆盖 `before_model`、`tool_planned`、`waiting`、`candidate_output`、`finalizing`、`completed`、`terminal`）。未知游标版本或损坏分块一律 fail-closed 拒止。
-- **事务后通知**：业务事务通过 `PostCommitSignals` 缓冲唤醒、流与黑板修订号通知，仅在 `COMMIT` 成功后发出。
-- **无缺口续传与鉴权复核**：[app/services/runtime/streaming/sse.py](../app/services/runtime/streaming/sse.py) 使用 `ReplayState` 纯状态机推进父子独立游标，先订阅再读高水位去重；API 进程复用单条共享 Redis Pub/Sub 连接实现 `O(1)` 扇出，并按每 30 秒数据库复核与零 DB 内存 JWT 过期检查守护长连接。
+1. **实时逐字输出走 Redis Stream**：延迟低，多台 API 实例共享同一条 Redis 频道推送给在线客户端。
+2. **结构边界事件进 PostgreSQL**：步骤开始、工具结果、审批卡片和终态事件都会落盘并分配连续序号。
 
-## 控制接口、引导与崩溃恢复
+客户端带 `Last-Event-ID` 或 `after` 参数重连时，服务端先订阅通知再读当前高水位并去重，把错过的帧补齐后切回实时流。订阅期间每 `30` 秒复核一次数据库权限，同时在内存中检查 JWT 是否过期。
 
-- **排队改单与中途引导**：`POST /api/v2/runs/{run_id}/update-queued` 支持带 `If-Match` 乐观锁修改未启动排队输入；`POST /api/v2/runs/{run_id}/steer` 向运行中任务注入 `asap`（立即）或 `when_idle`（空闲时）引导消息，在步间同步进入模型上下文。
-- **孤儿恢复矩阵**：[app/services/runtime/recovery.py](../app/services/runtime/recovery.py) 的 `decide_orphan_recovery` 与 `reconcile_checkpoint` 按当前 `StepCursor` 阶段、在途 `loom_run_tool_action` 状态与重试次数决定恢复路径：未超过 `max_recovery_attempts=3` 且无未决不可重放副作用时从最近闭合检查点继续推进；存在未确认外部写操作时向模型回填明确异常说明并在需要时转为人工交互确认；超过恢复上限则安全终结为 `FAILED(failure_code="worker_restarted")` 并保留中断前进度。
-- **快照冷热回收**：维护任务按 `(sort_ts, id)` 持久游标推进回收超过 `snapshot_retention_days=7` 的终态中间快照与孤儿消息分块，保留终态恢复点。
+## 崩溃恢复、中途引导与快照清理
+
+- **崩溃恢复**：进程意外挂掉后，维护任务会检查租约过期的任务。如果没超过最大恢复次数（默认 `3` 次），就从最近的闭合检查点继续跑；如果崩溃前恰好有一笔写操作结果不明，会明确把异常信息交给模型（必要时让人工确认），不会盲目重复执行写操作；超过恢复次数则标记失败并保留中断前的进度。
+- **排队改单与中途引导**：任务还没开始跑时，可以带 `If-Match` 修改输入正文；任务正在跑时，可以发中途引导消息（选择立即生效 `asap` 或空闲时生效 `when_idle`），下一步会自动并入模型上下文。
+- **增量检查点与清理**：每一步只把新增消息作为不可变分块写入数据库，快照里只存分块引用和步骤游标（`version=1`）。终态任务的中间快照默认保留 `7` 天，到期由维护任务按游标分批回收，保留终态恢复点。
+
+## 源码与配置速查
+
+- 路由：[app/api/v2/runs.py](../app/api/v2/runs.py)（含 `/update-queued`、`/steer`、`/cancel`、`/stream`、`/interrupts`、`/events/{correlation_key}`）
+- 运行内核：[app/services/runtime/](../app/services/runtime/)（`lifecycle.py`、`attempts.py`、`execution.py`、`steps.py`、`recovery.py`、`finalization.py`、`interrupts.py`、`supervision.py`、`streaming/`）
+- Worker 调度：[app/worker.py](../app/worker.py)、[app/services/worker/](../app/services/worker/)（`scheduler.py`、`admission.py`、`executor.py`、`monitor.py`、`maintenance.py`）
+- 主要表：`loom_agent_run`、`loom_run_step_snapshot`、`loom_thread_message_chunk`、`loom_agent_run_event`、`loom_run_interrupt`、`loom_run_worker_heartbeat`、`loom_distributed_lease`
+- 常用事件名：`agent.run-state`、`agent.resource`、`agent.blackboard`、`agent.subagent-state`、`agent.subagent-frame`、`agent.subagent-resource`、`agent.tool_activity`
+- 常用配置：`WORKER_RUN_CONCURRENCY`、`WORKER_DRAIN_SECONDS`（`75`）、`WORKER_SNAPSHOT_RETENTION_DAYS`（`7`）、`WORKER_MAX_RECOVERY_ATTEMPTS`（`3`）
