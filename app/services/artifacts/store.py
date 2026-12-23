@@ -115,14 +115,6 @@ async def _live_usage(db: AsyncSession, *conds: Any, exclude_id: str | None = No
     return int(count or 0), int(total or 0)
 
 
-async def precheck_owner_quota(db: AsyncSession, owner_id: int, *, add_count: int, add_bytes: int = 0, settings: _Cfg | None = None) -> None:
-    active = _cfg(settings)
-    _req(active.owner_max_files >= 1 and active.owner_max_bytes >= 1, "文件配额配置无效")
-    count, total = await _live_usage(db, _A.owner_id == owner_id)
-    ok = count + add_count <= active.owner_max_files and total + add_bytes <= active.owner_max_bytes
-    _req(ok, "文件数量或存储容量超过用户配额", _cd.ArtifactQuotaExceededError)
-
-
 async def _lock_owner_quota(db: AsyncSession, owner_id: int) -> None:
     if (bind := db.get_bind()) is not None and bind.dialect.name == "postgresql":
         await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('artifact_quota:' || CAST(:owner_id AS text)))"), {"owner_id": str(owner_id)})

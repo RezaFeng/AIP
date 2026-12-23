@@ -1,6 +1,6 @@
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from loguru import logger
 from sqlalchemy import event, inspect, or_, text
@@ -15,7 +15,6 @@ from app.core.config import get_config
 from app.core.tenant import TenantScopeMode, TenantScopeRequiredError, get_tenant_scope
 from app.models.base import Base
 
-_S = TypeVar("_S", bound=Select[Any])
 _TABLE_SCOPE_CACHE: tuple[int, dict[str, tuple[type[Any], str]]] = (-1, {})
 
 
@@ -34,11 +33,6 @@ async def tx_advisory_lock(db: AsyncSession, key: str) -> None:
     """在 PostgreSQL 事务内获取哈希事务级咨询锁；非 PG 方言静默跳过以兼容 SQLite 单测。"""
     if is_postgres_session(db):
         await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": key})
-
-
-def with_skip_locked(stmt: _S, db: AsyncSession) -> _S:
-    """PostgreSQL 下附加 FOR UPDATE SKIP LOCKED，SQLite 下原样返回。"""
-    return stmt.with_for_update(skip_locked=True) if is_postgres_session(db) else stmt
 
 
 def _get_table_scope_map() -> dict[str, tuple[type[Any], str]]:

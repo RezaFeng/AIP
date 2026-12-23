@@ -1419,7 +1419,6 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         "automations.tool_source.space_automation_tool_bridge",
         "automations.service.space_automation_context_lookup",
         "artifacts.codecs.document_ocr_hook",
-        "providers.auth.custom_hmac_signers",
         "providers.catalog.invalidation_broadcaster",
         "providers.gateway.authority_sessions",
         "core.lifespan.startup_hooks",

@@ -286,10 +286,6 @@ class MemoryWireRequestEnricher:
 _WIRE_REQUEST_ENRICHER = MemoryWireRequestEnricher()
 
 
-def get_memory_wire_request_enricher() -> MemoryWireRequestEnricher:
-    return _WIRE_REQUEST_ENRICHER
-
-
 async def _on_run_state(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
     del db, now
     if state in TERMINAL_STATES:

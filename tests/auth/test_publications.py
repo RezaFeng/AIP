@@ -31,8 +31,6 @@ from app.models.governance import ApprovalTicket, Role, RoleBinding
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.tenant import Tenant
 from app.services.auth.grants import (
-    has_layered_resource_access,
-    layered_authorized_resource_ids_subquery,
     platform_authorized_resource_ids_subquery,
     resolve_principal_context,
     tenant_authorized_resource_ids_subquery,
@@ -546,22 +544,6 @@ async def test_layered_resource_access_and_subqueries(tmp_path: Path) -> None:
                 alice_ctx = await resolve_principal_context(db, tenant_id=1, user_id=2)
                 bob_ctx = await resolve_principal_context(db, tenant_id=1, user_id=3)
 
-                # 单资产两层判定
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 801, resource_tenant_id=1) is True
-                assert await has_layered_resource_access(db, bob_ctx, ResourceType.AGENT, 801, resource_tenant_id=1) is False
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 801, resource_tenant_id=2) is False
-
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 802, resource_tenant_id=None) is True
-                assert await has_layered_resource_access(db, bob_ctx, ResourceType.AGENT, 802, resource_tenant_id=None) is True
-
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 803, resource_tenant_id=None) is True
-                assert await has_layered_resource_access(db, bob_ctx, ResourceType.AGENT, 803, resource_tenant_id=None) is False
-
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 804, resource_tenant_id=None) is False
-                assert await has_layered_resource_access(db, bob_ctx, ResourceType.AGENT, 804, resource_tenant_id=None) is False
-
-                assert await has_layered_resource_access(db, alice_ctx, ResourceType.AGENT, 805, resource_tenant_id=None) is False
-
                 # 子查询校验
                 alice_plat_ids = set((await db.scalars(platform_authorized_resource_ids_subquery(alice_ctx, ResourceType.AGENT))).all())
                 bob_plat_ids = set((await db.scalars(platform_authorized_resource_ids_subquery(bob_ctx, ResourceType.AGENT))).all())
@@ -570,12 +552,6 @@ async def test_layered_resource_access_and_subqueries(tmp_path: Path) -> None:
 
                 alice_tenant_ids = set((await db.scalars(tenant_authorized_resource_ids_subquery(alice_ctx, ResourceType.AGENT))).all())
                 assert 801 in alice_tenant_ids and 802 not in alice_tenant_ids
-
-                alice_layered = set((await db.scalars(layered_authorized_resource_ids_subquery(alice_ctx, ResourceType.AGENT))).all())
-                bob_layered = set((await db.scalars(layered_authorized_resource_ids_subquery(bob_ctx, ResourceType.AGENT))).all())
-                assert {801, 802, 803} <= alice_layered
-                assert 804 not in alice_layered
-                assert bob_layered == {802}
 
 
 @pytest.mark.anyio

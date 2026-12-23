@@ -41,7 +41,7 @@ from app.services.memory.protocols import (
     unregister_memory_index_backend,
     unregister_write_policy_plugin,
 )
-from app.services.memory.jobs import drain_memory_jobs, rebuild_memory_index
+from app.services.memory.jobs import drain_memory_jobs
 from app.services.memory.policy import write_memory
 from app.services.memory.recall import recall_for_run
 from app.services.memory.service import configure_memory_runtime
@@ -191,22 +191,6 @@ async def test_hot_switch_between_index_backends_and_embedding_rebuild(tmp_path:
         assert [i.item_id for i in switched.items] == [item]
         assert switched.semantic_enabled
 
-        # rebuild_memory_index：向量已就位时返回 0；模拟缺向量或代际切换时扫 loom_memory_item 入队并回填
-        await drain_memory_jobs(m.deps)
-        with tenant_scope(1):
-            async with m.sessions() as db:
-                row = await db.get(MemoryItem, item)
-                assert row is not None and row.embedding is not None and row.embedding_key == "stub:d7" and row.embedding_revision == 1
-        assert await rebuild_memory_index(m.deps, 1, generation="g2") == 0
-        with tenant_scope(1):
-            async with m.sessions.begin() as db:
-                row = await db.get(MemoryItem, item)
-                assert row is not None
-                row.embedding = None
-                row.embedding_key = None
-                row.embedding_dim = None
-                row.embedding_revision = None
-        assert await rebuild_memory_index(m.deps, 1, generation="g2") == 1
         await drain_memory_jobs(m.deps)
         with tenant_scope(1):
             async with m.sessions() as db:

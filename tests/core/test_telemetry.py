@@ -207,10 +207,9 @@ def test_settings_config_ssot_and_context_visibility_scope() -> None:
 async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
-    from sqlalchemy import select
     from app.core.exception_handlers import register_exception_handlers
     from app.core.execution import RunConflictError, RunNotFoundError
-    from app.db.session import is_postgres_session, tx_advisory_lock, with_skip_locked
+    from app.db.session import is_postgres_session, tx_advisory_lock
 
     class _FakeDialect:
         def __init__(self, name: str) -> None:
@@ -231,9 +230,6 @@ async def test_db_dialect_helpers_and_domain_exception_handlers() -> None:
     await tx_advisory_lock(cast(AsyncSession, sq_db), "k1")
     assert len(pg_db.executed) == 1 and pg_db.executed[0][1] == {"lock_key": "k1"}
     assert sq_db.executed == []
-    stmt = select(1)
-    assert with_skip_locked(stmt, cast(AsyncSession, sq_db)) is stmt
-    assert with_skip_locked(stmt, cast(AsyncSession, pg_db)) is not stmt
 
     app = FastAPI()
     register_exception_handlers(app, debug=False)

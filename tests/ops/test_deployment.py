@@ -67,7 +67,7 @@ def test_docker_directory_layout_and_monorepo_assets() -> None:
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="需要 Docker Compose")
 def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
-    """验证默认核心栈、sandbox/observability Profile 以及 local 热挂载覆盖均可独立解析。"""
+    """验证默认核心栈（含必选 Phoenix）、sandbox Profile 以及 local 热挂载覆盖均可独立解析。"""
     base = subprocess.run(
         ["docker", "compose", "-f", str(ROOT / "docker/docker-compose.yml"), "config", "--format", "json"],
         cwd=ROOT,
@@ -78,9 +78,9 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
     assert base.returncode == 0, base.stderr
     base_cfg = json.loads(base.stdout)
     services = base_cfg["services"]
-    assert set(services) == {"db", "redis", "rustfs", "migrate", "api", "worker", "web"}
+    assert set(services) == {"db", "redis", "rustfs", "phoenix", "migrate", "api", "worker", "web"}
     assert "sandbox" not in services
-    assert "phoenix" not in services
+    assert any(p["target"] == 6006 for p in services["phoenix"]["ports"])
     web_svc = services["web"]
     assert web_svc["read_only"] is True
     assert web_svc["cap_drop"] == ["ALL"]
@@ -109,8 +109,6 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
             str(ROOT / "docker/docker-compose.yml"),
             "--profile",
             "sandbox",
-            "--profile",
-            "observability",
             "config",
             "--format",
             "json",

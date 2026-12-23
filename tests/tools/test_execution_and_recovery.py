@@ -51,7 +51,6 @@ from app.services.tools.definitions import (
     ToolCapacityError,
     ToolNotSentError,
     format_pydantic_validation_error,
-    is_tool_argument_error,
     reset_tool_concurrency_limiter,
     tool_execution_slot,
     validate_tool_arguments,
@@ -99,10 +98,7 @@ def test_only_argument_errors_are_recoverable() -> None:
     formatted = format_pydantic_validation_error(exc_info.value)
     assert isinstance(formatted, ToolArgumentsError)
     assert isinstance(formatted, ModelRetry)
-    assert is_tool_argument_error(str(formatted)) is True
     assert "PRIVATE-BAD-VALUE" not in str(formatted)
-    assert not is_tool_argument_error("not-json")
-    assert not is_tool_argument_error('{"error":"upstream"}')
 
 
 class _FlakyReadArgs(BaseModel):

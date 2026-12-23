@@ -1,8 +1,24 @@
-FROM python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && \
-    apt-get update -o Acquire::Retries=3 && \
-    apt-get install -y --no-install-recommends \
+FROM ${PYTHON_IMAGE} AS py-deps
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update -o Acquire::Retries=3 \
+    && apt-get install -y --no-install-recommends -o Acquire::Retries=3 binutils \
+    && rm -rf /var/lib/apt/lists/*
+COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --no-compile -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt \
+    && find /usr/local/lib/python3.12/site-packages -maxdepth 4 -type d -name 'tests' -exec rm -rf {} + \
+    && find /usr/local/lib/python3.12/site-packages -type d -name '__pycache__' -exec rm -rf {} + \
+    && find /usr/local/lib/python3.12/site-packages -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete \
+    && find /usr/local/lib/python3.12/site-packages -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true \
+    && python -c "import numpy, pandas, scipy, matplotlib, PIL, openpyxl, docx, pptx, reportlab, fitz, pdfplumber, bs4, httpx, requests, yaml"
+
+FROM ${PYTHON_IMAGE} AS rootfs-prep
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update -o Acquire::Retries=3 \
+    && apt-get install -y --no-install-recommends \
       fontconfig \
       fonts-arphic-gbsn00lp \
       fonts-arphic-gkai00mp \
@@ -41,54 +57,68 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       poppler-utils \
       pandoc \
       ffmpeg \
-      libreoffice-nogui && \
-    rm -rf /var/lib/apt/lists/*
-
-RUN mkdir -p /usr/share/fonts/soe && \
-    ln -sf /usr/share/fonts/truetype/arphic-gbsn00lp/gbsn00lp.ttf /usr/share/fonts/soe/SimSun.ttf && \
-    ln -sf /usr/share/fonts/truetype/cwtex/cwfs.ttf /usr/share/fonts/soe/FangSong.ttf && \
-    ln -sf /usr/share/fonts/truetype/arphic-gkai00mp/gkai00mp.ttf /usr/share/fonts/soe/KaiTi.ttf && \
-    ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Regular.ttf /usr/share/fonts/soe/WenKai.ttf && \
-    ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Bold.ttf /usr/share/fonts/soe/WenKai-Bold.ttf && \
-    ln -sf /usr/share/fonts/truetype/cwtex/cwheib.ttf /usr/share/fonts/soe/SimHei.ttf && \
-    ln -sf /usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf /usr/share/fonts/soe/TimesNewRoman.ttf && \
-    ln -sf /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf /usr/share/fonts/soe/Arial.ttf
+      libreoffice-nogui \
+    && rm -f /usr/share/fonts/truetype/lxgw-wenkai/*Light*.ttf \
+    && rm -rf \
+      /var/lib/apt/lists/* \
+      /var/cache/debconf/* \
+      /var/log/* \
+      /usr/share/doc/* \
+      /usr/share/man/* \
+      /usr/share/info/* \
+      /usr/local/lib/python3.12/ensurepip \
+      /usr/local/lib/python3.12/idlelib \
+      /usr/local/lib/python3.12/tkinter \
+      /usr/local/lib/python3.12/turtledemo \
+      /usr/local/lib/python3.12/test \
+      /usr/local/lib/python3.12/site-packages/pip* \
+    && find /usr -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true \
+    && mkdir -p /usr/share/fonts/soe \
+    && ln -sf /usr/share/fonts/truetype/arphic-gbsn00lp/gbsn00lp.ttf /usr/share/fonts/soe/SimSun.ttf \
+    && ln -sf /usr/share/fonts/truetype/cwtex/cwfs.ttf /usr/share/fonts/soe/FangSong.ttf \
+    && ln -sf /usr/share/fonts/truetype/arphic-gkai00mp/gkai00mp.ttf /usr/share/fonts/soe/KaiTi.ttf \
+    && ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Regular.ttf /usr/share/fonts/soe/WenKai.ttf \
+    && ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Bold.ttf /usr/share/fonts/soe/WenKai-Bold.ttf \
+    && ln -sf /usr/share/fonts/truetype/cwtex/cwheib.ttf /usr/share/fonts/soe/SimHei.ttf \
+    && ln -sf /usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf /usr/share/fonts/soe/TimesNewRoman.ttf \
+    && ln -sf /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf /usr/share/fonts/soe/Arial.ttf
 
 COPY sandbox/fonts/99-chinese-soe-fonts.conf /etc/fonts/conf.d/99-chinese-soe-fonts.conf
 RUN fc-cache -fv
 
+COPY --from=py-deps /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=py-deps /usr/local/bin /usr/local/bin
+
 COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
-
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
-
-RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt
-
 COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
 COPY sandbox/loom_fs.py /opt/code-sandbox/loom_fs.py
 
-# OpenSandbox execd 以容器运行用户 10001:10001 运行，/input 与 /skills 默认收紧为只读 0555（水合阶段按需解封并立即复封，配合容器内摘要校验防跨轮污染）；
-# 同时移除 /usr/bin/ping 的文件 capability（cap_net_raw+ep），避免在 cap_drop=NET_RAW + no_new_privileges 下触发 execve EPERM，
-# 使其通过容器默认 net.ipv4.ping_group_range 走非特权 ICMP socket。
-RUN groupadd --gid 10001 loom && \
-    useradd --uid 10001 --gid 10001 --no-create-home loom && \
-    python -c "import os; os.removexattr('/usr/bin/ping', 'security.capability')" && \
-    mkdir -p /workspace /input /skills && \
-    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
-    chown -R 10001:10001 /workspace /input /skills && \
-    chmod 0755 /workspace && \
-    chmod 0555 /input /skills
+# OpenSandbox execd 以容器运行用户 10001:10001 运行，/input 与 /skills 默认收紧为只读 0555；
+# 移除 /usr/bin/ping 的文件 capability（cap_net_raw+ep），使其通过容器默认 ping_group_range 走非特权 ICMP socket。
+RUN groupadd --gid 10001 loom \
+    && useradd --uid 10001 --gid 10001 --no-create-home loom \
+    && python -c "import os; os.removexattr('/usr/bin/ping', 'security.capability')" \
+    && mkdir -p /workspace /input /skills /tmp \
+    && chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe \
+    && chown -R 10001:10001 /workspace /input /skills \
+    && chmod 0755 /workspace \
+    && chmod 0555 /input /skills \
+    && chmod 1777 /tmp
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+FROM scratch
+COPY --from=rootfs-prep / /
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LANG=C.UTF-8 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache \
     MPLCONFIGDIR=/tmp/matplotlib \
     MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
     PYTHONPATH=/opt/code-sandbox
-
 ARG LOOM_DEPS_HASH=""
 LABEL io.loom.deps.sha256="${LOOM_DEPS_HASH}"
 WORKDIR /workspace
 USER 10001:10001
+CMD ["python3"]

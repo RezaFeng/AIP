@@ -5,7 +5,7 @@ name: ${COMPOSE_PROJECT_NAME:-loom}
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d
 # 可选 Profile：
 #   --profile sandbox        启动独立 OpenSandbox 容器沙箱服务
-#   --profile observability  启动离线 Arize Phoenix OTLP 追踪看板
+# （Arize Phoenix OTLP 追踪看板已设为默认必选服务，监听 127.0.0.1:6006）
 # 本地热挂载覆盖：
 #   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 
@@ -32,6 +32,7 @@ x-server: &server
     REDIS_HOST: ${LOOM_DOCKER_REDIS_HOST:-redis}
     REDIS_PORT: ${LOOM_DOCKER_REDIS_PORT:-6379}
     ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://phoenix:6006/v1/traces}
     WORKER_LOG_STDOUT: "true"
     SANDBOX_STORAGE_DIR: /var/cache/loom-sandbox
     SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-loom-skill-cache}
@@ -188,6 +189,7 @@ services:
       REDIS_HOST: ${LOOM_DOCKER_REDIS_HOST:-redis}
       REDIS_PORT: ${LOOM_DOCKER_REDIS_PORT:-6379}
       ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://phoenix:6006/v1/traces}
       WORKER_LOG_STDOUT: "true"
       WORKER_RUNTIME_DIR: /tmp/loom-worker-runtime
       SANDBOX_STORAGE_DIR: /var/cache/loom-sandbox
@@ -280,7 +282,6 @@ services:
     networks: [ backend, sandbox_egress ]
 
   phoenix:
-    profiles: [ "observability" ]
     image: ${LOOM_PHOENIX_IMAGE:-arizephoenix/phoenix:23.2.0}
     ports:
       - "${LOOM_PHOENIX_BIND_IP:-127.0.0.1}:${LOOM_PHOENIX_PORT:-6006}:6006"
@@ -288,6 +289,12 @@ services:
       PHOENIX_WORKING_DIR: /phoenix
     volumes:
       - phoenix-data:/phoenix
+    healthcheck:
+      test: [ CMD, /usr/bin/python3.13, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6006/healthz', timeout=3)" ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
     restart: unless-stopped
     mem_limit: ${LOOM_PHOENIX_MEMORY:-1g}
     cpus: ${LOOM_PHOENIX_CPUS:-1.0}

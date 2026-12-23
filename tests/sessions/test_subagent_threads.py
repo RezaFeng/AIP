@@ -33,7 +33,7 @@ from app.services.sessions.delegation import (
     provide_session_subagent_context,
     set_delegation_artifact_settings,
 )
-from app.services.tools.definitions import build_tool_event_preview, summarize_tool_call_activity
+from app.services.tools.definitions import summarize_tool_call_activity
 from app.services.tools.bindings import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
@@ -47,18 +47,7 @@ _USERS = (
 )
 
 
-def test_tool_preview_redaction_truncation_and_human_summary() -> None:
-    preview, truncated = build_tool_event_preview(
-        {"path": "/workspace/report.md", "api_key": "sk-secret-123", "Authorization": "Bearer abc.def"},
-    )
-    assert preview is not None and not truncated
-    assert "sk-secret-123" not in preview
-    assert "abc.def" not in preview
-    assert "[已脱敏]" in preview
-
-    long_preview, long_truncated = build_tool_event_preview("x" * 6000, max_chars=200)
-    assert long_preview is not None and len(long_preview) == 200 and long_truncated is True
-
+def test_tool_human_summary() -> None:
     assert summarize_tool_call_activity("read_file", "读取文件", {"path": "/workspace/q4.xlsx"}) == "读取文件 q4.xlsx"
     assert summarize_tool_call_activity("run_command", "运行命令", {"command": "pytest -q\necho done"}) == "执行命令「pytest -q」"
     assert (

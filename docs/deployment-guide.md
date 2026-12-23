@@ -16,7 +16,7 @@
 | `docker/Dockerfile.web`、`docker/Dockerfile.web.dockerignore` | 前端 `web/` 构建与非特权 Nginx 托管镜像（运行用户 `101:101`，只读根文件系统）。 |
 | `docker/nginx.web.conf` | Nginx 同源反代配置：静态资源、`/api/`（关闭缓冲支持 SSE）、`/loom/`（透传 `Host` 支持 S3 SigV4 直传）。 |
 | `docker/Dockerfile.code-sandbox` | 代码沙箱镜像（预装 CJK 字体、文档/PDF 库、常用 CLI 工具和 `sandbox/loom_fs.py`）。 |
-| `docker/docker-compose.yml` | 主编排：`db`（PostgreSQL 16 + pgvector）、`redis`（Redis 7.4）、`rustfs`（S3 对象存储）、`migrate`、`api`、`worker`、`web`，以及可选 `--profile sandbox`、`--profile observability`。 |
+| `docker/docker-compose.yml` | 主编排：`db`（PostgreSQL 16 + pgvector）、`redis`（Redis 7.4）、`rustfs`（S3 对象存储）、`phoenix`（Arize Phoenix OTLP 追踪看板，默认必选）、`migrate`、`api`、`worker`、`web`，以及可选 `--profile sandbox`。 |
 | `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件，改代码后直接重启 `api` / `worker`。 |
 | `docker/entrypoint.sh`、`docker/preflight.py` | 启动预检：检查密钥强度与 S3 凭据，自动建桶并配置 Bucket CORS，清理 `/tmp/loom-*` 遗留临时文件。 |
 | `docker/healthcheck.py` | `api`（`/health/live`）与 `worker`（数据库心跳）健康探针。 |
@@ -117,25 +117,14 @@ docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up
 
 Compose 会创建独立网络 `loom-sandbox`（默认 `enable_icc=false`）。如需完全禁止沙箱出网，设置 `SANDBOX_NETWORK_DENY_DEFAULT=True` 并把 `opensandbox.toml` 的 `[docker].network_mode` 改回 `"bridge"`。业务容器 `api` 与 `worker` 始终不挂 `docker.sock`，详见 [沙箱与工作区](sandbox-and-workspace.md)。
 
-### 启用 Arize Phoenix 追踪看板（`--profile observability`）
+### Arize Phoenix 追踪看板（默认必选）
 
-在 `.env` 设置：
+Compose 默认启动 `phoenix`（监听 `http://127.0.0.1:6006`）并自动为 `api` 与 `worker` 注入 `OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces`，无需额外传 `--profile observability`；如需对接外部 OTLP 后端，在 `.env` 显式覆盖 `OTEL_EXPORTER_OTLP_ENDPOINT` 即可。
 
-```dotenv
-OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces
-OTEL_SERVICE_NAME=loom
-```
-
-启动后打开 `http://127.0.0.1:6006` 即可查看全链路追踪：
+### 启用沙箱或本地热挂载
 
 ```bash
-docker compose --env-file .env -f docker/docker-compose.yml --profile observability up -d
-```
-
-### 同时启用或本地热挂载
-
-```bash
-docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox --profile observability up -d
+docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
 ```

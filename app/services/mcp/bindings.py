@@ -358,20 +358,6 @@ async def inspect_space_assistant_mcp_health(
     return None
 
 
-_RMT_COPY = ("connection_id", "connection_tool_id", "remote_name", "display_name", "description", "input_schema_hash", "effect", "requires_approval")
-
-
-async def copy_run_mcp_tools(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:
-    rows = list((await db.scalars(select(_RMT).where(_RMT.run_id == source_run_id, _RMT.is_deleted == 0))).all())
-    for r in rows:
-        out_s = dict(r.output_schema) if isinstance(r.output_schema, dict) else r.output_schema
-        pol = dict(r.approval_policy) if isinstance(r.approval_policy, dict) else r.approval_policy
-        cp = _RMT(run_id=target_run_id, **{k: getattr(r, k) for k in _RMT_COPY}, output_schema=out_s, annotations=dict(r.annotations or {}))
-        cp.approval_policy, cp.is_deleted, cp.status = pol, 0, 1
-        db.add(cp)
-    return len(rows)
-
-
 def _run_conn_actor(arun: AgentRun | None, conn: _MC, fallback: int) -> int:
     has_act = arun is not None and (arun.credential_actor_id is not None or arun.triggered_by_user_id is not None)
     return P.effective_mcp_actor_for_connection(arun, conn) if (has_act and arun is not None) else fallback
@@ -508,8 +494,3 @@ async def load_run_mcp_tool(
     return await _validate_run_mcp_tool(
         db, row, actor_id, run=run, settings=settings, live_scope_tier=live_scope_tier, allow_policy_tightening=allow_policy_tightening
     )
-
-
-async def has_non_public_shared_run_mcp_connection(db: AsyncSession, run_id: str) -> bool:
-    q = select(_MC).join(_RMT, _RMT.connection_id == _MC.id).where(_RMT.run_id == run_id, _RMT.is_deleted == 0)
-    return any(P.is_personal_mcp_connection(c) for c in (await db.scalars(q)).all())

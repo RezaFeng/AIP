@@ -23,7 +23,6 @@ from app.models.run import AgentRun
 from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.mcp.bindings import (
     compute_mcp_schema_hash,
-    copy_run_mcp_tools,
     load_run_mcp_tool,
     load_run_mcp_tools,
     snapshot_run_mcp_tools,
@@ -320,11 +319,8 @@ async def test_run_mcp_tool_schema_hash_dedup_and_toctou_rejection(tmp_path: Pat
             assert created[0].input_schema_hash == compute_mcp_schema_hash(schema_a)
             assert not hasattr(created[0], "input_schema")
 
-            copied = await copy_run_mcp_tools(db, run1.id, run2.id)
-            assert copied == 1
-
         async with env.sessions() as db:
-            resolved_list = await load_run_mcp_tools(db, "run-hash-2", actor_id=1)
+            resolved_list = await load_run_mcp_tools(db, run1.id, actor_id=1)
             assert len(resolved_list) == 1
             assert resolved_list[0].input_schema == schema_a
 
@@ -343,7 +339,7 @@ async def test_run_mcp_tool_schema_hash_dedup_and_toctou_rejection(tmp_path: Pat
             assert "参数结构已变更" in exc_info.value.detail
 
             with pytest.raises(CustomException) as exc_list:
-                await load_run_mcp_tools(db, "run-hash-2", actor_id=1)
+                await load_run_mcp_tools(db, "run-hash-1", actor_id=1)
             assert exc_list.value.status_code == 409
             assert "参数结构已变更" in exc_list.value.detail
 

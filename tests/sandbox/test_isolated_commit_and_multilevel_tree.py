@@ -34,7 +34,7 @@ from app.services.runtime.steps import save_step_snapshot
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
 from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
-    resolve_sandbox_scope_from_db,
+    resolve_sandbox_scope_chain_from_db,
 )
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
@@ -390,9 +390,9 @@ async def test_p1_12_multilevel_isolated_tree_forks_and_commits_to_direct_parent
                 workspace_mode=AgentWorkspaceMode.ISOLATED.value,
             )
             async with sessions() as db:
-                root_scope = await resolve_sandbox_scope_from_db(db, root)
-                mid_scope = await resolve_sandbox_scope_from_db(db, mid_child)
-                gc_scope = await resolve_sandbox_scope_from_db(db, grandchild)
+                root_scope = (await resolve_sandbox_scope_chain_from_db(db, root))[-1]
+                mid_scope = (await resolve_sandbox_scope_chain_from_db(db, mid_child))[-1]
+                gc_scope = (await resolve_sandbox_scope_chain_from_db(db, grandchild))[-1]
             assert gc_scope.parent_scope_key == mid_scope.scope_key
             assert gc_scope.parent_scope_key != root_scope.scope_key
 

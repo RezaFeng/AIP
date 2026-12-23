@@ -28,7 +28,6 @@ from app.models.agent import AgentConfig
 from app.models.governance import ResourceGrant
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential
 from app.services.mcp.bindings import (
-    has_non_public_shared_run_mcp_connection,
     mcp_model_tool_name,
     snapshot_run_mcp_tools,
     validate_agent_mcp_connections,
@@ -547,7 +546,3 @@ async def test_session_grants_and_space_privacy_for_public_per_user_connections(
             expected_name = mcp_model_tool_name(104, "update_record")
             assert expected_name in candidates
             assert candidates[expected_name]["connection_version"] == 2
-
-            # 空间隐私判定：public per-user 连接视为个人连接（True），public static share_credentials=True 视为非个人连接（False）
-            assert await has_non_public_shared_run_mcp_connection(db, run_per_user.id) is True
-            assert await has_non_public_shared_run_mcp_connection(db, run_static.id) is False

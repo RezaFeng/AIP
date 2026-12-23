@@ -62,18 +62,14 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d
 docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
-默认统一入口为 `http://127.0.0.1:5180`（Nginx 托管 `web/` 构建产物，并同源反代 `/api/` 与 `/loom/`）。后端 API 另行暴露在 `http://127.0.0.1:18080`（健康检查 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 后可离线访问 `/docs`）；配套的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）和 `127.0.0.1:9001`（控制台）。
+默认统一入口为 `http://127.0.0.1:5180`（Nginx 托管 `web/` 构建产物，并同源反代 `/api/` 与 `/loom/`）。后端 API 暴露在 `http://127.0.0.1:18080`（健康检查 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 后可离线访问 `/docs`）；Arize Phoenix 追踪看板默认随栈启动在 `http://127.0.0.1:6006`；配套的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）和 `127.0.0.1:9001`（控制台）。
 
-### 2. 按需启用沙箱或追踪看板
+### 2. 按需启用独立代码沙箱
 
 ```bash
 # 代码与 Shell 沙箱（先构建沙箱镜像）
 docker build -f docker/Dockerfile.code-sandbox -t loom-code-sandbox:1 .
 docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
-
-# 本地 Arize Phoenix 追踪看板（http://127.0.0.1:6006）
-# 先在 .env 设置 OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces
-docker compose --env-file .env -f docker/docker-compose.yml --profile observability up -d
 
 # 本地源码热挂载调试
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d

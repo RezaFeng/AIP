@@ -311,25 +311,6 @@ async def execute_memory_index_job(deps: spg.MemoryDeps, claim: MemoryJobClaim, 
         return 0
 
 
-async def rebuild_memory_index(deps: spg.MemoryDeps, tenant_id: int, *, generation: str | None = None) -> int:
-    gen, models = generation or deps.settings.index_generation, await resolve_models(deps, tenant_id, background=True)
-    raw_k = getattr(models.embedder, "embedding_key", None) if models.embedder is not None else None
-    key, total, cursor = (raw_k if isinstance(raw_k, str) and raw_k else None), 0, 0
-    with tenant_scope(tenant_id):
-        while True:
-            async with deps.sessions.begin() as db:
-                enq, nxt, more = await spg.enqueue_stale_embeddings(
-                    db, tenant_id, None, generation=gen, active_embedding_key=key, max_items=200, after_item_id=cursor
-                )
-            total += enq
-            if not more or nxt == cursor:
-                break
-            cursor = nxt
-    if total > 0:
-        await notify_worker_wakeup(spg.MEMORY_INDEX_WAKEUP)
-    return total
-
-
 async def drain_memory_jobs(deps: spg.MemoryDeps, *, worker_id: str = "memory-drain") -> int:
     processed = 0
     while True:

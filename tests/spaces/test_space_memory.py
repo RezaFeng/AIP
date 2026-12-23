@@ -30,7 +30,7 @@ from app.schemas.memory import MemoryReviewIn
 from app.schemas.project import ProjectUpdateIn
 from app.schemas.space import SpaceMessageCreateIn
 from app.services.memory.hooks import (
-    get_memory_wire_request_enricher,
+    MemoryWireRequestEnricher,
     load_ask_user_answer_sources,
     load_run_message_sources,
     load_run_steering_sources,
@@ -79,7 +79,7 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
         register_memory_plugins(m.deps)
         try:
             # 1) 验证 WireRequestEnricher 与 RunSourceExtractionListener 已正式挂载
-            assert get_memory_wire_request_enricher() in iter_wire_request_enrichers()
+            assert any(isinstance(e, MemoryWireRequestEnricher) for e in iter_wire_request_enrichers())
             assert len(iter_run_source_extraction_listeners()) >= 1
 
             # 2) 群消息入库 -> 自动同事务入队 space(S) 无感提炼任务
@@ -139,7 +139,7 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
             from app.services.harness.context import assemble_model_request_context
 
             original_msgs = [ModelRequest(parts=[UserPromptPart(content="华东区月度对账口径是什么")])]
-            enricher = get_memory_wire_request_enricher()
+            enricher = next(e for e in iter_wire_request_enrichers() if isinstance(e, MemoryWireRequestEnricher))
             space_frags = await enricher.provide_fragments(space_run, original_msgs, context_window=32_768)
             child_frags = await enricher.provide_fragments(child_run, original_msgs, context_window=32_768)
             enriched_space = assemble_model_request_context(
@@ -282,7 +282,7 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
             # 8) 验证 disabled 关闭时对称注销出站增强器与监听器
             disabled_deps = replace(m.deps, settings=replace(m.deps.settings, enabled=False))
             register_memory_plugins(disabled_deps)
-            assert get_memory_wire_request_enricher() not in iter_wire_request_enrichers()
+            assert not any(isinstance(e, MemoryWireRequestEnricher) for e in iter_wire_request_enrichers())
             assert len(iter_run_source_extraction_listeners()) == 0
         finally:
             if prev_runtime is not None:

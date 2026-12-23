@@ -15,7 +15,6 @@ from loguru import logger
 from pydantic import ValidationError as PydanticValidationError
 from opentelemetry import trace
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import BinaryContent
 from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 import app.core.enums.model as _em
 import app.core.enums.run as _er
@@ -30,7 +29,7 @@ from app.services.sandbox.compute import SandboxConfigurationError, SandboxExecu
 
 _F = _er.RunCallFailure
 RESERVED_TOOL_NAMES, READ_ONLY_DESCRIPTION_SUFFIX = frozenset({"search_tools"}), "[当前仅只读权限，写操作不可执行]"
-DEFAULT_REDACT_PLACEHOLDER, MAX_PUBLIC_TOOL_PREVIEW_CHARS, MAX_ARGUMENT_ISSUES = "[已脱敏]", 4096, 8
+DEFAULT_REDACT_PLACEHOLDER, MAX_ARGUMENT_ISSUES = "[已脱敏]", 8
 _INVALID_ARGS_MSG = "工具尚未执行。请根据工具输入 Schema 补齐或修正参数，使用新的调用 ID 再调用；不要编造缺失的业务数据。"
 _KEY_NORM_RE = re.compile(r"[^a-z0-9]")
 _SENSITIVE_KEY_EXACT = frozenset(
@@ -115,23 +114,6 @@ def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = (), _d
             for k, v in value.items()
         }
     return [redact_sensitive_value(x, secrets=clean, _depth=_depth + 1) for x in value] if isinstance(value, (list, tuple)) else value
-
-
-def _preview_norm(v: Any) -> Any:
-    if isinstance(v, BinaryContent):
-        return {"type": "binary", "media_type": v.media_type, "byte_size": len(v.data)}
-    return [_preview_norm(x) for x in v] if isinstance(v, (list, tuple)) else ({k: _preview_norm(val) for k, val in v.items()} if isinstance(v, dict) else v)
-
-
-def build_tool_event_preview(value: Any, *, max_chars: int = MAX_PUBLIC_TOOL_PREVIEW_CHARS, secrets: Sequence[str | None] = ()) -> tuple[str | None, bool]:
-    if value is None or (isinstance(norm := _preview_norm(value), (dict, list)) and not norm):
-        return None, False
-    redacted = redact_sensitive_value(norm, secrets=secrets)
-    text = str(redacted) if isinstance(norm, str) else str(redacted).strip()
-    if isinstance(norm, (dict, list)):
-        with suppress(TypeError, ValueError):
-            text = json.dumps(redacted, ensure_ascii=False, indent=2, default=str)
-    return (None, False) if not text.strip() else ((text[:max_chars], True) if len(text) > max_chars else (text, False))
 
 
 def _short(v: Any, limit: int = 48) -> str:
@@ -352,10 +334,6 @@ def _small_json_dict(content: object) -> dict[str, Any] | None:
             if isinstance(payload := json.loads(content), dict):
                 return payload
     return None
-
-
-def is_tool_argument_error(content: object) -> bool:
-    return bool((p := _small_json_dict(content)) and p.get("error") == _et.ToolFeedbackFailure.INVALID_ARGUMENTS and p.get("retryable") is True)
 
 
 def is_confirmed_tool_error(content: object) -> bool:

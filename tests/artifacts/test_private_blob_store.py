@@ -41,7 +41,6 @@ from app.services.artifacts.store import (
     _lock_owner_quota,
     delete_user_artifact,
     enforce_owner_quota,
-    precheck_owner_quota,
     prune_artifacts,
     stage_generated_artifact,
 )
@@ -354,8 +353,6 @@ async def test_quota_precheck_advisory_lock_and_enforcement(tmp_path: Path) -> N
             settings=s3_settings,
         )
         async with sessions() as db:
-            with pytest.raises(ArtifactQuotaExceededError):
-                await precheck_owner_quota(db, 1, add_count=2, add_bytes=0, settings=s3_settings)
             with pytest.raises(ArtifactQuotaExceededError):
                 await enforce_owner_quota(db, 1, add_count=2, add_bytes=0, settings=s3_settings)
 

@@ -35,7 +35,6 @@ from app.services.auth.grants import (
     authorized_resource_ids_subquery,
     evaluate_mcp_grant_access,
     resolve_principal_context,
-    resolve_skill_max_approved_version,
     revoke_resource_grant,
     upsert_resource_grant,
 )
@@ -355,18 +354,6 @@ async def test_skill_max_approved_version_lock_all_five_sites_and_confused_deput
                 await db.flush()
                 mounted = await load_run_mounted_skill_authorities(db, run_deputy)
                 assert mounted == {}
-
-                # 5) 纯函数校验：脚本 Skill 若授权缺省 max_approved_version 必须拒绝（返回 None）
-                unpinned = ResourceGrant(
-                    tenant_id=1,
-                    resource_type=ResourceType.SKILL.value,
-                    resource_id=skill_id,
-                    grantee_type=GranteeType.TENANT.value,
-                    grantee_id="1",
-                    policy_payload={},
-                    granted_by_user_id=1,
-                )
-                assert resolve_skill_max_approved_version([unpinned], current_version=2, has_scripts=True) is None
 
 
 @pytest.mark.anyio

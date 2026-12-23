@@ -148,13 +148,6 @@ def platform_granted_model_ids_subquery(tenant_id: int) -> Select[tuple[int]]:
     return select(c.resource_id).distinct().where(*w)
 
 
-async def load_platform_granted_model_ids(db: _DB, tenant_id: int, model_ids: Sequence[int]) -> set[int]:
-    if not (uids := [int(mid) for mid in dict.fromkeys(model_ids) if mid]):
-        return set()
-    q = select(_MC.id).where(_MC.id.in_(uids), _MC.id.in_(platform_granted_model_ids_subquery(tenant_id)))
-    return {int(r) for r in (await db.scalars(q)).all()}
-
-
 async def filter_authorized_model_ids(db: _DB, ctx: grants.GrantPrincipalContext, models: Sequence[_MC]) -> set[int]:
     if not (ids := [int(m.id) for m in models if m.id]):
         return set()

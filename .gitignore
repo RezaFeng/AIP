@@ -59,13 +59,6 @@ cover/
 # Django stuff:
 *.log
 local_settings.py
-db.sqlite3
-db.sqlite3-journal
-/loom.db
-/loom.db.bak*
-/loom.db-journal
-/loom.db-wal
-/loom.db-shm
 /.run-private/
 
 # Flask stuff:

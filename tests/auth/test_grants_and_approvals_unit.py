@@ -51,7 +51,6 @@ from app.services.auth.grants import (
     load_effective_grants,
     principal_context_from_actor,
     resolve_principal_context,
-    resolve_skill_max_approved_version,
     revoke_all_grants_for_resource,
     revoke_resource_grant,
     upsert_resource_grant,
@@ -362,47 +361,6 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
         "allow_credentials": False,
         "grant_access_tier": "read_only",
     }
-
-
-def test_resolve_skill_max_approved_version() -> None:
-    unpinned = ResourceGrant(
-        tenant_id=1,
-        resource_type=ResourceType.SKILL.value,
-        resource_id=1,
-        grantee_type=GranteeType.TENANT.value,
-        grantee_id="1",
-        access_level=GrantAccessLevel.USE.value,
-        policy_payload={},
-        granted_by_user_id=1,
-    )
-    pinned_v2 = ResourceGrant(
-        tenant_id=1,
-        resource_type=ResourceType.SKILL.value,
-        resource_id=1,
-        grantee_type=GranteeType.ORG_UNIT.value,
-        grantee_id="14",
-        access_level=GrantAccessLevel.USE.value,
-        policy_payload={"max_approved_version": 2},
-        granted_by_user_id=1,
-    )
-    pinned_v5 = ResourceGrant(
-        tenant_id=1,
-        resource_type=ResourceType.SKILL.value,
-        resource_id=1,
-        grantee_type=GranteeType.USER.value,
-        grantee_id="5",
-        access_level=GrantAccessLevel.USE.value,
-        policy_payload={"max_approved_version": 5},
-        granted_by_user_id=1,
-    )
-
-    # 含脚本技能若无显式版本锚定返回 None
-    assert resolve_skill_max_approved_version([unpinned], current_version=4, has_scripts=True) is None
-    # 无脚本技能未锚定则放行至当前版本
-    assert resolve_skill_max_approved_version([unpinned], current_version=4, has_scripts=False) == 4
-    # 多授权取最大版本号且不超过 current_version
-    assert resolve_skill_max_approved_version([unpinned, pinned_v2, pinned_v5], current_version=4, has_scripts=True) == 4
-    assert resolve_skill_max_approved_version([pinned_v2], current_version=4, has_scripts=True) == 2
 
 
 @pytest.mark.anyio

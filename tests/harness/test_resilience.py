@@ -33,7 +33,6 @@ from app.services.runtime.steps import (
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.lifecycle import (
     create_run,
-    get_owned_messages,
     request_cancel,
 )
 from app.services.runtime.streaming.ag_ui import register_ag_ui_delivery_hook
@@ -638,7 +637,9 @@ async def test_cancelled_or_failed_stream_persists_closed_snapshot_and_continues
         assert result.checkpoint_id is not None
 
         async with sessions() as db:
-            assert [m.role for m in await get_owned_messages(db, run.id, 1)] == [MessageRole.USER]
+            assert [m.role for m in (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id).order_by(AgentRunMessage.id))).all()] == [
+                MessageRole.USER
+            ]
             snap = await db.get(RunStepSnapshot, result.checkpoint_id)
             assert snap is not None and snap.node_name == "interrupted"
             saved_msgs = await load_snapshot_messages(db, snap)

@@ -439,11 +439,6 @@ async def get_accessible_run(db: AsyncSession, run_id: str, actor_id: int) -> tu
     return run, RunAccessDecision(True, True, True, True)
 
 
-async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> list[AgentRunMessage]:
-    await get_owned_run(db, run_id, owner_id)
-    return list((await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run_id).order_by(AgentRunMessage.id))).all())
-
-
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
     if not 1 <= limit <= 1000:
         raise ValueError("无效的排队回收数量")

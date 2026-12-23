@@ -14,7 +14,6 @@ from app.core.enums.run import (
     CursorPhase,
     InterruptKind,
     InterruptState,
-    RunExecutionMode,
     RunState,
 )
 from app.models.auth import Admin
@@ -33,7 +32,6 @@ from app.services.runtime.recovery import decide_orphan_recovery
 from app.services.runtime.supervision import (
     bind_run_delivery_target,
     cancel_session_runs_batch,
-    set_run_execution_mode,
     soft_delete_runs_batch,
     transfer_supervised_runs_on_handoff,
     update_run_wait_dependencies,
@@ -147,11 +145,7 @@ async def test_controlled_agent_run_write_entrypoints(tmp_path: Path) -> None:
             replaced = await update_run_wait_dependencies(db, run_id=claimed_main.id, dependency_ids=["dep-2"], merge=False)
             assert replaced == ["dep-2"]
 
-            # 3) set_run_execution_mode 按 parent_run_id 切换子任务为 BACKGROUND
-            updated_cnt = await set_run_execution_mode(db, parent_run_id=main_run.id, execution_mode=RunExecutionMode.BACKGROUND)
-            assert updated_cnt == 1
-
-            # 4) transfer_supervised_runs_on_handoff 迁移归属与 cancel_epoch
+            # 3) transfer_supervised_runs_on_handoff 迁移归属与 cancel_epoch
             moved = await transfer_supervised_runs_on_handoff(
                 db,
                 descendant_ids=[child_run.id],

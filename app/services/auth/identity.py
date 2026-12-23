@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """身份认证、浏览器会话、用户目录、账号生命周期与全局审计领域服务。"""
 
-from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -498,16 +497,3 @@ async def resolve_run_execution_principal(
     if not ok:
         return PrincipalVerificationResult(principal=p, active=False, inactive_reason=reason, inactive_message="执行主体在当前租户中未激活或已停用")
     return PrincipalVerificationResult(principal=p, active=True)
-
-
-def audit_execution_principal(
-    db: AsyncSession,
-    *,
-    action: str,
-    principal: ExecutionPrincipal,
-    resource_type: str | None = None,
-    resource_id: str | None = None,
-    details: Mapping[str, Any] | None = None,
-) -> None:
-    det, a, t = {**principal.to_audit_context(), **(dict(details) if details else {})}, principal.initiator_user_id, principal.effective_principal_id
-    audit(db, action, a, t, tenant_id=principal.tenant_id, resource_type=resource_type, resource_id=resource_id, details=det)

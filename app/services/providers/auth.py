@@ -2,7 +2,7 @@
 """推理通道可插拔认证签名器、httpx.Auth 适配器与动态上下文头透传（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -16,17 +16,10 @@ from app.core.concurrency import QoSLane
 from app.core.credentials import decrypt_provider_credentials
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCallRole, ProviderAuthType as _PAT
-from app.core.registry import PluginRegistry
 from app.services.providers.dialects import validate_headers
 
 _PASSTHROUGH = frozenset("user_id username session_id thread_id run_id trace_id tenant_id tenant_slug employee_no org_code qos_lane".split())
 AuthSigner = Any
-HmacSignerFactory = Callable[[Mapping[str, Any], Mapping[str, Any]], AuthSigner]
-_CUSTOM_HMAC_SIGNERS: PluginRegistry[str, HmacSignerFactory] = PluginRegistry("providers.auth.custom_hmac_signers")
-
-
-def register_hmac_signer(profile_name: str, factory: HmacSignerFactory) -> None:
-    _CUSTOM_HMAC_SIGNERS.register(profile_name.strip().lower(), factory)
 
 
 def _safe(value: Any) -> str | None:
@@ -134,6 +127,4 @@ def build_auth_signer(auth_type: str, auth_config: Mapping[str, Any] | None, enc
         if isinstance(hdrs, Mapping):
             validate_headers(hdrs)
     resolved = _PAT(auth_type or _PAT.NONE)
-    if resolved == _PAT.HMAC_AK_SK and (prof := str(cfg.get("hmac_profile") or "").strip().lower()) in _CUSTOM_HMAC_SIGNERS:
-        return _CUSTOM_HMAC_SIGNERS[prof](cfg, sec)
     return _HeaderSigner(resolved, cfg, sec)

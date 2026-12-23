@@ -196,12 +196,6 @@ def platform_authorized_resource_ids_subquery(ctx: GrantPrincipalContext, resour
     return _ids(rt, en, _plat_branch(ctx, rt, en, build_principal_tuples(ctx)))
 
 
-def layered_authorized_resource_ids_subquery(ctx: GrantPrincipalContext, resource_type: _RTA, *, now: datetime | None = None) -> Select[Any]:
-    rt, en, ps = _rtype(resource_type), _now(now), build_principal_tuples(ctx)
-    ten_b = and_(_RG.tenant_id == ctx.tenant_id, _gt_in(ps), ~_grant_exists(rt, en, lambda g: g.tenant_id.is_(None)))
-    return _ids(rt, en, or_(_plat_branch(ctx, rt, en, ps), ten_b))
-
-
 def public_visibility_filter(resource_type: _RTA, id_col: Any, *, is_public: bool, now: datetime | None = None) -> Any:
     pub_gts = _RG.grantee_type.in_((_GT.PLATFORM_ALL.value, _GT.TENANT.value))
     pub = exists(_active(select(1), _rtype(resource_type), _now(now), _RG.resource_id == id_col, pub_gts))
@@ -301,23 +295,6 @@ async def resolve_effective_layered_grants(
             a_tid, ten = asset_tenant_ids.get(rid), [g for g in by_rid.get(rid, []) if g.tenant_id == tid]
             out[rid] = (ten if int(a_tid) == tid else []) if a_tid is not None else ([] if not plat[rid] else (ten if rid in wl else plat[rid]))
         return out
-
-
-async def has_layered_resource_access(
-    db: AsyncSession,
-    ctx: GrantPrincipalContext,
-    resource_type: _RTA,
-    resource_id: int,
-    resource_tenant_id: int | None,
-    *,
-    min_access_level: GrantAccessLevel = GrantAccessLevel.USE,
-    now: datetime | None = None,
-) -> bool:
-    rid = int(resource_id)
-    layered = await resolve_effective_layered_grants(
-        db, tenant_id=ctx.tenant_id, ctx=ctx, resource_type=resource_type, resource_ids=[rid], asset_tenant_ids={rid: resource_tenant_id}, now=now
-    )
-    return _has_level(layered.get(rid, ()), min_access_level)
 
 
 async def has_resource_grant(
@@ -618,15 +595,3 @@ def evaluate_mcp_grant_access(
     ct = [t for a, t in matching if a] if bool(connection_has_credentials) and not bool(has_user_secret) else None
     best = max(ct or (t for _, t in matching), key=_TIER_RANK.__getitem__)
     return {"allowed": True, "allow_credentials": ct != [], "grant_access_tier": best}
-
-
-def resolve_skill_max_approved_version(grants: Sequence[ResourceGrant], *, current_version: int, has_scripts: bool) -> int | None:
-    if not grants or current_version <= 0:
-        return None
-    best: int | None = None
-    for g in grants:
-        raw = (g.policy_payload or {}).get("max_approved_version")
-        cand = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else (current_version if raw is None and not has_scripts else None)
-        if cand is not None and (best is None or cand > best):
-            best = cand
-    return None if best is None else min(current_version, best)

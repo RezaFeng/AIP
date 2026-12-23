@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import socket
 
 from loguru import logger
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import WorkerSettings
@@ -63,20 +63,6 @@ async def prune_worker_heartbeats(
     )
     with system_cross_tenant_scope("worker_prune_heartbeats"):
         return int((await db.execute(delete(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id.in_(exp)))).rowcount or 0)
-
-
-async def count_active_workers(db: AsyncSession, *, stale_after_seconds: int = DEFAULT_WORKER_STALE_SECONDS) -> int:
-    if stale_after_seconds <= 0:
-        raise ValueError("心跳过期时长必须大于零")
-    cutoff = (await db_shanghai_now(db)) - timedelta(seconds=stale_after_seconds)
-    return int(
-        await db.scalar(
-            select(func.count())
-            .select_from(RunWorkerHeartbeat)
-            .where(RunWorkerHeartbeat.stopped_at.is_(None), RunWorkerHeartbeat.draining.is_(False), RunWorkerHeartbeat.last_seen_at >= cutoff)
-        )
-        or 0
-    )
 
 
 async def worker_available(db: AsyncSession, *, stale_after_seconds: int = DEFAULT_WORKER_STALE_SECONDS) -> bool:

@@ -39,13 +39,12 @@ from app.core.enums.tool import (
 )
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
-from app.models.auth import AuditEvent
 from app.models.automation import Automation
 from app.models.base import shanghai_now
 from app.models.governance import ResourceGrant
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun, AgentRunEvent, RunToolAction
-from app.services.auth.identity import audit_execution_principal, resolve_run_execution_principal
+from app.services.auth.identity import resolve_run_execution_principal
 from app.services.mcp.bindings import _catalog_schema_hash, mcp_model_tool_name
 from app.services.mcp.policy import StoredMcpPolicy, mcp_approval_policy
 from app.services.mcp.tool_source import McpToolSource
@@ -516,19 +515,6 @@ async def test_unified_mcp_authorization_in_call_runner_without_bypass(tmp_path:
             pcheck = await resolve_run_execution_principal(db, claimed_ok)
             assert pcheck.active is True
             assert pcheck.principal.effective_principal_id == 1
-            audit_execution_principal(
-                db,
-                action="tool.authorized",
-                principal=pcheck.principal,
-                resource_type="mcp_connection",
-                resource_id="50",
-            )
-
-        # 确认审计事件落库且包含 principal_fingerprint
-        async with env.sessions() as db:
-            ev = await db.scalar(select(AuditEvent).where(AuditEvent.action == "tool.authorized"))
-            assert ev is not None
-            assert isinstance(ev.details, dict) and ev.details.get("principal_fingerprint")
 
         tool_name = mcp_model_tool_name(50, "create_order")
         source = McpToolSource()

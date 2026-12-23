@@ -285,10 +285,6 @@ async def resolve_sandbox_scope_chain_from_db(
     return (*scopes, resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode, parent_scope=prev))
 
 
-async def resolve_sandbox_scope_from_db(db: _DB, run: AgentRun, *, delegation_workspace_mode: str | None = None) -> SandboxScope:
-    return (await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_workspace_mode))[-1]
-
-
 async def resolve_sandbox_scope_chain_for_run(sessions: _SESSIONS, run: AgentRun, *, delegation_workspace_mode: str | None = None) -> tuple[SandboxScope, ...]:
     if run.parent_run_id is None:
         return (resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode),)

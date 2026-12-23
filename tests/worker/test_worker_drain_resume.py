@@ -27,7 +27,7 @@ from app.services.runtime.lifecycle import (
     create_run,
 )
 from app.services.tools.bindings import finalize_resolved_toolset
-from app.services.worker.monitor import count_active_workers, register_worker, stop_worker, touch_worker
+from app.services.worker.monitor import register_worker, stop_worker, touch_worker
 from app.services.worker.admission import claim_next_run
 from tests.support.models import (
     ScriptedChatModel,
@@ -250,9 +250,6 @@ async def test_worker_heartbeat_ready_probe_and_draining(tmp_path: Path) -> None
             await touch_worker(db, "worker-node-1", active_runs=2, draining=False)
             await register_worker(db, "worker-node-2", hostname="node-2", max_concurrency=4)
             await touch_worker(db, "worker-node-2", active_runs=1, draining=True)
-
-        async with sessions() as db:
-            assert await count_active_workers(db) == 1
 
         r1 = await client.get("/health/ready")
         assert r1.status_code == 200

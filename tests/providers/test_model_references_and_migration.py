@@ -378,9 +378,9 @@ async def test_provider_deactivate_and_platform_cross_tenant_grant_inheritance(t
         assert ok.json()["migrated_agents"] == 1
 
         # 确认租户 2 已自动获得 m201 平台授权，且 Beta Agent 已迁移至 201
-        from app.services.providers.availability import load_platform_granted_model_ids
+        from app.services.providers.availability import platform_granted_model_ids_subquery
 
         with system_cross_tenant_scope("verify_inherited_grant"):
             async with env.sessions() as db:
-                granted_for_t2 = await load_platform_granted_model_ids(db, t2_id, [201])
+                granted_for_t2 = set((await db.scalars(platform_granted_model_ids_subquery(t2_id))).all())
                 assert 201 in granted_for_t2

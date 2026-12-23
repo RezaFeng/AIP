@@ -32,7 +32,7 @@ jobs:
       - name: Validate Docker Compose configurations
         run: |
           docker compose --env-file .env.example -f docker/docker-compose.yml config --quiet
-          docker compose --env-file .env.example -f docker/docker-compose.yml --profile sandbox --profile observability config --quiet
+          docker compose --env-file .env.example -f docker/docker-compose.yml --profile sandbox config --quiet
           docker compose --env-file .env.example -f docker/docker-compose.yml -f docker/docker-compose.local.yml config --quiet
 
   fast-tests:

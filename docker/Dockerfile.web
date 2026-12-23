@@ -13,13 +13,29 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
 COPY web/index.html web/vite.config.ts web/components.json web/tsconfig*.json ./
 COPY web/src ./src
-RUN pnpm build
+RUN pnpm build && find /web/dist -name '*.map' -delete
 
-FROM ${NGINX_IMAGE} AS runtime
-LABEL org.opencontainers.image.title="Loom Web Console" \
-      org.opencontainers.image.authors="loom"
+FROM ${NGINX_IMAGE} AS nginx-slim
+RUN apk del --no-network --purge \
+      nginx-module-acme \
+      nginx-module-geoip \
+      nginx-module-image-filter \
+      nginx-module-njs \
+      nginx-module-xslt \
+      tzdata \
+      curl \
+    && rm -rf /var/cache/apk/* /usr/share/man/* /usr/share/doc/* /etc/nginx/conf.d/* /usr/share/nginx/html/* /docker-entrypoint.d/* \
+    && mkdir -p /tmp /usr/share/nginx/html \
+    && chmod 1777 /tmp
+
+FROM scratch AS runtime
+COPY --from=nginx-slim / /
 COPY docker/nginx.web.conf /etc/nginx/nginx.conf
 COPY --from=build /web/dist /usr/share/nginx/html
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+LABEL org.opencontainers.image.title="Loom Web Console" \
+      org.opencontainers.image.authors="loom"
+STOPSIGNAL SIGQUIT
 USER 101:101
 EXPOSE 8080
 CMD ["nginx", "-g", "daemon off;"]

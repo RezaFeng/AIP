@@ -10,7 +10,6 @@ from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.run import InterruptState, RunExecutionMode, RunState
 from app.models.run import AgentRun, RunInterrupt
@@ -196,28 +195,6 @@ async def transfer_supervised_runs_on_handoff(
             .execution_options(synchronize_session=False)
         )
     return moved
-
-
-async def set_run_execution_mode(
-    db: AsyncSession, *, execution_mode: RunExecutionMode | str, run_ids: Sequence[str] | None = None, parent_run_id: str | None = None
-) -> int:
-    conds: list[ColumnElement[bool]] = [AgentRun.is_deleted == 0]
-    if run_ids is not None:
-        if not (unique := _dedup_ids(run_ids)):
-            return 0
-        conds.append(AgentRun.id.in_(unique))
-    elif parent_run_id is not None:
-        conds.append(AgentRun.parent_run_id == parent_run_id)
-    else:
-        raise ValueError("必须指定 run_ids 或 parent_run_id")
-    return int(
-        (
-            await db.execute(
-                update(AgentRun).where(*conds).values(execution_mode=RunExecutionMode(execution_mode).value).execution_options(synchronize_session=False)
-            )
-        ).rowcount
-        or 0
-    )
 
 
 async def update_run_wait_dependencies(db: AsyncSession, *, run_id: str, dependency_ids: Sequence[str], merge: bool = True) -> list[str]:
