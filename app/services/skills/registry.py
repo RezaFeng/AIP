@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakValueDictionary
 import zipfile
 
@@ -25,6 +25,7 @@ from app.core.security import RequestActorContext
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.skill import Skill, SkillVersion
+from app.schemas.governance import PublicationGrantItemIn, PublicationSubmitIn
 from app.schemas.skill import SkillUpdateIn
 import app.services.artifacts.store as art_store
 from app.services.artifacts.codecs import ArtifactValidationError
@@ -32,9 +33,11 @@ import app.services.auth.grants as grant_svc
 from app.services.auth.approvals import list_approval_tickets
 from app.services.auth.hooks import AssetPublicationMeta, register_asset_publication_adapter, register_grant_target_validator
 from app.services.auth.identity import audit
+from app.services.auth.publications import submit_publication
 import app.services.skills.package as pkg
 
 MAX_IMPORT_FILES = 10
+PLATFORM_BUILTIN_CATEGORY = "平台内置"
 _QUERY_SPLIT_RE = re.compile(r"[\s,/|;:：，、]+")
 _CACHE_LOCKS: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 _DEFAULT_SCOPE = (Visibility.PRIVATE.value, "private")
@@ -305,10 +308,10 @@ async def import_skill_zip_batch(
             await upload.close()
 
 
-async def publish_skill_version(
-    db: AsyncSession, skill_id: int, owner_id: int, file: UploadFile, *, artifact_settings: _ArtCfg = None, actor: _Actor = None
+async def publish_skill_version_bytes(
+    db: AsyncSession, skill_id: int, owner_id: int, raw_zip: bytes, *, artifact_settings: _ArtCfg = None, actor: _Actor = None
 ) -> dict[str, Any]:
-    parsed, skill = await _parse_zip(await _read_upload(file)), await _get_owned(db, skill_id, owner_id, lock=True, actor=actor)
+    parsed, skill = await _parse_zip(raw_zip), await _get_owned(db, skill_id, owner_id, lock=True, actor=actor)
     if parsed.frontmatter.name != skill.name:
         raise _err(400, f"Skill 名称不可变更（当前为 {skill.name}，上传包为 {parsed.frontmatter.name}）")
     if (cur := await _get_ver(db, skill.id, skill.current_version)) is not None and cur.content_hash == parsed.content_hash:
@@ -317,6 +320,79 @@ async def publish_skill_version(
     skill.description, skill.current_version, skill.version = parsed.frontmatter.description, next_ver, skill.version + 1
     ver = await _stage_and_commit(db, owner_id, _tid(actor), skill, next_ver, parsed, settings=artifact_settings)
     return await _skill_out_with_gov(db, skill, ver, readonly=False, warnings=parsed.warnings, actor=actor)
+
+
+async def publish_skill_version(
+    db: AsyncSession, skill_id: int, owner_id: int, file: UploadFile, *, artifact_settings: _ArtCfg = None, actor: _Actor = None
+) -> dict[str, Any]:
+    return await publish_skill_version_bytes(db, skill_id, owner_id, await _read_upload(file), artifact_settings=artifact_settings, actor=actor)
+
+
+async def sync_platform_skill_package(
+    db: AsyncSession,
+    *,
+    raw_zip: bytes,
+    actor: RequestActorContext,
+    category: str | None = PLATFORM_BUILTIN_CATEGORY,
+    artifact_settings: _ArtCfg = None,
+) -> tuple[int, str, Literal["created", "updated", "unchanged"]]:
+    _check_platform(gov.AssetOwnerScope.PLATFORM, actor)
+    parsed, fm = await _parse_zip(raw_zip), None
+    fm = parsed.frontmatter
+    with _pscope(True, "lookup_platform_skill_by_name"):
+        existing = await db.scalar(
+            select(Skill).where(Skill.tenant_id.is_(None), Skill.name == fm.name, Skill.is_deleted == 0).order_by(Skill.id.asc()).limit(1)
+        )
+    if existing is None:
+        skill, _, _ = await import_skill_zip(
+            db, actor.user_id, raw_zip, category=category, scope=gov.AssetOwnerScope.PLATFORM, enabled=True, artifact_settings=artifact_settings, actor=actor
+        )
+        state: Literal["created", "updated", "unchanged"] = "created"
+    else:
+        with _pscope(True, "inspect_platform_skill_version"):
+            cur = await _get_ver(db, existing.id, int(existing.current_version))
+        if cur is not None and cur.content_hash == parsed.content_hash:
+            if not existing.enabled or (category and existing.category != category):
+                with _pscope(True, "enable_platform_skill"):
+                    existing.enabled = True
+                    existing.category = category or existing.category
+                    existing.version += 1
+                    await db.commit()
+                    await db.refresh(existing)
+            skill, state = existing, "unchanged"
+        else:
+            with _pscope(True, "next_platform_skill_version"):
+                next_ver = int(await db.scalar(select(func.max(SkillVersion.version)).where(SkillVersion.skill_id == existing.id)) or 0) + 1
+            existing.description = fm.description
+            existing.enabled = True
+            existing.category = category or existing.category
+            existing.current_version = next_ver
+            existing.version += 1
+            await _stage_and_commit(db, existing.owner_id, _tid(actor), existing, next_ver, parsed, settings=artifact_settings)
+            skill, state = existing, "updated"
+    grants = await grant_svc.list_layer_resource_grants(db, tenant_id=None, resource_type=gov.ResourceType.SKILL, resource_id=skill.id, active_only=True)
+    target_ver = int(skill.current_version)
+    has_plat_all = any(
+        g.grantee_type == gov.GranteeType.PLATFORM_ALL.value
+        and g.grantee_id == "*"
+        and int((g.policy_payload or {}).get("max_approved_version") or 0) >= target_ver
+        for g in grants
+    )
+    if skill.published_version != target_ver or not has_plat_all:
+        await submit_publication(
+            db,
+            actor=actor,
+            body=PublicationSubmitIn(
+                resource_type=gov.ResourceType.SKILL,
+                resource_id=skill.id,
+                publish_layer="platform",
+                grants=[PublicationGrantItemIn(grantee_type=gov.GranteeType.PLATFORM_ALL, grantee_id="*", access_level=gov.GrantAccessLevel.USE)],
+                keep_existing_grants=True,
+                expected_version=target_ver,
+                reason="同步平台内置技能",
+            ),
+        )
+    return int(skill.id), skill.name, state
 
 
 async def update_skill_metadata(

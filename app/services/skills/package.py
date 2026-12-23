@@ -129,6 +129,20 @@ def pack_package_zip(files: Mapping[str, str | bytes], *, root_prefix: str = "")
     return out.getvalue()
 
 
+def pack_skill_dir_zip(skill_dir: Path) -> bytes:
+    if not (skill_dir / "SKILL.md").is_file():
+        raise ValueError(f"缺少 SKILL.md: {skill_dir}")
+    files: dict[str, bytes] = {}
+    for entry in sorted(skill_dir.rglob("*")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        rel = entry.relative_to(skill_dir)
+        if any(part.startswith(".") or part in _IGNORED_DIRS for part in rel.parts) or entry.name.lower() in _IGNORED_LEAVES:
+            continue
+        files[rel.as_posix()] = entry.read_bytes()
+    return pack_package_zip(files, root_prefix=f"{skill_dir.name}/")
+
+
 def build_starter_template_zip() -> bytes:
     files = {"SKILL.md": TEMPLATE_SKILL_MD, "references/guide.md": "# 参考资料\n\n在此记录任务按需查阅的业务规范、口径说明或模板示例。\n"}
     files |= {"scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n'}

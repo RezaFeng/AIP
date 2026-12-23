@@ -24,6 +24,8 @@ from app.core.security import (
     BROWSER_ACCESS_TOKEN_SECONDS,
     REFRESH_DAYS,
     ExecutionPrincipal,
+    RequestActorContext,
+    build_actor_context,
     build_execution_principal_from_run,
     has_tenant_membership_records,
     is_active_tenant_member,
@@ -497,3 +499,30 @@ async def resolve_run_execution_principal(
     if not ok:
         return PrincipalVerificationResult(principal=p, active=False, inactive_reason=reason, inactive_message="执行主体在当前租户中未激活或已停用")
     return PrincipalVerificationResult(principal=p, active=True)
+
+
+async def resolve_platform_admin_actor(db: AsyncSession, *, session_id: str = "ops") -> RequestActorContext:
+    with system_cross_tenant_scope("resolve_platform_admin_actor"):
+        row = (
+            await db.execute(
+                select(Admin, Tenant.id)
+                .join(TenantMember, TenantMember.user_id == Admin.id)
+                .join(Tenant, Tenant.id == TenantMember.tenant_id)
+                .where(
+                    Admin.role == UserRole.ADMIN,
+                    Admin.is_deleted == 0,
+                    Admin.status == 1,
+                    TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                    TenantMember.is_deleted == 0,
+                    Tenant.is_deleted == 0,
+                    Tenant.status == 1,
+                )
+                .order_by(Admin.id.asc(), Tenant.id.asc())
+                .limit(1)
+            )
+        ).first()
+    if row is None:
+        raise CustomException(status_code=409, custom_code=10005, detail="尚未初始化有效平台管理员，请先执行 create-admin")
+    admin, tid = row
+    with tenant_scope(int(tid)):
+        return await build_actor_context(db, admin, int(tid), session_id)

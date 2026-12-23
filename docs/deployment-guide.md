@@ -80,6 +80,7 @@ docker compose --env-file .env -f docker/docker-compose.yml ps
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
+docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops sync-platform-skills
 curl -s http://127.0.0.1:18080/health/live
 curl -s http://127.0.0.1:18080/health/ready
 ```

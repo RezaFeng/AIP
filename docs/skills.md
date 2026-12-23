@@ -27,6 +27,16 @@ flowchart LR
 - 启用沙箱时，挂载的技能包按内容哈希只读铺到 `/skills/<skill_name>/`（与 `/input`、`/workspace` 并列，不占 `/workspace` 配额，也不打包进休眠快照），里面的 `scripts/` 可在无外网隔离工作区直接执行。
 - 未启用沙箱时，通过只读视图直接向 `pydantic_ai_harness.Skills` 暴露 `load_capability` 和 `read_skill_file` 工具。停用或转为私有后会立即拦截后续读取。
 
+## 平台内置技能同步
+
+仓库在 `sandbox/skills/` 下维护与沙箱镜像工具配套的平台内置技能源码（例如 `sandbox/skills/officecli/SKILL.md`）。初始化管理员后，可执行运维命令幂等打包、发布为 `scope=platform` 并授权 `PLATFORM_ALL`（默认同时以自动跟随版本的方式绑定到各用户的个人默认主控智能体 `Leader Agent`）：
+
+```bash
+python -m app.ops sync-platform-skills
+```
+
+内容哈希未变化时跳过发版；需要仅发布而不自动绑定默认主控时，追加 `--no-bind-default-agent`。
+
 ## 源码与配置速查
 
 - 路由：[app/api/v2/skills.py](../app/api/v2/skills.py)、[app/api/v2/agents.py](../app/api/v2/agents.py)（绑定巡检与升级）

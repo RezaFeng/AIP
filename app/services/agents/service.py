@@ -632,11 +632,33 @@ async def ensure_system_default_agent(
             )
             db.add(agent)
             await db.flush()
+            await sk_b.bind_default_platform_skills(db, agent_id=int(agent.id), owner_id=target, tenant_id=tid)
             return agent
     except IntegrityError:
         if (existing := await _find_default_agent(db, target, tid)) is not None:
             return existing
         raise
+
+
+async def bind_skill_to_system_default_agents(db: AsyncSession, skill_id: int) -> int:
+    with system_cross_tenant_scope("bind_skill_to_system_default_agents"):
+        rows = (
+            await db.execute(
+                select(AgentConfig.id, AgentConfig.tenant_id)
+                .where(
+                    AgentConfig.is_system_default.is_(True),
+                    AgentConfig.space_id.is_(None),
+                    AgentConfig.is_deleted == 0,
+                    AgentConfig.tenant_id.is_not(None),
+                )
+                .order_by(AgentConfig.id.asc())
+            )
+        ).all()
+    bound = 0
+    for aid, tid in rows:
+        if tid is not None:
+            bound += await sk_b.ensure_agent_skill_bindings(db, agent_id=int(aid), skill_ids=[skill_id], tenant_id=int(tid))
+    return bound
 
 
 async def ensure_user_default_agent(db: AsyncSession, user_id: int, *, tenant_id: int | None = None) -> AgentConfig:

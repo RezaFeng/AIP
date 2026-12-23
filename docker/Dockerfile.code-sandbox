@@ -51,7 +51,6 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       ripgrep \
       poppler-utils \
       pandoc \
-      ffmpeg \
       libreoffice-nogui \
     && rm -f /usr/share/fonts/truetype/lxgw-wenkai/*Light*.ttf \
     && rm -rf \
@@ -80,6 +79,20 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 
 COPY sandbox/fonts/99-chinese-soe-fonts.conf /etc/fonts/conf.d/99-chinese-soe-fonts.conf
 RUN fc-cache -fv
+
+ARG TARGETARCH=amd64
+ARG OFFICECLI_VERSION=1.0.166
+ARG OFFICECLI_AMD64_SHA256=bb1ca1f22ea3b10be89a305e285f00e2469d2fe83b7f41a3fcd6625e26b44712
+ARG OFFICECLI_ARM64_SHA256=32f97bb909cf591696789e718cb437373bb74b5095dae104ea9d858fcd284f9e
+RUN case "${TARGETARCH}" in \
+      amd64) asset="officecli-linux-x64"; sha="${OFFICECLI_AMD64_SHA256}" ;; \
+      arm64) asset="officecli-linux-arm64"; sha="${OFFICECLI_ARM64_SHA256}" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 "https://github.com/iOfficeAI/OfficeCLI/releases/download/v${OFFICECLI_VERSION}/${asset}" -o /usr/local/bin/officecli \
+    && echo "${sha}  /usr/local/bin/officecli" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/officecli \
+    && OFFICECLI_NO_AUTO_RESIDENT=1 /usr/local/bin/officecli --version
 
 COPY --from=py-deps /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=py-deps /usr/local/bin /usr/local/bin
@@ -111,7 +124,8 @@ ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     XDG_CACHE_HOME=/tmp/.cache \
     MPLCONFIGDIR=/tmp/matplotlib \
     MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
-    PYTHONPATH=/opt/code-sandbox
+    PYTHONPATH=/opt/code-sandbox \
+    OFFICECLI_RESIDENT_FLUSH=each
 ARG LOOM_DEPS_HASH=""
 LABEL io.loom.deps.sha256="${LOOM_DEPS_HASH}"
 WORKDIR /workspace

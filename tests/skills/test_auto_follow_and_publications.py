@@ -15,11 +15,14 @@ from app.core.enums.governance import (
     ResourceType,
 )
 from app.core.enums.run import RunState
+from app.core.security import build_actor_context
 from app.core.tenant import system_cross_tenant_scope
 from app.models.agent import AgentConfig
+from app.models.auth import Admin
 from app.models.governance import ResourceGrant, Role, RoleBinding
 from app.models.run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill
+from app.services.agents.service import bind_skill_to_system_default_agents, ensure_user_default_agent
 from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
@@ -28,7 +31,8 @@ from app.services.skills.bindings import (
     snapshot_run_skills,
     upgrade_agent_skill_bindings,
 )
-from app.services.skills.package import pack_package_zip
+from app.services.skills.package import pack_package_zip, pack_skill_dir_zip, parse_skill_zip
+from app.services.skills.registry import sync_platform_skill_package
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 
@@ -316,3 +320,82 @@ async def test_skill_rbac_platform_scope_draft_isolation_and_adapter(
                 assert adapter is not None
                 await adapter.clear_publication(db, psid)
         assert (await env.client.get(f"/api/v2/skills/{psid}", headers=h_alice)).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_sync_platform_skill_package_and_default_agent_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """校验平台内置技能同步（幂等创建/无变更跳过/升级发版）、全员可见授权与个人默认主控自动绑定。"""
+    officecli_dir = Path(__file__).resolve().parents[2] / "sandbox" / "skills" / "officecli"
+    raw_v1 = pack_skill_dir_zip(officecli_dir)
+    parsed_v1 = parse_skill_zip(raw_v1)
+    assert parsed_v1.warnings == ()
+    assert parsed_v1.frontmatter.name == "officecli"
+
+    async def _seed(db):
+        seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"), creator_id=1)
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="platform-skill-sync.db",
+        users=(
+            TestUserSpec(id=1, username="padmin", role=UserRole.ADMIN),
+            TestUserSpec(id=2, username="alice", role=UserRole.USER),
+            TestUserSpec(id=3, username="bob", role=UserRole.USER),
+        ),
+        seed=_seed,
+        monkeypatch=monkeypatch,
+        sandbox_storage=True,
+    ) as env:
+        # 先创建 alice 的存量 Leader Agent（此时平台技能尚未同步）
+        async with env.sessions.begin() as db:
+            alice_leader = await ensure_user_default_agent(db, 2)
+            admin_user = await db.get(Admin, 1)
+            assert admin_user is not None
+            admin_actor = await build_actor_context(db, admin_user, 1, "ops-sync-test")
+
+        # 首次同步：创建并发布 v1
+        async with env.sessions() as db:
+            sid, name, state = await sync_platform_skill_package(db, raw_zip=raw_v1, actor=admin_actor)
+            assert name == "officecli" and state == "created"
+            skill = await db.get(Skill, sid)
+            assert skill is not None and skill.tenant_id is None and skill.published_version == 1
+
+        # 普通用户 alice 立即可见
+        alice_view = await env.client.get(f"/api/v2/skills/{sid}", headers=env.auth("alice"))
+        assert alice_view.status_code == 200, alice_view.text
+        assert alice_view.json()["published_version"] == 1
+
+        # 再次同步相同内容：幂等跳过
+        async with env.sessions() as db:
+            sid_again, _, state_again = await sync_platform_skill_package(db, raw_zip=raw_v1, actor=admin_actor)
+            assert sid_again == sid and state_again == "unchanged"
+            skill = await db.get(Skill, sid)
+            assert skill is not None and skill.current_version == 1
+
+        # 存量 Leader Agent 补绑 + 新建 bob Leader Agent 自动绑定（均为 skill_version=None）
+        async with env.sessions.begin() as db:
+            bound_count = await bind_skill_to_system_default_agents(db, sid)
+            assert bound_count == 1
+            bob_leader = await ensure_user_default_agent(db, 3)
+            bindings = await batch_agent_skill_bindings(db, [alice_leader.id, bob_leader.id])
+            assert bindings[alice_leader.id] == [(sid, None)]
+            assert bindings[bob_leader.id] == [(sid, None)]
+
+        # 同步新版 v2：自动升级发布，Leader Agent 自动跟随并固化 v2
+        raw_v2 = _make_skill_zip("officecli", "OfficeCLI v2 升级测试")
+        async with env.sessions() as db:
+            sid_v2, _, state_v2 = await sync_platform_skill_package(db, raw_zip=raw_v2, actor=admin_actor)
+            assert sid_v2 == sid and state_v2 == "updated"
+            skill = await db.get(Skill, sid)
+            assert skill is not None and skill.current_version == 2 and skill.published_version == 2
+
+        async with env.sessions.begin() as db:
+            run = AgentRun(id="run-leader-officecli-v2", owner_id=2, agent_id=alice_leader.id, model_id=1, thread_id="t-off", state=RunState.RUNNING)
+            db.add(run)
+            await db.flush()
+            await snapshot_run_skills(db, run.id, alice_leader.id, 2)
+            rows = list((await db.scalars(select(RunSkill).where(RunSkill.run_id == run.id))).all())
+            assert [(r.skill_id, r.skill_version) for r in rows] == [(sid, 2)]

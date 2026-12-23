@@ -210,6 +210,40 @@ async def replace_agent_skills(
             await db.flush()
 
 
+async def ensure_agent_skill_bindings(db: AsyncSession, *, agent_id: int, skill_ids: Sequence[int], tenant_id: int | None) -> int:
+    unique = list(dict.fromkeys(int(s) for s in skill_ids if isinstance(s, int) and s > 0))
+    if not unique:
+        return 0
+    with system_cross_tenant_scope("ensure_agent_skill_bindings"):
+        existing = set((await db.scalars(select(AgentSkill.skill_id).where(AgentSkill.agent_id == agent_id, AgentSkill.skill_id.in_(unique)))).all())
+        missing = [sid for sid in unique if sid not in existing]
+        if missing:
+            db.add_all([AgentSkill(tenant_id=tenant_id, agent_id=agent_id, skill_id=sid, skill_version=None, is_deleted=0, status=1) for sid in missing])
+            await db.flush()
+    return len(missing)
+
+
+async def bind_default_platform_skills(db: AsyncSession, *, agent_id: int, owner_id: int, tenant_id: int) -> int:
+    ctx = grant_svc.GrantPrincipalContext(tenant_id=tenant_id, user_id=owner_id)
+    stmt = (
+        select(Skill.id)
+        .where(
+            Skill.tenant_id.is_(None),
+            Skill.category == skill_reg.PLATFORM_BUILTIN_CATEGORY,
+            Skill.is_deleted == 0,
+            Skill.enabled.is_(True),
+            Skill.published_version.is_not(None),
+            Skill.published_version >= 1,
+            Skill.id.in_(grant_svc.platform_authorized_resource_ids_subquery(ctx, ResourceType.SKILL)),
+        )
+        .order_by(Skill.id.asc())
+    )
+    skill_ids = [int(sid) for sid in (await db.scalars(stmt)).all()]
+    if not skill_ids:
+        return 0
+    return await ensure_agent_skill_bindings(db, agent_id=agent_id, skill_ids=skill_ids, tenant_id=tenant_id)
+
+
 async def list_authorized_agent_skill_summaries(
     db: AsyncSession,
     agent_ids: Sequence[int],

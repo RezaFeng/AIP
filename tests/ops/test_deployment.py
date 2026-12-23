@@ -243,14 +243,15 @@ def test_preflight_validates_production_secrets_and_s3_storage(
     assert "rustfsadmin" in default_s3_cred.stderr
 
 
-def test_ops_cli_only_exposes_create_admin(capsys: pytest.CaptureFixture[str]) -> None:
-    """验证 app/ops.py 仅保留 create-admin 运维子命令，已彻底移除本地到 S3 迁移命令。"""
+def test_ops_cli_exposes_expected_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
+    """验证 app/ops.py 暴露 create-admin 与 sync-platform-skills 子命令，已彻底移除本地到 S3 迁移命令。"""
     assert not hasattr(app_ops, "migrate_local_artifacts_to_s3")
     with pytest.raises(SystemExit) as help_exc:
         app_ops.main(["--help"])
     assert help_exc.value.code == 0
     help_text = capsys.readouterr().out
     assert "create-admin" in help_text
+    assert "sync-platform-skills" in help_text
     assert "migrate-s3" not in help_text
 
     with pytest.raises(SystemExit) as bad_cmd:
