@@ -1,10 +1,3 @@
-import {
-  ReducedMotionConfig,
-  spring,
-  useShouldReduceMotion,
-  useTempoTransition,
-} from '@animate-ui/react/utils/motion';
-import { motion } from 'motion/react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { PageFilters } from '@/components/PageShell';
 import { PaginationBar } from '@/components/PaginationBar';
@@ -167,17 +160,10 @@ export function ResourceCard({
     );
   }
 
-  return (
-    <ReducedMotionConfig>
-      <ClickableCard onOpen={onOpen}>{cardBody}</ClickableCard>
-    </ReducedMotionConfig>
-  );
+  return <ClickableCard onOpen={onOpen}>{cardBody}</ClickableCard>;
 }
 
 function ClickableCard({ onOpen, children }: { onOpen: () => void; children: ReactNode }) {
-  const reduce = useShouldReduceMotion();
-  const pressTransition = useTempoTransition(spring.press);
-
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -187,18 +173,15 @@ function ClickableCard({ onOpen, children }: { onOpen: () => void; children: Rea
   };
 
   return (
-    <motion.article
+    <article
       role="button"
       tabIndex={0}
       onClick={onOpen}
       onKeyDown={onKeyDown}
-      whileHover={reduce ? undefined : { y: -2 }}
-      whileTap={reduce ? undefined : { scale: 0.99 }}
-      transition={pressTransition}
-      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-[border-color,box-shadow] duration-150 outline-none hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-[transform,border-color,box-shadow] duration-150 outline-none hover:-translate-y-0.5 hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 active:scale-[0.99] motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100"
     >
       {children}
-    </motion.article>
+    </article>
   );
 }
 

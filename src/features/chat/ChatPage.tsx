@@ -4,12 +4,12 @@ import {
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
-import { motion } from 'motion/react';
 import {
   lazy,
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -122,15 +122,21 @@ export function ChatPage() {
 
   const reduce = useShouldReduceMotion();
   const mainFade = useTempoTransition(motionTransition.fade);
+  const mainContentRef = useRef<HTMLDivElement>(null);
+  const prevCollabRef = useRef(isCollab);
+
+  useLayoutEffect(() => {
+    const changed = prevCollabRef.current !== isCollab;
+    prevCollabRef.current = isCollab;
+    if (!changed || reduce) return;
+    const el = mainContentRef.current;
+    if (!el || typeof el.animate !== 'function') return;
+    const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], toCssTiming(mainFade));
+    return () => anim.cancel();
+  }, [isCollab, mainFade, reduce]);
 
   const content = (
-    <motion.div
-      key={isCollab ? 'team' : 'personal'}
-      initial={reduce ? false : { opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={reduce ? motionTransition.instant : mainFade}
-      className="h-full min-h-0 w-full"
-    >
+    <div ref={mainContentRef} className="h-full min-h-0 w-full">
       {isCollab ? (
         <Suspense
           fallback={
@@ -146,7 +152,7 @@ export function ChatPage() {
       ) : (
         <ChatWorkspace />
       )}
-    </motion.div>
+    </div>
   );
 
   const projectOverlays = (

@@ -1,5 +1,6 @@
 import {
   transition as motionTransition,
+  toCssTiming,
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
@@ -15,7 +16,6 @@ import {
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
-import { motion } from 'motion/react';
 import { startTransition, Suspense, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { useShallow } from 'zustand/react/shallow';
@@ -88,7 +88,7 @@ export function ConversationList() {
   }
 
   const reduce = useShouldReduceMotion();
-  const trackTransition = useTempoTransition(motionTransition.sheet);
+  const trackTiming = toCssTiming(useTempoTransition(motionTransition.collapse));
 
   const scope = isCollab ? 'team' : 'personal';
   const activeArchived = isCollab ? spaceArchived : personalArchived;
@@ -173,12 +173,15 @@ export function ConversationList() {
         </div>
       )}
 
-      {/* 双列表保活 + 横向轨道滑切：来回切换个人与协作保留各自滚动位置与展开态，仅动 transform 适配云桌面 */}
+      {/* 双列表保活 + 原生 CSS 横向轨道滑切：来回切换保留滚动位置与展开态，回到个人时彻底退出合成层 */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <motion.div
-          initial={false}
-          animate={{ x: isCollab ? '-50%' : '0%' }}
-          transition={reduce ? motionTransition.instant : trackTransition}
+        <div
+          style={{
+            transform: isCollab ? 'translateX(-50%)' : 'none',
+            transitionProperty: reduce ? 'none' : 'transform',
+            transitionDuration: reduce ? '0ms' : `${trackTiming.duration}ms`,
+            transitionTimingFunction: trackTiming.easing,
+          }}
           className="flex h-full w-[200%]"
         >
           <div
@@ -218,7 +221,7 @@ export function ConversationList() {
               </Suspense>
             )}
           </div>
-        </motion.div>
+        </div>
       </div>
     </aside>
   );
