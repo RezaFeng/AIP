@@ -19,7 +19,7 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandStartedEvent
 
 from app.services.tools.definitions import canonical_tool_name, redact_sensitive_value, summarize_tool_call_activity
 
-TOOL_ACTIVITY_TYPE = "yp.tool_activity"
+TOOL_ACTIVITY_TYPE = "agent.tool_activity"
 _OPERATION_BY_CANONICAL: Mapping[str, str] = {
     "read_file": "read",
     "file_info": "read",

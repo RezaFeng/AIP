@@ -103,7 +103,7 @@ async def test_session_lifecycle_messages_and_grants(tmp_path: Path):
                 json={"input_text": "第二轮提问"},
             )
         assert sse_resp.status_code == 200
-        assert sse_resp.headers["X-Y-Point-Run-ID"]
+        assert sse_resp.headers["X-Agent-Run-ID"]
 
         # 游标分页读取会话消息（limit=2 向前翻页）
         page1 = (await client.get(f"/api/v2/sessions/{sid}/messages?limit=2", headers=h1)).json()

@@ -653,7 +653,7 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             assert paused_q.execution_phase == RunExecutionPhase.WAITING_HUMAN.value
             assert paused_q.active_interrupt_kind == InterruptKind.USER_QUESTION.value
 
-        # 3. 验证 SSE 在 execution_phase 变更时主动推送 y-point.run-state 与 y-point.subagent-state（即使 run.state 保持 running 不变）
+        # 3. 验证 SSE 在 execution_phase 变更时主动推送 agent.run-state 与 agent.subagent-state（即使 run.state 保持 running 不变）
         async def _always_valid_auth(*args, **kwargs) -> bool:
             return True
 
@@ -691,8 +691,8 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
                 await asyncio.wait_for(iterator.__anext__(), timeout=2.0),
                 await asyncio.wait_for(iterator.__anext__(), timeout=2.0),
             ]
-            first_states = _parse_sse_named_events(init_chunks, "y-point.run-state")
-            first_sub_states = _parse_sse_named_events(init_chunks, "y-point.subagent-state")
+            first_states = _parse_sse_named_events(init_chunks, "agent.run-state")
+            first_sub_states = _parse_sse_named_events(init_chunks, "agent.subagent-state")
             assert len(first_states) == 1
             assert first_states[0]["state"] == "running"
             assert first_states[0]["execution_phase"] == "preparing"
@@ -710,8 +710,8 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
                 await asyncio.wait_for(iterator.__anext__(), timeout=2.0),
                 await asyncio.wait_for(iterator.__anext__(), timeout=2.0),
             ]
-            second_states = _parse_sse_named_events(upd_chunks, "y-point.run-state")
-            second_sub_states = _parse_sse_named_events(upd_chunks, "y-point.subagent-state")
+            second_states = _parse_sse_named_events(upd_chunks, "agent.run-state")
+            second_sub_states = _parse_sse_named_events(upd_chunks, "agent.subagent-state")
             assert len(second_states) == 1
             assert second_states[0]["state"] == "running"
             assert second_states[0]["execution_phase"] == "thinking"

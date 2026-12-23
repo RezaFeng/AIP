@@ -30,7 +30,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         assert (await client.get("/api/v2/protocols/ag-ui/capabilities", headers=headers)).status_code == 404
         assert (await client.get("/api/v2/ag-ui/capabilities", headers=headers)).status_code == 404
 
-        # 1. 原生 SSE 提交（Accept: text/event-stream）返回 X-Y-Point-Run-ID
+        # 1. 原生 SSE 提交（Accept: text/event-stream）返回 X-Agent-Run-ID
         with patch.object(session_protocol, "build_run_stream", _submission_stream):
             submitted = await client.post(
                 "/api/v2/sessions/session/runs",
@@ -38,7 +38,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
                 json={"input_text": "请调用工具并回答 AG-UI 测试"},
             )
         assert submitted.status_code == 200, submitted.text
-        run_id = submitted.headers["X-Y-Point-Run-ID"]
+        run_id = submitted.headers["X-Agent-Run-ID"]
 
         # 2. 真实执行一轮含思考、工具调用与最终回答的 Run
         async def fetch_metric(code: str) -> str:
@@ -61,7 +61,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         completed = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
         assert completed.state == RunState.COMPLETED, completed.failure_code
 
-        # 3. 持久化标准 AG-UI 1.0 帧通过官方冻结 JSON Schema 校验，且工具活动通过标准 ACTIVITY_SNAPSHOT(yp.tool_activity) 输出
+        # 3. 持久化标准 AG-UI 1.0 帧通过官方冻结 JSON Schema 校验，且工具活动通过标准 ACTIVITY_SNAPSHOT(agent.tool_activity) 输出
         async with sessions() as db:
             run = await db.get(AgentRun, run_id)
             assert run is not None and run.state == RunState.COMPLETED
@@ -79,7 +79,7 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         activity_events = [ev for ev in events if ev["type"] == "ACTIVITY_SNAPSHOT"]
         assert activity_events
         assert any(
-            ev["activityType"] == "yp.tool_activity"
+            ev["activityType"] == "agent.tool_activity"
             and ev["messageId"] == "tool-activity:call-metric-1"
             and ev["replace"] is True
             and ev["content"]["toolName"] == "fetch_metric"

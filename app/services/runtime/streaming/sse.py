@@ -199,7 +199,7 @@ def advance_run_replay_state(state: ReplayState, inp: ReplayTransitionInput) -> 
     if len(inp.parent.live_frames) > max_live or any(len(c.live_frames) > max_live for c in inp.children):
         return ReplayTransitionResult(state, (), False, False, True, "slow_consumer", ())
     outgoing: list[tuple[str, dict[str, Any]]] = (
-        [("y-point.run-state", inp.parent.state_event_payload)]
+        [("agent.run-state", inp.parent.state_event_payload)]
         if (inp.parent.state_event_payload is not None and inp.parent.state_signature != state.parent.last_state_signature)
         else []
     )
@@ -220,7 +220,7 @@ def advance_run_replay_state(state: ReplayState, inp: ReplayTransitionInput) -> 
             )
             if not (inp.multiplex_children and is_del):
                 stop = True
-    outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in inp.parent.published_artifact_ids)
+    outgoing.extend(("agent.resource", {"artifactId": aid}) for aid in inp.parent.published_artifact_ids)
     next_children, completed, retire = dict(state.children), set(state.completed_child_ids), []
     for rid in sorted(inp.revoked_child_ids):
         next_children.pop(rid, None)
@@ -232,11 +232,11 @@ def advance_run_replay_state(state: ReplayState, inp: ReplayTransitionInput) -> 
             continue
         c_cur = next_children.get(cid, ReplaySourceCursor(run_id=cid, execution_mode=c_snap.execution_mode))
         if c_snap.state_event_payload is not None and c_snap.state_signature != c_cur.last_state_signature:
-            outgoing.append(("y-point.subagent-state", c_snap.state_event_payload))
+            outgoing.append(("agent.subagent-state", c_snap.state_event_payload))
         next_c, c_emitted, c_need, c_act = _advance_single_source(c_cur, c_snap)
         need_catchup, had_activity = need_catchup or c_need, had_activity or c_act
-        outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in c_emitted)
-        outgoing.extend(("y-point.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_snap.published_artifact_ids)
+        outgoing.extend(("agent.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in c_emitted)
+        outgoing.extend(("agent.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_snap.published_artifact_ids)
         if (c_snap.state in TERMINAL_STATES and next_c.terminal_drained) or (
             parent_drained and c_snap.execution_mode == RunExecutionMode.BACKGROUND.value and c_snap.state not in TERMINAL_STATES
         ):
@@ -256,7 +256,7 @@ def advance_run_replay_state(state: ReplayState, inp: ReplayTransitionInput) -> 
         inp.blackboard_revision if inp.blackboard_revision is not None else state.last_blackboard_revision,
     )
     if isinstance(inp.blackboard_snapshot, dict) and (fp := str(inp.blackboard_snapshot.get("fingerprint") or "")) != next_bb_fp:
-        outgoing.append(("y-point.blackboard", inp.blackboard_snapshot))
+        outgoing.append(("agent.blackboard", inp.blackboard_snapshot))
         next_bb_fp, had_activity = fp, True
     should_close, reason = False, None
     if stop:

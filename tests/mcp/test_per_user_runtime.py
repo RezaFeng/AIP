@@ -217,19 +217,19 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
             assert len(call_headers) == 1
             hdrs = call_headers[0]
             assert hdrs["authorization"] == f"Bearer {conn_secret}"
-            assert hdrs["x-y-point-user-id"] == "2"
-            assert hdrs["x-y-point-username"] == urllib.parse.quote("sessions-2", safe="-_.~")
-            assert hdrs["x-y-point-connection-id"] == "101"
-            assert hdrs["x-y-point-tenant-id"] == "1"
-            ts = hdrs["x-y-point-timestamp"]
+            assert hdrs["x-agent-user-id"] == "2"
+            assert hdrs["x-agent-username"] == urllib.parse.quote("sessions-2", safe="-_.~")
+            assert hdrs["x-agent-connection-id"] == "101"
+            assert hdrs["x-agent-tenant-id"] == "1"
+            ts = hdrs["x-agent-timestamp"]
             canonical = (
-                f"v2:{ts}:101:2:{hdrs['x-y-point-username']}:1:"
-                f"{hdrs.get('x-y-point-tenant-slug', '')}:"
-                f"{hdrs.get('x-y-point-employee-no', '')}:"
-                f"{hdrs.get('x-y-point-org-code', '')}"
+                f"v2:{ts}:101:2:{hdrs['x-agent-username']}:1:"
+                f"{hdrs.get('x-agent-tenant-slug', '')}:"
+                f"{hdrs.get('x-agent-employee-no', '')}:"
+                f"{hdrs.get('x-agent-org-code', '')}"
             )
             expected_sig = "v2=" + hmac.new(conn_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-            assert hdrs["x-y-point-signature"] == expected_sig
+            assert hdrs["x-agent-signature"] == expected_sig
 
 
 @pytest.mark.anyio

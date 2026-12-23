@@ -841,8 +841,8 @@ async def test_sse_parent_terminal_closes_immediately_with_detached_background_s
         )
         assert resp.status_code == 200
         blocks = _parse_sse_blocks(resp.text)
-        run_states = [b["data"] for b in blocks if b["event"] == "y-point.run-state"]
-        sub_states = [b["data"] for b in blocks if b["event"] == "y-point.subagent-state"]
+        run_states = [b["data"] for b in blocks if b["event"] == "agent.run-state"]
+        sub_states = [b["data"] for b in blocks if b["event"] == "agent.subagent-state"]
         assert any(isinstance(item, dict) and item.get("state") == RunState.COMPLETED.value for item in run_states)
         assert any(
             isinstance(item, dict) and item.get("id") == bg_child.id and item.get("execution_mode") == RunExecutionMode.BACKGROUND.value for item in sub_states

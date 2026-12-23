@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""会话/项目协作黑板、SSE y-point.blackboard 去重推送、修订号短路与黑板 Schema SSOT 契约测试。"""
+"""会话/项目协作黑板、SSE agent.blackboard 去重推送、修订号短路与黑板 Schema SSOT 契约测试。"""
 
 from __future__ import annotations
 
@@ -480,7 +480,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
 
 @pytest.mark.anyio
 async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path: Path) -> None:
-    """验证主运行 SSE 推送 y-point.blackboard、按 fingerprint 去重且严格不破坏 AG-UI 帧序号连续性。"""
+    """验证主运行 SSE 推送 agent.blackboard、按 fingerprint 去重且严格不破坏 AG-UI 帧序号连续性。"""
     register_session_plugins()
     register_session_blackboard_plugin()
 
@@ -520,7 +520,7 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
 
         async def _drive_updates() -> None:
             await asyncio.sleep(0.15)
-            # 触发一次无黑板变化的通知（验证 fingerprint 去重不重发 y-point.blackboard）
+            # 触发一次无黑板变化的通知（验证 fingerprint 去重不重发 agent.blackboard）
             await notify_run_event(run_id, 2)
             await asyncio.sleep(0.15)
             # 写入一条新的收件箱信号并完成主运行（触发黑板 fingerprint 变化 + 终态退出流）
@@ -560,7 +560,7 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
         assert len(ag_ui_ids) >= 4
         assert ag_ui_ids == [f"{run_id}:{idx}" for idx in range(1, len(ag_ui_ids) + 1)]
 
-        bb_events = [item for item in blocks if item["event"] == "y-point.blackboard"]
+        bb_events = [item for item in blocks if item["event"] == "agent.blackboard"]
         assert len(bb_events) == 2
         assert all(ev["id"] is None for ev in bb_events)
         first_bb = bb_events[0]["data"]
@@ -679,7 +679,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
                 await driver
             assert resp.status_code == 200
             blocks = _parse_sse_blocks(resp.text)
-            bb_events = [b for b in blocks if b["event"] == "y-point.blackboard"]
+            bb_events = [b for b in blocks if b["event"] == "agent.blackboard"]
             assert len(bb_events) >= 2
         finally:
             _RUN_BLACKBOARD_PROVIDERS.unregister("sessions")

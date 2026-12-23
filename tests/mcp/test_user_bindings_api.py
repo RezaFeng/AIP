@@ -555,12 +555,12 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
         ]
         assert len(captured_headers) == 4
         for hdrs in captured_headers:
-            assert hdrs["x-y-point-user-id"] == "2"
-            assert hdrs["x-y-point-username"] == "alice"
-            assert hdrs["x-y-point-tenant-id"] == "1"
-            assert hdrs["x-y-point-signature"].startswith("v2=")
-            assert "x-y-point-timestamp" in hdrs
-            assert "x-y-point-connection-id" in hdrs
+            assert hdrs["x-agent-user-id"] == "2"
+            assert hdrs["x-agent-username"] == "alice"
+            assert hdrs["x-agent-tenant-id"] == "1"
+            assert hdrs["x-agent-signature"].startswith("v2=")
+            assert "x-agent-timestamp" in hdrs
+            assert "x-agent-connection-id" in hdrs
 
         # 2. 远端 HTTP 异常映射为 502
         with patch(

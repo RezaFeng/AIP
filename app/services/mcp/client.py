@@ -25,7 +25,7 @@ _RESERVED = frozenset(
     "authorization proxy-authorization host connection content-length content-type accept accept-encoding "
     "transfer-encoding upgrade te trailer keep-alive cookie set-cookie origin referer user-agent".split()
 )
-_RESERVED_PFX = ("mcp-", "sec-", "proxy-", "x-forwarded-", "forwarded", "x-y-point-")
+_RESERVED_PFX = ("mcp-", "sec-", "proxy-", "x-forwarded-", "forwarded", "x-agent-")
 
 
 def compute_mcp_schema_hash(schema: dict[str, Any] | None) -> str:
@@ -121,21 +121,21 @@ def build_caller_identity_headers(identity: McpCallerIdentity, signing_key: str,
         raise ValueError("启用调用者身份透传时必须配置连接主密钥")
     ts, q = (int(time.time()) if timestamp is None else int(timestamp)), urllib.parse.quote
     enc_u, cp = q(identity.username or "", safe="-_.~"), (str(identity.connection_id) if identity.connection_id is not None else "")
-    hdrs = {"x-y-point-user-id": str(identity.user_id), "x-y-point-username": enc_u, "x-y-point-timestamp": str(ts)}
+    hdrs = {"x-agent-user-id": str(identity.user_id), "x-agent-username": enc_u, "x-agent-timestamp": str(ts)}
     if cp:
-        hdrs["x-y-point-connection-id"] = cp
+        hdrs["x-agent-connection-id"] = cp
     if identity.tenant_id is not None or bool(identity.tenant_slug or identity.employee_no or identity.org_code):
         ent = (
-            ("x-y-point-tenant-id", str(identity.tenant_id) if identity.tenant_id is not None else ""),
-            ("x-y-point-tenant-slug", q(identity.tenant_slug or "", safe="-_.~")),
-            ("x-y-point-employee-no", q(identity.employee_no or "", safe="-_.~")),
-            ("x-y-point-org-code", q(identity.org_code or "", safe="-_.~")),
+            ("x-agent-tenant-id", str(identity.tenant_id) if identity.tenant_id is not None else ""),
+            ("x-agent-tenant-slug", q(identity.tenant_slug or "", safe="-_.~")),
+            ("x-agent-employee-no", q(identity.employee_no or "", safe="-_.~")),
+            ("x-agent-org-code", q(identity.org_code or "", safe="-_.~")),
         )
         hdrs.update({h: v for h, v in ent if v})
         ver, canonical = "v2", f"v2:{ts}:{cp}:{identity.user_id}:{enc_u}:" + ":".join(v for _, v in ent)
     else:
         ver, canonical = "v1", f"v1:{ts}:{cp}:{identity.user_id}:{enc_u}"
-    hdrs["x-y-point-signature"] = f"{ver}=" + hmac.new(signing_key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    hdrs["x-agent-signature"] = f"{ver}=" + hmac.new(signing_key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
     return hdrs
 
 
@@ -196,7 +196,7 @@ def resolve_auth_material(
     if bool(config.get("propagate_user_identity", False)):
         if require_key and not conn_key:
             raise ValueError("启用调用者身份透传时必须配置连接主密钥")
-        merged.update(build_caller_identity_headers(caller_identity, conn_key or "") if caller_identity is not None else {"x-y-point-purpose": "discovery"})
+        merged.update(build_caller_identity_headers(caller_identity, conn_key or "") if caller_identity is not None else {"x-agent-purpose": "discovery"})
     if len(merged) > 24 or sum(len(k.encode()) + len(v.encode()) + 4 for k, v in merged.items()) > 16384:
         raise ValueError("MCP 请求头总量超过 16 KiB 或数量上限")
     stateful = bool(config.get("stateful", False))

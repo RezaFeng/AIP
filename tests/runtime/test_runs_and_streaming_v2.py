@@ -238,19 +238,19 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             if event_name is not None:
                 by_event.setdefault(event_name, []).append(data)
 
-        assert "y-point.run-state" in by_event
-        assert by_event["y-point.run-state"][-1]["id"] == parent_id
-        assert by_event["y-point.run-state"][-1]["state"] == "completed"
+        assert "agent.run-state" in by_event
+        assert by_event["agent.run-state"][-1]["id"] == parent_id
+        assert by_event["agent.run-state"][-1]["state"] == "completed"
 
-        assert "y-point.resource" in by_event
-        assert {"artifactId": parent_art.id} in by_event["y-point.resource"]
+        assert "agent.resource" in by_event
+        assert {"artifactId": parent_art.id} in by_event["agent.resource"]
 
-        assert "y-point.subagent-state" in by_event
-        assert by_event["y-point.subagent-state"][-1]["id"] == child_id
-        assert by_event["y-point.subagent-state"][-1]["state"] == "completed"
+        assert "agent.subagent-state" in by_event
+        assert by_event["agent.subagent-state"][-1]["id"] == child_id
+        assert by_event["agent.subagent-state"][-1]["state"] == "completed"
 
-        assert "y-point.subagent-frame" in by_event
-        child_frames = by_event["y-point.subagent-frame"]
+        assert "agent.subagent-frame" in by_event
+        child_frames = by_event["agent.subagent-frame"]
         assert all(frame["runId"] == child_id for frame in child_frames)
         child_seqs = [int(frame["sequence"]) for frame in child_frames]
         assert child_seqs == list(range(1, len(child_frames) + 1))
@@ -258,8 +258,8 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             VALIDATOR.validate(frame["event"])
         assert child_frames[-1]["event"]["type"] == "RUN_FINISHED"
 
-        assert "y-point.subagent-resource" in by_event
-        assert {"runId": child_id, "artifactId": child_art.id} in by_event["y-point.subagent-resource"]
+        assert "agent.subagent-resource" in by_event
+        assert {"runId": child_id, "artifactId": child_art.id} in by_event["agent.subagent-resource"]
 
         # 3. Last-Event-ID 增量续传（中间续传 + 末尾续传）与非法游标校验
         mid_resumed = await client.get(
@@ -440,7 +440,7 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             )
             iterator = resp.body_iterator.__aiter__()
             first_chunk = _as_text(await asyncio.wait_for(iterator.__anext__(), timeout=2.0))
-            assert "event: y-point.run-state" in first_chunk
+            assert "event: agent.run-state" in first_chunk
             assert len(auth_calls) == 1
 
             # 推送实时帧与 PG 通知（触发 need_pg_sync），不得再次查询 DB 鉴权
@@ -498,7 +498,7 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             t0 = time.monotonic()
             chunks = [_as_text(chunk) async for chunk in resp_exp.body_iterator]
             elapsed = time.monotonic() - t0
-            assert chunks and "event: y-point.run-state" in chunks[0]
+            assert chunks and "event: agent.run-state" in chunks[0]
             assert elapsed < 0.8
             assert len(auth_calls) == 1
 

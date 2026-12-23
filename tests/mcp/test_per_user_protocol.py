@@ -83,17 +83,17 @@ def test_build_caller_identity_headers_hmac_and_encoding() -> None:
     expected_sig = "v1=" + hmac.new(signing_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
     assert headers == {
-        "x-y-point-user-id": "42",
-        "x-y-point-username": expected_username,
-        "x-y-point-timestamp": str(ts),
-        "x-y-point-signature": expected_sig,
-        "x-y-point-connection-id": "7",
+        "x-agent-user-id": "42",
+        "x-agent-username": expected_username,
+        "x-agent-timestamp": str(ts),
+        "x-agent-signature": expected_sig,
+        "x-agent-connection-id": "7",
     }
 
-    # connection_id 为 None 时不输出 x-y-point-connection-id，签名串中 conn_part 为空
+    # connection_id 为 None 时不输出 x-agent-connection-id，签名串中 conn_part 为空
     no_conn_identity = McpCallerIdentity(user_id=9, username="alice", connection_id=None)
     no_conn_headers = build_caller_identity_headers(no_conn_identity, signing_key, timestamp=ts)
-    assert "x-y-point-connection-id" not in no_conn_headers
+    assert "x-agent-connection-id" not in no_conn_headers
     expected_no_conn_sig = (
         "v1="
         + hmac.new(
@@ -102,7 +102,7 @@ def test_build_caller_identity_headers_hmac_and_encoding() -> None:
             hashlib.sha256,
         ).hexdigest()
     )
-    assert no_conn_headers["x-y-point-signature"] == expected_no_conn_sig
+    assert no_conn_headers["x-agent-signature"] == expected_no_conn_sig
 
 
 def test_build_caller_identity_headers_requires_signing_key() -> None:
@@ -112,7 +112,7 @@ def test_build_caller_identity_headers_requires_signing_key() -> None:
 
 def test_validate_header_name_rejects_x_y_point_prefix() -> None:
     assert validate_header_name("X-Custom-Header") == "x-custom-header"
-    for bad in ("x-y-point-user-id", "X-Y-Point-Signature", "X-Y-POINT-PURPOSE"):
+    for bad in ("x-agent-user-id", "X-Agent-Signature", "X-AGENT-PURPOSE"):
         with pytest.raises(ValueError, match="保留字段"):
             validate_header_name(bad)
 
@@ -170,11 +170,11 @@ def test_resolve_auth_material_propagate_identity_caller_and_discovery() -> None
         "propagate_user_identity": True,
     }
 
-    # 发现场景（无 caller_identity）注入 x-y-point-purpose=discovery
+    # 发现场景（无 caller_identity）注入 x-agent-purpose=discovery
     discovery_auth = resolve_auth_material(config, conn_secret)
     assert discovery_auth.request_headers["authorization"] == "Bearer conn-master-key"
-    assert discovery_auth.request_headers["x-y-point-purpose"] == "discovery"
-    assert "x-y-point-user-id" not in discovery_auth.request_headers
+    assert discovery_auth.request_headers["x-agent-purpose"] == "discovery"
+    assert "x-agent-user-id" not in discovery_auth.request_headers
 
     # 调用场景（提供 caller_identity）注入签名身份头
     caller_auth = resolve_auth_material(
@@ -182,11 +182,11 @@ def test_resolve_auth_material_propagate_identity_caller_and_discovery() -> None
         conn_secret,
         caller_identity=McpCallerIdentity(user_id=101, username="李四", connection_id=5),
     )
-    assert "x-y-point-purpose" not in caller_auth.request_headers
-    assert caller_auth.request_headers["x-y-point-user-id"] == "101"
-    assert caller_auth.request_headers["x-y-point-username"] == urllib.parse.quote("李四", safe="-_.~")
-    assert caller_auth.request_headers["x-y-point-connection-id"] == "5"
-    assert caller_auth.request_headers["x-y-point-signature"].startswith("v1=")
+    assert "x-agent-purpose" not in caller_auth.request_headers
+    assert caller_auth.request_headers["x-agent-user-id"] == "101"
+    assert caller_auth.request_headers["x-agent-username"] == urllib.parse.quote("李四", safe="-_.~")
+    assert caller_auth.request_headers["x-agent-connection-id"] == "5"
+    assert caller_auth.request_headers["x-agent-signature"].startswith("v1=")
 
     # 缺少连接主密钥且 require_key=True 时拒绝
     with pytest.raises(ValueError, match="连接主密钥"):
@@ -232,7 +232,7 @@ def test_resolve_auth_material_user_secret_override_and_redaction() -> None:
     assert auth.request_headers["x-shared-secret"] == "conn-only-secret"
     assert auth.request_headers["x-override"] == "user-override-new"
     assert auth.request_headers["x-user-only"] == "user-extra-secret"
-    assert auth.request_headers["x-y-point-user-id"] == "7"
+    assert auth.request_headers["x-agent-user-id"] == "7"
     assert len(auth.request_headers) == 22
 
     # 连接密钥与用户密钥及双方敏感头值均需进入 redact_secrets
@@ -279,7 +279,7 @@ async def test_remote_user_binding_http_delegation() -> None:
         kwargs.pop("verify", None)
         return real_async_client(*args, transport=transport, **kwargs)
 
-    headers = {"x-y-point-user-id": "42", "x-y-point-signature": "v1=deadbeef"}
+    headers = {"x-agent-user-id": "42", "x-agent-signature": "v1=deadbeef"}
 
     with patch("app.services.mcp.client.httpx.AsyncClient", side_effect=mock_client_factory):
         status = await fetch_remote_user_binding_status("https://bind.example.com/v1/", headers)
@@ -320,8 +320,8 @@ async def test_remote_user_binding_http_delegation() -> None:
     assert seen_requests[1][3] == {}
     assert seen_requests[2][3] == {"redirect_uri": "https://app.example.com/cb"}
     for _, _, req_headers, _ in seen_requests:
-        assert req_headers["x-y-point-user-id"] == "42"
-        assert req_headers["x-y-point-signature"] == "v1=deadbeef"
+        assert req_headers["x-agent-user-id"] == "42"
+        assert req_headers["x-agent-signature"] == "v1=deadbeef"
 
 
 def test_policy_visibility_identity_credentials_and_approval() -> None:

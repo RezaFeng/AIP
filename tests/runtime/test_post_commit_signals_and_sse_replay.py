@@ -317,7 +317,7 @@ def test_pure_replay_slow_consumer_bound_and_stop_at_interrupt_preserves_trailin
         ),
     )
     event_names = [name for name, _ in res_stop.outgoing]
-    assert event_names == ["protocol", "y-point.resource", "y-point.blackboard"]
+    assert event_names == ["protocol", "agent.resource", "agent.blackboard"]
     assert res_stop.should_close is True
     assert res_stop.close_reason == "stop_at_interrupt"
 
@@ -650,7 +650,7 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
         finally:
             await driver
 
-        sub_frames = [json.loads(c.split("data: ", 1)[1].strip()) for c in chunks if c.startswith("event: y-point.subagent-frame\n")]
+        sub_frames = [json.loads(c.split("data: ", 1)[1].strip()) for c in chunks if c.startswith("event: agent.subagent-frame\n")]
         sub_types = [f["event"]["type"] for f in sub_frames if f["runId"] == child_id]
         assert "RUN_STARTED" in sub_types
         assert sub_types.count("RUN_FINISHED") == 1
@@ -701,5 +701,5 @@ async def test_sse_parent_finishes_first_and_auth_revocation_cleans_subscription
         finally:
             await revoker
 
-        assert any("event: y-point.run-state" in c for c in revoked_chunks)
+        assert any("event: agent.run-state" in c for c in revoked_chunks)
         assert bus_module.run_stream_key(run2_id) not in bus_module._STREAM_HUBS[asyncio.get_running_loop()]._subs

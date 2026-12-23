@@ -86,7 +86,7 @@ def extract_protocol_frames(
             )
             protocol.append((int(seq_str), payload))
         else:
-            assert event_name.startswith("y-point."), f"未知 SSE 命名事件: {event_name!r}"
+            assert event_name.startswith("agent."), f"未知 SSE 命名事件: {event_name!r}"
             assert event_id is None, f"命名侧信道事件 {event_name!r} 不应携带协议游标 id={event_id!r}"
     return protocol
 

@@ -215,8 +215,8 @@ def test_mcp_tool_subset_multi_grant_union_and_v2_hmac_headers() -> None:
         secret,
         timestamp=1700000000,
     )
-    assert "x-y-point-signature" in v1_headers
-    assert "x-y-point-tenant-id" not in v1_headers
+    assert "x-agent-signature" in v1_headers
+    assert "x-agent-tenant-id" not in v1_headers
 
     v2_headers = build_caller_identity_headers(
         McpCallerIdentity(
@@ -231,11 +231,11 @@ def test_mcp_tool_subset_multi_grant_union_and_v2_hmac_headers() -> None:
         secret,
         timestamp=1700000000,
     )
-    assert v2_headers["x-y-point-tenant-id"] == "1"
-    assert v2_headers["x-y-point-tenant-slug"] == "default"
-    assert v2_headers["x-y-point-employee-no"] == "E10086"
-    assert v2_headers["x-y-point-org-code"] == "eng-core"
-    assert v2_headers["x-y-point-signature"] != v1_headers["x-y-point-signature"]
+    assert v2_headers["x-agent-tenant-id"] == "1"
+    assert v2_headers["x-agent-tenant-slug"] == "default"
+    assert v2_headers["x-agent-employee-no"] == "E10086"
+    assert v2_headers["x-agent-org-code"] == "eng-core"
+    assert v2_headers["x-agent-signature"] != v1_headers["x-agent-signature"]
 
 
 @pytest.mark.anyio

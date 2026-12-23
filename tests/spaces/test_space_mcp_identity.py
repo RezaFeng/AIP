@@ -294,19 +294,19 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
             # _load_live_call_auth：Browser MCP 严格透传 Alice（绝非委托人 Bob），静态 MCP 沿用 Bob 凭据
             _live_501, auth_501, missing_501 = await _load_live_call_auth(db, 501, _BOB_ID, run=direct_run)
             assert missing_501 is None
-            assert auth_501.request_headers["x-y-point-user-id"] == str(_ALICE_ID)
-            assert auth_501.request_headers["x-y-point-username"] == "alice_caller"
+            assert auth_501.request_headers["x-agent-user-id"] == str(_ALICE_ID)
+            assert auth_501.request_headers["x-agent-username"] == "alice_caller"
             assert auth_501.request_headers["authorization"] == "Bearer master-browser-hmac-501"
 
             _live_502, auth_502, missing_502 = await _load_live_call_auth(db, 502, _BOB_ID, run=direct_run)
             assert missing_502 is None
-            assert auth_502.request_headers["x-y-point-user-id"] == str(_ALICE_ID)
-            assert auth_502.request_headers["x-y-point-username"] == "alice_caller"
+            assert auth_502.request_headers["x-agent-user-id"] == str(_ALICE_ID)
+            assert auth_502.request_headers["x-agent-username"] == "alice_caller"
 
             _live_503, auth_503, missing_503 = await _load_live_call_auth(db, 503, _BOB_ID, run=direct_run)
             assert missing_503 is None
             assert auth_503.request_headers["authorization"] == "Bearer bob-static-service-token"
-            assert "x-y-point-user-id" not in auth_503.request_headers
+            assert "x-agent-user-id" not in auth_503.request_headers
 
             # 会话放行候选集对 Alice 的 public/shared per-user 连接均生效
             candidates = await _mcp_session_grant_candidates(db, direct_run, RunRuntimeSettings())
@@ -361,8 +361,8 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
             assert ambient_by_name["browser_click"].requires_approval is True
 
             _live, auth_amb, _missing = await _load_live_call_auth(db, 501, _BOB_ID, run=ambient_run)
-            assert auth_amb.request_headers["x-y-point-user-id"] == str(_ALICE_ID)
-            assert auth_amb.request_headers["x-y-point-username"] == "alice_caller"
+            assert auth_amb.request_headers["x-agent-user-id"] == str(_ALICE_ID)
+            assert auth_amb.request_headers["x-agent-username"] == "alice_caller"
 
         # 额外校验：cancel_affected_mcp_runs 对 per-user 连接按 triggered_by_user_id（Alice）精准取消
         async with env.sessions.begin() as db:
@@ -520,8 +520,8 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
 
             _live, auth_pub, missing = await _load_live_call_auth(db, 511, _BOB_ID, run=run)
             assert missing is None
-            assert auth_pub.request_headers["x-y-point-user-id"] == str(_CAROL_ID)
-            assert auth_pub.request_headers["x-y-point-username"] == "carol_member"
+            assert auth_pub.request_headers["x-agent-user-id"] == str(_CAROL_ID)
+            assert auth_pub.request_headers["x-agent-username"] == "carol_member"
 
             # 群助手健康检查：委托人离职后 public per-user 连接仍健康放行
             assistant_ag = AgentConfig(id=901, owner_id=_BOB_ID, name="测试群助手", is_deleted=0, status=1)
@@ -789,5 +789,5 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
 
             _live, auth, missing = await _load_live_call_auth(db, 531, _BOB_ID, run=spawned_run)
             assert missing is None
-            assert auth.request_headers["x-y-point-user-id"] == str(_ALICE_ID)
-            assert auth.request_headers["x-y-point-username"] == "alice_caller"
+            assert auth.request_headers["x-agent-user-id"] == str(_ALICE_ID)
+            assert auth.request_headers["x-agent-username"] == "alice_caller"

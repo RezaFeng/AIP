@@ -296,7 +296,7 @@ async def test_sse_overflow_contracts_zero_pg_clamp_and_explicit_after_400(tmp_p
         assert terminal_overflow.status_code == 200, terminal_overflow.text
         term_frames = parse_sse_frames(terminal_overflow.text)
         assert extract_protocol_frames(term_frames, run_id) == []
-        assert any(name == "y-point.run-state" and data.get("state") == "completed" for _, name, data in term_frames)
+        assert any(name == "agent.run-state" and data.get("state") == "completed" for _, name, data in term_frames)
 
         # 3. 无 Last-Event-ID 仅传显式 ?after=<overflow> -> 必须仍返回 400
         explicit_after_overflow = await env.client.get(
