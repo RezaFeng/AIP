@@ -18,6 +18,8 @@ const TAILWIND_IMPORTANT_RE = /(?:^|:)![a-zA-Z-]|[a-zA-Z0-9\])]!$/;
 const DARK_VARIANT_RE = /(?:^|:)dark:/;
 const TRANSITION_ALL_RE = /(?:^|:)transition-all$/;
 const ACTIVE_SCALE_90_RE = /(?:^|:)active:scale-90$/;
+const BACKDROP_BLUR_RE = /(?:^|:)backdrop-blur(?:-|$)/;
+const WILL_CHANGE_RE = /(?:^|:)will-change-/;
 const STYLE_UTIL_CALLEES = new Set(['cn', 'clsx', 'cva']);
 
 function collectClassStrings(node, results, { isCva = false, allowObjectKeys = false } = {}) {
@@ -202,6 +204,20 @@ const noForbiddenTailwind = {
               node,
               message:
                 '按压反馈统一由 <Button> / Animate UI 原语（0.97）处理，禁止使用 active:scale-90',
+            });
+            break;
+          }
+          if (BACKDROP_BLUR_RE.test(token)) {
+            context.report({
+              node,
+              message: `禁止使用 "${token}"（无 GPU 直通的云桌面会退化为 CPU 软件模糊导致卡顿），请改用半透明纯色背景（如 bg-black/20、bg-background/95）`,
+            });
+            break;
+          }
+          if (WILL_CHANGE_RE.test(token)) {
+            context.report({
+              node,
+              message: `禁止使用常驻 "${token}"（非高分屏与云桌面下会长期占用 GPU 合成层导致字体发虚），请改用原生 CSS transition 或 WAAPI`,
             });
             break;
           }

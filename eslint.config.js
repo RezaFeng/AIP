@@ -4,6 +4,32 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 import uiStandardsPlugin from './eslint-rules/ui-standards.js';
 
+const RESTRICTED_IMPORT_PATTERNS = [
+  {
+    group: ['@radix-ui/*', 'radix-ui'],
+    message: '项目已迁移至 Base UI（base-nova），请使用 @/components/ui/*',
+  },
+];
+
+const BASE_RESTRICTED_PATHS = [
+  {
+    name: 'framer-motion',
+    message: '禁止导入 framer-motion；常规动效请使用原生 CSS + Animate UI toCssTiming 或 WAAPI',
+  },
+  {
+    name: '@animate-ui/react/primitives/texts/shimmering',
+    message: '禁止使用逐字循环动画 ShimmeringText（高占云桌面 CPU 与帧编码），请使用静态文本',
+  },
+  {
+    name: '@animate-ui/react/primitives/texts/sliding-number',
+    message: '禁止使用持续弹簧计时 SlidingNumber，请使用纯文本 tabular-nums',
+  },
+  {
+    name: '@animate-ui/react/primitives/effects/highlight',
+    message: '禁止在列表中使用 Highlight 悬停测量容器，请使用原生 Tailwind hover: 样式',
+  },
+];
+
 export default tseslint.config(
   {
     ignores: [
@@ -30,16 +56,13 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: [
-            {
-              group: ['@radix-ui/*', 'radix-ui'],
-              message: '项目已迁移至 Base UI（base-nova），请使用 @/components/ui/*',
-            },
-          ],
+          patterns: RESTRICTED_IMPORT_PATTERNS,
           paths: [
+            ...BASE_RESTRICTED_PATHS,
             {
-              name: 'framer-motion',
-              message: '动效请统一从 motion/react 或 @animate-ui/react/* 导入',
+              name: 'motion/react',
+              message:
+                '常规动效禁止直接导入 motion/react：请优先使用原生 CSS 过渡（配合 @animate-ui/react/utils/motion 的 toCssTiming）或 WAAPI element.animate()；仅 layoutId 滑块、退场 AnimatePresence 等白名单场景例外',
             },
           ],
         },
@@ -79,6 +102,24 @@ export default tseslint.config(
     ignores: ['src/utils/clipboard.ts'],
     rules: {
       'nashu/no-navigator-clipboard': 'error',
+    },
+  },
+  // 仅允许 FLIP layoutId 滑块、AnimatePresence 退场与官方 Animate UI 图标文件使用 motion/react
+  {
+    files: [
+      'src/components/SegmentedControl.tsx',
+      'src/features/agent-runtime/ApprovalDock.tsx',
+      'src/features/auth/LoginPage.tsx',
+      'src/components/animate-ui/icons/**/*.{ts,tsx}',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: RESTRICTED_IMPORT_PATTERNS,
+          paths: BASE_RESTRICTED_PATHS,
+        },
+      ],
     },
   },
 );

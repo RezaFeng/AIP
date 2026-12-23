@@ -20,16 +20,16 @@
 
 基于 `components.json`（`style: "base-nova"`，Base UI + Animate UI v2）生成与维护。**业务代码（`src/components/ui/**` 之外）禁止直接导入 `@base-ui/*` 或 `@radix-ui/*`**。
 
-| 场景                 | 选用模块 (`@/components/ui/...`)                                                    | 说明                                                                |
-| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| 按钮 / 图标按钮      | `button`                                                                            | 自带 Animate UI 按压缩放（0.97）与变体，优先于裸 `<button>`         |
-| 输入框 / 多行 / 标签 | `input`、`textarea`、`label`                                                        | 表单基础输入，配合 `react-hook-form` + `zod`                        |
-| 选择 / 切换 / 勾选   | `select`、`combobox`、`checkbox`、`switch`、`radio-group`、`toggle`、`toggle-group` | 单选下拉、可搜索多选、复选、开关与切换组                            |
-| 弹窗 / 确认 / 抽屉   | `dialog`、`alert-dialog`、`sheet`                                                   | 破坏性确认优先用平台 `ConfirmDialog`；侧栏详情或编辑抽屉用 `sheet`  |
-| 菜单 / 右键 / 提示   | `dropdown-menu`、`context-menu`、`tooltip`                                          | `TooltipProvider` 已在 `src/app/App.tsx` 全局挂载，**禁止重复引入** |
-| 分栏 / 折叠 / 分隔   | `tabs`、`collapsible`、`separator`、`resizable`、`sidebar`                          | 标准标签页、折叠面板与可拖拽双/三栏布局                             |
-| 反馈 / 占位 / 徽章   | `alert`、`badge`、`avatar`、`skeleton`、`sonner`                                    | 提示条、状态徽章、头像、骨架屏与全局 Toast                          |
-| 数据表格 / 分页      | `table`、`pagination`                                                               | 业务列表页优先用上层封装 `ResponsiveTable` 与 `PaginationBar`       |
+| 场景                 | 选用模块 (`@/components/ui/...`)                                                    | 说明                                                                  |
+| -------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| 按钮 / 图标按钮      | `button`                                                                            | 原生 `<button>` + Tailwind `0.97` 按压缩放与变体，优先于裸 `<button>` |
+| 输入框 / 多行 / 标签 | `input`、`textarea`、`label`                                                        | 表单基础输入，配合 `react-hook-form` + `zod`                          |
+| 选择 / 切换 / 勾选   | `select`、`combobox`、`checkbox`、`switch`、`radio-group`、`toggle`、`toggle-group` | 单选下拉、可搜索多选、复选、开关与切换组                              |
+| 弹窗 / 确认 / 抽屉   | `dialog`、`alert-dialog`、`sheet`                                                   | 破坏性确认优先用平台 `ConfirmDialog`；侧栏详情或编辑抽屉用 `sheet`    |
+| 菜单 / 右键 / 提示   | `dropdown-menu`、`context-menu`、`tooltip`                                          | `TooltipProvider` 已在 `src/app/App.tsx` 全局挂载，**禁止重复引入**   |
+| 分栏 / 折叠 / 分隔   | `tabs`、`collapsible`、`separator`、`resizable`、`sidebar`                          | 标准标签页、折叠面板与可拖拽双/三栏布局                               |
+| 反馈 / 占位 / 徽章   | `alert`、`badge`、`avatar`、`skeleton`、`sonner`                                    | 提示条、状态徽章、头像、骨架屏与全局 Toast                            |
+| 数据表格 / 分页      | `table`、`pagination`                                                               | 业务列表页优先用上层封装 `ResponsiveTable` 与 `PaginationBar`         |
 
 > 对话工具栏图标按钮请直接复用 `@/components/assistant-ui/elements/tooltip-icon-button`，不必手写 `Button + Tooltip` 组合。
 
@@ -47,7 +47,7 @@
 | 空状态                 | `EmptyState` (`EmptyState.tsx`)                                            | 列表空数据、无搜索结果或未选中状态的统一样式                                             |
 | 分组多选器             | `MultiSelect` (`MultiSelect.tsx`)                                          | 支持分组、标签展示与清空的多选下拉                                                       |
 | 复制按钮               | `CopyActionButton` (`CopyActionButton.tsx`)                                | 内置 `useCopyState` 3s 成功勾选态与 HTTP 安全复制                                        |
-| 平台标志 / 加载动画    | `BrandMark`、`LoadingDots`                                                 | 品牌标识与尊重 `useShouldReduceMotion()` 的加载三点动效                                  |
+| 平台标志 / 加载动画    | `BrandMark`、`LoadingDots`                                                 | 品牌标识与轻量静态点阵加载指示器（无常驻 JS rAF 循环）                                   |
 | 成员与协作群头像       | `MemberAvatar`、`GroupAvatar` (`EntityAvatar.tsx`)                         | 全站唯一头像原语（语义色板 + 2×2 合成群头像）；AI 右上角角标仅在 AI 群聊人机混排场景开启 |
 | 文件类型图标与色彩映射 | `FileTypeIcon`、`fileType` (`fileType.tsx`)                                | 唯一允许维护扩展名→颜色映射表的位置，禁止在其他业务文件散落文件配色                      |
 
@@ -60,7 +60,7 @@
 | ---------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
 | 审批 / 授权卡片        | `ApprovalCard` (`ApprovalCard.tsx`)        | 对齐 assistant-ui Approval Card：左图标徽章+标题、`bg-muted/60` 详情/可勾选清单区、右对齐 `rounded-full` 药丸按钮 |
 | Markdown 与表格渲染    | `Markdown` / `MarkdownTable`               | 基于 Streamdown；代码块用 Shiki，表格复制与全屏查看由 `MarkdownTable` 通过 `TableCopyMenu` 走 HTTP 安全剪贴板     |
-| 执行过程 / 思考提示    | `RunProcess`、`ThinkingIndicator`          | `ShimmeringText` + `SlidingNumber` 表达阶段与耗时，无多余自绘呼吸灯                                               |
+| 执行过程 / 思考提示    | `RunProcess`、`ThinkingIndicator`          | 纯文本 `tabular-nums` 计时与 `.nw-cv-step`（`content-visibility: auto`）长步骤自然展开滚动，无常驻 JS 动效        |
 | 文件标签 / 预览 / 栏   | `FileChip`、`FilePreview`、`SessionFiles`  | 预览基于 `@file-viewer/react`；工作区统称“对话工作区”与“会话文件”                                                 |
 | 模型切换 / 导航 / 回底 | `ModelPicker`、`TurnNav`、`ScrollToBottom` | 与 `ChatHeader`、`Composer`、侧栏协调排版                                                                         |
 
@@ -130,21 +130,33 @@
 2. **圆角阶梯**：基础 `--radius: 0.375rem`（`6px`），统一使用 Tailwind 标准圆角类：微徽标/思考标签 `rounded-sm`（4px）、菜单项/分段激活项 `rounded-md`（6px）、按钮/输入框/搜索框/分段器外框/文件卡片 `rounded-lg`（8px）、内容卡片/表格外框/大头像 `rounded-xl`（12px）、对话主输入框 `rounded-2xl`（`16px` / `--composer-radius`）、状态胶囊 `rounded-full`；**禁止编写 `rounded-[14px]` 等像素任意圆角**。
 3. **权限与术语统一**：全站工具执行权限三档统一为 `只读`（`read_only`）、`人工审批`（`controlled_write`）、`自动审批`（`auto_approve`），子层支持继承（`inherit`）；“凭据委托”统一改称“权限来源”。
 4. **管理页标准结构**：复用 `PageShell` → `PageHeader` → `Tabs`（按需）→ `PageFilters`（`SearchInput` + `Select` + `SegmentedControl`）→ 内容（`ResponsiveTable` / 卡片网格 / `EmptyState`）→ `PaginationBar`。
+5. **右侧详情抽屉与双栏分工**：
+   - 列表页/管理页（连接器、自动任务、模型、成员等）点击卡片或列表行查看/编辑详情，桌面与移动端统一复用右侧 `Sheet`（`sm:max-w-[640px]`，参考 `ConnectorDrawer` 与 `AutomationsPage`），关闭滑出期间保留上一条内容快照防闪烁；
+   - 个人对话与协作群的工作区保持桌面端并排双栏推拉布局（`WorkspaceSplitLayout`），窄屏回落为右侧 `Sheet`。
 
 ---
 
-## 6. 动效规范（Animate UI v2）
+## 6. 动效与低配 / 云桌面（VDI）性能规范
 
-1. **统一入口与库约束**：根组件 `src/app/App.tsx` 已挂载 `AnimateUIProvider`。动画组件与过渡统一使用 `@animate-ui/react/*` 与 `motion/react`，**禁止直接导入 `framer-motion`**。
-2. **过渡 Token**：
-   - JS/Motion 侧使用 `@animate-ui/react/utils/motion` 提供的 `spring`、`transition`、`useTempoTransition`、`toCssTiming`。
-   - CSS 过渡必须显式指明过渡属性（如 `transition-colors`、`transition-[border-color,box-shadow]`），**禁止使用 `transition-all`**。
-3. **交互反馈**：按钮按压反馈（`0.97`）已由 `<Button>` 与 Animate UI 原语统一提供，禁止自写 `active:scale-90` 等激进缩放。
-4. **减少动效（Reduced Motion）**：
-   - JS 侧使用 `useShouldReduceMotion()` 或 `<ReducedMotionConfig>` 降级为淡入淡出或静态呈现。
-   - CSS 循环动画（如旋转加载图标）必须配局部 `motion-reduce:animate-none` 等降级类。
+平台面向低配办公电脑与无 GPU 直通的国企云桌面（VDI），所有动效与渲染设计须优先满足“低 CPU、低重排、低帧编码脏矩形、原生清晰字体”。
+
+1. **统一入口与动效分级优先级**：
+   - 根组件 `src/app/App.tsx` 已挂载 `AnimateUIProvider`。**禁止直接导入 `framer-motion`**；业务代码默认禁止直接导入 `motion/react`（仅白名单场景例外，由 ESLint 强制拦截）。
+   - **优先级 1（常规交互）**：悬停、按压、配色、边框、展开收起一律用原生 CSS / Tailwind 过渡（如 `enabled:active:scale-[0.97]`、`hover:-translate-y-0.5`、`transition-[transform,border-color,box-shadow]`），**禁止 `transition-all`**，禁止在卡片列表/按钮中批量实例化 `motion.*`。
+   - **优先级 2（推拉抽屉与轨道切换）**：桌面端并排推拉抽屉与横向列表轨道统一复用 Animate UI `Sidebar.Gap` 同源模式——从 `@animate-ui/react/utils/motion` 取 `toCssTiming(useTempoTransition(motionTransition.collapse))` 驱动原生 CSS `width` / `transform` 过渡，严禁用 JS `motion.div` 逐帧驱动宽度。
+   - **优先级 3（一次性位移 / 淡入 / 抖动）**：如输入框下沉 FLIP、主区淡入、表单校验抖动，采用 Animate UI 节奏令牌（`toCssTiming`）+ 浏览器原生 Web Animations API（`element.animate`）；禁止对 `sticky` 定位容器使用 `fill: 'forwards'`（避免残留 `transform` 创建多余包含块）。
+   - **优先级 4（白名单 `motion/react`）**：仅不等宽选项 `layoutId` 滑块（`SegmentedControl`）、带退场卸载的 `AnimatePresence`（`ApprovalDock`、`LoginPage` 轮播）及 Animate UI 生成图标使用 `motion/react`。
+2. **云桌面与字体清晰度红线**：
+   - **禁止 `backdrop-blur-*`**：无 GPU 直通环境下会退化为 CPU 软件高斯模糊，遮罩与浮层改用半透明纯色（`bg-black/20`、`bg-background/95`）。
+   - **禁止常驻 `will-change-*`**：长期把容器留在 GPU 纹理合成层会关闭 Windows 100%/125% 缩放与云桌面的 ClearType 次像素抗锯齿，导致整栏文字发虚；让元素在动画结束后自然回归 `transform: none` 与 `will-change: auto`。
+   - **禁止 60fps 常驻循环 JS 动效**：禁用 `ShimmeringText`、`SlidingNumber`、列表 `Highlight` 测量容器及循环 `motion` 加载点，计时与状态统一使用 `tabular-nums` 纯文本。
+3. **减少动效（Reduced Motion）**：
+   - JS/WAAPI 侧通过 `useShouldReduceMotion()` 跳过位移或置 `duration: 0`；CSS 循环加载图标（如 `animate-spin`）须配局部 `motion-reduce:animate-pulse` / `motion-reduce:animate-none`。
    - **严禁**在全局 CSS 中添加 `@media (prefers-reduced-motion: reduce)` 覆盖规则（在开启系统减少动效时曾导致页面闪烁）。
-5. **合成层位移动画**：需要基于布局位置变化做丝滑过渡（如输入框从居中下沉至底部）时，采用 Web Animations API（`element.animate`）做 transform FLIP；禁止对 `sticky` 定位容器使用 `fill: 'forwards'`（会导致动画结束后 `transform` 残留并创建多余包含块）。
+4. **高频流式渲染与长列表性能**：
+   - **流式节流与订阅隔离**：SSE 增量统一经 `createRafBatcher` 节流合批（默认 `50ms` / ~20fps，状态切换与终态立即 `flush()`）；高频流式状态通过 `SessionRuntimeProvider` 或窄选择器（如只取 `reply.approval`）隔离，避免带动顶栏、侧栏、任务清单与输入框整页重渲染。
+   - **历史回放最小化**：已终态运行展开回放仅拉取主运行自身事件流（`include_children=false`），子代理列表由轻量 JSON 接口补齐，并配备静默排空重置、空闲超时与提前断流校验。
+   - **长列表自然滚动**：消息轮次（`.nw-cv-turn`）与超长运行过程步骤/子代理卡片（`.nw-cv-step`）使用原生 CSS `content-visibility: auto` 配合 `memo` 跳过视口外布局与绘制，保持自然展开滚动浏览（不强加“点击展开更早步骤”按钮）；并排双栏主对话区加 `contain-layout contain-style` 隔离重排范围。
 
 ---
 
@@ -161,12 +173,12 @@
 
 [eslint.config.js](../eslint.config.js) 与 [eslint-rules/ui-standards.js](../eslint-rules/ui-standards.js) 已将下列高确定性约束设为报错级规则（`pnpm lint` 时自动阻断）：
 
-| 规则                                  | 拦截内容                                                                                                            | 正确替代方案                                                     |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `no-restricted-imports`               | `@radix-ui/*`、`radix-ui`、`framer-motion`                                                                          | `@/components/ui/*`、`@animate-ui/react/*`、`motion/react`       |
-| `nashu/no-direct-base-ui`             | 业务代码中直接导入 `@base-ui/*`                                                                                     | 复用 `src/components/ui/*`（仅 `ui/` 内部可引用 `@base-ui/*`）   |
-| `nashu/no-duplicate-tooltip-provider` | 在 `App.tsx` / `tooltip.tsx` 之外导入 `TooltipProvider`                                                             | `App.tsx` 已全局包裹，直接使用 `Tooltip` / `TooltipTrigger` 即可 |
-| `nashu/no-crypto-random-uuid`         | `src/utils/id.ts` 之外调用 `crypto.randomUUID()`                                                                    | `randomUuid()`（`@/utils/id`）                                   |
-| `nashu/no-navigator-clipboard`        | `src/utils/clipboard.ts` 之外访问 `navigator.clipboard`                                                             | `copyText()` / `copyTableContent()` / `<CopyActionButton />`     |
-| `nashu/no-eslint-disable`             | 任何 `eslint-disable*` 注释（含未使用的 disable 指令检查）                                                          | 从根源修复问题，不屏蔽校验                                       |
-| `nashu/no-forbidden-tailwind`         | `transition-all`、`!important`/`!` 修饰符、`dark:`、原始调色板色、硬编码色/阴影、`rounded-[Npx]`、`active:scale-90` | 使用具体过渡属性、`src/styles/global.css` 语义变量与标准阶梯类名 |
+| 规则                                  | 拦截内容                                                                                                                                               | 正确替代方案                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `no-restricted-imports`               | `@radix-ui/*`、`radix-ui`、`framer-motion`、非白名单直导 `motion/react`、`ShimmeringText`/`SlidingNumber`/`Highlight`                                  | `@/components/ui/*`、Animate UI `toCssTiming` 原生 CSS / WAAPI、静态 `tabular-nums` 与 `hover:` |
+| `nashu/no-direct-base-ui`             | 业务代码中直接导入 `@base-ui/*`                                                                                                                        | 复用 `src/components/ui/*`（仅 `ui/` 内部可引用 `@base-ui/*`）                                  |
+| `nashu/no-duplicate-tooltip-provider` | 在 `App.tsx` / `tooltip.tsx` 之外导入 `TooltipProvider`                                                                                                | `App.tsx` 已全局包裹，直接使用 `Tooltip` / `TooltipTrigger` 即可                                |
+| `nashu/no-crypto-random-uuid`         | `src/utils/id.ts` 之外调用 `crypto.randomUUID()`                                                                                                       | `randomUuid()`（`@/utils/id`）                                                                  |
+| `nashu/no-navigator-clipboard`        | `src/utils/clipboard.ts` 之外访问 `navigator.clipboard`                                                                                                | `copyText()` / `copyTableContent()` / `<CopyActionButton />`                                    |
+| `nashu/no-eslint-disable`             | 任何 `eslint-disable*` 注释（含未使用的 disable 指令检查）                                                                                             | 从根源修复问题，不屏蔽校验                                                                      |
+| `nashu/no-forbidden-tailwind`         | `transition-all`、`!important`/`!` 修饰符、`dark:`、原始调色板色、硬编码色/阴影、`rounded-[Npx]`、`active:scale-90`、`backdrop-blur*`、`will-change-*` | 使用具体过渡属性、半透明纯色背景、`src/styles/global.css` 语义变量与标准阶梯类名                |

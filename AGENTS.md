@@ -28,11 +28,11 @@
 - **目录**：`src/api` 接口与类型；`src/features/<模块>` 页面与业务组件；`src/components` 通用组件（含 `ui/` 与 `animate-ui/`）；`src/hooks` 通用 hooks；`src/layouts` 外壳与导航；`src/styles` 全局样式与主题变量；`src/utils` 纯函数工具。
 - **数据**：服务端状态用 TanStack Query，query key 在各模块 `queries.ts` 中集中定义；UI 状态用 zustand（`src/layouts/uiStore.ts`）。写操作用 `src/hooks/useAction.ts`（基于 Sonner `toast`）或 `useMutation`。
 - **样式**：Tailwind CSS v4 + 语义 CSS 变量（`src/styles/global.css`，含 shadcn/ui 变量与平台扩展变量 `--nw-*`），不使用 CSS Modules；完整组件选型、字体排版、色彩、圆角与 HTTP 兼容规范见 [docs/ui-standards.md](./docs/ui-standards.md)。列表页、信息块、确认弹窗、表格、搜索框、分段器、分页与空状态优先复用 `PageShell`、`InfoPanel`、`ConfirmDialog`、`ResponsiveTable`、`SearchInput`、`SegmentedControl`、`PaginationBar`、`EmptyState`。
-- **静态校验**：`eslint.config.js`（及 `eslint-rules/ui-standards.js`）已自动强制拦截 `@radix-ui/*` / 业务直导 `@base-ui/*`、`framer-motion`、重复 `TooltipProvider`、`crypto.randomUUID`、`navigator.clipboard`、`eslint-disable`、`transition-all`、`!important`、`dark:`、原始调色板色与像素任意圆角。
+- **静态校验**：`eslint.config.js`（及 `eslint-rules/ui-standards.js`）已自动强制拦截 `@radix-ui/*` / 业务直导 `@base-ui/*`、`framer-motion`、非白名单 `motion/react`、`ShimmeringText`/`SlidingNumber`/`Highlight`、重复 `TooltipProvider`、`crypto.randomUUID`、`navigator.clipboard`、`eslint-disable`、`transition-all`、`!important`、`dark:`、原始调色板色、像素任意圆角、`backdrop-blur*` 与常驻 `will-change-*`。
 - **间距**：遵循 4px 阶梯的 Tailwind 间距类与对应视觉层级：4 `gap-1`/`p-1`、8 `gap-2`/`p-2`（紧邻元素）、12 `gap-3`/`p-3`（同组控件、列表项）、16 `gap-4`/`p-4`（区块之间、卡片内边距）、24 `gap-6`/`p-6`（分区之间、抽屉内边距）、32 `p-8`（页面内边距）。
 - **格式化**：时间、数量缩写、文件大小统一用 `src/utils/format.ts`。
 - **文案**：中文；术语按 GLOSSARY；后端未支持的项统一标“暂未开放”。让界面自己说明问题：不加大段说明小字（如表单项下方的注释说明），用控件状态（禁用、标签）、占位符、按需出现的校验提示和图标悬停提示来传达。
-- **动效**：统一由 `src/app/App.tsx` 的 `AnimateUIProvider` 与 Animate UI 原语 / `useShouldReduceMotion()` / `ReducedMotionConfig` 管理；严禁加全局 `prefers-reduced-motion` CSS 覆盖（用户系统开启了减少动效，曾导致闪烁）；CSS 循环加载动画需配局部 `motion-reduce:` 降级类。
+- **动效与云桌面性能**：面向低配办公电脑与无 GPU 直通云桌面，优先原生 CSS / Tailwind 与 Animate UI `toCssTiming` 过渡或 WAAPI `element.animate()`（推拉双栏复用 `Sidebar.Gap` 原生 CSS `width` 过渡），非白名单禁止直导 `motion/react`；禁用 `backdrop-blur`、常驻 `will-change`（会导致非高分屏字体发虚）与 60fps 常驻循环 JS 动效；严禁加全局 `prefers-reduced-motion` CSS 覆盖（曾导致闪烁），CSS 循环动画须配局部 `motion-reduce:` 降级；长列表用 `.nw-cv-turn` / `.nw-cv-step`（`content-visibility: auto`）+ `memo` 保持自然滚动，高频流式增量做 50ms 节流与订阅隔离，终态历史回放仅拉取主运行流（`include_children=false`）。详见 [docs/ui-standards.md](./docs/ui-standards.md) 第 6 节。
 
 ## 运行与验证
 
