@@ -21,6 +21,7 @@ from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.run import AgentRun
 from app.services.auth.authorization import DelegationLimits, ToolPolicyFacts, resolve_delegation_limits
 from app.services.runtime.lifecycle import TERMINAL_STATES
+from app.services.sandbox.mounts import normalize_workspace_relpath
 from app.services.tools.definitions import check_output_schema
 from app.services.tools.bindings import ToolCatalogEntry, ToolContext
 
@@ -68,7 +69,17 @@ WORKSPACE_TASK_PROMPT_FRAGMENT = (
 )
 
 
-class DelegationTaskIn(BaseModel):
+class FileDeliveryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    output_files: list[str] = Field(default_factory=list, description="文件任务请列出应交付的工作区文件路径，完成时自动校验并回传。")
+
+    @model_validator(mode="after")
+    def normalize_files(self) -> FileDeliveryIn:
+        self.output_files = list(dict.fromkeys(normalize_workspace_relpath(path) for path in self.output_files))
+        return self
+
+
+class DelegationTaskIn(FileDeliveryIn):
     model_config = ConfigDict(extra="forbid")
     agent_id: int | None = Field(default=None, gt=0, description="专职 Agent ID；留空派生临时子代理时必须提供 role。")
     role: str | None = Field(default=None, min_length=1, max_length=64, description="临时子代理角色短标签。", examples=["researcher"])
@@ -112,18 +123,38 @@ class AwaitSubagentsIn(BaseModel):
     wait: Literal["all", "any"] = Field(default="all", description="等待条件：all 或 any。")
 
 
-class SendMessageToSubagentIn(BaseModel):
+class FollowupIn(FileDeliveryIn):
     model_config = ConfigDict(extra="forbid")
     run_id: str | None = Field(default=None, min_length=1, max_length=64, description="已结束子代理运行 ID。")
     thread_id: str | None = Field(default=None, min_length=1, max_length=64, description="同会话子代理线程 ID。")
     message: str = Field(min_length=1, max_length=MAX_CHILD_INPUT_CHARS, description="追问或下一阶段指令。")
-    background: bool = Field(default=False, description="true 后台异步执行。")
     input_artifact_ids: list[str] | None = Field(default=None, description="随追问挂载的产物 ID 列表。")
 
     @model_validator(mode="after")
-    def _validate_selector(self) -> SendMessageToSubagentIn:
+    def _validate_selector(self) -> FollowupIn:
         if not (self.run_id and self.run_id.strip()) and not (self.thread_id and self.thread_id.strip()):
             raise ValueError("必须提供 run_id 或 thread_id 以定位目标子代理")
+        return self
+
+
+class SendMessageToSubagentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tasks: list[FollowupIn] | None = Field(default=None, min_length=1, max_length=16, description="批量续接不同子代理线程。")
+    background: bool = Field(default=False, description="true 后台异步执行。")
+    wait: Literal["all", "any"] = "all"
+    run_id: str | None = None
+    thread_id: str | None = None
+    message: str | None = None
+    input_artifact_ids: list[str] | None = None
+    output_files: list[str] | None = None
+
+    @model_validator(mode="after")
+    def normalize_tasks(self) -> SendMessageToSubagentIn:
+        single = self.model_dump(exclude={"tasks", "background", "wait"}, exclude_none=True)
+        if self.tasks and single:
+            raise ValueError("批量 tasks 与单条追问参数不能混用")
+        if not self.tasks:
+            self.tasks = [FollowupIn.model_validate(single)]
         return self
 
 
@@ -172,6 +203,15 @@ def delegate_args_model(max_wave: int) -> type[DelegateToAgentIn]:
         f"DelegateToAgentInMax{lim}",
         __base__=DelegateToAgentIn,
         tasks=(list[DelegationTaskIn], Field(min_length=1, max_length=lim, description=f"本波次并行子任务列表（最多 {lim} 个）。")),
+    )
+
+
+@lru_cache(maxsize=16)
+def followup_args_model(max_wave: int) -> type[SendMessageToSubagentIn]:
+    return create_model(
+        f"SendMessageToSubagentInMax{max_wave}",
+        __base__=SendMessageToSubagentIn,
+        tasks=(list[FollowupIn] | None, Field(default=None, min_length=1, max_length=max_wave, description="批量续接不同子代理线程。")),
     )
 
 

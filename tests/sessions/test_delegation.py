@@ -450,16 +450,12 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
             responses=[
                 ai_tool_calls(
                     [
-                        {"id": "call-cancel-b", "name": "cancel_subagent", "args": {"run_id": child_b["id"]}},
-                    ]
-                ),
-                ai_tool_calls(
-                    [
                         {
                             "id": "call-followup-a",
                             "name": "send_message_to_subagent",
                             "args": {"run_id": child_a["id"], "message": "请基于 X-99 继续核验明细", "background": False},
                         },
+                        {"id": "call-cancel-b", "name": "cancel_subagent", "args": {"run_id": child_b["id"]}},
                     ]
                 ),
             ]
@@ -495,8 +491,36 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         )
         completed_parent = await execute_text_run(sessions, parent_run_id, final_model, resolve_tools=resolver, resume=True)
         assert completed_parent.state == RunState.COMPLETED
+        history = str(final_model.seen_messages[0])
+        assert history.index("call-cancel-b") < history.index("call-followup-a")
+        assert history.count("call-cancel-b") >= 2
         beat2_text = extract_all_text(final_model.seen_messages[1])
         assert followup_a["id"] in beat2_text and "已基于 X-99 核验明细并确认。" in beat2_text
+
+
+async def test_multiple_delegation_calls_restore_each_result(tmp_path: Path) -> None:
+    async with environment(tmp_path) as (sessions, client, headers):
+        session = (await client.post("/api/v2/sessions", json={"title": "并行委派"}, headers=headers)).json()
+        run = await submit_agent_run(client, f"/api/v2/sessions/{session['id']}/runs", json={"input_text": "核对两份资料"}, headers=headers)
+        parent = run.json()["id"]
+        resolver = make_worker_tool_resolver(sessions, settings=AppSettings())
+        calls = [
+            {"id": tag, "name": "delegate_to_agent", "args": {"tasks": [{"role": tag, "task": tag, "instruction": "核对资料"}]}}
+            for tag in ("east", "west")
+        ]
+        paused = await execute_text_run(sessions, parent, ScriptedChatModel([ai_tool_calls(calls)]), resolve_tools=resolver)
+        assert paused.state == RunState.INTERRUPTED
+        children = (await client.get(f"/api/v2/runs/{parent}/children", headers=headers)).json()
+        assert len(children) == 2
+        for child in children:
+            result = ScriptedChatModel([ai_text(f"checked-{child['display_name']}")])
+            await execute_text_run(sessions, child["id"], result, resolve_tools=resolver)
+        model = ScriptedChatModel([ai_text("核对完成")])
+        done = await execute_text_run(sessions, parent, model, resolve_tools=resolver, resume=True)
+        assert done.state == RunState.COMPLETED
+        returns = {p.tool_call_id: str(p.content) for m in model.seen_messages[0] for p in m.parts if p.part_kind == "tool-return"}
+        assert "checked-east" in returns["east"] and "checked-west" not in returns["east"]
+        assert "checked-west" in returns["west"] and "checked-east" not in returns["west"]
 
 
 async def test_delegation_tool_source_exposes_four_tools_and_explicit_only_filtering(tmp_path: Path) -> None:

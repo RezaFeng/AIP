@@ -69,6 +69,7 @@ class AgentRun(CustomBaseModel):
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
     agent_temperature: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True, comment="提交时生成温度快照")
     agent_max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时最大输出 Token 数快照")
+    output_files: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="子代理声明的交付路径")
     output_schema: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="子代理最终答复 JSON Schema")
     task_list: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="运行期动态任务清单最新快照")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="运行时模型 ID")

@@ -56,7 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.context_budget import DEFAULT_COMPACTION_POLICY
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState, RunTriggerSource, ToolActionState
-from app.core.enums.tool import ToolAuthOutcome, ToolAuthReason
+from app.core.enums.tool import ToolActionDomain, ToolAuthOutcome, ToolAuthReason
 from app.core.telemetry import diagnostic_instrumentation, harness_span
 from app.core.execution import RootBudgetExceededError
 from app.core.security import ExecutionPrincipal
@@ -944,6 +944,20 @@ async def _evaluate_action_batch_approval(
 
 
 class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
+    async def after_model_request(self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, response: ModelResponse) -> ModelResponse:
+        if len(response.tool_calls) < 2:
+            return response
+        tools = ctx.deps.resolved_toolset
+
+        def is_dispatch(part: Any) -> bool:
+            if not isinstance(part, ToolCallPart):
+                return False
+            spec = tools.tool_specs.get(tools.aliases.get(part.tool_name, part.tool_name))
+            return bool(spec and spec.definition.action_domain == ToolActionDomain.ORCHESTRATION_DISPATCH and not spec.definition.exclusive_scope)
+
+        # SDK sequential 工具形成执行屏障，先执行普通调用，再派发依赖其结果的子任务。
+        return replace(response, parts=sorted(response.parts, key=is_dispatch))
+
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         # Filter only the outbound schema. Resumed tool calls still need their original handlers.
         params = request_context.model_request_parameters
@@ -1107,6 +1121,17 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
                     await apply_action_approval_decision(db, aid, tenant_id=deps.attempt.tenant_id, approved=ok, auth_ref=auth_ref, result_ref=rref)
         return DeferredToolResults(approvals=approvals)
     if kind in (InterruptKind.USER_QUESTION, InterruptKind.DELEGATION, InterruptKind.TIMER, InterruptKind.EXTERNAL_EVENT):
+        if groups := (interrupt.payload or {}).get("delegation_groups"):
+            calls = {}
+            for cid, payload in groups.items():
+                ids = set(payload["child_run_ids"])
+                resolution = interrupt.resolution or {}
+                subset = {"wait_mode": payload.get("wait_mode", "all")}
+                for field in ("results", "waiting_human_subagents"):
+                    subset[field] = [r for r in resolution.get(field, []) if r["run_id"] in ids]
+                subset["pending_run_ids"] = [rid for rid in resolution.get("pending_run_ids", []) if rid in ids]
+                calls[cid] = format_deferred_resume_result(kind, payload, subset)
+            return DeferredToolResults(calls=calls)
         dc = pending_json.get("deferred_call")
         if not isinstance(dc, Mapping) or not dc.get("tool_call_id"):
             raise ValueError("延迟恢复中断缺少工具调用标识")
@@ -1117,6 +1142,13 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
         )
         return DeferredToolResults(calls={str(dc["tool_call_id"]): result})
     raise ValueError(f"不支持的中断恢复类型：{kind}")
+
+
+def delegation_wait(groups: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    # 一个父 Run 只持有一个等待中断，按原调用 ID 拆分返回值。
+    ids = list(dict.fromkeys(rid for payload in groups.values() for rid in payload["child_run_ids"]))
+    payload = {"child_run_ids": ids, "wait_mode": "all", "delegation_groups": groups}
+    return {"kind": InterruptKind.DELEGATION.value, "raw_payload": payload}
 
 
 def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps) -> dict[str, Any]:
@@ -1160,6 +1192,8 @@ def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps
             "ttl_seconds": ttl_s,
             "expires_at": exp_at.isoformat(),
         }
+    if len(requests.calls) > 1 and all(requests.metadata[c.tool_call_id].get("interrupt_kind") == InterruptKind.DELEGATION for c in requests.calls):
+        return delegation_wait({c.tool_call_id: requests.metadata[c.tool_call_id]["payload"] for c in requests.calls})
     if requests.calls:
         tc, meta = requests.calls[0], requests.metadata.get(requests.calls[0].tool_call_id) or {}
         if requests.kind(tc.tool_call_id) == "question":

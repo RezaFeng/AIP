@@ -183,7 +183,11 @@ class _DeliveryWorkspace(_sw.SandboxWorkspaceCapability):
     async def wrap_output_process(self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any, handler: WrapOutputProcessHandler) -> Any:
         if isinstance(output, str) and output.strip() and not ctx.partial_output and not ctx.retry and self.is_writable:
             async with self.sessions() as db:
-                snapshot = await db.scalar(select(AgentRun.task_list).where(AgentRun.id == self.run_id))
+                snapshot, paths = (await db.execute(select(AgentRun.task_list, AgentRun.output_files).where(AgentRun.id == self.run_id))).one()
+            for path in paths or ():
+                entry = await _declared_file(self.workspace, path)
+                if entry is None or entry.size == 0:
+                    raise ModelRetry(f"声明的文件 /workspace/{path} 缺失、为空或不可读，请写入有效文件再交付。")
             if pending := self.verifier.pending(snapshot):
                 raise ModelRetry("交付验收尚未完成，请修复后调用 present_files，无法修复时说明差距。" + "；".join(pending))
         return await handler(output)
@@ -336,6 +340,14 @@ def _unique_delivery_name(rel: str, used: set[str]) -> str:
         idx += 1
     used.add(cand)
     return cand
+
+
+async def _declared_file(ws: Workspace, path: str) -> FileEntry | None:
+    try:
+        entry = await ws.stat(f"/workspace/{path}")
+        return None if entry.is_dir else entry
+    except (WorkspaceError, OSError, _sm.SandboxExecutionError, ValueError):
+        return None
 
 
 async def _collect_output_files(ws: Workspace, directory: str, found: list[FileEntry], *, fail_on_error: bool = False) -> None:
@@ -546,6 +558,14 @@ async def publish_workspace_output_deliverables(
         return []
     files: list[FileEntry] = []
     await _collect_output_files(ws, WORKSPACE_OUTPUT_DIR, files, fail_on_error=fail_on_unrecoverable)
+    declared = set(run.output_files or ())
+    if declared:
+        indexed = {e.path: e for e in files}
+        for path in run.output_files or ():
+            absolute = f"/workspace/{path}"
+            if absolute not in indexed and (entry := await _declared_file(ws, path)) is not None:
+                indexed[absolute] = entry
+        files = list(indexed.values())
     if not files:
         return []
     prior_digests: set[tuple[str, str]] = set()
@@ -582,8 +602,9 @@ async def publish_workspace_output_deliverables(
         return []
     prior_sources, used, published = {sp for sp, _ in prior_digests}, set(), []
     for e in files:
-        if e.path.startswith(prefix):
-            rel = e.path[len(prefix) :]
+        source = e.path.removeprefix("/workspace/")
+        if e.path.startswith(prefix) or source in declared:
+            rel = source.removeprefix("output/")
             item, _, _, err = await _try_publish_file(
                 sessions,
                 run,
@@ -591,7 +612,7 @@ async def publish_workspace_output_deliverables(
                 ws,
                 cap,
                 ws_path=e.path,
-                source_path=f"output/{rel}",
+                source_path=source,
                 delivery_name=_unique_delivery_name(rel, used),
                 known_size=e.size,
                 active=active,
@@ -599,7 +620,8 @@ async def publish_workspace_output_deliverables(
                 publish_ready=publish_ready,
                 replace_pending=replace_pending,
                 checkpoint_id=checkpoint_id,
-                prior_sources=prior_sources,
+                prior_sources=None if source in declared else prior_sources,
+                reuse_on_drift=source not in declared,
                 prior_digests=prior_digests,
                 same_run_ready=same_run_ready,
                 catch_unexpected=True,

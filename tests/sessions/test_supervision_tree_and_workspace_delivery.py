@@ -317,19 +317,20 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
                 ctx_1,
                 {
                     "background": False,
-                    "tasks": [{"role": "sync_worker", "task": "t1", "instruction": "do work"}],
+                    "tasks": [{"role": "sync_worker", "task": name, "instruction": "do work"} for name in ("t1", "t2")],
                 },
             )
         assert len(spy_rt_1.recorded_receipts) == 1
         child_ids = spy_rt_1.recorded_receipts[0]["child_run_ids"]
-        assert len(child_ids) == 1
+        assert len(child_ids) == 2
         assert (exc_del.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == child_ids
 
         # 完成该子任务后测试 send_message_to_subagent(background=False) 回执
         async with env.sessions.begin() as db:
-            c1 = await claim_run(db, child_ids[0])
-            assert c1.lease_token is not None
-            await complete_run(db, c1.id, attempt_from_run(c1), final_text="stage 1 ok")
+            for child_id in child_ids:
+                child = await claim_run(db, child_id)
+                assert child.lease_token is not None
+                await complete_run(db, child.id, attempt_from_run(child), final_text="stage 1 ok")
 
         spy_rt_2 = _SpyRuntime(tool_call_id="tc-send-sync")
         ctx_2 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=spy_rt_2)
@@ -338,11 +339,15 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
             await invoke_tool(
                 send_tool,
                 ctx_2,
-                {"run_id": child_ids[0], "message": "继续第二步", "background": False},
+                {"tasks": [{"run_id": rid, "message": "继续第二步", "output_files": ["/workspace/doc.md"]} for rid in child_ids]},
             )
         assert len(spy_rt_2.recorded_receipts) == 1
         followup_ids = spy_rt_2.recorded_receipts[0]["child_run_ids"]
-        assert len(followup_ids) == 1
+        assert len(followup_ids) == 2
+        async with env.sessions() as db:
+            for rid in followup_ids:
+                row = await db.get(AgentRun, rid)
+                assert row is not None and row.output_files == ["doc.md"]
         assert (exc_send.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == followup_ids
 
 

@@ -522,7 +522,8 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                         raise RunConflictError("候选步骤快照不存在或已失效")
                 settled_states = {ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value}
                 converged_states = settled_states | {ToolActionState.UNKNOWN.value}
-                if cur.output_schema is not None and output_schema_error(cur.output_schema, final_text):
+                missing_files = set(cur.output_files or ()) - {item.get("source_path") for item in staged}
+                if missing_files or (cur.output_schema is not None and output_schema_error(cur.output_schema, final_text)):
                     await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
                     return await fail_run(db, ctx.run_id, ctx.attempt, "invalid_output", checkpoint_id=outcome.checkpoint_id)
                 final_payload = FinalResult(

@@ -384,7 +384,7 @@ async def _prepare_batch(
     used, budget = 0, max(256, int(max_batch_chars))
     for idx, ev in enumerate(events):
         p = sanitized.get(ev.id) or {}
-        blk = _format_event_block(len(ready) + 1, ev, payload=p, include_raw_json=include_raw_json, max_chars=max(256, budget - (used if ready else 0)))
+        blk = _format_event_block(len(ready) + 1, ev, payload=p, include_raw_json=include_raw_json, max_chars=budget)
         if ready and used + len(blk) > budget:
             deferred.extend(events[idx:])
             break

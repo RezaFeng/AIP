@@ -47,6 +47,7 @@ from app.services.runtime.steps import (
     PreparedExecution,
     RunExecutionContext,
     commit_run_step,
+    delegation_wait,
     load_harness_state,
     load_latest_thread_snapshot,
     load_snapshot_messages,
@@ -246,6 +247,7 @@ async def _recover_planned_tool_step(ctx: RunExecutionContext, prepared: Prepare
     planned_by_id = {str(c["call_id"]): c for c in cursor.pending_tool_calls if isinstance(c, Mapping) and c.get("call_id")}
     return_parts: list[ToolReturnPart] = []
     pending: list[ToolCallPart] = []
+    waits = {}
     uncertain_writes = []
     tools = ctx.resolved_toolset
     known_unconfirmed = {str(e.get("call_id") or "") for e in state.unconfirmed_writes if isinstance(e, Mapping) and e.get("call_id")}
@@ -256,13 +258,8 @@ async def _recover_planned_tool_step(ctx: RunExecutionContext, prepared: Prepare
         if act and act.state == ToolActionState.SUCCEEDED and (act.result_ref or {}).get("requires_wait_interrupt"):
             delivery = await _recover_delegation(ctx, act, tc)
             if isinstance(delivery, dict):
-                if len(last_resp.tool_calls) != 1:
-                    raise ValueError("同步委派必须独占工具批次")
-                prepared.recovered_wait = delivery
-                state.cursor = cursor.advance(
-                    CursorPhase.WAITING, wait_interrupt_kind=delivery["kind"], completion_guard_retries=state.completion_guard_retries
-                ).to_dict()
-                return
+                waits[tc.tool_call_id] = delivery
+                continue
             return_parts.append(ToolReturnPart(tool_name=tc.tool_name, tool_call_id=tc.tool_call_id, content=delivery))
             continue
         if act is not None and act.state in (ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value):
@@ -348,6 +345,29 @@ async def _recover_planned_tool_step(ctx: RunExecutionContext, prepared: Prepare
                 raise RunConflictError("恢复工具步骤时执行权已失效")
             for aid in uncertain_writes:
                 await mark_dispatching_action_unknown(db, aid, tenant_id=ctx.attempt.tenant_id)
+    if waits:
+        # 只恢复已经派发的调用；未发送的动作显式结算，避免重放已经落地的写入。
+        for tc in pending:
+            message = "Worker 交接时此调用尚未发送，请核对后重新调用。"
+            if aid := prepared.pending_action_ids.pop(tc.tool_call_id, None):
+                async with ctx.sessions.begin() as db:
+                    await settle_unstarted_action(
+                        db,
+                        aid,
+                        tenant_id=ctx.attempt.tenant_id,
+                        attempt=ctx.attempt,
+                        outcome=ToolActionState.FAILED,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        result_ref={"content": message},
+                    )
+            return_parts.append(ToolReturnPart(tool_name=tc.tool_name, tool_call_id=tc.tool_call_id, content=message, outcome="failed"))
+        if return_parts:
+            state.messages.append(ModelRequest(parts=return_parts))
+        prepared.recovered_wait = next(iter(waits.values())) if len(waits) == 1 else delegation_wait({k: v["raw_payload"] for k, v in waits.items()})
+        state.cursor = cursor.advance(
+            CursorPhase.WAITING, wait_interrupt_kind=InterruptKind.DELEGATION.value, completion_guard_retries=state.completion_guard_retries
+        ).to_dict()
+        return
     if pending:
         # PydanticAI 原生续跑末尾的 ModelResponse。已结算调用只写入历史，不再次进入派发。
         if return_parts:

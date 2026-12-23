@@ -380,7 +380,7 @@ def build_delegation_prompt_fragment(
     lines = [
         "# 子代理委派协议",
         f"- 单次 `delegate_to_agent` 最多派发 {max(1, int(max_wave_size))} 个子任务；专职填 agent_id，临时子代理必填 role。",
-        "- delegate_to_agent 须独占一次工具调用批次。先完成输入文件准备，下一轮再批量委派。按已声明的工作区能力直接开展任务。",
+        "- 同批普通工具先执行，再派发子任务。文件交付用 output_files 声明路径，批量续接用 send_message_to_subagent 的 tasks。",
         "- 有计划时用 plan_item_id 指向已就绪步骤。独立分支可一批提交，超出并发空位的任务自动排队补位。"
         "仍有后续批次时用 wait=any，保存 pending_run_ids 并用 await_subagents 收齐。",
         "- 子代理看不到完整会话历史。简报应包含独立执行所需的目标、输入、工作区边界和验收要求。",
@@ -404,12 +404,23 @@ def _eligible_plan_ids(items: Sequence[Mapping[str, Any]]) -> list[str]:
 
 _ISOLATED_FILES = (
     "个人会话的 isolated 工作区继承父工作区文件，写入只在本副本生效。"
-    "需要回传的文件放在 /workspace/output/ 或用 present_files 显式交付，主控按返回的产物接收。"
+    "未声明 output_files 时，需要回传的文件放在 /workspace/output/ 或用 present_files 显式交付，主控按返回的产物接收。"
 )
+
+
+def _set_output_files(child: AgentRun, paths: list[str]) -> None:
+    if paths and child.workspace_mode == _RO:
+        raise ModelRetry("只读子代理无法交付文件，请选择可写工作区")
+    child.output_files = paths or None
+
+
+def _file_instructions(paths: list[str]) -> str:
+    return "\n完成前请写入以下工作区文件，系统将自动校验并交付：" + json.dumps(paths, ensure_ascii=False) + "\n" if paths else ""
 
 
 def _format_child_input(task: _st.DelegationTaskIn, user_message: str, *, isolated: bool = False, passed_artifacts: Sequence[Any] = ()) -> str:
     hdr = f"任务目标：{task.task}\n执行要求：{task.instruction}\n" + (f"预期交付：{task.deliverable}\n" if task.deliverable else "")
+    hdr += _file_instructions(task.output_files)
     if isolated:
         hdr += _ISOLATED_FILES + "\n"
     if passed_artifacts:
@@ -885,8 +896,19 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
         pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
         esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
-        if pend and (wait_mode != "any" or not term):
-            i_ids = [c for c in pend if c in by_id and by_id[c].state == _RS.INTERRUPTED]
+        # 每个调用独立满足 all/any，父运行合并等待所有尚未满足的调用。
+        groups = (intr.payload or {}).get("delegation_groups")
+        waiting = set(pend)
+        if groups:
+            waiting = {
+                cid
+                for group in groups.values()
+                if group.get("wait_mode") != "any" or not set(term).intersection(group["child_run_ids"])
+                for cid in group["child_run_ids"]
+                if cid in pend
+            }
+        if waiting and (wait_mode != "any" or not term):
+            i_ids = [c for c in waiting if c in by_id and by_id[c].state == _RS.INTERRUPTED]
             intrs = (
                 {r.run_id: r for r in (await db.scalars(select(_Intr).where(_Intr.run_id.in_(i_ids), _Intr.state == _IS.PENDING, _Intr.is_deleted == 0))).all()}
                 if i_ids
@@ -897,7 +919,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
                 for c in i_ids
                 if (kv := str(by_id[c].active_interrupt_kind or (intrs[c].kind if c in intrs else ""))) in HUMAN_WAIT_INTERRUPT_KINDS
             }
-            if len(wh) != len(pend):
+            if len(wh) != len(waiting):
                 span.set_attribute("yp.delegation.resolved", False)
                 return False
             names = await _load_agent_names(db, [by_id[c].agent_id for c in pend if c in by_id])
@@ -913,6 +935,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
                     "interrupt_id": wh[c][1],
                 }
                 for c in pend
+                if c in waiting
             ]
         results = await _build_child_deliveries(db, deliver_ids, by_id)
         resolution: dict[str, Any] = {
@@ -1675,7 +1698,7 @@ async def _run_delegation_tool(
                     **kw,
                 }
 
-            if tool_name == _st.DELEGATE_TO_AGENT_TOOL:
+            if tool_name == _st.DELEGATE_TO_AGENT_TOOL or len(dispatched) > 1:
                 return _st.dump_json({"background": True, "dispatched": [_h(c, task=c.display_name) for c in dispatched]})
             return _st.dump_json({"background": True, **_h(dispatched[0], previous_run_id=extra.get("prev_id"))})
         span.set_attribute("yp.delegation.suspended", True)
@@ -1780,6 +1803,7 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                     sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "model_tier": item.model_tier, "tier_model_cache": tier_cache}
                     child = await _spawn_child_run(db, **sk, max_delegation_depth_override=limits.max_depth)
                     child.output_schema = item.output_schema
+                    _set_output_files(child, item.output_files)
                 _rl.queue_run_notification(db, child.id)
                 out.append(child)
             await _link_parent_task_metadata(
@@ -1798,7 +1822,7 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
 
     mw = max(1, int(context.settings.run.max_subagents_per_wave))
     desc = (
-        f"单独调用本工具，将最多 {mw} 个独立子任务合并到同一 tasks 数组并行委派。"
+        f"将最多 {mw} 个独立子任务合并到同一 tasks 数组并行委派。"
         "默认等待全部结束，wait='any' 在任一子任务结束时返回。background=true 立即返回任务句柄，可用 await_subagents 等待结果。"
     )
 
@@ -1839,7 +1863,7 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
         return replace(definition, description=desc + facts, parameters_json_schema=schema)
 
     tool = _tb.make_native_tool(
-        name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
+        sequential=True, name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
     )
     tool.prepare = prepare_delegation
     return tool
@@ -1905,71 +1929,96 @@ def make_await_subagents_tool(context: _tb.ToolContext) -> Tool[Any]:
 
 def make_send_message_to_subagent_tool(context: _tb.ToolContext) -> Tool[Any]:
     async def send_message_to_subagent(ctx: _tb.ToolContext, args: dict[str, Any]) -> str:
-        t_rid, t_tid = (args["run_id"] or "").strip(), (args["thread_id"] or "").strip()
-        msg, background, exp_arts = str(args["message"] or "").strip(), bool(args["background"]), args.get("input_artifact_ids")
-        if (not t_rid and not t_tid) or not msg:
-            raise ModelRetry("必须提供 run_id 或 thread_id，且 message 不能为空")
-        req_key = (
-            f"submsg:{ctx.run_id}:{sha256((ctx.runtime.tool_call_id or f'{t_tid or t_rid}:{background}:{msg}:{exp_arts or []}').encode()).hexdigest()[:24]}"
-        )
+        tasks: list[_st.FollowupIn] = args["tasks"]
+        background = bool(args["background"])
+        seed = ctx.runtime.tool_call_id or json.dumps([background, [t.model_dump() for t in tasks]], sort_keys=True)
+        key = f"submsg:{ctx.run_id}:{sha256(seed.encode()).hexdigest()[:24]}"
+        keys = [key if i == 0 else f"{key}:{i}" for i in range(len(tasks))]
 
         async def _tx(db: AsyncSession):
-            if (existing := await db.scalar(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key == req_key))) is not None:
-                return None, [existing], False, {"prev_id": t_rid}
             limits = _st.resolve_tool_context_delegation_limits(ctx)
             parent, actor = await _require_active_parent_run(
                 db, ctx, lock=True, check_actor=True, effective_max_depth=limits.max_depth, error_detail="当前主运行已失效或不允许续接子代理"
             )
             assert actor is not None
+            existing = await db.scalars(select(_Run).where(_Run.parent_run_id == ctx.run_id, _Run.request_key.in_(keys)))
+            if by_key := {child.request_key: child for child in existing}:
+                if len(by_key) != len(keys):
+                    raise ModelRetry("续接回执与批次不一致")
+                return None, [by_key[k] for k in keys], False, {"prev_id": tasks[0].run_id}
             if (cb := await evaluate_delegation_circuit_breaker(db, parent)) is not None:
                 return cb, [], False, {}
-            if getattr(ctx.runtime, "authorized_invocation", None) is not None:
-                await _st.enforce_subagent_quotas(
-                    db, parent, requested_count=1, run_settings=ctx.settings.run, same_container_clause=_same_run_container_clause, delegation_limits=limits
-                )
-            tid = t_tid
-            if not tid:
-                s = await db.get(_Run, t_rid)
-                if s is None or s.is_deleted != 0 or s.session_id != parent.session_id or s.space_id != parent.space_id or s.parent_run_id is None:
-                    raise ModelRetry("未找到可续接对话的子代理运行")
-                if not (ok_r := await _can_access_subagent(db, s, actor.id))[0]:
-                    raise ModelRetry(ok_r[1] or "无权访问该子代理运行")
-                tid = s.thread_id
-            if (target := await _latest_thread_subagent(db, parent.session_id, tid, space_id=parent.space_id)) is None:
-                raise ModelRetry("未找到可续接对话的子代理线程")
-            if not (ok_t := await _can_access_subagent(db, target, actor.id))[0]:
-                raise ModelRetry(ok_t[1] or "无权续接该子代理线程")
-            if target.state not in _rl.TERMINAL_STATES:
-                raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
-            if active_id := await _active_thread_run_id(db, target.thread_id):
-                raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_id[:8]}")
-            f_arts, extra = await _resolve_child_input_artifacts(db, parent=parent, actor_id=actor.id, explicit_ids=exp_arts)
-            eff_msg = f"附加直通输入产物：{_artifact_refs(extra)}\n\n{msg}" if extra else msg
-            if len(eff_msg) > _st.MAX_CHILD_INPUT_CHARS:
-                raise ModelRetry(f"追问指令长度超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
-            with _retry_on(ValueError, _rl.RunConflictError, CustomException, prefix="续接子代理对话失败："):
-                sp = (
-                    (await _load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
-                    if target.agent_id is not None
-                    else None
-                )
-                sk: dict[str, Any] = {"parent": parent, "actor_id": actor.id, "actor_name": actor.username, "specialist": sp, "source_run": target}
-                sk |= {"text_input": eff_msg, "request_key": req_key, "display_name": target.display_name or (sp.name if sp else "临时子代理")}
-                sk |= {"workspace_mode": target.workspace_mode, "trigger_source": _TS.DELEGATION.value, "thread_id": target.thread_id, "artifacts": f_arts}
-                sk |= {"execution_mode": _BG if background else _SYNC, "context_ids": set(), "require_mcp_approval": None}
-                sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "max_delegation_depth_override": limits.max_depth}
-                fu = await _spawn_child_run(db, **sk)
-            _rl.queue_run_notification(db, fu.id)
+            await _st.enforce_subagent_quotas(
+                db,
+                parent,
+                requested_count=len(tasks),
+                run_settings=ctx.settings.run,
+                same_container_clause=_same_run_container_clause,
+                delegation_limits=limits,
+            )
+            children: list[AgentRun] = []
+            previous_ids: list[str] = []
+            assignments = []
+            for task, req_key in zip(tasks, keys, strict=True):
+                t_rid, t_tid = (task.run_id or "").strip(), (task.thread_id or "").strip()
+                msg, exp_arts = task.message.strip(), task.input_artifact_ids
+                if not msg:
+                    raise ModelRetry("追问内容不能为空")
+                tid = t_tid
+                if not tid:
+                    s = await db.get(_Run, t_rid)
+                    if s is None or s.is_deleted != 0 or s.session_id != parent.session_id or s.space_id != parent.space_id or s.parent_run_id is None:
+                        raise ModelRetry("未找到可续接对话的子代理运行")
+                    if not (ok_r := await _can_access_subagent(db, s, actor.id))[0]:
+                        raise ModelRetry(ok_r[1] or "无权访问该子代理运行")
+                    tid = s.thread_id
+                if (target := await _latest_thread_subagent(db, parent.session_id, tid, space_id=parent.space_id)) is None:
+                    raise ModelRetry("未找到可续接对话的子代理线程")
+                if not (ok_t := await _can_access_subagent(db, target, actor.id))[0]:
+                    raise ModelRetry(ok_t[1] or "无权续接该子代理线程")
+                if target.state not in _rl.TERMINAL_STATES:
+                    raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
+                if active_id := await _active_thread_run_id(db, target.thread_id):
+                    raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_id[:8]}")
+                f_arts, extra = await _resolve_child_input_artifacts(db, parent=parent, actor_id=actor.id, explicit_ids=exp_arts)
+                eff_msg = f"附加直通输入产物：{_artifact_refs(extra)}\n\n{msg}" if extra else msg
+                eff_msg += _file_instructions(task.output_files)
+                if len(eff_msg) > _st.MAX_CHILD_INPUT_CHARS:
+                    raise ModelRetry(f"追问指令长度超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
+                with _retry_on(ValueError, _rl.RunConflictError, CustomException, prefix="续接子代理对话失败："):
+                    sp = (
+                        (await _load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
+                        if target.agent_id is not None
+                        else None
+                    )
+                    sk: dict[str, Any] = {"parent": parent, "actor_id": actor.id, "actor_name": actor.username, "specialist": sp, "source_run": target}
+                    sk |= {"text_input": eff_msg, "request_key": req_key, "display_name": target.display_name or (sp.name if sp else "临时子代理")}
+                    sk |= {"workspace_mode": target.workspace_mode, "trigger_source": _TS.DELEGATION.value, "thread_id": target.thread_id, "artifacts": f_arts}
+                    sk |= {"execution_mode": _BG if background else _SYNC, "context_ids": set(), "require_mcp_approval": None}
+                    sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "max_delegation_depth_override": limits.max_depth}
+                    fu = await _spawn_child_run(db, **sk)
+                _set_output_files(fu, task.output_files)
+                children.append(fu)
+                previous_ids.append(target.id)
+                for step in (parent.task_list or {}).get("items", []):
+                    if target.id in step.get("assigned_run_ids", []):
+                        assignments.append((fu.id, step["id"], ""))
+                _rl.queue_run_notification(db, fu.id)
+            if assignments:
+                await _link_parent_task_metadata(db, parent.id, assigned=assignments, parent_instance=parent)
+            if not background:
+                await register_wait_dependencies(db, parent.id, [child.id for child in children])
             _rl.queue_worker_wakeup(db, "subagent_followup_queued")
-            return None, [fu], True, {"bump": (parent.session_id, parent.project_id), "prev_id": target.id}
+            return None, children, True, {"bump": (parent.session_id, parent.project_id), "prev_id": previous_ids[0]}
 
-        return await _run_delegation_tool(ctx, _tx, background=background, wait_mode="all", tool_name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL)
+        return await _run_delegation_tool(ctx, _tx, background=background, wait_mode=args["wait"], tool_name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL)
 
     return _tb.make_native_tool(
         name=_st.SEND_MESSAGE_TO_SUBAGENT_TOOL,
-        description="单独调用，每批仅可追问一个已结束的子代理，不能与其他工具混用。多个独立新任务用 delegate_to_agent 批量派发。",
+        description=f"续接已结束子代理。单条用 run_id 或 thread_id 和 message，批量用 tasks，最多 {context.settings.run.max_subagents_per_wave} 个不同线程。",
+        sequential=True,
         handler=send_message_to_subagent,
-        args_model=_st.SendMessageToSubagentIn,
+        args_model=_st.followup_args_model(context.settings.run.max_subagents_per_wave),
         base_context=context,
     )
 
@@ -2096,9 +2145,10 @@ class DelegationToolSource:
                 effect=w,
                 prompt_fragment=frag,
                 action_domain=disp,
+                exclusive_scope=None,
             ),
             _spec(run, _st.AWAIT_ENTRY, make_await_subagents_tool, context),
-            _spec(run, _st.SEND_ENTRY, make_send_message_to_subagent_tool, context, effect=w, action_domain=disp),
+            _spec(run, _st.SEND_ENTRY, make_send_message_to_subagent_tool, context, effect=w, action_domain=disp, exclusive_scope=None),
             _spec(run, _st.CANCEL_ENTRY, make_cancel_subagent_tool, context, effect=w, exclusive_scope=None),
         )
 

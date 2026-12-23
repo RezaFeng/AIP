@@ -326,6 +326,8 @@ class DelegationInterruptHandler(_BaseInterruptHandler):
             "wait_mode": wait_mode,
             **{k: raw_payload[k] for k in ("tool_call_id", "tool_name") if isinstance(raw_payload.get(k), str) and raw_payload[k]},
         }
+        if groups := raw_payload.get("delegation_groups"):
+            payload["delegation_groups"] = groups
         if isinstance(raw_payload.get("map_config"), Mapping):
             payload["map_config"] = dict(raw_payload["map_config"])
         return payload
@@ -351,6 +353,7 @@ class DelegationInterruptHandler(_BaseInterruptHandler):
             and checkpoint_id == run.checkpoint_id
             and interrupt.state == InterruptState.RESOLVED
             and isinstance((interrupt.resolution or {}).get("results"), list)
+            and raw_payload.get("delegation_groups") == saved.get("delegation_groups")
             and norm_ids == saved.get("child_run_ids")
             and raw_payload.get("wait_mode", "all") == saved.get("wait_mode", "all")
         )

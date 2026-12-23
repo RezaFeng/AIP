@@ -468,7 +468,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                 reactive_lease = reactive_claimed.lease_token or ""
 
             ctx_window_cap = _make_ctx(reactive_claimed, reactive_lease, max_budget=1, max_depth=3, call_id="tc-window-cap")
-            with pytest.raises(ModelRetry, match="窗口内同会话累计派生子代理数量已达上限"):
+            with pytest.raises(ModelRetry, match="当前用户轮次窗口累计子代理已达上限"):
                 await invoke_tool(
                     make_delegation_tool(ctx_window_cap, allowed_agent_ids=frozenset(), allow_ad_hoc=True),
                     ctx_window_cap,

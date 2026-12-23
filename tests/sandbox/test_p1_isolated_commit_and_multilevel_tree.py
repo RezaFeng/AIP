@@ -211,6 +211,8 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
             assert await ok_ws.read_bytes("/workspace/shared.md") == b"original"
             await ok_ws.write_bytes("/workspace/shared.md", b"child")
             await ok_ws.write_bytes("/workspace/scratch.tmp", b"noise")
+            child_ok.output_files = ["chapters/chapter.md", "output/report.md"]
+            await ok_ws.write_bytes("/workspace/chapters/chapter.md", b"child-chapter")
             await ok_ws.write_bytes("/workspace/output/report.md", b"child-report")
             await ok_ws.write_bytes("/workspace/output/existing.md", b"child-existing")
             # 在实际合并目标制造同名冲突，同时保护父目录下的同名原件。
@@ -230,7 +232,7 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
                 replace_pending=True,
             )
             staged_paths = sorted(str(item["source_path"]) for item in staged)
-            assert staged_paths == ["output/existing.md", "output/report.md"]
+            assert staged_paths == ["chapters/chapter.md", "output/existing.md", "output/report.md"]
             assert not await parent_ws.exists("/workspace/output/report.md")
             assert await parent_ws.read_bytes("/workspace/shared.md") == b"original"
             assert not await parent_ws.exists("/workspace/scratch.tmp")
@@ -331,7 +333,9 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
             assert committed is not None and committed.committed is True
             assert len(committed.conflict_paths) == 1
             assert committed.conflict_paths[0][0] == existing
-            assert set(committed.committed_paths) == {report, committed.conflict_paths[0][1]}
+            chapter = isolated_subagent_output_path(child_ok.id, "chapters/chapter.md")
+            assert set(committed.committed_paths) == {chapter, report, committed.conflict_paths[0][1]}
+            assert await parent_ws.read_bytes(f"/workspace/{chapter}") == b"child-chapter"
             assert await parent_ws.read_bytes(f"/workspace/{report}") == b"child-report"
             assert await parent_ws.read_bytes(f"/workspace/{existing}") == b"previous-child"
             assert not await parent_ws.exists("/workspace/output/report.md")
