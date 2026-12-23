@@ -436,7 +436,7 @@ async def test_claim_concurrency_lease_expiry_idempotency_transient_retry_and_ze
 
 async def test_member_for_update_lock_and_flush_drain(tmp_path: Path) -> None:
     """验证成员行 for_update 参数、PG FOR UPDATE 语句编译以及 flush_pending_space_routing_tasks 同步排空。"""
-    # 验证 PG 方言下 with_for_update(of=CollabSpaceMember) 准确生成 FOR UPDATE OF yp_collab_space_member
+    # 验证 PG 方言下 with_for_update(of=CollabSpaceMember) 准确生成 FOR UPDATE OF loom_collab_space_member
     pg_stmt = (
         select(CollabSpace, CollabSpaceMember)
         .join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id)
@@ -445,7 +445,7 @@ async def test_member_for_update_lock_and_flush_drain(tmp_path: Path) -> None:
         .with_for_update(of=CollabSpaceMember)
     )
     compiled = str(pg_stmt.compile(dialect=postgresql.dialect()))
-    assert "FOR UPDATE OF yp_collab_space_member" in compiled
+    assert "FOR UPDATE OF loom_collab_space_member" in compiled
 
     async with v2_test_env(
         tmp_path,

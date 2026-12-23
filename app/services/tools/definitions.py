@@ -363,7 +363,7 @@ def is_confirmed_tool_error(content: object) -> bool:
 
 
 def mark_request_not_sent(error: BaseException) -> None:
-    error._ypoint_request_not_sent = True  # type: ignore[attr-defined]
+    error._loom_request_not_sent = True  # type: ignore[attr-defined]
 
 
 def request_not_sent(error: BaseException) -> bool:
@@ -371,7 +371,7 @@ def request_not_sent(error: BaseException) -> bool:
         return request_not_sent(error.__cause__)
     return (
         True
-        if getattr(error, "_ypoint_request_not_sent", False) is True
+        if getattr(error, "_loom_request_not_sent", False) is True
         else (
             bool(error.exceptions) and all(request_not_sent(i) for i in error.exceptions)
             if isinstance(error, BaseExceptionGroup)
@@ -483,18 +483,18 @@ async def tool_execution_slot(
         else (0.0 if run_id is None else min(float(max(1, timeout_seconds)), max(0.0, float(active.tool_call_wait_timeout_seconds))))
     )
     buckets = [
-        (f"yp:tool_slot:{kind}:global", active.tool_call_global_limit),
-        (f"yp:tool_slot:{kind}:user:{owner_id}", active.tool_call_user_limit),
-        *((f"yp:tool_slot:{kind}:run:{run_id}", active.tool_call_run_limit) for _ in ([1] if run_id is not None else [])),
+        (f"loom:tool_slot:{kind}:global", active.tool_call_global_limit),
+        (f"loom:tool_slot:{kind}:user:{owner_id}", active.tool_call_user_limit),
+        *((f"loom:tool_slot:{kind}:run:{run_id}", active.tool_call_run_limit) for _ in ([1] if run_id is not None else [])),
     ]
     try:
         async with _TOOL_CONCURRENCY_LIMITER.slots(buckets, wait_timeout_seconds=wait_budget, lease_ttl_seconds=float(timeout_seconds) + 30.0) as lease:
             wait_ms = round((perf_counter() - started) * 1000)
-            trace.get_current_span().set_attribute("yp.tool.capacity_wait_ms", wait_ms)
+            trace.get_current_span().set_attribute("loom.tool.capacity_wait_ms", wait_ms)
             logger.info("tool_admission kind={} channel={} outcome=accepted elapsed_ms={}", kind, channel, wait_ms)
             yield lease.token if lease is not None else ""
     except ConcurrencyLimitExceeded:
         wait_ms = round((perf_counter() - started) * 1000)
-        trace.get_current_span().set_attribute("yp.tool.capacity_wait_ms", wait_ms)
+        trace.get_current_span().set_attribute("loom.tool.capacity_wait_ms", wait_ms)
         logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, wait_ms)
         raise ToolCapacityError("工具资源并发已满，请稍后重试") from None

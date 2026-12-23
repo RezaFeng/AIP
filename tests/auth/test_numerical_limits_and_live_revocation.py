@@ -399,7 +399,7 @@ async def test_recovery_staging_purges_stale_checkpoint_pending_before_quota_che
     """崩溃恢复重跑在 replace_pending=True & checkpoint_id 生效时，须在核配额前清理旧 checkpoint 遗留的 auto:* PENDING。"""
     engine = create_test_sqlite_engine(tmp_path / "a4-recovery-purge.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-rec", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-rec", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     try:
         with tenant_scope(1):
@@ -485,7 +485,7 @@ async def test_save_deliverable_text_enforces_explicit_and_tenant_publish_limits
     """save_deliverable_text 必须同时执行显式传入的 ArtifactPublishLimits 与实时租户配额约束。"""
     engine = create_test_sqlite_engine(tmp_path / "a4-save-text-limits.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-text", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-text", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     try:
         with tenant_scope(1):
@@ -1161,16 +1161,16 @@ async def test_stage_and_promote_share_acyclic_agent_run_before_owner_quota_lock
 
     engine = create_test_sqlite_engine(tmp_path / "a4-lock-order.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-lock", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-lock", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     trace: list[str] = []
 
     def _before_cursor_execute(_conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: Any) -> None:
         normalized = " ".join(statement.lower().split())
-        if "yp_agent_run" in normalized and (normalized.startswith("update yp_agent_run") or "from yp_agent_run" in normalized):
-            if "where yp_agent_run.id =" in normalized and "yp_agent_run_event" not in normalized:
+        if "loom_agent_run" in normalized and (normalized.startswith("update loom_agent_run") or "from loom_agent_run" in normalized):
+            if "where loom_agent_run.id =" in normalized and "loom_agent_run_event" not in normalized:
                 trace.append("agent_run")
-        elif "from yp_artifact" in normalized and "yp_artifact.run_id =" in normalized and "yp_artifact.state =" in normalized:
+        elif "from loom_artifact" in normalized and "loom_artifact.run_id =" in normalized and "loom_artifact.state =" in normalized:
             trace.append("artifact_rows")
 
     orig_lock_owner_quota = artifact_store._lock_owner_quota

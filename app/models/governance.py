@@ -17,7 +17,7 @@ class Role(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_role_tenant_code_active",
+            "uq_loom_role_tenant_code_active",
             "tenant_id",
             "code",
             unique=True,
@@ -25,7 +25,7 @@ class Role(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_role_builtin_code_active",
+            "uq_loom_role_builtin_code_active",
             "code",
             unique=True,
             sqlite_where=text("tenant_id IS NULL AND is_deleted = 0"),
@@ -55,7 +55,7 @@ class RoleBinding(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_role_binding_tuple_active",
+            "uq_loom_role_binding_tuple_active",
             "tenant_id",
             "role_id",
             "subject_type",
@@ -88,7 +88,7 @@ class ResourceGrant(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_resource_grant_tenant_active",
+            "uq_loom_resource_grant_tenant_active",
             "tenant_id",
             "resource_type",
             "resource_id",
@@ -99,7 +99,7 @@ class ResourceGrant(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_resource_grant_platform_active",
+            "uq_loom_resource_grant_platform_active",
             "resource_type",
             "resource_id",
             "grantee_type",
@@ -109,7 +109,7 @@ class ResourceGrant(CustomBaseModel):
             postgresql_where=text("tenant_id IS NULL AND is_deleted = 0"),
         ),
         Index(
-            "ix_yp_resource_grant_principal_lookup",
+            "ix_loom_resource_grant_principal_lookup",
             "resource_type",
             "grantee_type",
             "grantee_id",
@@ -118,7 +118,7 @@ class ResourceGrant(CustomBaseModel):
             "resource_id",
         ),
         Index(
-            "ix_yp_resource_grant_resource",
+            "ix_loom_resource_grant_resource",
             "resource_type",
             "resource_id",
             "is_deleted",
@@ -180,7 +180,7 @@ class ApprovalTicket(CustomBaseModel):
     __enable_auto_id__ = False
     __table_args__ = (
         Index(
-            "ix_yp_approval_ticket_pending_org",
+            "ix_loom_approval_ticket_pending_org",
             "tenant_id",
             "state",
             "current_approver_org_id",

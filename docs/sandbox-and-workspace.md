@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [总体架构](architecture.md) · [部署手册](deployment-guide.md) · [文件存储与附件](artifacts.md)
 
-沙箱域（[app/services/sandbox/](../app/services/sandbox/)）采用**控制面/数据面分离**与**算存彻底解耦**设计，在隔离执行环境中运行 Python 与 Shell 命令，并通过流式 S3 工作区快照支撑跨 Worker 恢复。镜像定义见 [docker/Dockerfile.code-sandbox](../docker/Dockerfile.code-sandbox)，容器内安全文件助手见 [sandbox/yp_fs.py](../sandbox/yp_fs.py)。
+沙箱域（[app/services/sandbox/](../app/services/sandbox/)）采用**控制面/数据面分离**与**算存彻底解耦**设计，在隔离执行环境中运行 Python 与 Shell 命令，并通过流式 S3 工作区快照支撑跨 Worker 恢复。镜像定义见 [docker/Dockerfile.code-sandbox](../docker/Dockerfile.code-sandbox)，容器内安全文件助手见 [sandbox/loom_fs.py](../sandbox/loom_fs.py)。
 
 ## 控制面与双计算后端拓扑
 
@@ -12,15 +12,15 @@ flowchart TD
     CB -->|"SANDBOX_BACKEND=opensandbox / auto"| OS["OpenSandboxBackend (backends/opensandbox.py)"]
     CB -->|"SANDBOX_BACKEND=bwrap / auto"| BW["LocalBwrapBackend (backends/bwrap.py)"]
     OS --> CTL["OpenSandbox 控制面 (:8090)"]
-    CTL --> NET["隔离桥接网络 y-point-sandbox (enable_icc=false)"]
-    NET --> POOL["无持久卷预热容器池 (y-point-code-sandbox:1)"]
+    CTL --> NET["隔离桥接网络 loom-sandbox (enable_icc=false)"]
+    NET --> POOL["无持久卷预热容器池 (loom-code-sandbox:1)"]
     BW --> NS["Linux bubblewrap (user / pid / ipc / net 命名空间)"]
     WRK <-->|"流式 tar.gz 快照"| S3["纯 S3 对象存储 (sandbox_snapshots/)"]
-    POOL -.->|"stdin/stdout 文件助手 yp_fs.py"| WRK
+    POOL -.->|"stdin/stdout 文件助手 loom_fs.py"| WRK
 ```
 
 - **后端自动选择**：[app/services/sandbox/lifecycle.py](../app/services/sandbox/lifecycle.py) 支持 `opensandbox`（容器部署推荐）、`bwrap`（Linux 本地无 Docker 隔离）与 `auto`（优先 OpenSandbox，其次本地 `bwrap`）。业务容器 `api` 与 `worker` 全程不挂载宿主机 `docker.sock`、不安装 `docker-cli`。
-- **网络隔离边界**：Compose `--profile sandbox` 创建自定义桥接网络 `y-point-sandbox`（`enable_icc=false`），隔离沙箱间横向直连与对内部 `backend` 服务的访问；启用 `SANDBOX_NETWORK_DENY_DEFAULT=True` 时可进一步切断默认出网。
+- **网络隔离边界**：Compose `--profile sandbox` 创建自定义桥接网络 `loom-sandbox`（`enable_icc=false`），隔离沙箱间横向直连与对内部 `backend` 服务的访问；启用 `SANDBOX_NETWORK_DENY_DEFAULT=True` 时可进一步切断默认出网。
 - **预热池与无状态 Python**：每次 `execute_python` 以独立无状态进程执行，不跨调用泄漏全局变量；会话级连续性统一通过 `/workspace/` 文件持久化与 S3 休眠快照实现。
 
 ## 虚拟挂载层级与算力档位

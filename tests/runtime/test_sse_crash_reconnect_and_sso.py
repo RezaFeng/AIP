@@ -351,13 +351,13 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                     authorization_endpoint="https://4a-ha.corp.internal/oauth2/authorize",
                     token_endpoint="https://4a-ha.corp.internal/oauth2/token",
                     jwks_uri="https://4a-ha.corp.internal/.well-known/jwks.json",
-                    client_id="ypoint-ha",
+                    client_id="loom-ha",
                     client_secret="ha-secret",
                 ),
             )
             authz = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(redirect_uri="https://ypoint.corp.internal/sso/callback"),
+                SsoAuthorizeIn(redirect_uri="https://loom.corp.internal/sso/callback"),
             )
             q = parse_qs(urlsplit(authz.authorization_url).query)
             mock_http = _mock_oidc_client(
@@ -365,7 +365,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                 kid="p1-sso-k1",
                 jwks=jwks,
                 issuer="https://4a-ha.corp.internal",
-                client_id="ypoint-ha",
+                client_id="loom-ha",
                 expected_code_challenge=q["code_challenge"][0],
                 expected_nonce=q["nonce"][0],
             )
@@ -376,7 +376,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                     SsoCallbackIn(
                         code="code-ha-1",
                         state=authz.state,
-                        redirect_uri="https://ypoint.corp.internal/sso/callback",
+                        redirect_uri="https://loom.corp.internal/sso/callback",
                     ),
                     http_client=mock_http,
                 )
@@ -393,7 +393,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                         SsoCallbackIn(
                             code="code-ha-1",
                             state=authz.state,
-                            redirect_uri="https://ypoint.corp.internal/sso/callback",
+                            redirect_uri="https://loom.corp.internal/sso/callback",
                         ),
                         http_client=mock_http,
                     )
@@ -404,7 +404,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
             # 3. 启用 Redis 但 Redis 故障时必须 fail-closed（503 SSO_UNAVAILABLE），不得静默降级放行跨副本重放
             authz_outage = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(redirect_uri="https://ypoint.corp.internal/sso/callback"),
+                SsoAuthorizeIn(redirect_uri="https://loom.corp.internal/sso/callback"),
             )
 
             async def _get_broken_redis() -> _BrokenRedis:
@@ -417,7 +417,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                     SsoCallbackIn(
                         code="code-outage",
                         state=authz_outage.state,
-                        redirect_uri="https://ypoint.corp.internal/sso/callback",
+                        redirect_uri="https://loom.corp.internal/sso/callback",
                     ),
                 )
             assert exc_outage.value.status_code == 503
@@ -430,7 +430,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
             monkeypatch.setattr(sso_module, "get_redis_pool", _no_redis, raising=False)
             authz_local = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(redirect_uri="https://ypoint.corp.internal/sso/callback"),
+                SsoAuthorizeIn(redirect_uri="https://loom.corp.internal/sso/callback"),
             )
             with pytest.raises(CustomException) as exc_uninit:
                 await complete_sso_callback(
@@ -438,7 +438,7 @@ async def test_sso_state_cross_replica_redis_atomic_anti_replay_and_fallback(
                     SsoCallbackIn(
                         code="code-local-1",
                         state=authz_local.state,
-                        redirect_uri="https://ypoint.corp.internal/sso/callback",
+                        redirect_uri="https://loom.corp.internal/sso/callback",
                     ),
                 )
             assert exc_uninit.value.status_code == 503

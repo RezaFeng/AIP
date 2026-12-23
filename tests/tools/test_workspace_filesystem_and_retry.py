@@ -307,7 +307,7 @@ async def test_workspace_write_file_protected_and_colliding_paths_have_zero_part
             ("c-input", "/input/new_input_dir/leak.md"),
             ("c-skills", "/skills/new_skill_dir/leak.md"),
             ("c-harness", "/workspace/ghost_dir/.pydantic-ai-harness/state.json"),
-            ("c-outside", "/etc/yp_escape_dir/passwd"),
+            ("c-outside", "/etc/loom_escape_dir/passwd"),
             ("c-file-parent", "/workspace/plain.txt/sub/child.md"),
         ]
         payloads: list[dict[str, Any]] = []

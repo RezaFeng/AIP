@@ -232,7 +232,7 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         assert proto_frames[-1][1]["type"] == "RUN_FINISHED"
         assert proto_frames[-1][1]["outcome"] == {"type": "success"}
 
-        # 2. 五类 Y-Point 命名自定义事件全部按线契约到达
+        # 2. 五类 Loom 命名自定义事件全部按线契约到达
         by_event: dict[str, list[dict]] = {}
         for _, event_name, data in raw_frames:
             if event_name is not None:

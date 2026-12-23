@@ -200,7 +200,7 @@ async def download_blob_to_temp_file(key: str, *, max_bytes: int, namespace: str
 
     def _dl() -> StagedTempBlob:
         body = _s3_call(client.get_object, Bucket=active.s3_bucket, Key=obj_key)["Body"]
-        stream = tempfile.NamedTemporaryFile(mode="wb", prefix=f"yp-blob-{key}-", suffix=".tmp", delete=False)
+        stream = tempfile.NamedTemporaryFile(mode="wb", prefix=f"loom-blob-{key}-", suffix=".tmp", delete=False)
         temp_path, total, digest = Path(stream.name), 0, hashlib.sha256()
         try:
             with stream:

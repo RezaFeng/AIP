@@ -204,12 +204,12 @@ class WorkerRuntime:
                                 slots, include_approved=True, exclude_ids=self._running_runs.values(), worker_id=self.worker_id
                             )
                             if claimed:
-                                with harness_span("yp.worker.dispatch") as span:
+                                with harness_span("loom.worker.dispatch") as span:
                                     span.set_attributes(
                                         {
-                                            "yp.worker.id": self.worker_id,
-                                            "yp.worker.claimed": len(claimed),
-                                            "yp.worker.utilization": (len(self._running_runs) + len(claimed)) / conc,
+                                            "loom.worker.id": self.worker_id,
+                                            "loom.worker.claimed": len(claimed),
+                                            "loom.worker.utilization": (len(self._running_runs) + len(claimed)) / conc,
                                         }
                                     )
                             for c in claimed:

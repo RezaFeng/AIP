@@ -51,7 +51,7 @@ def test_configure_telemetry_enables_native_pydantic_ai_instrumentation_and_shut
             TelemetrySettings(
                 otlp_endpoint="http://127.0.0.1:6006/v1/traces",
                 otlp_headers="x-api-key=test-token",
-                service_name="y-point-test",
+                service_name="loom-test",
                 timeout_seconds=5,
             )
         )
@@ -272,41 +272,41 @@ def span_exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExpor
 
 def test_harness_span_noop_when_provider_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(telemetry_mod, "_active_tracer_provider", None)
-    with harness_span("yp.run.execute", attributes={"yp.run_id": "r1"}) as span:
+    with harness_span("loom.run.execute", attributes={"loom.run_id": "r1"}) as span:
         assert isinstance(span, trace.NonRecordingSpan)
-    ended = record_span("yp.run.prepare", 1_000, 2_000, attributes={"yp.dropped": None})
+    ended = record_span("loom.run.prepare", 1_000, 2_000, attributes={"loom.dropped": None})
     assert isinstance(ended, trace.NonRecordingSpan)
 
 
 def test_harness_span_nesting_and_none_filtering(span_exporter: InMemorySpanExporter) -> None:
-    with harness_span("yp.run.execute", attributes={"yp.run_id": "r1", "yp.parent_run_id": None}):
-        with harness_span("yp.step.model", attributes={"yp.step.index": 1}):
+    with harness_span("loom.run.execute", attributes={"loom.run_id": "r1", "loom.parent_run_id": None}):
+        with harness_span("loom.step.model", attributes={"loom.step.index": 1}):
             pass
     spans = {s.name: s for s in span_exporter.get_finished_spans()}
-    root = spans["yp.run.execute"]
-    child = spans["yp.step.model"]
+    root = spans["loom.run.execute"]
+    child = spans["loom.step.model"]
     assert child.parent is not None and child.parent.span_id == root.context.span_id
     assert child.context.trace_id == root.context.trace_id
-    assert root.attributes is not None and root.attributes["yp.run_id"] == "r1"
-    assert "yp.parent_run_id" not in root.attributes
+    assert root.attributes is not None and root.attributes["loom.run_id"] == "r1"
+    assert "loom.parent_run_id" not in root.attributes
 
 
 def test_record_span_explicit_timestamps_and_parent_context(span_exporter: InMemorySpanExporter) -> None:
-    with harness_span("yp.run.prepare", start_time=100_000) as parent:
+    with harness_span("loom.run.prepare", start_time=100_000) as parent:
         parent_ctx = trace.set_span_in_context(parent)
-        record_span("yp.run.prepare.toolset", 120_000, 180_000, context=parent_ctx, attributes={"yp.run_id": "r2", "yp.skip": None})
+        record_span("loom.run.prepare.toolset", 120_000, 180_000, context=parent_ctx, attributes={"loom.run_id": "r2", "loom.skip": None})
     spans = {s.name: s for s in span_exporter.get_finished_spans()}
-    prep = spans["yp.run.prepare"]
-    mark = spans["yp.run.prepare.toolset"]
+    prep = spans["loom.run.prepare"]
+    mark = spans["loom.run.prepare.toolset"]
     assert mark.start_time == 120_000
     assert mark.end_time == 180_000
     assert mark.parent is not None and mark.parent.span_id == prep.context.span_id
-    assert mark.attributes is not None and "yp.skip" not in mark.attributes
+    assert mark.attributes is not None and "loom.skip" not in mark.attributes
 
 
 def test_run_trace_context_shared_by_execute_root_span(span_exporter: InMemorySpanExporter) -> None:
     trace_hex = "abcdef0123456789abcdef0123456789"
-    with run_trace_context(trace_hex, traceparent="invalid"), harness_span("yp.run.execute", attributes={"yp.run_id": "c-1"}):
+    with run_trace_context(trace_hex, traceparent="invalid"), harness_span("loom.run.execute", attributes={"loom.run_id": "c-1"}):
         pass
     finished = span_exporter.get_finished_spans()
     assert len(finished) == 1

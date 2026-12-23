@@ -380,7 +380,7 @@ async def test_p1_05_pg16_dual_connection_handoff_and_dispatch_rechecks_root_bot
     - 旧根 S 零误扣；动作保持 PREPARED；零死锁；
     - 当新根 T 仍有余额时，并发转交后正确扣新根 T 且旧根 S 零误扣。
     """
-    db_name = f"yp_p105_handoff_{uuid4().hex[:10]}"
+    db_name = f"loom_p105_handoff_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 P1-05 PG16 双连接验证")
@@ -1300,7 +1300,7 @@ async def test_p1_03_pg16_dual_connection_stale_worker_settle_unstarted_fenced_a
     3) 失权 Worker A 晚到调用 settle_unstarted_action -> 必须抛出 RunConflictError，动作维持 WAITING_APPROVAL，Worker B 预留根预算零误释放；
     4) 持权 Worker B 携带过期 expected_states/expected_version 返回 False 且不误释放预算；携带准确状态与版本时成功结算并释放预留。
     """
-    db_name = f"yp_p103_fencing_{uuid4().hex[:10]}"
+    db_name = f"loom_p103_fencing_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 P1-03 PG16 双连接验证")
@@ -1470,7 +1470,7 @@ async def test_p1_03_pg16_dual_connection_child_settle_unstarted_and_dispatch_no
     - 随后再执行多轮并发 asyncio.gather(settle_unstarted_action, acquire_action_dispatch)。
     验证零 PG16 DeadlockDetectedError、动作状态精确、根预算精确回收与扣减。
     """
-    db_name = f"yp_p103_abba_{uuid4().hex[:10]}"
+    db_name = f"loom_p103_abba_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 P1-03 PG16 AB-BA 死锁验证")
@@ -1691,7 +1691,7 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
     engine = create_test_sqlite_engine(tmp_path / "p1-08-builder.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     prev_builder = get_delegation_deliveries_builder()
-    art_settings = ArtifactStorageSettings(s3_bucket="y-point")
+    art_settings = ArtifactStorageSettings(s3_bucket="loom")
     app_settings = AppSettings(artifact=art_settings)
 
     try:

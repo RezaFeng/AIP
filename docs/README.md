@@ -1,4 +1,4 @@
-# Y-Point 文档总览
+# Loom 文档总览
 
 [项目首页](../README.md) · [快速开始](../README.md#快速开始) · [贡献指南](../CONTRIBUTING.md)
 

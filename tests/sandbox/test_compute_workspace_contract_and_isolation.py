@@ -303,7 +303,7 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ws_root = tmp_path / "workspaces"
     ws_root.mkdir()
-    art_settings = ArtifactStorageSettings(s3_bucket="test-explicit-commit", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-explicit-commit", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     settings = AppSettings(
         artifact=art_settings,

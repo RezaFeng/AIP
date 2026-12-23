@@ -755,7 +755,7 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
     assert total == len(payload_archive)
     assert dest.read_bytes() == payload_archive
     assert export_stream_closed == [True]
-    assert len(deleted_paths) == 1 and deleted_paths[0].startswith("/tmp/.yp-ws-")
+    assert len(deleted_paths) == 1 and deleted_paths[0].startswith("/tmp/.loom-ws-")
     assert not remote_files
 
     # 超容量流式导出应中止并清理远端临时归档与关闭流
@@ -806,7 +806,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
     created_tmp_paths: list[Path] = []
 
     def _tracked_temp_path() -> Path:
-        with tempfile.NamedTemporaryFile(dir=snap_tmp_dir, prefix="yp-snap-", suffix=".tar.gz", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(dir=snap_tmp_dir, prefix="loom-snap-", suffix=".tar.gz", delete=False) as tf:
             p = Path(tf.name)
             created_tmp_paths.append(p)
             return p

@@ -15,8 +15,8 @@ class Admin(CustomBaseModel):
     __table_name__ = "admin"
     __tenant_scope__ = "global"
     __table_args__ = (
-        Index("uq_yp_admin_username", "username", unique=True),
-        Index("uq_yp_admin_mail", "mail", unique=True),
+        Index("uq_loom_admin_username", "username", unique=True),
+        Index("uq_loom_admin_mail", "mail", unique=True),
         {
             "comment": "用户表",
         },
@@ -120,7 +120,7 @@ class ExternalIdentity(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_external_identity_tenant_sub_active",
+            "uq_loom_external_identity_tenant_sub_active",
             "tenant_id",
             "provider_key",
             "external_subject",
@@ -129,7 +129,7 @@ class ExternalIdentity(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_external_identity_platform_sub_active",
+            "uq_loom_external_identity_platform_sub_active",
             "provider_key",
             "external_subject",
             unique=True,

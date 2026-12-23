@@ -66,7 +66,7 @@ async def test_staging_mutation_never_affects_immutable_ready_object_download_ra
 ) -> None:
     """预签名 PUT 仅指向 staging；complete 从已校验字节提交不可变正式对象；事后篡改 staging 绝不影响 READY、Range、ETag 与派生切片。"""
     engine, sessions = await _setup_db(tmp_path, "staging-immutable.db")
-    settings = ArtifactStorageSettings(s3_bucket="test-3c", s3_prefix="y-point/artifacts/")
+    settings = ArtifactStorageSettings(s3_bucket="test-3c", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=settings.s3_bucket)
 
     payload_v1 = b"Hello immutable formal artifact payload v1!"
@@ -152,7 +152,7 @@ async def test_concurrent_complete_charges_quota_once_and_loser_never_deletes_wi
     payload = b"concurrent upload payload 1234567890"
     settings = ArtifactStorageSettings(
         s3_bucket="test-3c-race",
-        s3_prefix="y-point/artifacts/",
+        s3_prefix="loom/artifacts/",
         owner_max_files=1,
         owner_max_bytes=len(payload),
     )
@@ -209,7 +209,7 @@ async def test_quota_exceeded_abort_and_reentrant_gc_cleans_staging_and_uncommit
     engine, sessions = await _setup_db(tmp_path, "quota-and-gc.db")
     settings = ArtifactStorageSettings(
         s3_bucket="test-3c-gc",
-        s3_prefix="y-point/artifacts/",
+        s3_prefix="loom/artifacts/",
         owner_max_files=10,
         owner_max_bytes=20,
     )
@@ -280,7 +280,7 @@ async def test_explicit_and_auto_publish_idempotency_intentional_republish_and_c
 ) -> None:
     """显式发布按 action_id 幂等重入且支持新 action_id 有意重发；取消后保留显式 READY 文件；自动发布按 checkpoint 幂等且不重复发同摘要文件。"""
     engine, sessions = await _setup_db(tmp_path, "publish-reentry.db")
-    art_settings = ArtifactStorageSettings(s3_bucket="test-3c-pub", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-3c-pub", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     ws_root = tmp_path / "ws"
     ws_root.mkdir()
@@ -441,7 +441,7 @@ async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
 ) -> None:
     """上传 complete 与产物发布在 DB 事务提交成功后，若后续读取或事件通知抛错，绝不得误删已提交的 READY 正式对象。"""
     engine, sessions = await _setup_db(tmp_path, "post-commit-safe.db")
-    settings = ArtifactStorageSettings(s3_bucket="test-3c-post", s3_prefix="y-point/artifacts/")
+    settings = ArtifactStorageSettings(s3_bucket="test-3c-post", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=settings.s3_bucket)
 
     # 1. complete_artifact_upload 提交后 scalar 重载抛错 -> 已提交 formal 对象必须完好保留

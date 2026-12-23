@@ -11,7 +11,7 @@ class Skill(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_skill_tenant_owner_name",
+            "uq_loom_skill_tenant_owner_name",
             "tenant_id",
             "owner_id",
             "name",
@@ -20,7 +20,7 @@ class Skill(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_skill_platform_owner_name",
+            "uq_loom_skill_platform_owner_name",
             "owner_id",
             "name",
             unique=True,
@@ -47,7 +47,7 @@ class SkillVersion(CustomBaseModel):
     __table_name__ = "skill_version"
     __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("skill_id", "version", name="uq_yp_skill_version_number"),
+        UniqueConstraint("skill_id", "version", name="uq_loom_skill_version_number"),
         {
             "comment": "Skill 不可变包版本表",
         },
@@ -71,7 +71,7 @@ class AgentSkill(CustomBaseModel):
     __table_name__ = "agent_skill"
     __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("agent_id", "skill_id", name="uq_yp_agent_skill_pair"),
+        UniqueConstraint("agent_id", "skill_id", name="uq_loom_agent_skill_pair"),
         {
             "comment": "智能体关联 Skill 版本表",
         },
@@ -91,7 +91,7 @@ class AgentSkill(CustomBaseModel):
 class RunSkill(CustomBaseModel):
     __table_name__ = "run_skill"
     __table_args__ = (
-        UniqueConstraint("run_id", "skill_id", name="uq_yp_run_skill_pair"),
+        UniqueConstraint("run_id", "skill_id", name="uq_loom_run_skill_pair"),
         {
             "comment": "运行使用的 Skill 版本表",
         },

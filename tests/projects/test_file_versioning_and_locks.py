@@ -441,7 +441,7 @@ async def test_space_file_availability_consistent_across_list_stats_blackboard_a
 async def test_pg16_concurrent_bind_and_run_completion_no_deadlock_or_duplicate_version() -> None:
     """PG 16 双会话并发交错验证：手动绑定 + 主运行完成 + 晚到子代理完成同项目同名文件，零死锁、零锁序反转、零重号版本。"""
     register_project_plugins()
-    db_name = f"yp_stage3d_{uuid4().hex[:10]}"
+    db_name = f"loom_stage3d_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 16 双会话锁序验证")

@@ -234,7 +234,7 @@ async def test_pg_tool_turn_settles_and_releases_reserved_actions() -> None:
         tool = make_test_tool("save_note", save_note, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
         return resolved_toolset([tool])
 
-    async with isolated_postgres_db("yp_tool_turn") as (_, sessions, _):
+    async with isolated_postgres_db("loom_tool_turn") as (_, sessions, _):
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="tool-turn", password="x", role=UserRole.USER))
             run = await create_run(db, 1, input_text="保存笔记", root_max_total_actions=2)
@@ -260,7 +260,7 @@ async def test_pg16_dual_connection_concurrent_action_cap_and_handoff() -> None:
     2) 正反根 ID 顺序转交后 settle_root_step_budget 准确计入新根且无死锁。
     """
     register_delegation_plugins()
-    db_name = f"yp_p10506_{uuid4().hex[:10]}"
+    db_name = f"loom_p10506_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 16 双连接预算并发实验")

@@ -223,7 +223,7 @@ async def test_cancel_wins_over_suspend_complete_and_drain(tmp_path: Path) -> No
 @pytest.mark.anyio
 async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> None:
     """PG 双会话验证：1) 扫描失联 -> 心跳恢复 -> 接管必须拒绝；2) 接管提交 -> 旧 Worker 晚到写入影响零行。"""
-    db_name = f"yp_stage1b_{uuid4().hex[:10]}"
+    db_name = f"loom_stage1b_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过双会话竞争验证")
@@ -369,7 +369,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PG 16 双会话交错验证 P1-02（接管不回退新提交指针）、P1-03（接管后旧世代不能追加事件/消耗序号）、P1-06（同 Attempt 旧候选不得完成 Run）。"""
-    db_name = f"yp_stage1b_races_{uuid4().hex[:10]}"
+    db_name = f"loom_stage1b_races_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接")

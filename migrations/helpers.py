@@ -32,40 +32,40 @@ class PgNativeIndexSpec:
 
 PG_EXTENSION_INDEX_SPECS: tuple[PgNativeIndexSpec, ...] = (
     PgNativeIndexSpec(
-        table_name="yp_memory_item",
-        index_name="ix_yp_memory_item_trgm",
+        table_name="loom_memory_item",
+        index_name="ix_loom_memory_item_trgm",
         access_method="gin",
         key_expr="search_text",
         opclass_name="gin_trgm_ops",
         predicate=None,
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_item",
-        index_name="ix_yp_memory_item_hnsw_768",
+        table_name="loom_memory_item",
+        index_name="ix_loom_memory_item_hnsw_768",
         access_method="hnsw",
         key_expr="(embedding::vector(768))",
         opclass_name="vector_cosine_ops",
         predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 768))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_item",
-        index_name="ix_yp_memory_item_hnsw_1024",
+        table_name="loom_memory_item",
+        index_name="ix_loom_memory_item_hnsw_1024",
         access_method="hnsw",
         key_expr="(embedding::vector(1024))",
         opclass_name="vector_cosine_ops",
         predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 1024))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_item",
-        index_name="ix_yp_memory_item_hnsw_1536",
+        table_name="loom_memory_item",
+        index_name="ix_loom_memory_item_hnsw_1536",
         access_method="hnsw",
         key_expr="(embedding::vector(1536))",
         opclass_name="vector_cosine_ops",
         predicate="(((state)::text = 'active'::text) AND (is_deleted = 0) AND (vector_dims(embedding) = 1536))",
     ),
     PgNativeIndexSpec(
-        table_name="yp_memory_item",
-        index_name="ix_yp_memory_item_hnsw_3072",
+        table_name="loom_memory_item",
+        index_name="ix_loom_memory_item_hnsw_3072",
         access_method="hnsw",
         key_expr="(embedding::halfvec(3072))",
         opclass_name="halfvec_cosine_ops",
@@ -115,7 +115,7 @@ def verified_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
                 "JOIN pg_am am ON am.oid = i.relam "
                 "LEFT JOIN pg_opclass opc ON opc.oid = idx.indclass[0] "
                 "WHERE n.nspname = current_schema() "
-                "  AND t.relname = 'yp_memory_item' "
+                "  AND t.relname = 'loom_memory_item' "
                 "  AND i.relname = ANY(:names)"
             ),
             {"names": index_names},
@@ -147,7 +147,7 @@ def expected_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
     """返回当前 PostgreSQL 实例应存在的全部原生扩展索引集合（按表存在性与 halfvec 可用性判定）。"""
     if bind.dialect.name != "postgresql":
         return frozenset()
-    has_table = bind.execute(sa.text("SELECT to_regclass('yp_memory_item') IS NOT NULL")).scalar_one()
+    has_table = bind.execute(sa.text("SELECT to_regclass('loom_memory_item') IS NOT NULL")).scalar_one()
     if not has_table:
         return frozenset()
     expected: set[tuple[str, str]] = set()
@@ -173,7 +173,7 @@ def inspect_unprovable_space_defaults(bind: sa.Connection) -> dict[int, dict[str
     space_rows = bind.execute(
         sa.text(
             "SELECT id, tenant_id, default_access_tier, assistant_access_tier "
-            "FROM yp_collab_space "
+            "FROM loom_collab_space "
             "WHERE assistant_access_tier = 'controlled_write' AND is_deleted = 0 "
             "ORDER BY tenant_id, id"
         )
@@ -183,7 +183,7 @@ def inspect_unprovable_space_defaults(bind: sa.Connection) -> dict[int, dict[str
     audited_legacy_null_hashes: set[str] = set()
     if space_rows:
         audit_rows = bind.execute(
-            sa.text("SELECT tenant_id, subject_hash FROM yp_audit_event WHERE action = 'space.assistant.updated' AND subject_hash IS NOT NULL")
+            sa.text("SELECT tenant_id, subject_hash FROM loom_audit_event WHERE action = 'space.assistant.updated' AND subject_hash IS NOT NULL")
         ).fetchall()
         for audit_tenant_id, subject_hash in audit_rows:
             digest = str(subject_hash)
@@ -195,8 +195,8 @@ def inspect_unprovable_space_defaults(bind: sa.Connection) -> dict[int, dict[str
     agent_rows = bind.execute(
         sa.text(
             "SELECT sa.id, sa.tenant_id, sa.space_id, sa.agent_id, sa.approval_policy, s.default_approval_policy "
-            "FROM yp_collab_space_agent sa "
-            "JOIN yp_collab_space s ON s.id = sa.space_id "
+            "FROM loom_collab_space_agent sa "
+            "JOIN loom_collab_space s ON s.id = sa.space_id "
             "WHERE sa.approval_policy = 'trigger_user' AND sa.is_deleted = 0 "
             "ORDER BY sa.tenant_id, sa.id"
         )

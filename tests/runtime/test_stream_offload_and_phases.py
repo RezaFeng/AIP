@@ -852,4 +852,4 @@ async def test_bus_o1_tail_seq_incremental_read_and_blackboard_revisions(monkeyp
     assert await bus_module.bump_blackboard_revision("session:s1") == 1
     assert await bus_module.bump_blackboard_revision("session:s1") == 2
     assert await bus_module.get_blackboard_revision("session:s1") == 2
-    assert fake_redis.ttls["ypoint:blackboard:rev:session:s1"] == 3600
+    assert fake_redis.ttls["loom:blackboard:rev:session:s1"] == 3600

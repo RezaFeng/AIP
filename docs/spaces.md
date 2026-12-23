@@ -8,7 +8,7 @@
 sequenceDiagram
     participant M as "空间成员"
     participant API as "post_space_message (timeline.py)"
-    participant DB as "PostgreSQL (yp_collab_message / Run)"
+    participant DB as "PostgreSQL (loom_collab_message / Run)"
     participant W as "Worker (space_routing 作业池)"
     participant R as "Router 模型"
     participant BB as "SpaceBlackboardSnapshot & SSE"
@@ -38,7 +38,7 @@ sequenceDiagram
 ### 收到 201 后如何跟踪任务
 
 1. `try_plan_deterministic_space_target_session` 先判断哪些目标能直接确定话题。写事务分配消息序号、保存消息和附件，并为这些目标创建运行。
-2. 需要模型判断空闲话题归属或环境感知的目标在同事务将 `routing_state="pending"` 与 `routing_due_at` 持久化到 `yp_collab_message` 并唤醒 Worker `space_routing` 作业池（零 API 进程内后台协程，重启不丢任务）。HTTP `201` 确认消息已保存，响应中的运行列表可能尚不完整。
+2. 需要模型判断空闲话题归属或环境感知的目标在同事务将 `routing_state="pending"` 与 `routing_due_at` 持久化到 `loom_collab_message` 并唤醒 Worker `space_routing` 作业池（零 API 进程内后台协程，重启不丢任务）。HTTP `201` 确认消息已保存，响应中的运行列表可能尚不完整。
 3. Worker 在跨租户短事务 `FOR UPDATE SKIP LOCKED` 认领后，锁外调路由模型再短事务 CAS 复核空间、消息未撤回与租约，使用确定性 `request_key` 幂等派发，且所有分支均原子 settle 租约。客户端可通过空间 SSE 的 `run.state` 事件和任务列表跟进。
 
 消息重试使用相同的幂等键和请求内容。历史查询支持 `before_seq`、`after_seq` 和 `around_seq`。空间事件在事务提交后通知订阅者，[事件流](../app/services/spaces/streaming.py) 分批追平并定期复核成员身份。

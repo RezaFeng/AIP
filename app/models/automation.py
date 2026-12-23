@@ -17,10 +17,10 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class Automation(CustomBaseModel):
     __table_name__ = "automation"
     __table_args__ = (
-        UniqueConstraint("webhook_key", name="uq_yp_automation_webhook_key"),
-        Index("ix_yp_automation_owner_list", "owner_id", "is_deleted", "state", "update_time"),
-        Index("ix_yp_automation_owner_project_list", "owner_id", "project_id", "is_deleted", "state", "update_time"),
-        Index("ix_yp_automation_due_scan", "state", "is_deleted", "next_run_at"),
+        UniqueConstraint("webhook_key", name="uq_loom_automation_webhook_key"),
+        Index("ix_loom_automation_owner_list", "owner_id", "is_deleted", "state", "update_time"),
+        Index("ix_loom_automation_owner_project_list", "owner_id", "project_id", "is_deleted", "state", "update_time"),
+        Index("ix_loom_automation_due_scan", "state", "is_deleted", "next_run_at"),
         {
             "comment": "用户持久化 Agent 自动化规则表",
         },
@@ -91,9 +91,9 @@ class Automation(CustomBaseModel):
 class AutomationDispatch(CustomBaseModel):
     __table_name__ = "automation_dispatch"
     __table_args__ = (
-        UniqueConstraint("automation_id", "slot_key", name="uq_yp_automation_dispatch_slot"),
-        Index("ix_yp_automation_dispatch_owner_inbox", "owner_id", "is_read", "dispatch_state", "triggered_at"),
-        Index("ix_yp_automation_dispatch_auto_time", "automation_id", "triggered_at"),
+        UniqueConstraint("automation_id", "slot_key", name="uq_loom_automation_dispatch_slot"),
+        Index("ix_loom_automation_dispatch_owner_inbox", "owner_id", "is_read", "dispatch_state", "triggered_at"),
+        Index("ix_loom_automation_dispatch_auto_time", "automation_id", "triggered_at"),
         {
             "comment": "自动化单次触发与派发审计记录表",
         },

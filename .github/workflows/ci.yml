@@ -26,7 +26,7 @@ jobs:
       - name: Run Ruff format checks
         run: uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
       - name: Run ty static type checks
-        run: uv run ty check app docker sandbox migrations tests --exclude tests/test_architecture_imports.py
+        run: uv run ty check app docker sandbox migrations tests
       - name: Run architecture, config SSOT, doc pointer, and metadata gates
         run: uv run pytest -q tests/test_architecture_imports.py
       - name: Validate Docker Compose configurations
@@ -63,11 +63,11 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
-          POSTGRES_DB: y_point
+          POSTGRES_DB: loom
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d y_point"
+          --health-cmd="pg_isready -U postgres -d loom"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -76,8 +76,8 @@ jobs:
       POSTGRESQL_PORT: "5432"
       POSTGRESQL_USERNAME: "postgres"
       POSTGRESQL_PASSWORD: "password"
-      POSTGRESQL_DATABASE: "y_point"
-      YPOINT_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/y_point"
+      POSTGRESQL_DATABASE: "loom"
+      LOOM_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/loom"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -91,7 +91,7 @@ jobs:
           uv run python -c "
           import asyncio, asyncpg
           async def main():
-              conn = await asyncpg.connect(host='127.0.0.1', port=5432, user='postgres', password='password', database='y_point', timeout=10.0)
+              conn = await asyncpg.connect(host='127.0.0.1', port=5432, user='postgres', password='password', database='loom', timeout=10.0)
               try:
                   await conn.execute('CREATE EXTENSION IF NOT EXISTS vector')
                   await conn.execute('CREATE EXTENSION IF NOT EXISTS pg_trgm')
@@ -135,11 +135,11 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
-          POSTGRES_DB: y_point
+          POSTGRES_DB: loom
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d y_point"
+          --health-cmd="pg_isready -U postgres -d loom"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -148,8 +148,8 @@ jobs:
       POSTGRESQL_PORT: "5432"
       POSTGRESQL_USERNAME: "postgres"
       POSTGRESQL_PASSWORD: "password"
-      POSTGRESQL_DATABASE: "y_point"
-      YPOINT_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/y_point"
+      POSTGRESQL_DATABASE: "loom"
+      LOOM_MEMORY_PG_URL: "postgresql+asyncpg://postgres:password@127.0.0.1:5432/loom"
     steps:
       - uses: actions/checkout@v4
       - name: Install bubblewrap and permit unprivileged user namespaces

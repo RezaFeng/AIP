@@ -16,10 +16,10 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from app.core.settings import TelemetrySettings
 
 SPAN_METADATA_KEYS: tuple[str, ...] = ("run_id", "session_id", "owner_id", "agent_id", "parent_run_id", "automation_id")
-HARNESS_TRACER = "y-point.harness"
+HARNESS_TRACER = "loom.harness"
 _active_tracer_provider: Any = None
 _trace_context = TraceContextTextMapPropagator()
-_root_trace_id = ContextVar[int]("yp_root_trace_id", default=0)
+_root_trace_id = ContextVar[int]("loom_root_trace_id", default=0)
 
 
 class RunIdGenerator(RandomIdGenerator):
@@ -74,7 +74,7 @@ def configure_telemetry(settings: TelemetrySettings) -> bool:
         logger.warning("已配置 OTEL_EXPORTER_OTLP_ENDPOINT 但未安装 observability 依赖组，跳过遥测初始化")
         Agent.instrument_all(False)
         return False
-    service_name = (settings.service_name or "").strip() or "y-point"
+    service_name = (settings.service_name or "").strip() or "loom"
     provider = TracerProvider(
         resource=Resource.create({"service.name": service_name, "openinference.project.name": service_name}), id_generator=RunIdGenerator()
     )

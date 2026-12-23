@@ -57,7 +57,7 @@ def _cmd_create_admin(args: argparse.Namespace, parser: argparse.ArgumentParser)
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="python -m app.ops", description="Y-Point 容器内统一运维入口")
+    parser = argparse.ArgumentParser(prog="python -m app.ops", description="Loom 容器内统一运维入口")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     admin_p = subparsers.add_parser("create-admin", help="初始化首位管理员")

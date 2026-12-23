@@ -38,7 +38,7 @@ def test_docker_directory_layout_and_pure_backend_assets() -> None:
     assert not (ROOT / "docker-compose.sandbox.yml").exists()
     assert not (ROOT / "deploy").exists()
     assert not (ROOT / "web").exists()
-    assert not (ROOT / "ypoint_cli").exists()
+    assert not (ROOT / "loom_cli").exists()
     assert not (ROOT / "Makefile").exists()
     assert not (ROOT / "local_run.py").exists()
     assert not (ROOT / "scripts").exists()
@@ -163,7 +163,7 @@ def test_preflight_validates_production_secrets_and_s3_storage(
     monkeypatch.setattr(cfg, "ARTIFACT_S3_REGION", "us-east-1")
     monkeypatch.setattr(cfg, "ARTIFACT_S3_ACCESS_KEY_ID", "prod-access-key-01")
     monkeypatch.setattr(cfg, "ARTIFACT_S3_SECRET_ACCESS_KEY", "prod-secret-key-99")
-    monkeypatch.setenv("YPOINT_SANDBOX_REQUIRED", "0")
+    monkeypatch.setenv("LOOM_SANDBOX_REQUIRED", "0")
 
     assert "prod-artifacts" not in fake_s3.buckets
     preflight.main()
@@ -214,7 +214,7 @@ def test_preflight_validates_production_secrets_and_s3_storage(
         "ARTIFACT_S3_ENDPOINT_URL": "http://rustfs:9000",
         "ARTIFACT_S3_ACCESS_KEY_ID": "prod-access-key-01",
         "ARTIFACT_S3_SECRET_ACCESS_KEY": "prod-secret-key-99",
-        "YPOINT_SANDBOX_REQUIRED": "0",
+        "LOOM_SANDBOX_REQUIRED": "0",
     }
     weak_secret = subprocess.run(
         [sys.executable, str(ROOT / "docker/preflight.py")],
@@ -296,18 +296,18 @@ def test_12_factor_env_loading_defaults_and_zero_mysql(monkeypatch: pytest.Monke
         resolve_env_files()
 
     custom_env = tmp_path / "custom.env"
-    custom_env.write_text("APP_NAME=custom-ypoint\n", encoding="utf-8")
+    custom_env.write_text("APP_NAME=custom-loom\n", encoding="utf-8")
     monkeypatch.setenv("ENV_FILE", str(custom_env))
     assert resolve_env_files() == [custom_env.resolve()]
 
     cfg = BaseConfig(_env_file=())
-    assert cfg.APP_NAME == "y-point"
+    assert cfg.APP_NAME == "loom"
     assert cfg.database_url.startswith("postgresql+asyncpg://")
     assert not hasattr(cfg, "DB_BACKEND")
     assert not hasattr(cfg, "SQLITE_DATABASE")
     assert not hasattr(cfg, "REDIS_ENABLED")
     assert not hasattr(cfg, "WORKER_SNAPSHOT_ARCHIVE_TO_S3")
-    assert cfg.ARTIFACT_S3_BUCKET == "y-point"
+    assert cfg.ARTIFACT_S3_BUCKET == "loom"
     assert cfg.ARTIFACT_S3_ENDPOINT_URL == "http://127.0.0.1:9000"
     assert cfg.AGENT_DEFAULT_MAX_OUTPUT_TOKENS is None
     assert cfg.CODE_SANDBOX_TIMEOUT_SECONDS == 300

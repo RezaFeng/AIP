@@ -59,7 +59,7 @@ _P_REQ = {"name", "kind", "auth_type", "connect_timeout_seconds", "first_token_t
 _P_COPY = {"kind", "connect_timeout_seconds", "first_token_timeout_seconds", "stream_idle_timeout_seconds", "max_concurrency", "remark", "status"}
 _M_REQ = {"external_id", "display_name", "model_kind", "status"}
 _M_COPY = {"model_kind", "context_window", "max_output_tokens", "embedding_dimensions", "status"}
-_REF_TABLES = (("yp_project", ("default_model_id",)), ("yp_collab_space", ("default_model_id", "router_model_id")), ("yp_automation", ("model_id",)))
+_REF_TABLES = (("loom_project", ("default_model_id",)), ("loom_collab_space", ("default_model_id", "router_model_id")), ("loom_automation", ("model_id",)))
 _SNAP_KEYS = ("external_id", "display_name", "context_window", "standard_model", "max_output_tokens", "embedding_dimensions")
 ProviderInvalidationBroadcaster = Callable[..., Awaitable[None]]
 _PROVIDER_INVALIDATION_BROADCASTER: PluginSlot[ProviderInvalidationBroadcaster] = PluginSlot("providers.catalog.invalidation_broadcaster")
@@ -208,7 +208,7 @@ async def _scan_refs(
             )
 
         def _m_ref(mid: int) -> S.ModelReferencesOut:
-            pc, sc, ac = (tcnts.get(t, {}).get(mid, 0) for t in ("yp_project", "yp_collab_space", "yp_automation"))
+            pc, sc, ac = (tcnts.get(t, {}).get(mid, 0) for t in ("loom_project", "loom_collab_space", "loom_automation"))
             ds, ags = [s for s in _MDS if s.value in slots_m[mid]], [_ag_ref(a, fs) for a, fs in sorted(usages[mid].items())]
             return S.ModelReferencesOut(
                 model_id=mid, total_agents=len(usages[mid]), default_slots=ds, project_count=pc, space_count=sc, automation_count=ac, agents=ags
@@ -328,7 +328,7 @@ async def _migrate_tx(
                             await db.execute(sa.update(tbl).where(tbl.c.id.in_(ids)).values({col: rep, "version": tbl.c.version + 1, "update_time": now}))
                             upd_t[tn].update(ids)
         await db.flush()
-        pr, sp, au = len(upd_t["yp_project"]), len(upd_t["yp_collab_space"]), len(upd_t["yp_automation"])
+        pr, sp, au = len(upd_t["loom_project"]), len(upd_t["loom_collab_space"]), len(upd_t["loom_automation"])
         return {"migrated_agents": len(mut_a), "cleared_slots": cleared, "updated_projects": pr, "updated_spaces": sp, "updated_automations": au}
 
 
@@ -520,7 +520,7 @@ async def _ser_models(
     slots_m, share_m = await A.load_default_slots_by_model(db, ids), await grants.compute_share_scopes(db, resource_type=G.ResourceType.MODEL, resource_ids=ids)
     tid, _ = await A.resolve_grant_principal_context(db, actor=actor)
     pending: dict[int, str] = {}
-    if (tbl := Base.metadata.tables.get("yp_approval_ticket")) is not None:
+    if (tbl := Base.metadata.tables.get("loom_approval_ticket")) is not None:
         c = tbl.c
         w = (c.resource_type == G.ResourceType.MODEL.value, c.resource_id.in_(ids), c.state == G.ApprovalTicketState.PENDING.value)
         w += (c.is_deleted == 0, *_tcond(c.tenant_id, tid))

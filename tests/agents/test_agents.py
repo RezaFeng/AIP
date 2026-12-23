@@ -106,10 +106,10 @@ async def test_agent_crud_bindings_health_and_isolation(tmp_path: Path):
         a_def_upd = await client.post(
             "/api/v2/platform/default-agent/update",
             headers={**admin_h, "If-Match": a_def.headers["etag"]},
-            json={"welcome_message": "欢迎使用 Y-Point v2"},
+            json={"welcome_message": "欢迎使用 Loom v2"},
         )
         assert a_def_upd.status_code == 200
-        assert a_def_upd.json()["welcome_message"] == "欢迎使用 Y-Point v2"
+        assert a_def_upd.json()["welcome_message"] == "欢迎使用 Loom v2"
 
         # 互不可访问或编辑对方的个人 Leader Agent
         assert (await client.get(f"/api/v2/agents/{a_def.json()['id']}", headers=owner_h)).status_code == 404

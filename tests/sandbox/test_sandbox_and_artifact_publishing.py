@@ -138,7 +138,7 @@ async def test_p0_4_opensandbox_reconnect_hydrates_contract_and_rebuilds_on_tigh
             self.closed = False
 
             async def _read_bytes(path: str) -> bytes:
-                if ".yp-out-" in path:
+                if ".loom-out-" in path:
                     return b'{"ok": true}'
                 return b""
 
@@ -460,7 +460,7 @@ async def test_p1_10_non_volume_zero_container_readonly_and_merge_intent_closure
     engine = create_test_sqlite_engine(tmp_path / "p1_10_novol.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     await _seed_basic_entities(sessions)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-10-novol", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-10-novol", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     cs = CodeSandboxSettings(
         backend="opensandbox",
@@ -772,7 +772,7 @@ async def test_p1_12_heavy_standard_no_oscillation_and_30s_cache_reusable_check(
     engine = create_test_sqlite_engine(tmp_path / "p1_12.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     await _seed_basic_entities(sessions)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-12-heavy", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-12-heavy", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     cs = CodeSandboxSettings(
         backend="opensandbox",
@@ -956,7 +956,7 @@ async def test_p1_13_p2_7_artifact_s3_upload_outside_quota_lock_and_dead_code_re
     await _seed_basic_entities(sessions)
     art_settings = ArtifactStorageSettings(
         s3_bucket="test-p1-13-art",
-        s3_prefix="y-point/artifacts/",
+        s3_prefix="loom/artifacts/",
         owner_max_files=10,
         owner_max_bytes=1024 * 1024,
     )

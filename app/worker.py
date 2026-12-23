@@ -277,7 +277,7 @@ async def _serve(*, once: bool, idle_seconds: float, heartbeat_seconds: float | 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="运行 Y-Point 独立异步任务执行器")
+    parser = argparse.ArgumentParser(description="运行 Loom 独立异步任务执行器")
     parser.add_argument("--once", action="store_true", help="只扫描并处理一轮")
     parser.add_argument("--idle-seconds", type=float, default=2, help="无任务时的轮询间隔秒数")
     parser.add_argument("--heartbeat-seconds", type=float, default=None, help="心跳间隔秒数")

@@ -648,8 +648,8 @@ async def test_reconcile_pending_delegations_sql_is_postgresql_compatible(tmp_pa
         event.remove(engine.sync_engine, "before_cursor_execute", _capture)
         await engine.dispose()
 
-    interrupt_queries = [sql for sql in captured_sql if "yp_run_interrupt" in sql]
-    assert interrupt_queries, "未捕获到 yp_run_interrupt 扫描语句"
+    interrupt_queries = [sql for sql in captured_sql if "loom_run_interrupt" in sql]
+    assert interrupt_queries, "未捕获到 loom_run_interrupt 扫描语句"
     stmt_upper = interrupt_queries[0].upper()
     assert "GROUP BY" in stmt_upper
     assert "SELECT DISTINCT" not in stmt_upper

@@ -4,6 +4,7 @@ import inspect
 import re
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
+from typing import Any, cast
 
 from pydantic import BaseModel
 
@@ -79,7 +80,7 @@ def test_purified_backend_architecture_invariants() -> None:
     for removed_rel in (
         "web",
         "deploy",
-        "ypoint_cli",
+        "loom_cli",
         "scripts",
         "postman",
         "Makefile",
@@ -123,38 +124,38 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 53 张（迁移 024 已移除 yp_workspace_merge_intent 与 yp_agent_run_event_seq），已删除表不得回潮
+    # ORM 模型表集合精确收口为 53 张（迁移 024 已移除 loom_workspace_merge_intent 与 loom_agent_run_event_seq），已删除表不得回潮
     assert len(Base.metadata.tables) == 53, f"ORM 表数量应为 53，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
-        "yp_project",
-        "yp_project_file",
-        "yp_tenant",
-        "yp_org_unit",
-        "yp_tenant_member",
-        "yp_member_org_affiliation",
-        "yp_role",
-        "yp_role_binding",
-        "yp_resource_grant",
-        "yp_approval_ticket",
-        "yp_mcp_user_credential",
-        "yp_external_identity",
-        "yp_memory_scope",
-        "yp_memory_item",
-        "yp_memory_evidence",
-        "yp_memory_job",
-        "yp_thread_message_chunk",
-        "yp_session_inbox_event",
-        "yp_run_tool_action",
+        "loom_project",
+        "loom_project_file",
+        "loom_tenant",
+        "loom_org_unit",
+        "loom_tenant_member",
+        "loom_member_org_affiliation",
+        "loom_role",
+        "loom_role_binding",
+        "loom_resource_grant",
+        "loom_approval_ticket",
+        "loom_mcp_user_credential",
+        "loom_external_identity",
+        "loom_memory_scope",
+        "loom_memory_item",
+        "loom_memory_evidence",
+        "loom_memory_job",
+        "loom_thread_message_chunk",
+        "loom_session_inbox_event",
+        "loom_run_tool_action",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
     for removed_table in (
-        "yp_artifact_owner_lock",
-        "yp_artifact_source",
-        "yp_run_artifact_read",
-        "yp_mcp_connection_share",
-        "yp_memory_projection",
-        "yp_workspace_merge_intent",
-        "yp_agent_run_event_seq",
+        "loom_artifact_owner_lock",
+        "loom_artifact_source",
+        "loom_run_artifact_read",
+        "loom_mcp_connection_share",
+        "loom_memory_projection",
+        "loom_workspace_merge_intent",
+        "loom_agent_run_event_seq",
     ):
         assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
 
@@ -1470,7 +1471,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             lambda: slot.set(1),
             lambda: slot.clear(),
             lambda: slot.restore(None),
-            lambda: register_agent_deleted_listener("__frozen_probe__", lambda *_a: None),  # type: ignore[arg-type]
+            lambda: register_agent_deleted_listener("__frozen_probe__", cast(Any, lambda *_a: None)),
             lambda: unregister_agent_deleted_listener("__frozen_probe__"),
             lambda: register_space_automation_tool_bridge(None),
             lambda: register_project_plugins(max_input_bytes=1),
@@ -1478,8 +1479,8 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             lambda: register_space_plugins(max_input_bytes=1),
             lambda: set_space_max_input_bytes(1),
             lambda: set_max_parallel_subagents(99),
-            lambda: configure_memory_runtime(object()),  # type: ignore[arg-type]
-            lambda: register_memory_plugins(object()),  # type: ignore[arg-type]
+            lambda: configure_memory_runtime(cast(Any, object())),
+            lambda: register_memory_plugins(cast(Any, object())),
         ):
             try:
                 fn()
@@ -1517,3 +1518,43 @@ def test_schemas_and_models_have_chinese_metadata() -> None:
             if not (column.comment and column.comment.strip()):
                 violations.append(f"table {table.name}.{column.name} 缺少列级 comment")
     assert not violations, "Schema 字段元数据或 ORM 表/列注释缺失:\n" + "\n".join(violations)
+
+
+def test_no_legacy_brand_identifiers_remain() -> None:
+    """守卫：全仓受管文本文件中不得残留旧品牌名、旧表前缀或旧环境变量前缀。"""
+    import subprocess
+
+    legacy_tokens = (
+        "y" + "-point",
+        "y" + "_point",
+        "y" + "point",
+        "Y" + "POINT_",
+        "Y" + "P_",
+    )
+    pattern = re.compile(
+        r"(?:(?<![A-Za-z])(?:"
+        + "|".join(re.escape(t) for t in legacy_tokens)
+        + r")|(?<![A-Za-z0-9_])"
+        + "yp"
+        + r"[_:.]"
+        + r"|(?<![A-Za-z0-9])\.?"
+        + "yp"
+        + r"-|"
+        + "_y"
+        + "p_)",
+        re.IGNORECASE,
+    )
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=REPO_ROOT, text=True).splitlines()
+    skip_suffixes = {".png", ".jpg", ".jpeg", ".ico", ".gif", ".webp", ".svg", ".js", ".css", ".woff", ".woff2"}
+    violations: list[str] = []
+    for rel in tracked:
+        if rel in {"LICENSE", "uv.lock"} or Path(rel).suffix.lower() in skip_suffixes:
+            continue
+        p = REPO_ROOT / rel
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if match := pattern.search(line):
+                violations.append(f"{rel}:{lineno} -> {match.group(0)!r}")
+    assert not violations, "检测到残留旧品牌标识或前缀:\n" + "\n".join(violations[:50])

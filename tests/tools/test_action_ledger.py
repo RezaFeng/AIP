@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Stage 2C 验收测试：有副作用工具操作台账（yp_run_tool_action）、五边界状态机、旧尝试围栏与 PG RLS 迁移。"""
+"""Stage 2C 验收测试：有副作用工具操作台账（loom_run_tool_action）、五边界状态机、旧尝试围栏与 PG RLS 迁移。"""
 
 from __future__ import annotations
 
@@ -352,7 +352,7 @@ async def test_call_runner_distinguishes_not_sent_remote_failure_and_uncertain_u
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_pg_migration_015_roundtrip_check_and_rls_isolation() -> None:
-    """在隔离 PG 16 临时库验证 015 升级、alembic check、降级/再升级往返及 yp_run_tool_action 双租户 RLS 强隔离。"""
+    """在隔离 PG 16 临时库验证 015 升级、alembic check、降级/再升级往返及 loom_run_tool_action 双租户 RLS 强隔离。"""
     url = make_url(get_config().database_url)
     if not url.drivername.startswith("postgresql"):
         pytest.skip("当前环境未配置 PostgreSQL")
@@ -368,8 +368,8 @@ async def test_pg_migration_015_roundtrip_check_and_rls_isolation() -> None:
         pytest.skip(f"PostgreSQL 不可达 ({pg_host}:{pg_port}): {exc}")
 
     suffix = uuid4().hex[:10]
-    temp_db = f"yp_stage2c_{suffix}"
-    runtime_role = f"yp_stage2c_rt_{suffix}"
+    temp_db = f"loom_stage2c_{suffix}"
+    runtime_role = f"loom_stage2c_rt_{suffix}"
     runtime_pwd = f"Rt_{suffix}_Pass!"
     try:
         await admin_conn.execute(f"CREATE DATABASE {temp_db} TEMPLATE template0 ENCODING 'UTF8'")
@@ -394,20 +394,20 @@ async def test_pg_migration_015_roundtrip_check_and_rls_isolation() -> None:
 
         await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
         await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
-        await asyncio.to_thread(run_alembic_cmd, alembic_env, "downgrade", "014")
+        await asyncio.to_thread(run_alembic_cmd, alembic_env, "downgrade", "base")
         await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
         await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
 
-        # Create non-superuser runtime role & verify FORCE RLS isolation on yp_run_tool_action
+        # Create non-superuser runtime role & verify FORCE RLS isolation on loom_run_tool_action
         await admin_conn.execute(f"CREATE ROLE {runtime_role} LOGIN PASSWORD '{runtime_pwd}' NOSUPERUSER NOBYPASSRLS")
         grant_conn = await asyncpg.connect(host=pg_host, port=pg_port, user=pg_admin_user, password=pg_admin_pwd, database=temp_db)
         try:
             await grant_conn.execute(f"GRANT USAGE ON SCHEMA public TO {runtime_role}")
-            await grant_conn.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON yp_run_tool_action TO {runtime_role}")
+            await grant_conn.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON loom_run_tool_action TO {runtime_role}")
             rls_row = await grant_conn.fetchrow(
                 "SELECT c.relrowsecurity, c.relforcerowsecurity "
                 "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = 'public' AND c.relname = 'yp_run_tool_action'"
+                "WHERE n.nspname = 'public' AND c.relname = 'loom_run_tool_action'"
             )
             assert rls_row is not None and rls_row["relrowsecurity"] is True and rls_row["relforcerowsecurity"] is True
         finally:
@@ -438,7 +438,7 @@ async def test_pg_migration_015_roundtrip_check_and_rls_isolation() -> None:
                     # Tenant 2 MUST see ONLY tenant 2 rows
                     rows_t2 = list((await db.scalars(select(RunToolAction))).all())
                     assert len(rows_t2) == 1 and rows_t2[0].tenant_id == 2 and rows_t2[0].run_id == "r-t2"
-                    raw_t1_count = (await db.execute(text("SELECT COUNT(*) FROM yp_run_tool_action WHERE tenant_id = 1"))).scalar_one()
+                    raw_t1_count = (await db.execute(text("SELECT COUNT(*) FROM loom_run_tool_action WHERE tenant_id = 1"))).scalar_one()
                     assert raw_t1_count == 0
         finally:
             await rt_engine.dispose()

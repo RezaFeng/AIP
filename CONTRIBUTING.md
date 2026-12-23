@@ -1,6 +1,6 @@
 # 参与贡献
 
-感谢你参与 Y-Point。Y-Point 是纯后端 AI Agent 运行平台（FastAPI API + 独立 Worker），独立前端工作台维护在外部仓库 `nashu-aip`。开始前请先阅读 [项目首页](README.md) 和 [文档总览](docs/README.md)，了解运行架构与边界。
+感谢你参与 Loom。Loom 是纯后端 AI Agent 运行平台（FastAPI API + 独立 Worker），独立前端工作台维护在外部仓库 `nashu-aip`。开始前请先阅读 [项目首页](README.md) 和 [文档总览](docs/README.md)，了解运行架构与边界。
 
 ## 提交问题与需求
 
@@ -40,7 +40,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 | `app/services/<domain>` | 按 16 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`automations`、`harness`、`mcp`、`memory`、`projects`、`providers`、`runtime`、`sandbox`、`sessions`、`skills`、`spaces`、`tools`、`worker`）。 |
 | `app/core` | 12-Factor 配置（`app/core/config.py`）、冻结领域配置快照（`app/core/settings.py`）、分布式并发限流（`app/core/concurrency.py`）、原生 OTLP 遥测（`app/core/telemetry.py`）、鉴权加解密与按域拆分的 `app/core/enums/`。 |
 | `app/models`、`app/db` | 按领域聚合根收拢的业务模型（单层扁平）与异步数据库/Redis 连接。 |
-| `migrations` | Alembic 线性迁移链（`migrations/versions/001_initial.py` 至 `migrations/versions/026_child_output_files.py`，覆盖 53 张业务表）与结构校验。 |
+| `migrations` | Alembic 单一基线 `migrations/versions/001_initial.py`（53 张 `loom_*` 业务表）与结构校验。 |
 | `docker` | 全部容器资产：`docker/Dockerfile`、`docker/Dockerfile.code-sandbox`、`docker/docker-compose.yml`、`docker/docker-compose.local.yml` 以及入口/探针/预检脚本与 `docker/opensandbox.toml.example`。 |
 | `sandbox` | 代码沙箱 Python 依赖、字体配置与辅助脚本（供 `docker/Dockerfile.code-sandbox` 构建）。 |
 | `tests` | 分层测试套件、架构守卫（`tests/test_architecture_imports.py`）、离线内存 S3 桩（`tests/support/s3.py`）与公共夹具（`tests/support/v2.py`）。 |

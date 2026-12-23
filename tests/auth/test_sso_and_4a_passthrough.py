@@ -174,7 +174,7 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
                 "authorization_endpoint": "https://4a.corp.internal/oauth2/authorize",
                 "token_endpoint": "https://4a.corp.internal/oauth2/token",
                 "jwks_uri": "https://4a.corp.internal/.well-known/jwks.json",
-                "client_id": "ypoint-app",
+                "client_id": "loom-app",
             },
         )
         assert forbidden_resp.status_code == 403
@@ -191,13 +191,13 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
                     authorization_endpoint="https://4a.corp.internal/oauth2/authorize",
                     token_endpoint="https://4a.corp.internal/oauth2/token",
                     jwks_uri="https://4a.corp.internal/.well-known/jwks.json",
-                    client_id="ypoint-app",
+                    client_id="loom-app",
                     client_secret="plat-secret-xyz",
                 ),
             )
             authz = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(redirect_uri="https://ypoint.corp.internal/sso/callback"),
+                SsoAuthorizeIn(redirect_uri="https://loom.corp.internal/sso/callback"),
             )
             assert authz.tenant_id is None
             assert authz.provider_key == "corp-4a"
@@ -211,7 +211,7 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
                 kid="plat-k1",
                 jwks=jwks,
                 issuer="https://4a.corp.internal",
-                client_id="ypoint-app",
+                client_id="loom-app",
                 expected_code_challenge=code_challenge,
                 expected_nonce=nonce,
                 extra_claims={
@@ -227,7 +227,7 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
             async with mock_http:
                 cb = await complete_sso_callback(
                     db,
-                    SsoCallbackIn(code="code-123", state=authz.state, redirect_uri="https://ypoint.corp.internal/sso/callback"),
+                    SsoCallbackIn(code="code-123", state=authz.state, redirect_uri="https://loom.corp.internal/sso/callback"),
                     http_client=mock_http,
                 )
 
@@ -306,7 +306,7 @@ async def test_tenant_private_idp_anti_takeover_and_locked_session(tmp_path: Pat
             # 1. 尝试用租户 B 的私有 IdP 冒充租户 1 已有用户邮箱 victim@corp.example.com -> 必须 409 IDENTITY_CONFLICT
             authz_attack = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(tenant_slug="tenant-b", redirect_uri="https://ypoint.local/cb"),
+                SsoAuthorizeIn(tenant_slug="tenant-b", redirect_uri="https://loom.local/cb"),
             )
             q1 = parse_qs(urlsplit(authz_attack.authorization_url).query)
             mock_attack = _mock_oidc_client(
@@ -332,7 +332,7 @@ async def test_tenant_private_idp_anti_takeover_and_locked_session(tmp_path: Pat
             # 2. 正常租户 B 新用户登录 -> 成功创建隔离账号并锁定 locked_tenant_id = t2.id
             authz_ok = await start_sso_authorize(
                 db,
-                SsoAuthorizeIn(tenant_slug="tenant-b", redirect_uri="https://ypoint.local/cb"),
+                SsoAuthorizeIn(tenant_slug="tenant-b", redirect_uri="https://loom.local/cb"),
             )
             q2 = parse_qs(urlsplit(authz_ok.authorization_url).query)
             mock_ok = _mock_oidc_client(

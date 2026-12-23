@@ -85,7 +85,7 @@ def _cleanup_stale_tmp_files(
     root = tmp_dir if tmp_dir is not None else Path(os.environ.get("TMPDIR") or "/tmp")
     if not root.is_dir():
         return removed
-    pattern = f"yp-{sanitize_worker_instance_id(resolved_instance)}-*" if resolved_instance else "yp-*"
+    pattern = f"loom-{sanitize_worker_instance_id(resolved_instance)}-*" if resolved_instance else "loom-*"
     for entry in root.glob(pattern):
         try:
             if entry.is_symlink() or entry.is_file():
@@ -158,7 +158,7 @@ def main() -> None:
     instance_id = config.WORKER_INSTANCE_ID.strip() or (os.environ.get("HOSTNAME") or "").strip() or None
     _cleanup_stale_tmp_files(runtime_dir=runtime_dir, instance_id=instance_id)
 
-    service_role = (os.getenv("YPOINT_SERVICE_ROLE") or "").strip().lower()
+    service_role = (os.getenv("LOOM_SERVICE_ROLE") or "").strip().lower()
     if service_role in {"migrate", "api", "worker"} and config.database_url.startswith("postgresql"):
         try:
             probe = asyncio.run(
@@ -172,7 +172,7 @@ def main() -> None:
         if not probe.ok:
             raise SystemExit("数据库角色权限不符合安全边界：" + "；".join(probe.violations))
 
-    if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
+    if os.getenv("LOOM_SANDBOX_REQUIRED") == "1":
         service_url = (config.SANDBOX_SERVICE_URL or "").strip()
         if not service_url:
             raise SystemExit("独立沙箱服务未配置：请设置 SANDBOX_SERVICE_URL")

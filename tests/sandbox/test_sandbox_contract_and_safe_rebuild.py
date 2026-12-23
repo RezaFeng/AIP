@@ -545,7 +545,7 @@ async def test_issue44_02_network_deny_skill_mounts_revocation_and_heavy_profile
     """验收 2：禁网收紧、Skill 挂载变更、缓存/跨 Worker 撤权隔离，以及高配 heavy 档（4C/4096MiB）正常生效。"""
     engine = create_test_sqlite_engine(tmp_path / "i44-02.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-heavy", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-heavy", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     heavy_settings = AppSettings(
         artifact=art_settings,
@@ -665,7 +665,7 @@ async def test_issue44_03_safe_rebuild_never_destroys_old_instance_on_export_cor
     fake_s3: Any,
 ) -> None:
     """验收 3：导出失败、归档损坏、导入失败、恢复摘要失配、重建中断均严禁销毁旧实例，且无空工作区伪成功。"""
-    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-fail", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-fail", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     high_settings = AppSettings(
         artifact=art_settings,
@@ -922,7 +922,7 @@ async def test_issue44_06_sigkill_after_reserve_provisioning_lease_retains_verif
     """回归测试 (b)：_reserve_provisioning_lease 提交后立即崩溃（模拟 SIGKILL），DB 已原子落盘含完整 2 文件的校验快照且零丢失恢复。"""
     engine = create_test_sqlite_engine(tmp_path / "i44-06.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-sigkill", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-sigkill", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     high_settings = AppSettings(
         artifact=art_settings,

@@ -57,9 +57,9 @@ class _TransactionProbe:
         self.sql_total += 1
         low = statement.lstrip().lower()
         if low.startswith(("insert", "update")):
-            if "yp_run_step_snapshot" in low:
+            if "loom_run_step_snapshot" in low:
                 self.snapshot_writes += 1
-            if "yp_thread_message_chunk" in low:
+            if "loom_thread_message_chunk" in low:
                 self.chunk_writes += 1
 
     def _on_begin(self, conn: Any) -> None:

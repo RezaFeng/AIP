@@ -14,7 +14,7 @@ class ProviderConnection(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_provider_connection_tenant_name_key",
+            "uq_loom_provider_connection_tenant_name_key",
             "tenant_id",
             "name_key",
             unique=True,
@@ -22,7 +22,7 @@ class ProviderConnection(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_provider_connection_platform_name_key",
+            "uq_loom_provider_connection_platform_name_key",
             "name_key",
             unique=True,
             sqlite_where=text("tenant_id IS NULL AND is_deleted = 0"),
@@ -86,7 +86,7 @@ class ModelCatalog(CustomBaseModel):
     __table_name__ = "model_catalog"
     __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("provider_id", "external_id", name="uq_yp_model_catalog_provider_external"),
+        UniqueConstraint("provider_id", "external_id", name="uq_loom_model_catalog_provider_external"),
         {
             "comment": "逻辑模型目录表",
         },

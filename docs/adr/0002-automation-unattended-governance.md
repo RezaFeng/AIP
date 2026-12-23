@@ -4,7 +4,7 @@ Automation **Runs** execute headlessly without a live user watching, so we strip
 
 ## Considered Options
 
-- **Default `auto_approve` for all automations**: Simplifies unattended setup, but silently executes write tools or webhook-injected prompts without explicit user consent, violating Y-Point's write-governance contract.
+- **Default `auto_approve` for all automations**: Simplifies unattended setup, but silently executes write tools or webhook-injected prompts without explicit user consent, violating Loom's write-governance contract.
 - **Allowing `AutomationToolSource` inside subagents or automation runs**: Enables chained scheduling, but risks unbounded recursive automation creation loops.
 - **Falling back to the system default Agent when a bound Agent is deleted** (as interactive sessions do): Causes scheduled runs to silently execute with different prompts, skills, and tools than configured.
 

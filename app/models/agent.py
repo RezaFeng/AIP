@@ -16,7 +16,7 @@ class AgentConfig(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_agent_config_system_default",
+            "uq_loom_agent_config_system_default",
             "tenant_id",
             "owner_id",
             "is_system_default",
@@ -25,7 +25,7 @@ class AgentConfig(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_system_default IS TRUE AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_agent_config_space_assistant",
+            "uq_loom_agent_config_space_assistant",
             "space_id",
             unique=True,
             sqlite_where=text("space_id IS NOT NULL AND is_deleted = 0"),

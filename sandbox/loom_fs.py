@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""沙箱内轻量级安全文件系统与检索辅助脚本（纯标准库，预装于 /opt/code-sandbox/yp_fs.py）。"""
+"""沙箱内轻量级安全文件系统与检索辅助脚本（纯标准库，预装于 /opt/code-sandbox/loom_fs.py）。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, stri
     parts = [part for part in normalized.split("/") if part != ""]
     if not parts or any(part in {".", ".."} for part in parts):
         raise ValueError("path 不允许包含 . 或 .. 路径段")
-    if any(part.startswith(".yp-") for part in parts):
+    if any(part.startswith(".loom-") for part in parts):
         raise ValueError("path 不允许访问系统内部元数据文件")
     return "/".join(parts)
 
@@ -73,7 +73,7 @@ def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False, strip_pr
 
 def _emit(payload: dict[str, Any]) -> None:
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    out_file = os.environ.get("YP_OUT_FILE", "").strip()
+    out_file = os.environ.get("LOOM_OUT_FILE", "").strip()
     if out_file:
         fd = os.open(out_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
@@ -96,11 +96,11 @@ def _fail(message: str, error_type: str = "ValueError") -> None:
 
 def _root_for(name: str) -> str:
     if name in {"workspace", "/workspace"}:
-        return os.environ.get("YP_WORKSPACE_ROOT", "/workspace")
+        return os.environ.get("LOOM_WORKSPACE_ROOT", "/workspace")
     if name in {"input", "/input"}:
-        return os.environ.get("YP_INPUT_ROOT", "/input")
+        return os.environ.get("LOOM_INPUT_ROOT", "/input")
     if name in {"skills", "/skills"}:
-        return os.environ.get("YP_SKILLS_ROOT", "/skills")
+        return os.environ.get("LOOM_SKILLS_ROOT", "/skills")
     _fail("非法根目录")
     raise AssertionError("unreachable")
 
@@ -185,9 +185,9 @@ def _scan_workspace(base: str) -> tuple[int, int]:
     count = 0
     total = 0
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))]
+        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".loom-") and not os.path.islink(os.path.join(dirpath, d))]
         for fname in sorted(filenames):
-            if fname.startswith(".yp-"):
+            if fname.startswith(".loom-"):
                 continue
             full = os.path.join(dirpath, fname)
             if os.path.islink(full):
@@ -300,7 +300,7 @@ def _cmd_write(args: list[str]) -> None:
                     if dst_fd >= 0:
                         os.close(dst_fd)
             else:
-                tmp_name = f".yp-tmp-{uuid4().hex}"
+                tmp_name = f".loom-tmp-{uuid4().hex}"
                 tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
                 try:
                     with os.fdopen(stage_fd, "rb") as src, os.fdopen(tmp_fd, "wb") as dst:
@@ -351,7 +351,7 @@ def _cmd_write_ro(args: list[str]) -> None:
                 os.unlink(leaf, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
-            tmp_name = f".yp-tmp-{uuid4().hex}"
+            tmp_name = f".loom-tmp-{uuid4().hex}"
             tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444, dir_fd=parent_fd)
             try:
                 with os.fdopen(stage_fd, "rb") as src, os.fdopen(tmp_fd, "wb") as dst:
@@ -469,9 +469,9 @@ def _cmd_export_tar(args: list[str]) -> None:
     total = 0
     with tarfile.open(out_path, "w:gz", compresslevel=1) as tf:
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))]
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".loom-") and not os.path.islink(os.path.join(dirpath, d))]
             for fname in sorted(filenames):
-                if fname.startswith(".yp-"):
+                if fname.startswith(".loom-"):
                     continue
                 full = os.path.join(dirpath, fname)
                 rel = os.path.relpath(full, base).replace(os.sep, "/")
@@ -533,7 +533,7 @@ def _cmd_import_tar(args: list[str]) -> None:
             parts = clean.split("/")
             parent_fd = _open_dir_nofollow(ws_root, parts[:-1], create=True)
             try:
-                tmp_name = f".yp-tmp-{uuid4().hex}"
+                tmp_name = f".loom-tmp-{uuid4().hex}"
                 tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
                 try:
                     with os.fdopen(tmp_fd, "wb") as out:

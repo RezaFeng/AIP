@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [系统拓扑](../README.md#系统架构) · [架构守卫](../tests/test_architecture_imports.py)
 
-Y-Point 采用纯后端 API 与独立 Worker 分离的架构，基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 构建。外部前端工作台 `nashu-aip` 及其他客户端通过 `/api/v2`（仅 `GET` / `POST`）提交请求并消费 `@ag-ui/core` 1.0 SSE 事件流。PostgreSQL 16（开发/测试可选 SQLite）持久化业务事实、运行队列、分块消息与检查点快照，S3 兼容对象存储托管文件、技能包与沙箱快照，Redis 7.4 提供实时事件分发与分布式并发控制。
+Loom 采用纯后端 API 与独立 Worker 分离的架构，基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 构建。外部前端工作台 `nashu-aip` 及其他客户端通过 `/api/v2`（仅 `GET` / `POST`）提交请求并消费 `@ag-ui/core` 1.0 SSE 事件流。PostgreSQL 16（开发/测试可选 SQLite）持久化业务事实、运行队列、分块消息与检查点快照，S3 兼容对象存储托管文件、技能包与沙箱快照，Redis 7.4 提供实时事件分发与分布式并发控制。
 
 ## 分层单向依赖与插件装配
 
@@ -87,8 +87,8 @@ sequenceDiagram
 
 1. **边界校验与事务暂存**：HTTP 路由位于 `app/api/v2/`，仅负责鉴权、契约校验与响应编码（全部路由仅使用 `GET` / `POST` 并显式声明 `response_model`）。领域事务通过 `PostCommitSignals` 暂存唤醒、流与黑板通知，回滚即丢弃，进程崩溃可由数据库状态重新恢复。
 2. **隔离认领与租约执行**：`WorkerRuntime` 按实例隔离运行目录与健康标记，通过 `DatabaseRunQueue` 执行跨租户公平准入与租约 CAS 围栏，调用 [app/services/runtime/execution.py](../app/services/runtime/execution.py) 驱动纯推理 [app/services/harness/driver.py](../app/services/harness/driver.py)。
-3. **增量快照与中断让位**：每步新增消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 仅保存 `message_refs_json` 引用与 `StepCursor`（`version=1`），避免长程运行产生二次写放大。需要人工审批、提问、等待子代理、定时休眠、外部回调或停滞确认时持久化 `RunInterrupt` 并释放 Worker 执行槽位。
-4. **双轨流交付与归档**：高频逐 Token 增量写入 Redis Stream，结构边界事件原子落盘至 `yp_agent_run_event` 并分配连续 `ag_ui_seq`。客户端经共享 Redis Pub/Sub 连接订阅，断线后按游标无缺口重放。终态产物经对象存储发布并在项目或空间作用域内生成语义摘要。
+3. **增量快照与中断让位**：每步新增消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `loom_thread_message_chunk`，`RunStepSnapshot` 仅保存 `message_refs_json` 引用与 `StepCursor`（`version=1`），避免长程运行产生二次写放大。需要人工审批、提问、等待子代理、定时休眠、外部回调或停滞确认时持久化 `RunInterrupt` 并释放 Worker 执行槽位。
+4. **双轨流交付与归档**：高频逐 Token 增量写入 Redis Stream，结构边界事件原子落盘至 `loom_agent_run_event` 并分配连续 `ag_ui_seq`。客户端经共享 Redis Pub/Sub 连接订阅，断线后按游标无缺口重放。终态产物经对象存储发布并在项目或空间作用域内生成语义摘要。
 
 ## 16 个业务服务域索引
 
@@ -115,9 +115,9 @@ sequenceDiagram
 
 ## 持久化与数据边界
 
-- **单一业务库（53 张 ORM 表）**：模型平铺在 `app/models/`（模型间除 `base.py` 外禁止互导），通过 Alembic 线性迁移链 `migrations/versions/001_initial.py` 至 `migrations/versions/026_child_output_files.py` 维护。PostgreSQL 下对租户隔离表启用 `ENABLE/FORCE ROW LEVEL SECURITY`，运行期采用 `NOSUPERUSER NOBYPASSRLS` 角色按 `app.current_tenant_id` 强隔离。
+- **单一业务库（53 张 ORM 表）**：模型平铺在 `app/models/`（模型间除 `base.py` 外禁止互导），通过 Alembic 单一基线 `migrations/versions/001_initial.py` 维护。PostgreSQL 下对租户隔离表启用 `ENABLE/FORCE ROW LEVEL SECURITY`，运行期采用 `NOSUPERUSER NOBYPASSRLS` 角色按 `app.current_tenant_id` 强隔离。
 - **纯 S3 对象存储**：全部附件、交付物、Skill 不可变包与沙箱休眠快照统一通过 SigV4 path-style 协议直连 S3 兼容存储，业务容器以只读根文件系统无状态运行，`/tmp` 使用本地磁盘卷承载大文件校验与临时解包。
-- **Redis 实时控制面**：承载进程级共享 Pub/Sub 唤醒通道（`yp:stream:notify`）、AG-UI 实时逐 Token 流（Redis Stream）、黑板修订号以及基于 ZSET Lua 的跨实例并发租约。
+- **Redis 实时控制面**：承载进程级共享 Pub/Sub 唤醒通道（`loom:stream:notify`）、AG-UI 实时逐 Token 流（Redis Stream）、黑板修订号以及基于 ZSET Lua 的跨实例并发租约。
 - **遥测与回放**：通过 [app/core/telemetry.py](../app/core/telemetry.py) 提供原生 Pydantic AI OTLP/HTTP 追踪与阶段 Span，端点留空时零开销关闭；运行恢复完全依赖数据库检查点，详见 [ADR-0003](adr/0003-observability-and-replay.md)。
 
 ## 权威数值治理矩阵
@@ -130,7 +130,7 @@ sequenceDiagram
 | 协议输入与命令输出上限 | chars | `app/core/context_budget.py`（`MAX_PROTOCOL_INPUT_CHARS`） | 单条用户输入 / 命令输出 | `256,000` | 不可放宽；下游工具输出进一步受 `10,000` tokens 溢出转存约束 | 输入超限返 `422`；命令输出边界截断并提示分页读取 |
 | `CompactionPolicy` 比例预算 | ratio / tokens | `app/core/context_budget.py` | 单次模型输入预算 | `trigger=0.80`、`target=0.55`、`keep=0.20`（顶 `32,000`）；`clamp_part=0.45`（顶 `50,000`）；`memory=0.05`、`blackboard=0.08`、`timeline=0.12` | 随 `effective_context_window - output_reserve` 比例缩放并受 cap 封顶 | 依次触发 `ClampOversizedMessages`、注入区裁剪与 `TieredCompaction` |
 | `ClearToolResults` 与 `CompactOnRequest` | turns / tokens | `app/core/context_budget.py`、`app/services/runtime/steps.py` | 单次运行步间历史 | 保留 `4` 轮（清理门限 `15%` 顶 `2,000`）；主动压缩门限 `30%`（顶 `16,000`） | 随 `input_budget` 动态缩放并设下限 `256` | 未达门限拒绝无效主动压缩；达标折叠历史工具结果或摘要压缩 |
-| 根任务累计预算 | actions / calls / tokens | `app/models/run.py`、`app/core/settings.py`（`RunRuntimeSettings`） | 整棵根任务树（跨重试与子代理） | `root_max_total_actions=None`、`root_max_model_calls=None`、`root_max_total_tokens=None`、`max_pending_unknown_model_ops=256` | `create_run` 显式参数 > 环境变量 > `None`；`yp_agent_run` 持有 9 个规范化整型列与 `root_budget_version` | 非法配置 fail-closed 拒止；耗尽时拒止受限动作并在无交付物时收口 `FAILED` |
+| 根任务累计预算 | actions / calls / tokens | `app/models/run.py`、`app/core/settings.py`（`RunRuntimeSettings`） | 整棵根任务树（跨重试与子代理） | `root_max_total_actions=None`、`root_max_model_calls=None`、`root_max_total_tokens=None`、`max_pending_unknown_model_ops=256` | `create_run` 显式参数 > 环境变量 > `None`；`loom_agent_run` 持有 9 个规范化整型列与 `root_budget_version` | 非法配置 fail-closed 拒止；耗尽时拒止受限动作并在无交付物时收口 `FAILED` |
 | 弹性子代理委派与公平调度 | depth / subagents / s | `app/core/settings.py`、`app/services/auth/delegation.py`、`app/services/worker/admission.py` | 监督树、父运行、会话窗口、队列 | `MAX_DELEGATION_DEPTH=2`（`1..5`）；`MAX_PARALLEL_SUBAGENTS=None`、`MAX_SUBAGENTS_PER_TURN=None`、`MAX_SUBAGENTS_PER_SESSION_WINDOW=None`；`aging_step_seconds=180.0`、`scan_window=[32, 256]` | 各授权层显式约束取最小值；留空交由 `DatabaseRunQueue` 按 `handoff > P0 > P1 > P2`、老化层级、租户/用户/容器负载公平调度 | 显式累计额度为 `0` 时禁止派生；资源繁忙排队等待；超出显式并发上限时由 PG 事务锁拦截 |
 | 工具三级并发限流 | slots | `app/core/settings.py`、`app/core/concurrency.py` | 全局 / 用户 / 运行 | `GLOBAL=32`、`USER=8`、`RUN=4`（等待超时 `30s`） | 基于 Redis ZSET Lua 跨实例原子租约与 TTL 自愈 | Redis 不可用时 fail-closed；排队超时返回并发受限失败 |
 | 沙箱算力档位 | vCPU / MiB / s / bytes | `CodeSandboxSettings`、`app/services/sandbox/mounts.py` | 单实例 / 工作区卷 | `standard`: `2.0C / 2048 MiB`；`heavy`: `4.0C / 4096 MiB`（输入 >= `5 MiB` 触发）；超时 `300s`（上限 `1800s`）；工作区 `1 GiB / 5000 files` | 平台上限 ∩ 租户配额 ∩ 主体/委托能力 ∩ `narrow_code_sandbox_settings` | 复用容器不满足收窄契约时强制销毁重建；超时终止；超配额拒写 |

@@ -41,7 +41,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    WAKE["Redis WakeupChannel (yp:stream:notify)"] --> WR["WorkerRuntime (app/services/worker/scheduler.py)"]
+    WAKE["Redis WakeupChannel (loom:stream:notify)"] --> WR["WorkerRuntime (app/services/worker/scheduler.py)"]
     WR --> Q["DatabaseRunQueue (admission.py)"]
     Q -->|"handoff > P0 > P1 > P2 + aging"| EXEC["execute_claimed_run (executor.py)"]
     EXEC --> LEASE["BatchLeaseManager (lease_epoch / lease_token CAS)"]
@@ -76,11 +76,11 @@ sequenceDiagram
     participant SSE as "SSE 连接 (streaming/sse.py)"
     participant C as "客户端"
 
-    RT->>DB: "追加不可变消息至 yp_thread_message_chunk"
+    RT->>DB: "追加不可变消息至 loom_thread_message_chunk"
     RT->>DB: "写入 RunStepSnapshot (message_refs_json + StepCursor v1)"
     RT->>AG: "推送高频 token / reasoning 增量"
     AG->>RD: "写入 Redis Stream (live frames)"
-    AG->>DB: "结构边界折叠写入 yp_agent_run_event (连续 ag_ui_seq)"
+    AG->>DB: "结构边界折叠写入 loom_agent_run_event (连续 ag_ui_seq)"
     AG->>RD: "发布 Pub/Sub 唤醒信号"
     C->>SSE: "GET /api/v2/runs/{id}/stream (Last-Event-ID / after)"
     SSE->>RD: "先订阅共享频道，再读高水位去重"
@@ -88,12 +88,12 @@ sequenceDiagram
     SSE-->>C: "连续 AG-UI 1.0 事件帧"
 ```
 
-- **增量分块快照**：不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 保存 `message_refs_json` 引用与 `StepCursor`（`version=1`，`phase` 覆盖 `before_model`、`tool_planned`、`waiting`、`candidate_output`、`finalizing`、`completed`、`terminal`）。未知游标版本或损坏分块一律 fail-closed 拒止。
+- **增量分块快照**：不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `loom_thread_message_chunk`，`RunStepSnapshot` 保存 `message_refs_json` 引用与 `StepCursor`（`version=1`，`phase` 覆盖 `before_model`、`tool_planned`、`waiting`、`candidate_output`、`finalizing`、`completed`、`terminal`）。未知游标版本或损坏分块一律 fail-closed 拒止。
 - **事务后通知**：业务事务通过 `PostCommitSignals` 缓冲唤醒、流与黑板修订号通知，仅在 `COMMIT` 成功后发出。
 - **无缺口续传与鉴权复核**：[app/services/runtime/streaming/sse.py](../app/services/runtime/streaming/sse.py) 使用 `ReplayState` 纯状态机推进父子独立游标，先订阅再读高水位去重；API 进程复用单条共享 Redis Pub/Sub 连接实现 `O(1)` 扇出，并按每 30 秒数据库复核与零 DB 内存 JWT 过期检查守护长连接。
 
 ## 控制接口、引导与崩溃恢复
 
 - **排队改单与中途引导**：`POST /api/v2/runs/{run_id}/update-queued` 支持带 `If-Match` 乐观锁修改未启动排队输入；`POST /api/v2/runs/{run_id}/steer` 向运行中任务注入 `asap`（立即）或 `when_idle`（空闲时）引导消息，在步间同步进入模型上下文。
-- **孤儿恢复矩阵**：[app/services/runtime/recovery.py](../app/services/runtime/recovery.py) 的 `decide_orphan_recovery` 与 `reconcile_checkpoint` 按当前 `StepCursor` 阶段、在途 `yp_run_tool_action` 状态与重试次数决定恢复路径：未超过 `max_recovery_attempts=3` 且无未决不可重放副作用时从最近闭合检查点继续推进；存在未确认外部写操作时向模型回填明确异常说明并在需要时转为人工交互确认；超过恢复上限则安全终结为 `FAILED(failure_code="worker_restarted")` 并保留中断前进度。
+- **孤儿恢复矩阵**：[app/services/runtime/recovery.py](../app/services/runtime/recovery.py) 的 `decide_orphan_recovery` 与 `reconcile_checkpoint` 按当前 `StepCursor` 阶段、在途 `loom_run_tool_action` 状态与重试次数决定恢复路径：未超过 `max_recovery_attempts=3` 且无未决不可重放副作用时从最近闭合检查点继续推进；存在未确认外部写操作时向模型回填明确异常说明并在需要时转为人工交互确认；超过恢复上限则安全终结为 `FAILED(failure_code="worker_restarted")` 并保留中断前进度。
 - **快照冷热回收**：维护任务按 `(sort_ts, id)` 持久游标推进回收超过 `snapshot_retention_days=7` 的终态中间快照与孤儿消息分块，保留终态恢复点。

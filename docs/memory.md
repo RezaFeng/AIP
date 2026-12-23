@@ -8,7 +8,7 @@
 flowchart LR
     SRC["RunSourceRecord (对话/引导/回答/群消息)"] --> EXT["memory_extract 后台池 (P2_BACKGROUND)"]
     EXT --> POL["WritePolicyPlugin (低风险生效 / 冲突待审)"]
-    POL --> ITEM["yp_memory_item (search_text + vector 单表强一致)"]
+    POL --> ITEM["loom_memory_item (search_text + vector 单表强一致)"]
     ITEM --> IDX["memory_index 后台池 (pgvector HNSW + pg_trgm GIN)"]
     IDX --> RRF["CTE 双路 RRF 检索 (仅返回引用元组)"]
     RRF --> VER["回表核验 (租户/范围/active/revision/证据)"]
@@ -17,9 +17,9 @@ flowchart LR
 
 ## 1. 模块边界与可拔插协议
 
-- [app/models/memory.py](../app/models/memory.py)：4 张严格租户隔离表（均启用 PostgreSQL `ENABLE/FORCE ROW LEVEL SECURITY` 与 `*_tenant_isolation` 策略）：`yp_memory_scope`、`yp_memory_item`、`yp_memory_evidence`、`yp_memory_job`（仅 `app/services/memory/` 与 `app/models/` 可访问）。`yp_memory_item` 单表内置强一致 `search_text` 与原生 `embedding vector` 列（含 `embedding_key`、`embedding_dim`、`embedding_revision`）。
+- [app/models/memory.py](../app/models/memory.py)：4 张严格租户隔离表（均启用 PostgreSQL `ENABLE/FORCE ROW LEVEL SECURITY` 与 `*_tenant_isolation` 策略）：`loom_memory_scope`、`loom_memory_item`、`loom_memory_evidence`、`loom_memory_job`（仅 `app/services/memory/` 与 `app/models/` 可访问）。`loom_memory_item` 单表内置强一致 `search_text` 与原生 `embedding vector` 列（含 `embedding_key`、`embedding_dim`、`embedding_revision`）。
 - [app/services/memory/protocols.py](../app/services/memory/protocols.py)：纯叶子协议模块（零 `sqlalchemy`、`app.models`、`app.services` 依赖），定义 `MemoryIndexBackend`、`MemoryStoreBackend`、`MemoryJobQueueBackend`、`ScopeContainerAdapter`、`WritePolicyPlugin`、`MemoryExtractorBackend`（含主提炼器/索引/重排注册表与 Shadow Extractor 影子评测）、`MemoryRerankerBackend`（默认 `NoopReranker` + 硬超时回退）与 `MemoryModelResolver`。检索插件严禁返回正文，只返回 `(scope_id, item_id, revision, lexical_score, semantic_score, fused_score)` 引用元组。
-- [app/services/memory/index_pg.py](../app/services/memory/index_pg.py)：默认同库检索插件。PostgreSQL 下通过 CTE 双路 RRF 直查 `yp_memory_item`（`pg_trgm` GIN 索引词法匹配 + `pgvector` HNSW 表达式余弦距离，语义路校验 `embedding_revision = revision`，`1 / (60 + rank)` 融合，仅回传 Top-K 引用）；未安装 `vector` 扩展或未配置嵌入模型时自动降级纯词法；非 PG 测试方言仅保留精简 `search_item_lexical_sqlite`。
+- [app/services/memory/index_pg.py](../app/services/memory/index_pg.py)：默认同库检索插件。PostgreSQL 下通过 CTE 双路 RRF 直查 `loom_memory_item`（`pg_trgm` GIN 索引词法匹配 + `pgvector` HNSW 表达式余弦距离，语义路校验 `embedding_revision = revision`，`1 / (60 + rank)` 融合，仅回传 Top-K 引用）；未安装 `vector` 扩展或未配置嵌入模型时自动降级纯词法；非 PG 测试方言仅保留精简 `search_item_lexical_sqlite`。
 - [app/services/memory/store_pg.py](../app/services/memory/store_pg.py)：主表读写、同事务同步维护 `search_text`（文本变更清空旧向量，遗忘/驳回/撤源清空 `search_text` 与向量列）、服务端 `kind`/`q` 过滤分页、幂等唯一写入入口、群审批成员行锁（`for_update=True`）+ 原子 CAS 乐观锁（412 / 409）与遗忘抑制墓碑。
 - [app/services/memory/policy.py](../app/services/memory/policy.py)：五维容器适配器与可插拔 `WritePolicyPlugin` 链，负责范围授权计算、子代理只读继承与写入策略门禁。
 - [app/services/memory/recall.py](../app/services/memory/recall.py)：基于 [app/core/context_budget.py](../app/core/context_budget.py) 估算预算的在线召回、回表二次核验（租户、范围、`active`、修订号、有效期、未抑制有效证据）与 `embedding_key` 漂移异步自愈补建。

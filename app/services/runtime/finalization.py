@@ -296,7 +296,7 @@ async def finish_interrupted(
 
 
 async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseException) -> AgentRun:
-    with harness_span("yp.run.finalize", attributes={"yp.run_id": ctx.run_id, "yp.outcome": "error", "yp.error.type": type(exc).__name__}):
+    with harness_span("loom.run.finalize", attributes={"loom.run_id": ctx.run_id, "loom.outcome": "error", "loom.error.type": type(exc).__name__}):
         return await _handle_execution_exception_inner(ctx, exc)
 
 
@@ -368,7 +368,7 @@ async def _handle_execution_exception_inner(ctx: RunExecutionContext, exc: BaseE
 
 
 async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
-    with harness_span("yp.run.finalize", attributes={"yp.run_id": ctx.run_id, "yp.outcome": "complete"}):
+    with harness_span("loom.run.finalize", attributes={"loom.run_id": ctx.run_id, "loom.outcome": "complete"}):
         return await _finalize_run_inner(ctx, outcome)
 
 
@@ -426,7 +426,7 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
         bool(getattr(c, "recorded_output_paths", ())) for c in ctx.resolved_toolset.capabilities
     )
     try:
-        with harness_span("yp.run.finalize.publish", attributes={"yp.run_id": ctx.run_id}):
+        with harness_span("loom.run.finalize.publish", attributes={"loom.run_id": ctx.run_id}):
             staged = await publish_workspace_output_deliverables(
                 ctx.sessions,
                 active,
@@ -549,7 +549,7 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                         "output_tokens": int(cur.reported_output_tokens or 0),
                     },
                 )
-                with harness_span("yp.run.finalize.commit", attributes={"yp.run_id": ctx.run_id}):
+                with harness_span("loom.run.finalize.commit", attributes={"loom.run_id": ctx.run_id}):
                     final_run = await complete_run(db, ctx.run_id, ctx.attempt, final_result=final_payload, artifact_settings=ctx.settings.artifact)
                 await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)

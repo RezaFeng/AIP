@@ -170,7 +170,7 @@ def resolve_local_pg_urls(db_name: str) -> tuple[str, str] | None:
             return None
         username = merged.get("POSTGRESQL_USERNAME") or merged.get("POSTGRES_USER") or "postgres"
         password = merged.get("POSTGRESQL_PASSWORD") or merged.get("POSTGRES_PASSWORD") or "password"
-        database = merged.get("POSTGRESQL_DATABASE") or merged.get("POSTGRES_DB") or "y_point"
+        database = merged.get("POSTGRESQL_DATABASE") or merged.get("POSTGRES_DB") or "loom"
         url = URL.create(
             "postgresql+asyncpg",
             username=username,
@@ -198,7 +198,7 @@ async def isolated_postgres_db(
     require_pg: bool = False,
 ) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession], str], None]:
     """创建并自动回收隔离临时 PostgreSQL 16 数据库（`finally` 中彻底 `dispose` + `DROP DATABASE`）。"""
-    safe_prefix = _SAFE_DB_PREFIX_RE.sub("_", prefix.strip()).strip("_") or "yp_test"
+    safe_prefix = _SAFE_DB_PREFIX_RE.sub("_", prefix.strip()).strip("_") or "loom_test"
     db_name = f"{safe_prefix[:40]}_{uuid4().hex[:10]}"
     urls = resolve_local_pg_urls(db_name)
     if urls is None:

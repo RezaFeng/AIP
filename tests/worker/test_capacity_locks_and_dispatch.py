@@ -144,7 +144,7 @@ async def test_stage4d_batch_lease_manager_post_close_callbacks_blocked() -> Non
 async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_and_shutdown_fencing() -> None:
     """PG 16 屏障并发验证：2 Worker 抢最后 1 子代理槽、跨租户不互阻、父等释放解锁子、Webhook 并发串行准入与同键重送、停机接管旧写拒绝。"""
     register_delegation_plugins()
-    db_name = f"yp_stage4d_{uuid4().hex[:10]}"
+    db_name = f"loom_stage4d_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 16 屏障并发验证")
@@ -383,7 +383,7 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
                 settled = await complete_run(db, winner_run_id, attempt_from_run(w_new), final_text="新 worker 合法提交")
                 assert settled.state == RunState.COMPLETED
 
-        # 场景 5：同一自动化定时到期派发与手动试跑在 PG 16 下屏障并发竞争 -> 严格遵循 advisory -> yp_automation 锁序，零 AB-BA 死锁且至多 1 个活跃运行
+        # 场景 5：同一自动化定时到期派发与手动试跑在 PG 16 下屏障并发竞争 -> 严格遵循 advisory -> loom_automation 锁序，零 AB-BA 死锁且至多 1 个活跃运行
         auto_cron_id = uuid4().hex
         with tenant_scope(1):
             async with sessions.begin() as db:

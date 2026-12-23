@@ -502,7 +502,7 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
     register_workspace_task_plugins()
     assert get_delegation_deliveries_builder() is build_child_deliveries
 
-    art_settings = ArtifactStorageSettings(s3_bucket="y-point")
+    art_settings = ArtifactStorageSettings(s3_bucket="loom")
     async with v2_test_env(tmp_path, users=_USERS, seed=_seed_model, login_users=False) as env:
         async with env.sessions.begin() as db:
             sess_id = str(uuid4())

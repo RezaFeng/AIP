@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""同库记忆检索插件：直查 yp_memory_item（PG 真 SQL CTE 双路 RRF；非 PG 测试方言轻量词法查询）。"""
+"""同库记忆检索插件：直查 loom_memory_item（PG 真 SQL CTE 双路 RRF；非 PG 测试方言轻量词法查询）。"""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def build_pg_hybrid_search_sql(
             else "AND strpos(lower(s.search_text), lower(:q)) > 0"
         )
         lexical_sql = (
-            "lex_candidates AS (SELECT s.scope_id, s.id AS item_id, s.revision, s.search_text FROM yp_memory_item s "
+            "lex_candidates AS (SELECT s.scope_id, s.id AS item_id, s.revision, s.search_text FROM loom_memory_item s "
             f"WHERE s.tenant_id = :tenant_id AND s.scope_id IN :scope_ids AND s.state = 'active' AND s.is_deleted = 0 {gin}), "
             "lex AS (SELECT s.scope_id, s.item_id, s.revision, "
             f"(th.term_hits / GREATEST(:n_terms, 1)) * {TERM_WEIGHT} + {trgm} * {TRIGRAM_WEIGHT} "
@@ -92,7 +92,7 @@ def build_pg_hybrid_search_sql(
         )
         semantic_sql = (
             f"sem_top AS (SELECT s.scope_id, s.id AS item_id, s.revision, 1.0 - ({dist}) AS semantic_score, ({dist}) AS dist "
-            "FROM yp_memory_item s WHERE s.tenant_id = :tenant_id AND s.scope_id IN :scope_ids AND s.state = 'active' AND s.is_deleted = 0 "
+            "FROM loom_memory_item s WHERE s.tenant_id = :tenant_id AND s.scope_id IN :scope_ids AND s.state = 'active' AND s.is_deleted = 0 "
             "AND s.embedding IS NOT NULL AND s.embedding_key = :embedding_key AND s.embedding_revision = s.revision AND vector_dims(s.embedding) = :qdim "
             f"ORDER BY {dist} LIMIT :candidate_limit), "
             "sem_ranked AS (SELECT scope_id, item_id, revision, semantic_score, ROW_NUMBER() OVER (ORDER BY dist ASC, item_id ASC) AS rnk FROM sem_top)"
@@ -127,7 +127,7 @@ async def search_item_lexical_sqlite(deps: MemoryIndexDeps, query: ScopedSearchQ
     sql = (
         f"WITH lex AS (SELECT scope_id, id AS item_id, revision, (({hit}) / {max(1, len(terms))}.0) * {TERM_WEIGHT} "
         f"+ (CASE WHEN instr(lower(search_text), :q) > 0 THEN {EXACT_WEIGHT} ELSE 0.0 END) AS lexical_score "
-        "FROM yp_memory_item WHERE tenant_id = :tenant_id AND scope_id IN :scope_ids AND state = 'active' AND is_deleted = 0), "
+        "FROM loom_memory_item WHERE tenant_id = :tenant_id AND scope_id IN :scope_ids AND state = 'active' AND is_deleted = 0), "
         "ranked AS (SELECT scope_id, item_id, revision, lexical_score, ROW_NUMBER() OVER (ORDER BY lexical_score DESC, item_id) AS rnk "
         "FROM lex WHERE lexical_score > 0) "
         "SELECT scope_id, item_id, revision, lexical_score, 0.0 AS semantic_score, 1.0 / (:rrf_k + rnk) AS fused_score FROM ranked ORDER BY rnk LIMIT :limit"

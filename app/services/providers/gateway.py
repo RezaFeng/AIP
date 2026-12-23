@@ -51,7 +51,7 @@ from app.services.providers.resilience import (
 )
 
 _T = TypeVar("_T")
-_EOF, _NO_THINK = object(), ("\x00__ypoint_no_think_open__\x00", "\x00__ypoint_no_think_close__\x00")
+_EOF, _NO_THINK = object(), ("\x00__loom_no_think_open__\x00", "\x00__loom_no_think_close__\x00")
 _CACHE_KEYS = ("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens")
 _REASONING_KEYS = ("reasoning_tokens", "output_reasoning_tokens")
 _NORM_EXCS = (D.ProviderContextOverflowError, pe.ModelContextWindowExceededError, D.ProviderTimeoutError, pe.ModelTimeoutError, pe.ModelRequestTimeout)
@@ -427,21 +427,21 @@ class GatewayStreamedResponse(StreamedResponse):
         cm = self._gateway.build_delegate_model(t).request_stream(msgs, t_set, self._raw_params)
         try:
             with harness_span(
-                "yp.model.attempt",
+                "loom.model.attempt",
                 attributes={
-                    "yp.model.id": t.model_id,
-                    "yp.provider.id": t.provider_id,
-                    "yp.model.attempt": self._attempt_index,
-                    "yp.model.stream": True,
+                    "loom.model.id": t.model_id,
+                    "loom.provider.id": t.provider_id,
+                    "loom.model.attempt": self._attempt_index,
+                    "loom.model.stream": True,
                 },
             ) as attempt_span:
                 try:
                     inner = await asyncio.wait_for(cm.__aenter__(), timeout=max(0.01, first_dl - loop.time()))
                 except Exception as exc:
-                    attempt_span.set_attribute("yp.outcome", "error")
-                    attempt_span.set_attribute("yp.error.type", type(exc).__name__)
+                    attempt_span.set_attribute("loom.outcome", "error")
+                    attempt_span.set_attribute("loom.error.type", type(exc).__name__)
                     raise
-                attempt_span.set_attribute("yp.outcome", "ok")
+                attempt_span.set_attribute("loom.outcome", "ok")
             self._active_inner, self.model_request_parameters, self.__dict__["_parts_manager"] = inner, inner.model_request_parameters, inner._parts_manager
             if self.cancelled:
                 await self.close_stream()
@@ -455,7 +455,7 @@ class GatewayStreamedResponse(StreamedResponse):
                 yield cast(pm.ModelResponseStreamEvent, ev)
             if ttft is not None:
                 elapsed = round((time.perf_counter() - started) * 1000)
-                trace.get_current_span().set_attributes({"yp.model.ttft_ms": ttft, "yp.model.stream_ms": elapsed - ttft})
+                trace.get_current_span().set_attributes({"loom.model.ttft_ms": ttft, "loom.model.stream_ms": elapsed - ttft})
             self._mn, self._pu, self._pn = inner.model_name or t.external_id, inner.provider_url or t.base_url, t.provider_kind
             for attr in _COPY_ATTRS:
                 setattr(self, attr, getattr(inner, attr))
@@ -581,12 +581,12 @@ class GatewayModel(Model):
         delegated, started = D.strip_thinking_for_policy(messages, t.dialect.reasoning_history_policy), time.perf_counter()
         try:
             with harness_span(
-                "yp.model.attempt",
+                "loom.model.attempt",
                 attributes={
-                    "yp.model.id": t.model_id,
-                    "yp.provider.id": t.provider_id,
-                    "yp.model.attempt": attempt_index,
-                    "yp.model.stream": False,
+                    "loom.model.id": t.model_id,
+                    "loom.provider.id": t.provider_id,
+                    "loom.model.attempt": attempt_index,
+                    "loom.model.stream": False,
                 },
             ) as attempt_span:
                 try:
@@ -595,10 +595,10 @@ class GatewayModel(Model):
                         timeout=float(t.first_token_timeout_seconds),
                     )
                 except Exception as exc:
-                    attempt_span.set_attribute("yp.outcome", "error")
-                    attempt_span.set_attribute("yp.error.type", type(exc).__name__)
+                    attempt_span.set_attribute("loom.outcome", "error")
+                    attempt_span.set_attribute("loom.error.type", type(exc).__name__)
                     raise
-                attempt_span.set_attribute("yp.outcome", "ok")
+                attempt_span.set_attribute("loom.outcome", "ok")
         except Exception as exc:
             _reraise_norm(exc, phase="first_token")
         rep, ms = bool(resp.usage.has_values() and resp.usage.unmeasured_requests == 0), round((time.perf_counter() - started) * 1000)

@@ -12,7 +12,7 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class Project(CustomBaseModel):
     __table_name__ = "project"
     __table_args__ = (
-        Index("ix_yp_project_owner_sidebar", "owner_id", "is_deleted", "archived", "pinned", "last_activity_at", "id"),
+        Index("ix_loom_project_owner_sidebar", "owner_id", "is_deleted", "archived", "pinned", "last_activity_at", "id"),
         {
             "comment": "单人项目工作区主表",
         },
@@ -50,16 +50,16 @@ class ProjectFile(CustomBaseModel):
     __table_name__ = "project_file"
     __table_args__ = (
         Index(
-            "uq_yp_project_file_project_artifact",
+            "uq_loom_project_file_project_artifact",
             "project_id",
             "artifact_id",
             unique=True,
             sqlite_where=text("removed_at IS NULL AND is_deleted = 0"),
             postgresql_where=text("removed_at IS NULL AND is_deleted = 0"),
         ),
-        Index("ix_yp_project_file_project_active", "project_id", "is_deleted", "position", "id"),
-        Index("ix_yp_project_file_proj_name_ver", "project_id", "filename", "version_no"),
-        Index("ix_yp_project_file_proj_latest", "project_id", "is_latest", "removed_at", "is_deleted"),
+        Index("ix_loom_project_file_project_active", "project_id", "is_deleted", "position", "id"),
+        Index("ix_loom_project_file_proj_name_ver", "project_id", "filename", "version_no"),
+        Index("ix_loom_project_file_proj_latest", "project_id", "is_latest", "removed_at", "is_deleted"),
         {
             "comment": "项目工作区共享参考文件与版本演化记录表",
         },

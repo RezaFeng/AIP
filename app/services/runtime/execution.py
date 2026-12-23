@@ -193,7 +193,7 @@ async def prepare_run_context(
             )
             traceparent = (details or {}).get("traceparent")
         claim_signals = pop_post_commit_signals(db)
-    prepare_marks.append(("yp.run.prepare.claim", t_claim_0, time.time_ns()))
+    prepare_marks.append(("loom.run.prepare.claim", t_claim_0, time.time_ns()))
     await notify_run_event(run_id, terminal=(early_failed is not None))
     if claim_signals:
         await flush_post_commit_signals(sessions, claim_signals)
@@ -218,7 +218,7 @@ async def prepare_run_context(
         async with sessions() as db:
             t_ts_0 = time.time_ns()
             toolset = await resolve_run_toolset(db, sessions, run, attempt.token, resolve_tools, resume=resume, settings=active_settings)
-            prepare_marks.append(("yp.run.prepare.toolset", t_ts_0, time.time_ns()))
+            prepare_marks.append(("loom.run.prepare.toolset", t_ts_0, time.time_ns()))
             if isinstance(toolset, str):
                 return await finish_interrupted(sessions, run_id, attempt, toolset)
             if not resuming_from_drain:
@@ -234,7 +234,7 @@ async def prepare_run_context(
                 except Exception:
                     return await finish_interrupted(sessions, run_id, attempt, RunModelFailureReason.UPSTREAM)
                 finally:
-                    prepare_marks.append(("yp.run.prepare.model", t_m_0, time.time_ns()))
+                    prepare_marks.append(("loom.run.prepare.model", t_m_0, time.time_ns()))
             with suppress(Exception):
                 summary_model = await (resolve_summary_model(db, run) if resolve_summary_model is not None else _resolve_default_summary_model(db, run))
             session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
@@ -544,42 +544,42 @@ async def execute_text_run(
     if isinstance(ctx, AgentRun):
         return ctx
     root_attrs: dict[str, Any] = {
-        "yp.run_id": ctx.run_id,
-        "yp.session_id": ctx.run.session_id,
-        "yp.agent_id": ctx.run.agent_id,
-        "yp.parent_run_id": ctx.run.parent_run_id,
-        "yp.resume": ctx.resume,
-        "yp.attempt.epoch": ctx.attempt.epoch,
-        "yp.model_id": ctx.run.model_id,
+        "loom.run_id": ctx.run_id,
+        "loom.session_id": ctx.run.session_id,
+        "loom.agent_id": ctx.run.agent_id,
+        "loom.parent_run_id": ctx.run.parent_run_id,
+        "loom.resume": ctx.resume,
+        "loom.attempt.epoch": ctx.attempt.epoch,
+        "loom.model_id": ctx.run.model_id,
         "session.id": ctx.run.session_id,
-        "yp.context_window": ctx.runtime_config.context_window,
+        "loom.context_window": ctx.runtime_config.context_window,
     }
     if not ctx.resume and ctx.run.started_at and ctx.run.create_time:
-        root_attrs["yp.run.queue_ms"] = max(0, round((ctx.run.started_at - ctx.run.create_time).total_seconds() * 1000))
+        root_attrs["loom.run.queue_ms"] = max(0, round((ctx.run.started_at - ctx.run.create_time).total_seconds() * 1000))
     if ctx.resume and ctx.interrupt is not None:
-        root_attrs["yp.resume.interrupt_kind"] = str(ctx.interrupt.kind)
+        root_attrs["loom.resume.interrupt_kind"] = str(ctx.interrupt.kind)
         if ctx.interrupt.create_time is not None:
-            root_attrs["yp.resume.wait_ms"] = max(0, round((shanghai_now(naive=True) - ctx.interrupt.create_time).total_seconds() * 1000))
+            root_attrs["loom.resume.wait_ms"] = max(0, round((shanghai_now(naive=True) - ctx.interrupt.create_time).total_seconds() * 1000))
     with run_trace_context(ctx.run.trace_id, ctx.traceparent):
         if ctx.resume and ctx.interrupt is not None and ctx.traceparent:
             started = shanghai_datetime(ctx.interrupt.create_time)
             resolved = shanghai_datetime(ctx.interrupt.resolved_at)
             if started and resolved and resolved >= started:
                 record_span(
-                    "yp.run.wait",
+                    "loom.run.wait",
                     int(started.timestamp() * 1e9),
                     int(resolved.timestamp() * 1e9),
-                    attributes={"yp.run_id": ctx.run_id, "yp.interrupt.kind": str(ctx.interrupt.kind)},
+                    attributes={"loom.run_id": ctx.run_id, "loom.interrupt.kind": str(ctx.interrupt.kind)},
                 )
         return await _execute_attempt(ctx, t0, t_ready, root_attrs, cancel_watcher)
 
 
 async def _execute_attempt(ctx: RunExecutionContext, t0: int, t_ready: int, root_attrs: dict[str, Any], cancel_watcher: CancelWatcher | None) -> AgentRun:
-    with harness_span("yp.run.execute", start_time=t0, attributes=root_attrs) as root_span:
-        prep_span = harness_tracer().start_span("yp.run.prepare", start_time=t0, attributes={"yp.run_id": ctx.run_id, "openinference.span.kind": "CHAIN"})
+    with harness_span("loom.run.execute", start_time=t0, attributes=root_attrs) as root_span:
+        prep_span = harness_tracer().start_span("loom.run.prepare", start_time=t0, attributes={"loom.run_id": ctx.run_id, "openinference.span.kind": "CHAIN"})
         prep_ctx = trace.set_span_in_context(prep_span)
         for mark_name, m_start, m_end in ctx.prepare_marks:
-            record_span(mark_name, m_start, m_end, context=prep_ctx, attributes={"yp.run_id": ctx.run_id})
+            record_span(mark_name, m_start, m_end, context=prep_ctx, attributes={"loom.run_id": ctx.run_id})
         prep_span.end(end_time=t_ready)
         result: AgentRun | None = None
         try:
@@ -594,7 +594,7 @@ async def _execute_attempt(ctx: RunExecutionContext, t0: int, t_ready: int, root
                             return correction
                 return None
 
-            with harness_span("yp.run.restore_context", attributes={"yp.run_id": ctx.run_id}):
+            with harness_span("loom.run.restore_context", attributes={"loom.run_id": ctx.run_id}):
                 prepared = await reconcile_checkpoint(ctx)
             if isinstance(prepared, AgentRun):
                 result = prepared
@@ -638,7 +638,7 @@ async def _execute_attempt(ctx: RunExecutionContext, t0: int, t_ready: int, root
             return result
         finally:
             if result is not None:
-                root_span.set_attribute("yp.run.state", str(result.state))
+                root_span.set_attribute("loom.run.state", str(result.state))
             if isinstance(ctx.resolve_tools, RunSessionCloseAware):
                 with suppress(Exception):
                     await ctx.resolve_tools.close_run(ctx.run_id)

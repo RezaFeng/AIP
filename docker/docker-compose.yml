@@ -1,4 +1,4 @@
-name: ${COMPOSE_PROJECT_NAME:-y-point}
+name: ${COMPOSE_PROJECT_NAME:-loom}
 
 # 标准 Docker Compose 部署（配合仓库根目录 .env 直接启动）：
 #   cp .env.example .env
@@ -12,38 +12,38 @@ name: ${COMPOSE_PROJECT_NAME:-y-point}
 x-logging: &logging
   driver: local
   options:
-    max-size: "${YPOINT_LOG_MAX_SIZE:-20m}"
-    max-file: "${YPOINT_LOG_MAX_FILES:-5}"
+    max-size: "${LOOM_LOG_MAX_SIZE:-20m}"
+    max-file: "${LOOM_LOG_MAX_FILES:-5}"
     compress: "true"
 
 x-server: &server
-  image: ${YPOINT_SERVER_IMAGE:-y-point-server:local}
+  image: ${LOOM_SERVER_IMAGE:-loom-server:local}
   build:
     context: ..
     dockerfile: docker/Dockerfile
   init: true
-  user: "${YPOINT_UID:-10001}:${YPOINT_GID:-10001}"
+  user: "${LOOM_UID:-10001}:${LOOM_GID:-10001}"
   env_file:
     - path: ../.env
       required: false
   environment:
-    POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
-    POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
-    REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
-    REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
+    POSTGRESQL_HOSTNAME: ${LOOM_DOCKER_DB_HOST:-db}
+    POSTGRESQL_PORT: ${LOOM_DOCKER_DB_PORT:-5432}
+    REDIS_HOST: ${LOOM_DOCKER_REDIS_HOST:-redis}
+    REDIS_PORT: ${LOOM_DOCKER_REDIS_PORT:-6379}
     ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
     WORKER_LOG_STDOUT: "true"
-    SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
-    SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+    SANDBOX_STORAGE_DIR: /var/cache/loom-sandbox
+    SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-loom-skill-cache}
   # 仅挂载跨副本有意共享的持久化资产卷；/tmp 运行与健康命名空间由各服务以独立 tmpfs 隔离
   volumes:
-    - skill-cache:/var/cache/y-point-sandbox
+    - skill-cache:/var/cache/loom-sandbox
   read_only: true
   cap_drop: [ ALL ]
   security_opt: [ no-new-privileges:true ]
   pids_limit: 256
-  mem_limit: ${YPOINT_SERVER_MEMORY:-2g}
-  cpus: ${YPOINT_SERVER_CPUS:-2.0}
+  mem_limit: ${LOOM_SERVER_MEMORY:-2g}
+  cpus: ${LOOM_SERVER_CPUS:-2.0}
   stop_grace_period: 90s
   extra_hosts:
     - "host.docker.internal:host-gateway"
@@ -52,16 +52,16 @@ x-server: &server
 
 services:
   db:
-    image: ${YPOINT_POSTGRES_IMAGE:-pgvector/pgvector:pg16}
+    image: ${LOOM_POSTGRES_IMAGE:-pgvector/pgvector:pg16}
     env_file:
       - path: ../.env
         required: false
     ports:
-      - "127.0.0.1:${YPOINT_DB_PORT:-15432}:5432"
+      - "127.0.0.1:${LOOM_DB_PORT:-15432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: [ CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER:-postgres}" -d "$${POSTGRES_DB:-y_point}"' ]
+      test: [ CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER:-postgres}" -d "$${POSTGRES_DB:-loom}"' ]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -69,26 +69,26 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     shm_size: 128m
-    mem_limit: ${YPOINT_DB_MEMORY:-1g}
-    cpus: ${YPOINT_DB_CPUS:-1.0}
+    mem_limit: ${LOOM_DB_MEMORY:-1g}
+    cpus: ${LOOM_DB_CPUS:-1.0}
     logging: *logging
     networks: [ backend ]
 
   redis:
-    image: ${YPOINT_REDIS_IMAGE:-redis:7.4-alpine}
+    image: ${LOOM_REDIS_IMAGE:-redis:7.4-alpine}
     user: redis
     init: true
     env_file:
       - path: ../.env
         required: false
     environment:
-      REDIS_MAXMEMORY: ${YPOINT_REDIS_MAXMEMORY:-256mb}
-    command: [ /bin/sh, /usr/local/bin/y-point-redis-entrypoint.sh ]
+      REDIS_MAXMEMORY: ${LOOM_REDIS_MAXMEMORY:-256mb}
+    command: [ /bin/sh, /usr/local/bin/loom-redis-entrypoint.sh ]
     volumes:
       - redis-data:/data
       - type: bind
         source: ../docker/redis-entrypoint.sh
-        target: /usr/local/bin/y-point-redis-entrypoint.sh
+        target: /usr/local/bin/loom-redis-entrypoint.sh
         read_only: true
         bind:
           create_host_path: false
@@ -106,19 +106,19 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     pids_limit: 64
-    mem_limit: ${YPOINT_REDIS_MEMORY:-512m}
-    cpus: ${YPOINT_REDIS_CPUS:-1.0}
+    mem_limit: ${LOOM_REDIS_MEMORY:-512m}
+    cpus: ${LOOM_REDIS_CPUS:-1.0}
     logging: *logging
     networks: [ backend ]
 
   rustfs:
-    image: ${YPOINT_RUSTFS_IMAGE:-rustfs/rustfs:latest}
+    image: ${LOOM_RUSTFS_IMAGE:-rustfs/rustfs:latest}
     env_file:
       - path: ../.env
         required: false
     ports:
-      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_RUSTFS_PORT:-9000}:9000"
-      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_RUSTFS_CONSOLE_PORT:-9001}:9001"
+      - "${LOOM_BIND_IP:-127.0.0.1}:${LOOM_RUSTFS_PORT:-9000}:9000"
+      - "${LOOM_BIND_IP:-127.0.0.1}:${LOOM_RUSTFS_CONSOLE_PORT:-9001}:9001"
     environment:
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: 0.0.0.0:9000
@@ -137,8 +137,8 @@ services:
     security_opt: [ no-new-privileges:true ]
     restart: unless-stopped
     stop_grace_period: 30s
-    mem_limit: ${YPOINT_RUSTFS_MEMORY:-1g}
-    cpus: ${YPOINT_RUSTFS_CPUS:-1.0}
+    mem_limit: ${LOOM_RUSTFS_MEMORY:-1g}
+    cpus: ${LOOM_RUSTFS_CPUS:-1.0}
     logging: *logging
     networks: [ backend ]
 
@@ -158,12 +158,12 @@ services:
     <<: *server
     command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
     volumes:
-      - skill-cache:/var/cache/y-point-sandbox
+      - skill-cache:/var/cache/loom-sandbox
     # 每容器独立临时目录（非 root 10001:10001 可写，大小有界），避免多副本共享 /tmp 互相覆盖
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=256m,mode=1777
     ports:
-      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8000"
+      - "${LOOM_BIND_IP:-127.0.0.1}:${LOOM_HTTP_PORT:-18080}:8000"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -183,17 +183,17 @@ services:
     <<: *server
     command: [ python, -m, app.worker ]
     environment:
-      POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
-      POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
-      REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
-      REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
+      POSTGRESQL_HOSTNAME: ${LOOM_DOCKER_DB_HOST:-db}
+      POSTGRESQL_PORT: ${LOOM_DOCKER_DB_PORT:-5432}
+      REDIS_HOST: ${LOOM_DOCKER_REDIS_HOST:-redis}
+      REDIS_PORT: ${LOOM_DOCKER_REDIS_PORT:-6379}
       ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
       WORKER_LOG_STDOUT: "true"
-      WORKER_RUNTIME_DIR: /tmp/yp-worker-runtime
-      SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
-      SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+      WORKER_RUNTIME_DIR: /tmp/loom-worker-runtime
+      SANDBOX_STORAGE_DIR: /var/cache/loom-sandbox
+      SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-loom-skill-cache}
     volumes:
-      - skill-cache:/var/cache/y-point-sandbox
+      - skill-cache:/var/cache/loom-sandbox
     # 每 Worker 副本独立 tmpfs：隔离健康文件、就绪标记与临时文件，支持多副本扩容与滚动重启
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
@@ -214,13 +214,13 @@ services:
 
   sandbox:
     profiles: [ "sandbox" ]
-    image: ${YPOINT_OPENSANDBOX_SERVER_IMAGE:-opensandbox/server:release-1.3.0}
+    image: ${LOOM_OPENSANDBOX_SERVER_IMAGE:-opensandbox/server:release-1.3.0}
     init: true
     group_add:
-      - "${YPOINT_DOCKER_GID:-0}"
+      - "${LOOM_DOCKER_GID:-0}"
     volumes:
       - type: bind
-        source: ${YPOINT_DOCKER_SOCKET:-/var/run/docker.sock}
+        source: ${LOOM_DOCKER_SOCKET:-/var/run/docker.sock}
         target: /var/run/docker.sock
         bind:
           create_host_path: false
@@ -233,7 +233,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "127.0.0.1:${YPOINT_SANDBOX_PORT:-18090}:8090"
+      - "127.0.0.1:${LOOM_SANDBOX_PORT:-18090}:8090"
     healthcheck:
       test: [ CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)" ]
       interval: 5s
@@ -242,30 +242,30 @@ services:
       start_period: 10s
     restart: unless-stopped
     stop_grace_period: 30s
-    mem_limit: ${YPOINT_SANDBOX_SERVER_MEMORY:-512m}
-    cpus: ${YPOINT_SANDBOX_SERVER_CPUS:-1.0}
+    mem_limit: ${LOOM_SANDBOX_SERVER_MEMORY:-512m}
+    cpus: ${LOOM_SANDBOX_SERVER_CPUS:-1.0}
     logging: *logging
     networks: [ backend, sandbox_egress ]
 
   phoenix:
     profiles: [ "observability" ]
-    image: ${YPOINT_PHOENIX_IMAGE:-arizephoenix/phoenix:23.2.0}
+    image: ${LOOM_PHOENIX_IMAGE:-arizephoenix/phoenix:23.2.0}
     ports:
-      - "${YPOINT_PHOENIX_BIND_IP:-127.0.0.1}:${YPOINT_PHOENIX_PORT:-6006}:6006"
+      - "${LOOM_PHOENIX_BIND_IP:-127.0.0.1}:${LOOM_PHOENIX_PORT:-6006}:6006"
     environment:
       PHOENIX_WORKING_DIR: /phoenix
     volumes:
       - phoenix-data:/phoenix
     restart: unless-stopped
-    mem_limit: ${YPOINT_PHOENIX_MEMORY:-1g}
-    cpus: ${YPOINT_PHOENIX_CPUS:-1.0}
+    mem_limit: ${LOOM_PHOENIX_MEMORY:-1g}
+    cpus: ${LOOM_PHOENIX_CPUS:-1.0}
     logging: *logging
     networks: [ backend ]
 
 networks:
   backend:
   sandbox_egress:
-    name: ${YPOINT_SANDBOX_NETWORK:-y-point-sandbox}
+    name: ${LOOM_SANDBOX_NETWORK:-loom-sandbox}
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"
@@ -279,5 +279,5 @@ volumes:
   redis-data:
   rustfs-data:
   skill-cache:
-    name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+    name: ${SANDBOX_SKILL_CACHE_VOLUME:-loom-skill-cache}
   phoenix-data:

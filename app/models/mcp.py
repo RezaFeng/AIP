@@ -13,7 +13,7 @@ class McpConnection(CustomBaseModel):
     __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
-            "uq_yp_mcp_connection_tenant_owner_name",
+            "uq_loom_mcp_connection_tenant_owner_name",
             "tenant_id",
             "owner_id",
             "name",
@@ -22,7 +22,7 @@ class McpConnection(CustomBaseModel):
             postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_mcp_connection_platform_owner_name",
+            "uq_loom_mcp_connection_platform_owner_name",
             "owner_id",
             "name",
             unique=True,
@@ -56,7 +56,7 @@ class McpConnectionTool(CustomBaseModel):
     __table_name__ = "mcp_connection_tool"
     __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("connection_id", "remote_name", name="uq_yp_mcp_connection_tool_name"),
+        UniqueConstraint("connection_id", "remote_name", name="uq_loom_mcp_connection_tool_name"),
         {"comment": "MCP 连接同步的工具目录缓存"},
     )
 
@@ -90,7 +90,7 @@ class McpUserCredential(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_mcp_user_credential_tenant_conn_user",
+            "uq_loom_mcp_user_credential_tenant_conn_user",
             "tenant_id",
             "connection_id",
             "user_id",
@@ -116,7 +116,7 @@ class AgentMcpConnection(CustomBaseModel):
     __table_name__ = "agent_mcp_connection"
     __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("agent_id", "connection_id", name="uq_yp_agent_mcp_connection_pair"),
+        UniqueConstraint("agent_id", "connection_id", name="uq_loom_agent_mcp_connection_pair"),
         {"comment": "Agent 绑定的 MCP 连接与工具白名单策略"},
     )
 
@@ -137,7 +137,7 @@ class AgentMcpConnection(CustomBaseModel):
 class RunMcpTool(CustomBaseModel):
     __table_name__ = "run_mcp_tool"
     __table_args__ = (
-        UniqueConstraint("run_id", "connection_id", "remote_name", name="uq_yp_run_mcp_tool_name"),
+        UniqueConstraint("run_id", "connection_id", "remote_name", name="uq_loom_run_mcp_tool_name"),
         {"comment": "单次运行获准使用的 MCP 工具快照"},
     )
 

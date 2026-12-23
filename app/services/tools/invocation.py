@@ -617,10 +617,10 @@ async def _call_slots(
                 r_owner = run.owner_id
         try:
             async with _td.tool_execution_slot(r_owner, run_id, _td.ToolLeaseKind.CALL, timeout_seconds, settings=settings.run):
-                record_span("yp.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"yp.run_id": run_id})
+                record_span("loom.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"loom.run_id": run_id})
                 yield
         except _td.ToolCapacityError as exc:
-            record_span("yp.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"yp.run_id": run_id, "yp.outcome": "capacity_error"})
+            record_span("loom.tool.slot_wait", t_wait_0, time.time_ns(), attributes={"loom.run_id": run_id, "loom.outcome": "capacity_error"})
             msg = "工具并发资源繁忙（排队等待超时），本次调用未发送；请减少单轮并行工具调用数量改为串行执行，或稍后重试。"
             raise ModelRetry(_jerr(_F.RATE_LIMITED.value, msg, retryable=True)) from exc
 
@@ -831,8 +831,8 @@ async def run_governed_tool_call(
                         dref = _dref_for(approved_evidence, call_id, eff_dec)
                         try:
                             with harness_span(
-                                "yp.tool.dispatch",
-                                attributes={"yp.tool.name": tool_name, "yp.tool.call_id": call_id, "yp.tool.action_id": existing.id},
+                                "loom.tool.dispatch",
+                                attributes={"loom.tool.name": tool_name, "loom.tool.call_id": call_id, "loom.tool.action_id": existing.id},
                             ):
                                 await acquire_action_dispatch(db, existing.id, attempt=cand_att, auth_ref=dref)
                             dispatched_att = cand_att
@@ -874,12 +874,12 @@ async def run_governed_tool_call(
             try:
                 async with sessions.begin() as db:
                     with harness_span(
-                        "yp.tool.settle",
+                        "loom.tool.settle",
                         attributes={
-                            "yp.tool.name": call.tool_name,
-                            "yp.tool.call_id": call.tool_call_id,
-                            "yp.tool.action_id": action_id,
-                            "yp.tool.outcome": str(out),
+                            "loom.tool.name": call.tool_name,
+                            "loom.tool.call_id": call.tool_call_id,
+                            "loom.tool.action_id": action_id,
+                            "loom.tool.outcome": str(out),
                         },
                     ):
                         return (
@@ -923,8 +923,8 @@ async def run_governed_tool_call(
             with bind_tool_context(ctx):
                 outer_to = call_timeout + 10 if (spec is not None and spec.definition.timeout_cap is not None) else call_timeout
                 with harness_span(
-                    "yp.tool.run",
-                    attributes={"yp.tool.name": tool_name, "yp.tool.call_id": call_id, "yp.tool.action_id": action_id},
+                    "loom.tool.run",
+                    attributes={"loom.tool.name": tool_name, "loom.tool.call_id": call_id, "loom.tool.action_id": action_id},
                 ):
                     raw_output = await asyncio.wait_for(handler(args_dict), timeout=outer_to)
         except (CallDeferred, ApprovalRequired) as deferred_exc:

@@ -66,13 +66,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
-COPY sandbox/yp_fs.py /opt/code-sandbox/yp_fs.py
+COPY sandbox/loom_fs.py /opt/code-sandbox/loom_fs.py
 
 # OpenSandbox execd 以容器运行用户 10001:10001 运行，/input 与 /skills 默认收紧为只读 0555（水合阶段按需解封并立即复封，配合容器内摘要校验防跨轮污染）；
 # 同时移除 /usr/bin/ping 的文件 capability（cap_net_raw+ep），避免在 cap_drop=NET_RAW + no_new_privileges 下触发 execve EPERM，
 # 使其通过容器默认 net.ipv4.ping_group_range 走非特权 ICMP socket。
-RUN groupadd --gid 10001 ypoint && \
-    useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
+RUN groupadd --gid 10001 loom && \
+    useradd --uid 10001 --gid 10001 --no-create-home loom && \
     python -c "import os; os.removexattr('/usr/bin/ping', 'security.capability')" && \
     mkdir -p /workspace /input /skills && \
     chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
@@ -88,7 +88,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
     PYTHONPATH=/opt/code-sandbox
 
-ARG YPOINT_DEPS_HASH=""
-LABEL io.ypoint.deps.sha256="${YPOINT_DEPS_HASH}"
+ARG LOOM_DEPS_HASH=""
+LABEL io.loom.deps.sha256="${LOOM_DEPS_HASH}"
 WORKDIR /workspace
 USER 10001:10001

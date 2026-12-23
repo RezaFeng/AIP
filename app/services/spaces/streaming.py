@@ -28,7 +28,7 @@ _PASSTHROUGH_EVENTS = frozenset(
 
 
 def space_stream_key(space_id: str) -> str:
-    return f"ypoint:space_stream:{space_id}"
+    return f"loom:space_stream:{space_id}"
 
 
 async def publish_space_event(space_id: str, event_type: str, *, seq: int | None = None, payload: dict[str, Any] | None = None) -> str:

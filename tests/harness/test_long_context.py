@@ -358,7 +358,7 @@ async def test_provider_context_overflow_maps_to_context_window_exceeded(tmp_pat
         await engine.dispose()
 
 
-@pytest.mark.skipif(os.environ.get("YPOINT_TEST_OLLAMA_M4_LONG") != "1", reason="需显式启用真实长会话验收")
+@pytest.mark.skipif(os.environ.get("LOOM_TEST_OLLAMA_M4_LONG") != "1", reason="需显式启用真实长会话验收")
 @pytest.mark.e2e
 @pytest.mark.anyio
 async def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
@@ -559,7 +559,7 @@ async def test_engine_routes_sandbox_run_attachments_to_pointer_only_in_personal
     tmp_path: Path,
 ) -> None:
     """个人与群聊运行在解析出沙箱工具后，发给模型的首轮消息仅包含 /input 路径清单而不包含全量 Excel 文本。"""
-    art_settings = ArtifactStorageSettings(s3_bucket="y-point")
+    art_settings = ArtifactStorageSettings(s3_bucket="loom")
     settings = AppSettings(artifact=art_settings)
     xlsx_art = await save_test_upload(_build_large_xlsx_bytes(80), 1, filename="ice_lines.xlsx", settings=art_settings)
 

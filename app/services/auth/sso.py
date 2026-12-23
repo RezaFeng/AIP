@@ -41,7 +41,7 @@ from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 
 _PLAT_KEY, _PLAT_SEC_HDR = "platform_4a", "platform_4a_client_secret"
-_STATE_TTL, _STATE_PREFIX, _STATE_TIMEOUT = 600, "ypoint:sso:state:", 2.0
+_STATE_TTL, _STATE_PREFIX, _STATE_TIMEOUT = 600, "loom:sso:state:", 2.0
 _UNAME_RE = re.compile(r"[^a-z0-9_]+")
 _SENSITIVE_CLAIMS = frozenset({"access_token", "refresh_token", "id_token", "password", "secret", "client_secret"})
 _EI, _TM = ExternalIdentity, TenantMember

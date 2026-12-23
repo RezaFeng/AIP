@@ -245,7 +245,7 @@ async def test_stage4c_same_timestamp_cancel_epoch_subtree_cancel_and_handoff_tr
 async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_multi_waiter() -> None:
     """PG 16 双连接交错验证：最后两子并发终态仅唤醒一次、取消与迟到投递、转交与旧父恢复、多等待者与租约接管。"""
     register_delegation_plugins()
-    db_name = f"yp_stage4c_{uuid4().hex[:10]}"
+    db_name = f"loom_stage4c_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 16 双连接交错验证")

@@ -23,7 +23,7 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class CollabSpace(CustomBaseModel):
     __table_name__ = "collab_space"
     __table_args__ = (
-        Index("ix_yp_collab_space_owner_archived", "owner_id", "is_deleted", "archived", "update_time"),
+        Index("ix_loom_collab_space_owner_archived", "owner_id", "is_deleted", "archived", "update_time"),
         {
             "comment": "多人多智能体协作空间表",
         },
@@ -133,10 +133,10 @@ class CollabSpace(CustomBaseModel):
 class CollabSpaceMember(CustomBaseModel):
     __table_name__ = "collab_space_member"
     __table_args__ = (
-        UniqueConstraint("space_id", "user_id", name="uq_yp_collab_space_member_pair"),
-        Index("ix_yp_collab_space_member_user_active", "user_id", "removed_at", "space_id"),
+        UniqueConstraint("space_id", "user_id", name="uq_loom_collab_space_member_pair"),
+        Index("ix_loom_collab_space_member_user_active", "user_id", "removed_at", "space_id"),
         Index(
-            "uq_yp_collab_space_single_active_owner",
+            "uq_loom_collab_space_single_active_owner",
             "space_id",
             unique=True,
             sqlite_where=text("role = 'owner' AND removed_at IS NULL AND is_deleted = 0"),
@@ -178,7 +178,7 @@ class CollabSpaceMember(CustomBaseModel):
 class CollabSpaceAgent(CustomBaseModel):
     __table_name__ = "collab_space_agent"
     __table_args__ = (
-        UniqueConstraint("space_id", "agent_id", name="uq_yp_collab_space_agent_pair"),
+        UniqueConstraint("space_id", "agent_id", name="uq_loom_collab_space_agent_pair"),
         {
             "comment": "协作空间入驻智能体与单员权限配置表",
         },
@@ -217,10 +217,10 @@ class CollabSpaceAgent(CustomBaseModel):
 class CollabMessage(CustomBaseModel):
     __table_name__ = "collab_message"
     __table_args__ = (
-        UniqueConstraint("space_id", "seq", name="uq_yp_collab_message_space_seq"),
-        Index("ix_yp_collab_message_space_seq", "space_id", "is_deleted", "seq"),
+        UniqueConstraint("space_id", "seq", name="uq_loom_collab_message_space_seq"),
+        Index("ix_loom_collab_message_space_seq", "space_id", "is_deleted", "seq"),
         Index(
-            "uq_yp_collab_message_idem",
+            "uq_loom_collab_message_idem",
             "space_id",
             "sender_user_id",
             "idempotency_key",
@@ -229,7 +229,7 @@ class CollabMessage(CustomBaseModel):
             postgresql_where=text("idempotency_key IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "ix_yp_collab_message_routing_due",
+            "ix_loom_collab_message_routing_due",
             "routing_due_at",
             "seq",
             sqlite_where=text("routing_state IN ('pending', 'claimed') AND is_deleted = 0"),
@@ -306,9 +306,9 @@ class CollabMessage(CustomBaseModel):
 class CollabFile(CustomBaseModel):
     __table_name__ = "collab_file"
     __table_args__ = (
-        UniqueConstraint("space_id", "artifact_id", name="uq_yp_collab_file_space_artifact"),
-        Index("ix_yp_collab_file_space_name_ver", "space_id", "filename", "version_no"),
-        Index("ix_yp_collab_file_space_latest", "space_id", "is_latest", "removed_at", "is_deleted"),
+        UniqueConstraint("space_id", "artifact_id", name="uq_loom_collab_file_space_artifact"),
+        Index("ix_loom_collab_file_space_name_ver", "space_id", "filename", "version_no"),
+        Index("ix_loom_collab_file_space_latest", "space_id", "is_latest", "removed_at", "is_deleted"),
         {
             "comment": "协作空间群文件与版本演化记录表",
         },

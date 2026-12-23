@@ -757,7 +757,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
     fake_s3: Any,
 ) -> None:
     """[P2-8] finalize_run 取消即作废 PENDING 产物（detach_interrupted_run 静默转后台已下线）。"""
-    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-2-art", s3_prefix="y-point/artifacts/")
+    art_settings = ArtifactStorageSettings(s3_bucket="test-p1-2-art", s3_prefix="loom/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     settings = AppSettings(artifact=art_settings)
 

@@ -79,10 +79,10 @@ class ModelResilienceRegistry:
             await self._limiter.release(lease, redis_factory=lambda: get_redis_pool())
 
     async def acquire_concurrency_slot(self, provider_id: int, *, max_concurrency: int | None = None, **kw: Any) -> str | None:
-        return await self.acquire_slot(f"ypoint:provider:conc:{provider_id}", max_concurrency, **kw)
+        return await self.acquire_slot(f"loom:provider:conc:{provider_id}", max_concurrency, **kw)
 
     async def release_concurrency_slot(self, provider_id: int, slot_token: str | None = None) -> None:
-        await self.release_slot(f"ypoint:provider:conc:{provider_id}", slot_token)
+        await self.release_slot(f"loom:provider:conc:{provider_id}", slot_token)
 
     async def _redis(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         try:
@@ -93,7 +93,7 @@ class ModelResilienceRegistry:
     async def sync_cooldowns_from_redis(self, model_ids: Sequence[int]) -> None:
         if not (uids := list(dict.fromkeys(int(m) for m in model_ids if int(m) > 0))):
             return
-        vals, now_ep, now_mo = await self._redis(lambda r: r.mget([f"ypoint:model:cooldown:{m}" for m in uids])), time.time(), time.monotonic()
+        vals, now_ep, now_mo = await self._redis(lambda r: r.mget([f"loom:model:cooldown:{m}" for m in uids])), time.time(), time.monotonic()
         for mid, raw in zip(uids, vals or ()):
             with suppress(ValueError, TypeError):
                 s_str, u_str = (raw.decode() if isinstance(raw, bytes) else str(raw)).split(":", 1) if raw else ("", "")
@@ -127,7 +127,7 @@ class ModelResilienceRegistry:
         had = st.blocked_until > 0 or st.consecutive_failures > 0
         st.blocked_until, st.pre_probe_blocked_until, st.last_status, st.consecutive_failures, st.probe_in_flight = 0.0, 0.0, None, 0, False
         if had:
-            await self._redis(lambda r: r.delete(f"ypoint:model:cooldown:{model_id}"))
+            await self._redis(lambda r: r.delete(f"loom:model:cooldown:{model_id}"))
 
     async def record_failure(
         self, model_id: int, *, status_code: int | None = None, retry_after: float = 0.0, is_connection_or_timeout: bool = False, is_probe: bool = False
@@ -147,7 +147,7 @@ class ModelResilienceRegistry:
         if (tgt := time.monotonic() + bnd) > st.blocked_until:
             st.blocked_until, st.last_status = tgt, int(status_code)
         ttl = max(1, int(math.ceil(bnd)))
-        await self._redis(lambda r: r.setex(f"ypoint:model:cooldown:{model_id}", ttl, f"{int(status_code)}:{time.time() + ttl:.3f}"))
+        await self._redis(lambda r: r.setex(f"loom:model:cooldown:{model_id}", ttl, f"{int(status_code)}:{time.time() + ttl:.3f}"))
 
 
 _REGISTRY = ModelResilienceRegistry()
@@ -182,16 +182,16 @@ async def guarded_target_slot(
     tenant_max_concurrency: int | None = None,
 ) -> AsyncGenerator[TargetSlotGuard, None]:
     is_probe = await _REGISTRY.check_circuit(model_id, sync_redis=sync_redis)
-    tk, pk = (f"ypoint:tenant:{int(tenant_id)}:conc" if tenant_id is not None else ""), f"ypoint:provider:conc:{provider_id}"
+    tk, pk = (f"loom:tenant:{int(tenant_id)}:conc" if tenant_id is not None else ""), f"loom:provider:conc:{provider_id}"
     kw, guard = {"wait_timeout_seconds": wait_timeout_seconds, "lease_ttl_seconds": lease_ttl_seconds}, TargetSlotGuard(is_probe, None)
     try:
-        with harness_span("yp.model.capacity", attributes={"yp.provider.id": provider_id, "yp.model.id": model_id}) as span:
+        with harness_span("loom.model.capacity", attributes={"loom.provider.id": provider_id, "loom.model.id": model_id}) as span:
             started = time.perf_counter()
             try:
                 guard.tenant_slot_token = await _REGISTRY.acquire_slot(tk, tenant_max_concurrency, **kw) if tk else None
                 guard.slot_token = await _REGISTRY.acquire_slot(pk, max_concurrency, **kw)
             finally:
-                span.set_attribute("yp.model.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
+                span.set_attribute("loom.model.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
         yield guard
     finally:
         if not guard.succeeded and guard.is_probe:
@@ -260,7 +260,7 @@ async def invoke_with_provider_retry(
     attempt, loop, retry_until = 1, asyncio.get_running_loop(), asyncio.get_running_loop().time() + MODEL_RETRY_WINDOW_SECONDS
     while True:
         to, received = asyncio.timeout_at(retry_until if attempt > 1 else None), list[bool]()
-        span = harness_tracer().start_span("yp.model.attempt", attributes={"yp.model.operation": str(operation), "yp.model.attempt": attempt})
+        span = harness_tracer().start_span("loom.model.attempt", attributes={"loom.model.operation": str(operation), "loom.model.attempt": attempt})
         span_ended = False
         try:
             async with to:
@@ -268,11 +268,11 @@ async def invoke_with_provider_retry(
                     async with sessions.begin() as db:
                         await on_attempt_start(db, operation)
                 res = await invoke(lambda: received.append(True))
-                span.set_attribute("yp.outcome", "ok")
+                span.set_attribute("loom.outcome", "ok")
                 return res
         except Exception as exc:
-            span.set_attribute("yp.outcome", "error")
-            span.set_attribute("yp.error.type", type(exc).__name__)
+            span.set_attribute("loom.outcome", "error")
+            span.set_attribute("loom.error.type", type(exc).__name__)
             if isinstance(exc, TimeoutError) and to.expired():
                 raise D.ModelRetryWindowExpired("模型重试窗口已到期") from exc
             if (fault := None if received else model_retry_hint(exc)) is None:
@@ -281,8 +281,8 @@ async def invoke_with_provider_retry(
             delay, now = max(fault[0], uniform(cap / 2, cap)), loop.time()
             if not (attempt <= max_retries and now + delay < retry_until and (deadline is None or fault[0] == 0 or now + delay < deadline)):
                 raise
-            span.set_attribute("yp.model.backoff_s", round(delay, 3))
-            span.set_attribute("yp.model.retrying", True)
+            span.set_attribute("loom.model.backoff_s", round(delay, 3))
+            span.set_attribute("loom.model.retrying", True)
             span.end()
             span_ended = True
             logger.warning("模型响应前发生短暂故障 {} retry={} delay={:.3f} err={}", log_context, attempt, delay, type(exc).__name__)

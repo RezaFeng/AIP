@@ -78,7 +78,7 @@ def test_parse_sandbox_virtual_path_enforces_root_boundaries() -> None:
         with pytest.raises(PermissionError):
             parse_sandbox_virtual_path(forbidden)
 
-    for invalid in ("/workspace/.yp-meta", "/input/sub/a.txt", "/input/.hidden", "/skills/demo/.secret"):
+    for invalid in ("/workspace/.loom-meta", "/input/sub/a.txt", "/input/.hidden", "/skills/demo/.secret"):
         with pytest.raises(ValueError):
             parse_sandbox_virtual_path(invalid)
 
@@ -251,7 +251,7 @@ def test_normalize_workspace_input_and_skill_relpaths() -> None:
     assert normalize_skill_relpath("/skills/demo/SKILL.md") == "demo/SKILL.md"
     assert normalize_skill_relpath("/skills", allow_root=True) == ""
 
-    for bad in ("", ".", "/workspace", "../escape", "a/../b", "/etc/passwd", ".yp-meta", "sub/.yp-hidden", "a\\b", "a\x00b"):
+    for bad in ("", ".", "/workspace", "../escape", "a/../b", "/etc/passwd", ".loom-meta", "sub/.loom-hidden", "a\\b", "a\x00b"):
         with pytest.raises(ValueError):
             normalize_workspace_relpath(bad)
     for bad_in in ("", "/input", "../x", "sub/a.txt", ".hidden"):

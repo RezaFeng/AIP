@@ -49,13 +49,13 @@ _SHARED_BACKEND: tuple[ComputeBackend | None, tuple[object, ...] | None, list[Co
 LEASE_RENEW_THROTTLE_SECONDS, _LOCK_TTL, _LOCK_WAIT, _HIB_WAIT, _HIB_STALE = 60.0, 120, 20.0, 30.0, 300
 _UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 _LIVE, _GONE = (_LS.ACTIVE, _LS.HIBERNATING), ("hibernated", "destroyed")
-_RKEYS = ("y_point_pool", "y_point_deployment", "y_point_tenant", "y_point_lease_id", "y_point_generation", "y_point_marker")
+_RKEYS = ("loom_pool", "loom_deployment", "loom_tenant", "loom_lease_id", "loom_generation", "loom_marker")
 register_sandbox_skill_mount_loader = _SANDBOX_SKILL_MOUNT_LOADER.set
 register_referenced_skill_hash_loader = _REFERENCED_SKILL_HASH_LOADER.set
 
 
 def _new_snapshot_temp_path() -> Path:
-    with tempfile.NamedTemporaryFile(prefix="yp-snap-", suffix=".tar.gz", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(prefix="loom-snap-", suffix=".tar.gz", delete=False) as tmp:
         return Path(tmp.name)
 
 
@@ -429,7 +429,7 @@ class SandboxSessionManager:
         self._scope_locks[scope_key] = (lock := lock or asyncio.Lock(), refs + 1)
         try:
             async with lock:
-                rc, rkey, rtok, acq, dl = None, f"yp:lock:sandbox:{scope_key}", uuid4().hex, False, time.monotonic() + _LOCK_WAIT
+                rc, rkey, rtok, acq, dl = None, f"loom:lock:sandbox:{scope_key}", uuid4().hex, False, time.monotonic() + _LOCK_WAIT
                 with suppress(Exception):
                     rc = await get_redis_pool()
                 while rc is not None and not acq:

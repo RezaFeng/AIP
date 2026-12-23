@@ -57,7 +57,7 @@ from app.services.auth.hooks import audit
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 
-_BOOTSTRAP_LOCK = "y_point:auth:bootstrap_first_admin"
+_BOOTSTRAP_LOCK = "loom:auth:bootstrap_first_admin"
 _TM, _AS, _AA, _AT, _BT = TenantMember, AuthSession, AuthAttempt, ACCESS_TOKEN_SECONDS, BROWSER_ACCESS_TOKEN_SECONDS
 
 

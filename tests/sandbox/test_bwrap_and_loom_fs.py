@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""验证本地 bwrap 隔离后端与容器内安全文件助手 sandbox/yp_fs.py。"""
+"""验证本地 bwrap 隔离后端与容器内安全文件助手 sandbox/loom_fs.py。"""
 
 import asyncio
 import io
@@ -174,9 +174,9 @@ async def test_bwrap_parallel_exec_python_calls_do_not_race(tmp_path: Path) -> N
         await backend.aclose()
 
 
-def test_yp_fs_helper_blocks_symlinks_enforces_quota_and_handles_tar(tmp_path: Path) -> None:
-    """容器内安全文件助手 sandbox/yp_fs.py 拒绝符号链接读写删移，并校验配额与 tar 往返。"""
-    helper = REPO_ROOT / "sandbox" / "yp_fs.py"
+def test_loom_fs_helper_blocks_symlinks_enforces_quota_and_handles_tar(tmp_path: Path) -> None:
+    """容器内安全文件助手 sandbox/loom_fs.py 拒绝符号链接读写删移，并校验配额与 tar 往返。"""
+    helper = REPO_ROOT / "sandbox" / "loom_fs.py"
     ws = tmp_path / "workspace"
     inp = tmp_path / "input"
     skills = tmp_path / "skills"
@@ -197,9 +197,9 @@ def test_yp_fs_helper_blocks_symlinks_enforces_quota_and_handles_tar(tmp_path: P
             env={
                 **os.environ,
                 "PYTHONPATH": str(REPO_ROOT / "app" / "services" / "sandbox"),
-                "YP_WORKSPACE_ROOT": str(ws),
-                "YP_INPUT_ROOT": str(inp),
-                "YP_SKILLS_ROOT": str(skills),
+                "LOOM_WORKSPACE_ROOT": str(ws),
+                "LOOM_INPUT_ROOT": str(inp),
+                "LOOM_SKILLS_ROOT": str(skills),
             },
         )
         return json.loads(proc.stdout)
@@ -230,15 +230,15 @@ def test_yp_fs_helper_blocks_symlinks_enforces_quota_and_handles_tar(tmp_path: P
 
 
 def test_validate_sandbox_relpath_ssot_rejects_nested_internal_and_prefixed_paths() -> None:
-    """validate_sandbox_relpath 拒绝任意层级 .yp-* 与绝对前缀路径。"""
+    """validate_sandbox_relpath 拒绝任意层级 .loom-* 与绝对前缀路径。"""
     assert validate_sandbox_relpath("drafts/a.md") == "drafts/a.md"
-    for bad in ("sub/.yp-meta", ".yp-hidden", "/workspace/a.md", "../escape"):
+    for bad in ("sub/.loom-meta", ".loom-hidden", "/workspace/a.md", "../escape"):
         with pytest.raises(ValueError):
             validate_sandbox_relpath(bad)
 
 
-def test_tar_extract_and_yp_fs_preserve_hidden_files_and_reject_absolute_or_internal(tmp_path: Path) -> None:
-    """tar 恢复精确剥离 ./ 前缀：保留 .env，拒绝 /etc/passwd 与 .yp-internal，且支持 copy_read/write_ro/YP_OUT_FILE。"""
+def test_tar_extract_and_loom_fs_preserve_hidden_files_and_reject_absolute_or_internal(tmp_path: Path) -> None:
+    """tar 恢复精确剥离 ./ 前缀：保留 .env，拒绝 /etc/passwd 与 .loom-internal，且支持 copy_read/write_ro/LOOM_OUT_FILE。"""
 
     def _make_tar(entries: list[tuple[str, bytes]]) -> bytes:
         buf = io.BytesIO()
@@ -252,11 +252,11 @@ def test_tar_extract_and_yp_fs_preserve_hidden_files_and_reject_absolute_or_inte
     ok_tar = _make_tar([("./.env", b"KEY=1\n"), ("./notes/a.txt", b"hi")])
     assert extract_safe_tar_gz(ok_tar) == {".env": b"KEY=1\n", "notes/a.txt": b"hi"}
 
-    for bad_name in ("/etc/passwd", "./.yp-internal", ".yp-meta", "../escape"):
+    for bad_name in ("/etc/passwd", "./.loom-internal", ".loom-meta", "../escape"):
         with pytest.raises(ValueError):
             extract_safe_tar_gz(_make_tar([(bad_name, b"x")]))
 
-    helper = REPO_ROOT / "sandbox" / "yp_fs.py"
+    helper = REPO_ROOT / "sandbox" / "loom_fs.py"
     ws = tmp_path / "ws"
     inp = tmp_path / "inp"
     skills = tmp_path / "skills"
@@ -273,10 +273,10 @@ def test_tar_extract_and_yp_fs_preserve_hidden_files_and_reject_absolute_or_inte
             env={
                 **os.environ,
                 "PYTHONPATH": str(REPO_ROOT / "app" / "services" / "sandbox"),
-                "YP_WORKSPACE_ROOT": str(ws),
-                "YP_INPUT_ROOT": str(inp),
-                "YP_SKILLS_ROOT": str(skills),
-                "YP_OUT_FILE": str(out_file),
+                "LOOM_WORKSPACE_ROOT": str(ws),
+                "LOOM_INPUT_ROOT": str(inp),
+                "LOOM_SKILLS_ROOT": str(skills),
+                "LOOM_OUT_FILE": str(out_file),
             },
         )
         return json.loads(out_file.read_text(encoding="utf-8"))
@@ -386,7 +386,7 @@ async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path) -> 
         with pytest.raises(ValueError):
             await store2.import_snapshot_tar_from_file(sym_tar)
 
-        for bad_name in ("/etc/passwd", "../escape.txt", ".yp-internal"):
+        for bad_name in ("/etc/passwd", "../escape.txt", ".loom-internal"):
             bad_tar = tmp_path / f"bad-{abs(hash(bad_name))}.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
                 info = tarfile.TarInfo(name=bad_name)
@@ -402,7 +402,7 @@ async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path) -> 
             await store1.export_snapshot_tar_to_file(tmp_path / "too-big.tar.gz")
         with pytest.raises(ValueError):
             await store2.import_snapshot_tar_from_file(export_file)
-        assert not list(store2.workspace_dir.rglob(".yp-tmp-*"))
+        assert not list(store2.workspace_dir.rglob(".loom-tmp-*"))
 
         store1._max_workspace_bytes = 1024**3
         store2._max_workspace_bytes = 1024**3

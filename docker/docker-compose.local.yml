@@ -7,7 +7,7 @@ x-local-server: &local-server
     dockerfile: docker/Dockerfile
     target: runtime-base
     args:
-      YPOINT_DEPS_HASH: ${YPOINT_SERVER_DEPS_HASH:-}
+      LOOM_DEPS_HASH: ${LOOM_SERVER_DEPS_HASH:-}
   volumes:
     - type: bind
       source: ../app

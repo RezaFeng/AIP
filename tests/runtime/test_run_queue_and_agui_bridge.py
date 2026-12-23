@@ -71,7 +71,7 @@ async def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> N
 
     def _before_exec(_conn, _cursor, statement, parameters, _context, _executemany):
         upper = statement.lstrip().upper()
-        if upper.startswith("SELECT") and "FROM yp_agent_run" in statement and "EXPLAIN" not in upper:
+        if upper.startswith("SELECT") and "FROM loom_agent_run" in statement and "EXPLAIN" not in upper:
             captured.append((statement, parameters))
 
     try:
@@ -89,7 +89,7 @@ async def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> N
                     continue
                 plan_rows = (await connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}", params)).all()
                 details = " | ".join(str(row[-1]) for row in plan_rows)
-                assert "ix_yp_agent_run_state_created_id" in details, details
+                assert "ix_loom_agent_run_state_created_id" in details, details
                 assert "USE TEMP B-TREE FOR ORDER BY" not in details, details
     finally:
         await engine.dispose()

@@ -63,7 +63,7 @@ class MemoryScope(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_memory_scope_subject",
+            "uq_loom_memory_scope_subject",
             "tenant_id",
             "kind",
             "subject_key",
@@ -72,7 +72,7 @@ class MemoryScope(CustomBaseModel):
             postgresql_where=text("agent_id IS NULL"),
         ),
         Index(
-            "uq_yp_memory_scope_subject_agent",
+            "uq_loom_memory_scope_subject_agent",
             "tenant_id",
             "kind",
             "subject_key",
@@ -99,10 +99,10 @@ class MemoryItem(CustomBaseModel):
     __table_name__ = "memory_item"
     __tenant_scope__ = "strict"
     __table_args__ = (
-        Index("ix_yp_memory_item_scope_state", "tenant_id", "scope_id", "state", "pinned"),
-        Index("ix_yp_memory_item_target", "tenant_id", "target_item_id", "state"),
+        Index("ix_loom_memory_item_scope_state", "tenant_id", "scope_id", "state", "pinned"),
+        Index("ix_loom_memory_item_target", "tenant_id", "target_item_id", "state"),
         Index(
-            "uq_yp_memory_item_operation",
+            "uq_loom_memory_item_operation",
             "tenant_id",
             "scope_id",
             "operation_key",
@@ -111,7 +111,7 @@ class MemoryItem(CustomBaseModel):
             postgresql_where=text("operation_key IS NOT NULL"),
         ),
         Index(
-            "uq_yp_memory_item_active_pref",
+            "uq_loom_memory_item_active_pref",
             "tenant_id",
             "scope_id",
             "pref_key",
@@ -182,9 +182,9 @@ class MemoryEvidence(CustomBaseModel):
     __table_name__ = "memory_evidence"
     __tenant_scope__ = "strict"
     __table_args__ = (
-        Index("ix_yp_memory_evidence_source", "tenant_id", "source_type", "source_id"),
-        Index("ix_yp_memory_evidence_item", "tenant_id", "item_id"),
-        Index("ix_yp_memory_evidence_suppressed", "tenant_id", "scope_id", "suppressed"),
+        Index("ix_loom_memory_evidence_source", "tenant_id", "source_type", "source_id"),
+        Index("ix_loom_memory_evidence_item", "tenant_id", "item_id"),
+        Index("ix_loom_memory_evidence_suppressed", "tenant_id", "scope_id", "suppressed"),
         {"comment": "记忆证据与来源抑制墓碑表"},
     )
 
@@ -217,14 +217,14 @@ class MemoryJob(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "ix_yp_memory_job_due",
+            "ix_loom_memory_job_due",
             "kind",
             "due_at",
             "id",
             sqlite_where=_ACTIVE_JOB_WHERE,
             postgresql_where=_ACTIVE_JOB_WHERE,
         ),
-        Index("uq_yp_memory_job_dedupe", "tenant_id", "dedupe_key", unique=True),
+        Index("uq_loom_memory_job_dedupe", "tenant_id", "dedupe_key", unique=True),
         {"comment": "记忆后台任务表（同事务入队，短事务租约领取）"},
     )
 

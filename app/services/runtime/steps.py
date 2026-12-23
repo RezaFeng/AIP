@@ -234,7 +234,7 @@ async def commit_run_step(
     reasoning_tokens_delta: int = 0,
     rollup_root_usage: bool = True,
 ) -> int:
-    with harness_span("yp.step.commit", attributes={"yp.run_id": attempt.run_id, "yp.step.snapshot_id": snapshot_id}):
+    with harness_span("loom.step.commit", attributes={"loom.run_id": attempt.run_id, "loom.step.snapshot_id": snapshot_id}):
         if not snapshot_id or not attempt.token:
             raise RunConflictError("运行执行世代围栏或检查点无效")
         run = await db.scalar(
@@ -376,8 +376,13 @@ async def save_step_snapshot(
     tenant_id: int | None = None,
 ) -> RunStepSnapshot:
     with harness_span(
-        "yp.step.snapshot",
-        attributes={"yp.run_id": run_id, "yp.step.node_name": node_name, "yp.step.index": int(step_index), "yp.step.message_count": len(state.messages)},
+        "loom.step.snapshot",
+        attributes={
+            "loom.run_id": run_id,
+            "loom.step.node_name": node_name,
+            "loom.step.index": int(step_index),
+            "loom.step.message_count": len(state.messages),
+        },
     ) as span:
         return await _save_step_snapshot_inner(
             db,
@@ -507,14 +512,14 @@ async def _save_step_snapshot_inner(
         cached[id(state.messages[index])] = (deserialize_messages(pending[digest])[0], refs[index])
     span.set_attributes(
         {
-            "yp.snapshot.cache_hits": len(refs) - len(missing),
-            "yp.snapshot.cache_misses": len(missing),
-            "yp.snapshot.new_chunks": new_chunks,
-            "yp.snapshot.reused_refs": len(refs) - new_chunks,
-            "yp.snapshot.new_chunk_bytes": new_bytes,
-            "yp.snapshot.lookup_ms": lookup_seconds * 1000,
-            "yp.snapshot.serialization_ms": serialization_ms,
-            "yp.snapshot.lock_ms": lock_ms,
+            "loom.snapshot.cache_hits": len(refs) - len(missing),
+            "loom.snapshot.cache_misses": len(missing),
+            "loom.snapshot.new_chunks": new_chunks,
+            "loom.snapshot.reused_refs": len(refs) - new_chunks,
+            "loom.snapshot.new_chunk_bytes": new_bytes,
+            "loom.snapshot.lookup_ms": lookup_seconds * 1000,
+            "loom.snapshot.serialization_ms": serialization_ms,
+            "loom.snapshot.lock_ms": lock_ms,
         }
     )
     snap = RunStepSnapshot(
@@ -784,7 +789,7 @@ class _TrackedInContextCompaction(InContextCompaction[HarnessDeps]):
     async def _compact(self, ctx: AgentRunContext[HarnessDeps], request: Any) -> Any:
         tok = _IN_CONTEXT_COMPACTION_ACTIVE.set(True)
         try:
-            with harness_span("yp.step.compact", attributes={"yp.run_id": ctx.deps.run_config.run_id}):
+            with harness_span("loom.step.compact", attributes={"loom.run_id": ctx.deps.run_config.run_id}):
                 return await super()._compact(ctx, request)
         finally:
             _IN_CONTEXT_COMPACTION_ACTIVE.reset(tok)
@@ -991,15 +996,15 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         verified = bool(ctx.tool_call_approved and call.tool_call_id in deps.approved_evidence)
         if not is_ctrl:
             with harness_span(
-                "yp.tool.admission",
-                attributes={"yp.tool.name": call.tool_name, "yp.tool.call_id": call.tool_call_id},
+                "loom.tool.admission",
+                attributes={"loom.tool.name": call.tool_name, "loom.tool.call_id": call.tool_call_id},
                 record_exception=False,
                 set_status_on_exception=False,
             ) as adm_span:
                 approval_ids, denied_ids = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
                 if not verified:
                     if call.tool_call_id in denied_ids:
-                        adm_span.set_attribute("yp.tool.admission.outcome", "denied")
+                        adm_span.set_attribute("loom.tool.admission.outcome", "denied")
                         if (aid := deps.current_step_action_ids.get(call.tool_call_id)) is not None:
                             async with deps.sessions.begin() as db:
                                 await settle_unstarted_action(
@@ -1013,9 +1018,9 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
                                 )
                         return ToolDenied(_DENY_UNAPPROVED_MESSAGE)
                     if approval_ids and (not ctx.tool_call_approved or call.tool_call_id in approval_ids):
-                        adm_span.set_attribute("yp.tool.admission.outcome", "approval_required")
+                        adm_span.set_attribute("loom.tool.admission.outcome", "approval_required")
                         raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
-                adm_span.set_attribute("yp.tool.admission.outcome", "allowed")
+                adm_span.set_attribute("loom.tool.admission.outcome", "allowed")
         return await run_governed_tool_call(
             sessions=deps.sessions,
             run_id=deps.run_config.run_id,
@@ -1424,8 +1429,8 @@ async def run_harness_loop(
                 deltas, prev_usage = tuple(max(0, c - p) for c, p in zip(cur_usage, prev_usage, strict=True)), cur_usage
                 ensure_liveness_state(state)
                 with harness_span(
-                    "yp.step.settle",
-                    attributes={"yp.run_id": cfg.run_id, "yp.step.decision": str(decision.kind), "yp.step.index": step_index + 1},
+                    "loom.step.settle",
+                    attributes={"loom.run_id": cfg.run_id, "loom.step.decision": str(decision.kind), "loom.step.index": step_index + 1},
                 ):
                     async with deps.sessions.begin() as db:
                         snap = await save_step_snapshot(

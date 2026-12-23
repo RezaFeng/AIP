@@ -386,7 +386,7 @@ async def _launch_dispatch_run(
 
 
 async def _check_webhook_rate_limit(automation_id: str, *, max_per_minute: int) -> None:
-    client, key = await get_redis_pool(), f"yp:auto:wh:rl:{automation_id}:{int(shanghai_now(naive=False).timestamp() // 60)}"
+    client, key = await get_redis_pool(), f"loom:auto:wh:rl:{automation_id}:{int(shanghai_now(naive=False).timestamp() // 60)}"
     cur = int(await client.incr(key))
     if cur == 1:
         await client.expire(key, 65)

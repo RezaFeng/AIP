@@ -19,8 +19,8 @@ class ArtifactStorageSettings:
     retention_days: int = 30
     owner_max_bytes: int = 10 * 1024**3
     owner_max_files: int = 5000  # noqa: E702
-    s3_bucket: str = "y-point"
-    s3_prefix: str = "y-point/artifacts/"  # noqa: E702
+    s3_bucket: str = "loom"
+    s3_prefix: str = "loom/artifacts/"  # noqa: E702
     s3_endpoint_url: str = "http://127.0.0.1:9000"
     s3_public_endpoint_url: str = ""
     s3_region: str = "us-east-1"  # noqa: E702
@@ -41,7 +41,7 @@ class CodeSandboxSettings:
     backend: str = "auto"
     service_url: str = ""
     service_api_key: str = ""  # noqa: E702
-    image: str = "y-point-code-sandbox:1"
+    image: str = "loom-code-sandbox:1"
     timeout_seconds: int = 300  # noqa: E702
     memory_mib: int = 2048
     cpus: float = 2.0
@@ -169,7 +169,7 @@ class TelemetrySettings:
     otlp_endpoint: str = ""
     otlp_headers: str = ""
     content_run_ids: str = ""
-    service_name: str = "y-point"
+    service_name: str = "loom"
     timeout_seconds: int = 10  # noqa: E702
 
 

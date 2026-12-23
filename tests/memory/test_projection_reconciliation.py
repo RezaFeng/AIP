@@ -1,17 +1,13 @@
 # -*- coding: utf-8 -*-
-"""单表 yp_memory_item 强一致词法写入、异步向量回填与旧版本拒绝、遗忘清空与 023 迁移幂等验证。"""
+"""单表 loom_memory_item 强一致词法写入、异步向量回填与旧版本拒绝、遗忘清空验证。"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-import importlib.util
 from pathlib import Path
 
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import event, select, update
 
 from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryJobState, MemoryReviewDecision, MemorySourceType
@@ -372,115 +368,3 @@ async def test_online_recall_constant_sql_and_index_outage_fallback(tmp_path: Pa
         )
         assert [i.subject for i in res_outage.items] == ["tenant2-subj-0"]
         assert res_outage.items[0].pinned is True
-
-
-def test_migration_023_sqlite_idempotent_upgrade_backfill_and_downgrade(tmp_path: Path) -> None:
-    """验证 023 在 SQLite MigrationContext 上支持幂等 upgrade/backfill/downgrade 往返。"""
-    mig_path = REPO_ROOT / "migrations" / "versions" / "023_merge_memory_projection_into_item.py"
-    spec = importlib.util.spec_from_file_location("mig_023", mig_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert mod.revision == "023" and mod.down_revision == "022"
-
-    engine = sa.create_engine(f"sqlite:///{tmp_path / 'mig023.db'}")
-    with engine.begin() as conn:
-        conn.execute(
-            sa.text(
-                "CREATE TABLE yp_memory_item ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "tenant_id INTEGER NOT NULL, "
-                "scope_id INTEGER NOT NULL, "
-                "kind VARCHAR(16) NOT NULL, "
-                "subject VARCHAR(255) NOT NULL, "
-                "content TEXT NOT NULL, "
-                "applies_when VARCHAR(512), "
-                "revision INTEGER NOT NULL, "
-                "state VARCHAR(24) NOT NULL, "
-                "create_time DATETIME NOT NULL, "
-                "update_time DATETIME NOT NULL, "
-                "is_deleted BIGINT DEFAULT 0, "
-                "status BIGINT DEFAULT 1)"
-            )
-        )
-        conn.execute(
-            sa.text(
-                "CREATE TABLE yp_memory_projection ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "tenant_id INTEGER NOT NULL, "
-                "scope_id INTEGER NOT NULL, "
-                "item_id INTEGER NOT NULL, "
-                "revision INTEGER NOT NULL, "
-                "index_generation VARCHAR(64) NOT NULL, "
-                "search_text TEXT NOT NULL, "
-                "embedding TEXT, "
-                "embedding_json TEXT, "
-                "embedding_key VARCHAR(64), "
-                "embedding_dim INTEGER, "
-                "create_time DATETIME NOT NULL, "
-                "update_time DATETIME NOT NULL, "
-                "is_deleted BIGINT DEFAULT 0, "
-                "status BIGINT DEFAULT 1)"
-            )
-        )
-        conn.execute(
-            sa.text(
-                "INSERT INTO yp_memory_item "
-                "(id, tenant_id, scope_id, kind, subject, content, applies_when, revision, state, create_time, update_time) VALUES "
-                "(1, 1, 10, 'fact', '主题一', '正文一', '适用一', 2, 'active', '2026-12-20 00:00:00', '2026-12-20 00:00:00'), "
-                "(2, 1, 10, 'fact', '主题二', '正文二', NULL, 1, 'active', '2026-12-20 00:00:00', '2026-12-20 00:00:00'), "
-                "(3, 1, 10, 'fact', '主题三', '', NULL, 2, 'forgotten', '2026-12-20 00:00:00', '2026-12-20 00:00:00')"
-            )
-        )
-        # item 1 有两条投影，应取 revision=2 最新一条；embedding 为空时回退 embedding_json
-        conn.execute(
-            sa.text(
-                "INSERT INTO yp_memory_projection "
-                "(tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding, embedding_json, "
-                "embedding_key, embedding_dim, create_time, update_time) VALUES "
-                "(1, 10, 1, 1, 'g1', '旧文本', '[0.1,0.2]', '[0.1,0.2]', 'old:d2', 2, '2026-12-20 00:00:00', '2026-12-20 00:00:00'), "
-                "(1, 10, 1, 2, 'g1', '新投影文本', NULL, '[0.3,0.4]', 'new:d2', 2, '2026-12-20 00:00:00', '2026-12-20 00:00:00'), "
-                "(1, 10, 3, 1, 'g1', '遗忘残留', '[0.5,0.6]', '[0.5,0.6]', 'old:d2', 2, '2026-12-20 00:00:00', '2026-12-20 00:00:00')"
-            )
-        )
-        ctx = MigrationContext.configure(conn)
-        with Operations.context(ctx):
-            mod.upgrade()
-            mod.upgrade()  # 幂等重跑
-
-        tables = set(sa.inspect(conn).get_table_names())
-        assert "yp_memory_projection" not in tables
-        cols = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(yp_memory_item)")).all()}
-        assert {"search_text", "embedding", "embedding_key", "embedding_dim", "embedding_revision"} <= cols
-        assert "embedding_json" not in cols
-
-        rows = {
-            int(r[0]): r[1:]
-            for r in conn.execute(
-                sa.text("SELECT id, search_text, embedding, embedding_key, embedding_dim, embedding_revision FROM yp_memory_item ORDER BY id")
-            ).all()
-        }
-        assert rows[1] == ("新投影文本", "[0.3,0.4]", "new:d2", 2, 2)
-        assert rows[2] == ("主题二\n正文二", None, None, None, None)
-        assert rows[3] == ("", None, None, None, None)
-
-        with Operations.context(ctx):
-            mod.downgrade()
-            mod.downgrade()  # 幂等重跑
-
-        tables_down = set(sa.inspect(conn).get_table_names())
-        assert "yp_memory_projection" in tables_down
-        item_cols_down = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(yp_memory_item)")).all()}
-        assert not ({"search_text", "embedding", "embedding_key", "embedding_dim", "embedding_revision"} & item_cols_down)
-        proj_rows = conn.execute(
-            sa.text("SELECT item_id, search_text, embedding, embedding_json, embedding_key, embedding_dim FROM yp_memory_projection ORDER BY item_id")
-        ).all()
-        assert proj_rows == [
-            (1, "新投影文本", "[0.3,0.4]", "[0.3,0.4]", "new:d2", 2),
-            (2, "主题二\n正文二", None, None, None, None),
-        ]
-
-        with Operations.context(ctx):
-            mod.upgrade()
-        assert "yp_memory_projection" not in set(sa.inspect(conn).get_table_names())
-    engine.dispose()

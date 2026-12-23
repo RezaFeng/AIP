@@ -1,4 +1,4 @@
-"""OpenSandbox 远端隔离沙箱后端（复用 yp_fs.py，流式 Tar 快照）。"""
+"""OpenSandbox 远端隔离沙箱后端（复用 loom_fs.py，流式 Tar 快照）。"""
 
 from __future__ import annotations
 import asyncio
@@ -31,9 +31,9 @@ from app.services.sandbox.storage import StorageRoot, StorageRoot as _SR, Worksp
 
 _RF, _OPT, _WE = RunCallFailure, RunCommandOpts, WriteEntry
 _MB, _MF = _sm.MAX_WORKSPACE_BYTES, _sm.MAX_WORKSPACE_FILES
-SANDBOX_KEEPALIVE_ENTRYPOINT, SANDBOX_FS_HELPER, _PARTIAL_CAP = ["sleep", "infinity"], "/opt/code-sandbox/yp_fs.py", 16 * 1024
+SANDBOX_KEEPALIVE_ENTRYPOINT, SANDBOX_FS_HELPER, _PARTIAL_CAP = ["sleep", "infinity"], "/opt/code-sandbox/loom_fs.py", 16 * 1024
 _MISS_TOKS, _DEAD = ("not_found", "notfound", "expired", "terminated", "killed"), {"TERMINATED", "KILLED", "STOPPED"}
-_MKEYS = ("y_point_deployment", "y_point_tenant", "y_point_lease_id", "y_point_generation", "y_point_marker")
+_MKEYS = ("loom_deployment", "loom_tenant", "loom_lease_id", "loom_generation", "loom_marker")
 
 
 def _parse_service_url(url: str) -> tuple[str, str]:
@@ -140,7 +140,7 @@ class OpenSandboxComputeInstance:
         cell: str | None = None
         try:
             if request.language == "python":
-                await self._sandbox.files.write_file((cell := f"/tmp/.yp-cell-{uuid4().hex}.py"), request.source.encode("utf-8"), mode=600)
+                await self._sandbox.files.write_file((cell := f"/tmp/.loom-cell-{uuid4().hex}.py"), request.source.encode("utf-8"), mode=600)
                 cmdline = shlex.join(["python", "-B", cell])
             else:
                 cmdline = request.source
@@ -185,7 +185,7 @@ class _OpenSandboxRemoteWorkspaceStorage:
 
     @asynccontextmanager
     async def _tmp(self, prefix: str, label: str, suffix: str = "") -> AsyncGenerator[str, None]:
-        path = f"/tmp/.yp-{prefix}-{uuid4().hex}{suffix}"
+        path = f"/tmp/.loom-{prefix}-{uuid4().hex}{suffix}"
         try:
             yield path
         except SandboxException as exc:
@@ -195,7 +195,7 @@ class _OpenSandboxRemoteWorkspaceStorage:
 
     async def _run_fs_helper(self, subcmd: str, *args: str, action_label: str, timeout_seconds: int = 30) -> dict[str, Any]:
         async with self._tmp("out", action_label, ".json") as out_p:
-            opts = _OPT(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds), envs={"YP_OUT_FILE": out_p})
+            opts = _OPT(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds), envs={"LOOM_OUT_FILE": out_p})
             cmd = shlex.join(["python", "-B", SANDBOX_FS_HELPER, subcmd, *args])
             code, _, err = _format_streams(await _run_cmd(self._sb, cmd, opts=opts, wait_s=timeout_seconds + 2))
             if code != 0:
@@ -224,7 +224,7 @@ class _OpenSandboxRemoteWorkspaceStorage:
 
     async def list_entries(self, root: _SR = "workspace") -> list[_sm.SandboxFileEntry]:
         sroot, pfx, f = f"/{root}", f"/{root}/", self._sb.files
-        skip = (lambda p: p.startswith(".")) if root in ("input", "skills") else (lambda p: p.startswith(".yp-") or p == ".pydantic-ai-harness")
+        skip = (lambda p: p.startswith(".")) if root in ("input", "skills") else (lambda p: p.startswith(".loom-") or p == ".pydantic-ai-harness")
         rel_of = (lambda p: Path(p).name) if root == "input" else (lambda p: p[len(pfx) :] if p.startswith(pfx) else "")
         try:
             op = f.list_directory(DirectoryListEntry(path=sroot, depth=1)) if root == "input" else f.search(SearchEntry(path=sroot, pattern="*"))
@@ -400,7 +400,7 @@ class OpenSandboxBackend:
     ) -> OpenSandboxComputeInstance:
         _sm.validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
         spec, vols, s_scope = mount_plan.resource_spec, self._build_skill_volumes(mount_plan.skill_mounts), _sanitize_metadata_label(mount_plan.scope_key)
-        base_meta = {"y_point_managed": "1", "y_point_deployment": self.deployment_id, "y_point_scope": s_scope, "y_point_lease_id": ""}
+        base_meta = {"loom_managed": "1", "loom_deployment": self.deployment_id, "loom_scope": s_scope, "loom_lease_id": ""}
         meta = identity.remote_metadata(sanitized_scope=s_scope) if identity else base_meta
         res, env = {"cpu": str(spec.cpus), "memory": f"{spec.memory_mib}Mi"}, {"TMPDIR": "/tmp", "MPLCONFIGDIR": "/tmp/matplotlib"}
         npol, tout, rt = self._network_policy(network_deny=mount_plan.network_deny), timedelta(seconds=max(120, ttl_seconds)), timedelta(seconds=45)
@@ -410,7 +410,7 @@ class OpenSandboxBackend:
         try:
             started = time.perf_counter()
             async with self._cold_start_sem:
-                trace.get_current_span().set_attribute("yp.sandbox.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
+                trace.get_current_span().set_attribute("loom.sandbox.capacity_wait_ms", round((time.perf_counter() - started) * 1000))
                 sb = await Sandbox.create(self._settings.image, **kw)
             await sb.files.create_directories([_WE(path="/workspace", mode=755), _WE(path="/input", mode=555), _WE(path="/skills", mode=555)])
             lim, ro, net = mount_plan.limits, mount_plan.workspace_mount.read_only, mount_plan.network_deny
@@ -473,7 +473,7 @@ class OpenSandboxBackend:
         out: list[dict[str, Any]] = []
         async with self._manager() as mgr:
             for page in range(1, 51):
-                paged = await mgr.list_sandbox_infos(SandboxFilter(metadata={"y_point_managed": "1"}, page=page, page_size=100))
+                paged = await mgr.list_sandbox_infos(SandboxFilter(metadata={"loom_managed": "1"}, page=page, page_size=100))
                 for i in paged.sandbox_infos:
                     s = getattr(i, "status", None)
                     out.append(
@@ -506,7 +506,7 @@ class OpenSandboxBackend:
                 continue
             if not isinstance(meta, dict):
                 rep["skipped_unproven"] += 1
-            elif str(meta.get("y_point_pool") or "").strip():
+            elif str(meta.get("loom_pool") or "").strip():
                 rep["skipped_pool"] += 1
             elif active_sandbox_id and sid == active_sandbox_id:
                 rep["skipped_active"] += 1

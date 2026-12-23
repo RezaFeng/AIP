@@ -544,8 +544,8 @@ async def build_run_stream(
                     for sk, payload in items:
                         if sk == main_key:
                             live_p.append(payload) if payload.get("kind") == "ag_ui" else (need_pg := True)
-                        elif sk.startswith("ypoint:run_stream:"):
-                            cid = sk.removeprefix("ypoint:run_stream:")
+                        elif sk.startswith("loom:run_stream:"):
+                            cid = sk.removeprefix("loom:run_stream:")
                             live_c.setdefault(cid, []).append(payload) if (payload.get("kind") == "ag_ui" and cid in state.children) else (need_pg := True)
         finally:
             await db.rollback()

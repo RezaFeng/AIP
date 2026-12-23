@@ -425,7 +425,7 @@ def _pg_urls(db_name: str) -> tuple[str, str] | None:
 @pytest.mark.anyio
 async def test_pg16_r1_acquire_action_dispatch_blocks_concurrent_cancel_and_takeover_root_and_child() -> None:
     """R1（真实 PG16 双连接交错）：acquire_action_dispatch 必须先锁根/当前 Run 再校验租约与取消态，并发取消或接管已提交时绝不扣预算也不进入 DISPATCHING。"""
-    db_name = f"yp_r1_race_{uuid4().hex[:10]}"
+    db_name = f"loom_r1_race_{uuid4().hex[:10]}"
     urls = _pg_urls(db_name)
     if urls is None:
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG16 双连接交错验证")

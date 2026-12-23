@@ -238,7 +238,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
             art_row = await db.get(Artifact, artifact_id)
             assert art_row is not None and art_row.state == ArtifactState.READY
             assert art_row.visibility == ArtifactVisibility.DELIVERABLE.value
-            bucket = get_config().ARTIFACT_S3_BUCKET or "y-point"
+            bucket = get_config().ARTIFACT_S3_BUCKET or "loom"
             listed = fake_s3.list_objects_v2(Bucket=bucket).get("Contents", [])
             matched_keys = [item["Key"] for item in listed if item["Key"].endswith(art_row.storage_key)]
             assert len(matched_keys) == 1

@@ -205,7 +205,7 @@ async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
         sessions = env.sessions
         client = env.client
         user_headers = env.auth("v2-user")
-        # 1. 浏览器 Cookie 登录必须携带同源 Origin（无需旧 X-YP-Browser 头）
+        # 1. 浏览器 Cookie 登录必须携带同源 Origin
         no_origin = await client.post(
             "/api/v2/auth/sessions",
             json={"identifier": "v2-user", "password": "StrongPass123!"},
@@ -218,7 +218,7 @@ async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
             json={"identifier": "v2-user", "password": "StrongPass123!"},
         )
         assert login.status_code == 201, login.text
-        assert "yp_browser_refresh=" in login.headers.get("set-cookie", "")
+        assert "loom_browser_refresh=" in login.headers.get("set-cookie", "")
         assert "Path=/api/v2/auth/sessions" in login.headers.get("set-cookie", "")
 
         refreshed = await client.post(

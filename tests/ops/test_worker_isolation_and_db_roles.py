@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_preflight_module() -> Any:
-    spec = importlib.util.spec_from_file_location("yp_docker_preflight", ROOT / "docker" / "preflight.py")
+    spec = importlib.util.spec_from_file_location("loom_docker_preflight", ROOT / "docker" / "preflight.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -74,11 +74,11 @@ def test_compose_isolates_per_container_tmpfs_and_preserves_shared_asset_volumes
         assert any(str(entry).startswith("/tmp:") and "mode=1777" in str(entry) for entry in tmpfs), f"{svc_name} 缺少非 root 可写 tmpfs"
         svc_vols = [str(v) for v in (svc.get("volumes") or [])]
         assert not any(v.endswith(":/tmp") for v in svc_vols), f"{svc_name} 不应挂载共享命名卷到 /tmp"
-        assert any("/var/cache/y-point-sandbox" in v for v in svc_vols)
-        assert not any("/var/lib/y-point-workspaces" in v for v in svc_vols)
+        assert any("/var/cache/loom-sandbox" in v for v in svc_vols)
+        assert not any("/var/lib/loom-workspaces" in v for v in svc_vols)
 
     worker_env = compose["services"]["worker"].get("environment") or {}
-    assert worker_env.get("WORKER_RUNTIME_DIR") == "/tmp/yp-worker-runtime"
+    assert worker_env.get("WORKER_RUNTIME_DIR") == "/tmp/loom-worker-runtime"
     assert "WORKER_HEALTH_FILE" not in worker_env
 
 
@@ -160,8 +160,8 @@ async def test_two_concurrent_workers_isolation_drain_terminate_restart_and_scop
             assert rt_a.runtime_paths.tmp_dir is not None and rt_b.runtime_paths.tmp_dir is not None
 
             # 在双方各自专属 tmp 目录创建临时文件
-            file_a = rt_a.runtime_paths.tmp_dir / "yp-temp-a.txt"
-            file_b = rt_b.runtime_paths.tmp_dir / "yp-temp-b.txt"
+            file_a = rt_a.runtime_paths.tmp_dir / "loom-temp-a.txt"
+            file_b = rt_b.runtime_paths.tmp_dir / "loom-temp-b.txt"
             file_a.write_text("a-data", encoding="utf-8")
             file_b.write_text("b-data", encoding="utf-8")
 
@@ -265,7 +265,7 @@ async def test_db_role_probe_detects_wrong_roles_for_migrate_api_and_worker() ->
             return _FakeResult(scalar_val=self._has_dml)
 
     # 1. 合法运行态角色（非超管、无 BYPASSRLS、无 DDL、有 DML）
-    good_rt = {"role_name": "yp_runtime", "is_superuser": False, "bypass_rls": False, "can_create_ddl": False}
+    good_rt = {"role_name": "loom_runtime", "is_superuser": False, "bypass_rls": False, "can_create_ddl": False}
     assert (await probe_pg_service_role(_FakeConn(good_rt), service_role="api")).ok is True
     assert (await probe_pg_service_role(_FakeConn(good_rt), service_role="worker")).ok is True
     # 若错将运行态角色用于 migrate -> 检测到缺少 DDL 权限！
@@ -273,7 +273,7 @@ async def test_db_role_probe_detects_wrong_roles_for_migrate_api_and_worker() ->
     assert bad_mig.ok is False and any("CREATE/DDL" in v for v in bad_mig.violations)
 
     # 2. 合法迁移角色（有 DDL）用于 migrate 通过，但错用于 api / worker 必须被拦截！
-    mig_role = {"role_name": "yp_migrator", "is_superuser": False, "bypass_rls": False, "can_create_ddl": True}
+    mig_role = {"role_name": "loom_migrator", "is_superuser": False, "bypass_rls": False, "can_create_ddl": True}
     assert (await probe_pg_service_role(_FakeConn(mig_role), service_role="migrate")).ok is True
     bad_api = await probe_pg_service_role(_FakeConn(mig_role), service_role="api")
     assert bad_api.ok is False and any("DDL CREATE" in v for v in bad_api.violations)
@@ -299,9 +299,9 @@ async def test_pg16_real_role_probe_distinguishes_migrate_vs_api_vs_worker() -> 
     pg_pass = os.getenv("PG_TEST_PASSWORD", cfg_url.password or "")
 
     suffix = uuid4().hex[:10]
-    db_name = f"yp_stage5f_{suffix}"
-    mig_role = f"yp_s5f_mig_{suffix}"
-    rt_role = f"yp_s5f_rt_{suffix}"
+    db_name = f"loom_stage5f_{suffix}"
+    mig_role = f"loom_s5f_mig_{suffix}"
+    rt_role = f"loom_s5f_rt_{suffix}"
     pwd = f"S5f_{suffix}_Pass!"
 
     admin = await asyncpg.connect(host=pg_host, port=pg_port, user=pg_user, password=pg_pass, database="postgres")
@@ -319,8 +319,8 @@ async def test_pg16_real_role_probe_distinguishes_migrate_vs_api_vs_worker() -> 
             await db_admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
             await db_admin.execute(f'GRANT USAGE, CREATE ON SCHEMA public TO "{mig_role}"')
             await db_admin.execute(f'GRANT USAGE ON SCHEMA public TO "{rt_role}"')
-            await db_admin.execute("CREATE TABLE yp_agent_run (id TEXT PRIMARY KEY)")
-            await db_admin.execute(f'GRANT SELECT, INSERT, UPDATE ON yp_agent_run TO "{rt_role}"')
+            await db_admin.execute("CREATE TABLE loom_agent_run (id TEXT PRIMARY KEY)")
+            await db_admin.execute(f'GRANT SELECT, INSERT, UPDATE ON loom_agent_run TO "{rt_role}"')
         finally:
             await db_admin.close()
 

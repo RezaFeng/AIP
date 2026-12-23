@@ -103,7 +103,7 @@ async def test_real_save_step_snapshot_writes_sql_null_and_recovers_with_tool_ca
         async with sessions() as db:
             raw_row = (
                 await db.execute(
-                    text("SELECT pending_interrupt_json IS NULL, pending_interrupt_json FROM yp_run_step_snapshot WHERE id = :id"),
+                    text("SELECT pending_interrupt_json IS NULL, pending_interrupt_json FROM loom_run_step_snapshot WHERE id = :id"),
                     {"id": snap.id},
                 )
             ).one()

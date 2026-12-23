@@ -139,20 +139,20 @@ class DeliveryVerifier:
             return facts
         requested = {check.metric for check in checks}
         suffix = Path(source).suffix.lower()
-        with harness_span("yp.delivery.verify", attributes={"yp.delivery.format": suffix}) as span:
+        with harness_span("loom.delivery.verify", attributes={"loom.delivery.format": suffix}) as span:
             if "rendered_pages" in requested and suffix in {".docx", ".pdf"}:
                 try:
                     facts["rendered_pages"] = await self._measure_pages(ws, source, local, stat[1], sandbox=sandbox)
                 except (WorkspaceError, _sm.SandboxExecutionError, OSError, ValueError):
-                    span.set_attribute("yp.delivery.pages_unverified", True)
+                    span.set_attribute("loom.delivery.pages_unverified", True)
             if "han_characters" in requested:
                 try:
                     facts["han_characters"] = await asyncio.to_thread(_han_count, local)
                 except UnicodeDecodeError:
                     pass
-            span.set_attributes({f"yp.delivery.{name}": value for name, value in facts.items()})
+            span.set_attributes({f"loom.delivery.{name}": value for name, value in facts.items()})
             errors = check_values(checks, facts)
-            span.set_attribute("yp.delivery.status", "failed" if errors else "passed")
+            span.set_attribute("loom.delivery.status", "failed" if errors else "passed")
             if errors:
                 reason = "；".join(errors)
                 self.results[source] = reason
@@ -322,7 +322,7 @@ async def _open_publishable_file(ws: Workspace, cap: _sw.SandboxWorkspaceCapabil
         return
     if not (data := await ws.read_bytes(path)) or len(data) > max_bytes:
         raise (_ac.ArtifactValidationError("文件为空") if not data else ValueError(f"超过单交付物大小上限（{max(1, max_bytes // (1024 * 1024))} MiB）"))
-    await asyncio.to_thread((tmp := Path(tempfile.gettempdir()) / f"yp-pub-{uuid4().hex}.tmp").write_bytes, data)
+    await asyncio.to_thread((tmp := Path(tempfile.gettempdir()) / f"loom-pub-{uuid4().hex}.tmp").write_bytes, data)
     try:
         yield tmp
     finally:
@@ -839,10 +839,10 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
             new_chars = sum(len(edit.new_text) for edit in edits)
             trace.get_current_span().set_attributes(
                 {
-                    "yp.file.replacements": len(edits),
-                    "yp.file.new_chars": new_chars,
-                    "yp.file.delta_chars": new_chars - sum(len(edit.old_text) for edit in edits),
-                    "yp.file.args_format": "batch" if tool_args.get("replacements") else "legacy",
+                    "loom.file.replacements": len(edits),
+                    "loom.file.new_chars": new_chars,
+                    "loom.file.delta_chars": new_chars - sum(len(edit.old_text) for edit in edits),
+                    "loom.file.args_format": "batch" if tool_args.get("replacements") else "legacy",
                 }
             )
         try:
@@ -874,7 +874,7 @@ class _WorkspaceFileSystem(FileSystem[Any]):
             if tool.name == "edit_file":
                 schema = tool.parameters_json_schema
                 digest = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
-                trace.get_current_span().set_attributes({"yp.edit.schema_sha256": digest, "yp.edit.fields": sorted(schema["properties"])})
+                trace.get_current_span().set_attributes({"loom.edit.schema_sha256": digest, "loom.edit.fields": sorted(schema["properties"])})
         return request_context
 
     async def on_tool_validate_error(

@@ -163,7 +163,7 @@ class AgentDriver:
     async def _sync_steering(self) -> None:
         if self._poll_steering is None or self._agent_run is None:
             return
-        with harness_span("yp.steering.sync") as span:
+        with harness_span("loom.steering.sync") as span:
             latest = {
                 r["id"]: dict(r)
                 for r in await self._poll_steering()
@@ -187,8 +187,8 @@ class AgentDriver:
             for sid, inc in latest.items():
                 if sid not in self._enqueued_steers and sid not in self._delivered_steers:
                     self._enqueue_steer(sid, inc, str(inc["content"]), "when_idle" if inc.get("priority") == "when_idle" else "asap")
-            span.set_attribute("yp.steering.acked_count", len(self._pending_acks))
-            span.set_attribute("yp.steering.incoming_count", len(latest))
+            span.set_attribute("loom.steering.acked_count", len(self._pending_acks))
+            span.set_attribute("loom.steering.incoming_count", len(latest))
 
     def _pop_acks(self) -> tuple[list[str], list[dict[str, Any]]]:
         ids, self._pending_acks = list(self._pending_acks), []
@@ -327,7 +327,7 @@ class AgentDriver:
                 t0 = time.perf_counter()
                 deadline = asyncio.timeout(timeout_s)
                 with harness_span(
-                    "yp.step.model", attributes={"yp.run_id": cfg.run_id, "yp.step.index": deps.current_model_step, "yp.step.timeout_s": timeout_s}
+                    "loom.step.model", attributes={"loom.run_id": cfg.run_id, "loom.step.index": deps.current_model_step, "loom.step.timeout_s": timeout_s}
                 ):
                     await self._sync_steering()
                     try:
@@ -350,7 +350,7 @@ class AgentDriver:
                 self.active_usage = decision.usage = ar.usage
                 return decision
             if Agent.is_call_tools_node(node):
-                with harness_span("yp.step.tools", attributes={"yp.run_id": cfg.run_id, "yp.tool_call_count": len(node.model_response.tool_calls)}):
+                with harness_span("loom.step.tools", attributes={"loom.run_id": cfg.run_id, "loom.tool_call_count": len(node.model_response.tool_calls)}):
                     if node.model_response.tool_calls and self._on_tool_executing is not None:
                         await self._on_tool_executing()
                     await self._pump_stream(node)

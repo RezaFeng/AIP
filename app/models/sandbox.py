@@ -10,7 +10,7 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class SandboxLease(CustomBaseModel):
     __table_name__ = "sandbox_lease"
     __table_args__ = (
-        Index("ix_yp_sandbox_lease_state_idle", "state", "idle_expires_at"),
+        Index("ix_loom_sandbox_lease_state_idle", "state", "idle_expires_at"),
         {"comment": "会话级有状态沙箱租约与休眠快照"},
     )
 

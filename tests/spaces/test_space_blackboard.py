@@ -69,7 +69,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证黑板 O(1) 读取 topic_digest_json/last_reply_preview 零扫描 yp_collab_message，并精确区分 waiting_human / coordinating_subagents / sleeping。"""
+    """验证黑板 O(1) 读取 topic_digest_json/last_reply_preview 零扫描 loom_collab_message，并精确区分 waiting_human / coordinating_subagents / sleeping。"""
     async with v2_test_env(
         tmp_path,
         db_name="bb-o1-interrupts.db",
@@ -247,8 +247,8 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             finally:
                 event.remove(sync_engine, "before_cursor_execute", _capture_sql)
 
-        # 全部会话已携带反范式摘要 -> 零 SQL 扫描 yp_collab_message！
-        assert not any("yp_collab_message" in sql.lower() for sql in executed_sql), executed_sql
+        # 全部会话已携带反范式摘要 -> 零 SQL 扫描 loom_collab_message！
+        assert not any("loom_collab_message" in sql.lower() for sql in executed_sql), executed_sql
         topics_by_id = {t.session_id: t for t in bb.related_topics}
         assert topics_by_id[s_human.id].busy_state == "waiting_human"
         assert topics_by_id[s_deleg.id].busy_state == "coordinating_subagents"

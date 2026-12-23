@@ -113,7 +113,7 @@ def _make_app_settings(
     return AppSettings(
         artifact=ArtifactStorageSettings(
             s3_bucket=bucket,
-            s3_prefix="y-point/artifacts/",
+            s3_prefix="loom/artifacts/",
             owner_max_files=owner_max_files,
             owner_max_bytes=owner_max_bytes,
             generated_max_bytes=generated_max_bytes,
@@ -1176,13 +1176,13 @@ async def test_pg16_issue43_dual_connection_quota_race_concurrent_promote_and_le
     """
     art_settings = ArtifactStorageSettings(
         s3_bucket=f"test-pg-i43-{uuid4().hex[:6]}",
-        s3_prefix="y-point/artifacts/",
+        s3_prefix="loom/artifacts/",
         owner_max_files=50,
         owner_max_bytes=10 * 1024 * 1024,
     )
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
 
-    async with isolated_postgres_db("yp_issue43", pool_size=8, max_overflow=4) as (_test_engine, sessions, _db_name):
+    async with isolated_postgres_db("loom_issue43", pool_size=8, max_overflow=4) as (_test_engine, sessions, _db_name):
         with tenant_scope(1):
             await _seed_entities(
                 sessions,

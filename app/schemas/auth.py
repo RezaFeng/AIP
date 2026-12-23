@@ -146,13 +146,13 @@ class SsoIdpConfigIn(BaseModel):
         default=None, max_length=512, description="OIDC 公钥集（JWKS）获取地址", examples=["https://4a.corp.internal/.well-known/jwks.json"]
     )
     jwks: dict[str, Any] | None = Field(default=None, description="可选的内联 JWKS 公钥集（适用于内网离线或固定密钥场景）", examples=[None])
-    client_id: str = Field(min_length=1, max_length=255, description="OIDC 客户端 ID", examples=["ypoint-platform"])
+    client_id: str = Field(min_length=1, max_length=255, description="OIDC 客户端 ID", examples=["loom-platform"])
     client_secret: str | None = Field(default=None, max_length=1024, description="OIDC 客户端密钥（仅写入，加密存储，响应不回显）", examples=[None])
     scopes: list[str] = Field(
         default_factory=lambda: ["openid", "profile", "email"], description="请求的 OIDC Scope 列表", examples=[["openid", "profile", "email"]]
     )
     allowed_redirect_uris: list[str] = Field(
-        default_factory=list, description="允许的回调地址白名单（为空时不限制回调地址）", examples=[["https://ypoint.corp.internal/sso/callback"]]
+        default_factory=list, description="允许的回调地址白名单（为空时不限制回调地址）", examples=[["https://loom.corp.internal/sso/callback"]]
     )
     id_token_algs: list[str] = Field(default_factory=lambda: ["RS256", "ES256"], description="允许校验 ID Token 的签名算法列表", examples=[["RS256", "ES256"]])
     claim_mapping: dict[str, str] = Field(
@@ -171,10 +171,10 @@ class SsoIdpConfigOut(BaseModel):
     userinfo_endpoint: str | None = Field(default=None, description="OIDC UserInfo 端点 URL", examples=["https://4a.corp.internal/oauth2/userinfo"])
     jwks_uri: str | None = Field(default=None, description="OIDC JWKS 公钥集地址", examples=["https://4a.corp.internal/.well-known/jwks.json"])
     has_inline_jwks: bool = Field(default=False, description="是否配置了内联 JWKS 公钥集", examples=[False])
-    client_id: str | None = Field(default=None, description="OIDC 客户端 ID", examples=["ypoint-platform"])
+    client_id: str | None = Field(default=None, description="OIDC 客户端 ID", examples=["loom-platform"])
     has_client_secret: bool = Field(default=False, description="是否已配置加密客户端密钥", examples=[True])
     scopes: list[str] = Field(default_factory=list, description="请求的 OIDC Scope 列表", examples=[["openid", "profile", "email"]])
-    allowed_redirect_uris: list[str] = Field(default_factory=list, description="允许的回调地址白名单", examples=[["https://ypoint.corp.internal/sso/callback"]])
+    allowed_redirect_uris: list[str] = Field(default_factory=list, description="允许的回调地址白名单", examples=[["https://loom.corp.internal/sso/callback"]])
     id_token_algs: list[str] = Field(default_factory=list, description="允许校验 ID Token 的签名算法列表", examples=[["RS256"]])
     claim_mapping: dict[str, str] = Field(default_factory=dict, description="自定义声明字段映射", examples=[{}])
 
@@ -185,14 +185,14 @@ class SsoAuthorizeIn(BaseModel):
         default=None, max_length=64, description="目标租户标识（为空时使用平台级统一 4A IdP，非空时使用该租户私有 IdP）", examples=["acme-corp", None]
     )
     provider_key: str | None = Field(default=None, max_length=64, description="可选的身份提供商标识键（用于显式核对）", examples=["corp-4a", None])
-    redirect_uri: str = Field(min_length=1, max_length=512, description="OIDC 认证完成后的回调地址", examples=["https://ypoint.corp.internal/sso/callback"])
+    redirect_uri: str = Field(min_length=1, max_length=512, description="OIDC 认证完成后的回调地址", examples=["https://loom.corp.internal/sso/callback"])
     login_hint: str | None = Field(default=None, max_length=256, description="可选的登录账号提示参数", examples=["alice@corp.internal", None])
 
 
 class SsoAuthorizeOut(BaseModel):
     authorization_url: str = Field(
         description="包含 state、nonce 与 PKCE code_challenge 的完整 OIDC 授权跳转地址",
-        examples=["https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=ypoint"],
+        examples=["https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=loom"],
     )
     state: str = Field(description="服务端签发并加密封装的一次性防 CSRF 状态令牌", examples=["gAAAAAB..."])
     provider_key: str = Field(description="匹配到的身份提供商唯一标识键", examples=["corp-4a"])
@@ -207,7 +207,7 @@ class SsoCallbackIn(BaseModel):
         default=None,
         max_length=512,
         description="可选的回调地址核对项（若提供必须与授权阶段一致）",
-        examples=["https://ypoint.corp.internal/sso/callback", None],
+        examples=["https://loom.corp.internal/sso/callback", None],
     )
 
 

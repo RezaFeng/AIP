@@ -458,10 +458,10 @@ async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
                 tenant_id=1,
             )
             assert len(calls) == 3
-            assert metrics["yp.snapshot.cache_hits"] == 2
-            assert metrics["yp.snapshot.cache_misses"] == metrics["yp.snapshot.new_chunks"] == 1
-            assert metrics["yp.snapshot.new_chunk_bytes"] == len(orig_serialize(m3).encode())
-            assert metrics["yp.snapshot.lookup_ms"] >= 0
+            assert metrics["loom.snapshot.cache_hits"] == 2
+            assert metrics["loom.snapshot.cache_misses"] == metrics["loom.snapshot.new_chunks"] == 1
+            assert metrics["loom.snapshot.new_chunk_bytes"] == len(orig_serialize(m3).encode())
+            assert metrics["loom.snapshot.lookup_ms"] >= 0
 
             compacted = ModelRequest(parts=[UserPromptPart(content="u1-compacted")])
             state.messages = [compacted, m2, m3]

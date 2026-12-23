@@ -407,8 +407,8 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """验证 OpenSandbox 冷启动信号量限制、y_point_managed/y_point_lease_id 元数据、卷模式关闭死预热池与无卷模式 patch_metadata 闭环。"""
-    # 1) 持久化卷模式：关闭死预热池 + 并发信号量 <= 2 + metadata 带 y_point_managed & y_point_lease_id
+    """验证 OpenSandbox 冷启动信号量限制、loom_managed/loom_lease_id 元数据、卷模式关闭死预热池与无卷模式 patch_metadata 闭环。"""
+    # 1) 持久化卷模式：关闭死预热池 + 并发信号量 <= 2 + metadata 带 loom_managed & loom_lease_id
     in_flight = 0
     max_in_flight = 0
     captured_metas: list[dict[str, str]] = []
@@ -465,8 +465,8 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
     assert max_in_flight <= 2
     assert len(captured_metas) == 5
     for meta in captured_metas:
-        assert meta["y_point_managed"] == "1"
-        assert meta["y_point_lease_id"].isdigit()
+        assert meta["loom_managed"] == "1"
+        assert meta["loom_lease_id"].isdigit()
 
 
 @pytest.mark.anyio
@@ -538,11 +538,11 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=5),
             "metadata": {
-                "y_point_managed": "1",
-                "y_point_deployment": dep,
-                "y_point_lease_id": str(active_id),
-                "y_point_generation": "1",
-                "y_point_marker": "m-active",
+                "loom_managed": "1",
+                "loom_deployment": dep,
+                "loom_lease_id": str(active_id),
+                "loom_generation": "1",
+                "loom_marker": "m-active",
             },
         },
         # 2) 活跃预热池空闲容器 -> 豁免
@@ -550,7 +550,7 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "id": "sbx-pool-idle",
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=3),
-            "metadata": {"y_point_managed": "1", "y_point_deployment": dep, "y_point_pool": "y-point-default"},
+            "metadata": {"loom_managed": "1", "loom_deployment": dep, "loom_pool": "loom-default"},
         },
         # 3) 未超时 PROVISIONING 在建容器 -> 豁免
         {
@@ -558,11 +558,11 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "state": "PENDING",
             "created_at": now_utc - timedelta(seconds=10),
             "metadata": {
-                "y_point_managed": "1",
-                "y_point_deployment": dep,
-                "y_point_lease_id": str(fresh_id),
-                "y_point_generation": "1",
-                "y_point_marker": "m-fresh",
+                "loom_managed": "1",
+                "loom_deployment": dep,
+                "loom_lease_id": str(fresh_id),
+                "loom_generation": "1",
+                "loom_marker": "m-fresh",
             },
         },
         # 4) 对应超时 PROVISIONING 租约的幽灵容器 -> 强杀
@@ -571,11 +571,11 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "state": "RUNNING",
             "created_at": now_utc - timedelta(seconds=300),
             "metadata": {
-                "y_point_managed": "1",
-                "y_point_deployment": dep,
-                "y_point_lease_id": str(stale_id),
-                "y_point_generation": "1",
-                "y_point_marker": "m-stale",
+                "loom_managed": "1",
+                "loom_deployment": dep,
+                "loom_lease_id": str(stale_id),
+                "loom_generation": "1",
+                "loom_marker": "m-stale",
             },
         },
         # 5) 账本外纯幽灵容器 -> 强杀
@@ -584,11 +584,11 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=2),
             "metadata": {
-                "y_point_managed": "1",
-                "y_point_deployment": dep,
-                "y_point_lease_id": "999999",
-                "y_point_generation": "1",
-                "y_point_marker": "m-ghost",
+                "loom_managed": "1",
+                "loom_deployment": dep,
+                "loom_lease_id": "999999",
+                "loom_generation": "1",
+                "loom_marker": "m-ghost",
             },
         },
         # 6) 与 ACTIVE 租约 sandbox_id 失配的旧重复容器 -> 强杀
@@ -597,11 +597,11 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             "state": "RUNNING",
             "created_at": now_utc - timedelta(minutes=6),
             "metadata": {
-                "y_point_managed": "1",
-                "y_point_deployment": dep,
-                "y_point_lease_id": str(active_id),
-                "y_point_generation": "1",
-                "y_point_marker": "m-dup",
+                "loom_managed": "1",
+                "loom_deployment": dep,
+                "loom_lease_id": str(active_id),
+                "loom_generation": "1",
+                "loom_marker": "m-dup",
             },
         },
     ]

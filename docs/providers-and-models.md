@@ -27,7 +27,7 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
     [*] --> AcquiringSlot: "申请 TargetSlotGuard"
-    AcquiringSlot --> PreFirstChunk: "建立请求 / 流连接 (yp.model.attempt)"
+    AcquiringSlot --> PreFirstChunk: "建立请求 / 流连接 (loom.model.attempt)"
     PreFirstChunk --> RetryBackoff: "首包前连接/5xx/429 错误"
     RetryBackoff --> PreFirstChunk: "未超重试次数与窗口"
     RetryBackoff --> FailoverTarget: "当前目标耗尽或熔断打开"
@@ -41,4 +41,4 @@ stateDiagram-v2
 
 - **严格首包边界**：[app/services/providers/resilience.py](../app/services/providers/resilience.py) 的 `invoke_with_provider_retry` 与 [app/services/providers/gateway.py](../app/services/providers/gateway.py) 的 `GatewayStreamedResponse` 仅在收到首个有效响应块前执行退避重试或备用模型故障转移；一旦首包已下发给调用方，流中断一律显式失败（fail-closed），避免重复吐字或语义拼接错乱。
 - **引用计数排空与密钥撤销即断**：[app/services/providers/client_pool.py](../app/services/providers/client_pool.py) 按 `(TransportProfile, credential_fingerprint, version)` 复用底层 `httpx.AsyncClient` 并跟踪活跃引用计数。普通配置更新排空在途流后再关闭旧连接；密钥轮换、撤销或供应商停用通过 Redis 广播 `notify_provider_invalidation` 立即中止受影响连接上的在途调用。
-- **可观测性**：网关单次尝试通过 `yp.model.attempt` Span 与原生 `chat <model>` 属性输出 TTFT（`gen_ai.response.time_to_first_chunk`）与 `reported_detailed_usage` 分项 Token 用量。
+- **可观测性**：网关单次尝试通过 `loom.model.attempt` Span 与原生 `chat <model>` 属性输出 TTFT（`gen_ai.response.time_to_first_chunk`）与 `reported_detailed_usage` 分项 Token 用量。

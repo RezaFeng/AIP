@@ -61,11 +61,11 @@ cover/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
-/y_point.db
-/y_point.db.bak*
-/y_point.db-journal
-/y_point.db-wal
-/y_point.db-shm
+/loom.db
+/loom.db.bak*
+/loom.db-journal
+/loom.db-wal
+/loom.db-shm
 /.run-private/
 
 # Flask stuff:
@@ -231,15 +231,15 @@ __marimo__/
 .DS_Store
 /logs/*.log
 /.logs/
-/y-point-dev.txt
-/y-point-dev-todo.md
-/y-point-server-todo.md
+/loom-dev.txt
+/loom-dev-todo.md
+/loom-server-todo.md
 /.env.development.local
 /docs/screenshots/
 
 # Docker 部署的私有配置、证书与隔离数据
 /.deployment/
-/y-point-backend-coding-standards.md
+/loom-backend-coding-standards.md
 /.opencode/
 
 /AGENTS.md

@@ -89,7 +89,7 @@ class _StoredObject:
 class InMemoryS3Client:
     """线程安全的内存 S3 兼容客户端（严格复刻 botocore/S3 返回与 ClientError 行为）。"""
 
-    def __init__(self, *, initial_buckets: Iterable[str] = ("y-point",)) -> None:
+    def __init__(self, *, initial_buckets: Iterable[str] = ("loom",)) -> None:
         self._lock = threading.RLock()
         self._buckets: dict[str, dict[str, _StoredObject]] = {}
         self._bucket_cors: dict[str, dict[str, Any]] = {}
@@ -104,7 +104,7 @@ class InMemoryS3Client:
             if bucket:
                 self._buckets[bucket] = {}
 
-    def reset(self, *, initial_buckets: Iterable[str] = ("y-point",)) -> None:
+    def reset(self, *, initial_buckets: Iterable[str] = ("loom",)) -> None:
         with self._lock:
             self._buckets.clear()
             self._bucket_cors.clear()
@@ -124,7 +124,7 @@ class InMemoryS3Client:
         with self._lock:
             return frozenset(self._buckets)
 
-    def objects(self, bucket: str = "y-point") -> dict[str, bytes]:
+    def objects(self, bucket: str = "loom") -> dict[str, bytes]:
         with self._lock:
             store = self._buckets.get(bucket, {})
             return {key: obj.data for key, obj in store.items()}

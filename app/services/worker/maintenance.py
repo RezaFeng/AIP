@@ -139,7 +139,7 @@ async def prune_terminal_step_snapshots(
         raise ValueError("无效的快照回收参数")
     cutoff = shanghai_now(naive=True) - timedelta(days=retention_days)
     stats = {"runs_scanned": 0, "runs_processed": 0, "runs_skipped_protected": 0, "snapshots_deleted": 0, "chunks_deleted": 0, "wrapped": 0}
-    sess_tbl = Base.metadata.tables.get("yp_agent_session")
+    sess_tbl = Base.metadata.tables.get("loom_agent_session")
     sort_expr = func.coalesce(AgentRun.finished_at, AgentRun.update_time, type_=AgentRun.finished_at.type)
     cursor = await load_snapshot_prune_cursor(sessions, cursor_key=cursor_key)
     reached_end = False

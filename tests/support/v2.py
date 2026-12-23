@@ -157,7 +157,7 @@ def _ensure_template_sqlite_db() -> Path:
     global _TEMPLATE_DB_PATH
     if _TEMPLATE_DB_PATH is not None and _TEMPLATE_DB_PATH.exists():
         return _TEMPLATE_DB_PATH
-    tpl_dir = Path(tempfile.mkdtemp(prefix="ypoint-test-tpl-"))
+    tpl_dir = Path(tempfile.mkdtemp(prefix="loom-test-tpl-"))
     atexit.register(shutil.rmtree, tpl_dir, True)
     tpl_path = tpl_dir / "template.db"
     engine = create_engine(f"sqlite:///{tpl_path}")

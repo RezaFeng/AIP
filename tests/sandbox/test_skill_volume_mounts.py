@@ -61,7 +61,7 @@ def test_opensandbox_backend_builds_readonly_pvc_subpath_volumes(tmp_path: Path)
     settings = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",
-        skill_cache_volume="y-point-skill-cache",
+        skill_cache_volume="loom-skill-cache",
     )
     backend = OpenSandboxBackend(settings)
     assert backend.supports_native_skill_mounts is True
@@ -85,7 +85,7 @@ def test_opensandbox_backend_builds_readonly_pvc_subpath_volumes(tmp_path: Path)
     assert volumes[0].mount_path == "/skills/alpha-skill"
     assert volumes[0].read_only is True
     assert volumes[0].sub_path == f"packages/{'a' * 64}"
-    assert volumes[0].pvc is not None and volumes[0].pvc.claim_name == "y-point-skill-cache"
+    assert volumes[0].pvc is not None and volumes[0].pvc.claim_name == "loom-skill-cache"
     assert volumes[0].pvc.create_if_not_exists is False
     assert volumes[1].mount_path == "/skills/beta-skill"
 
@@ -191,7 +191,7 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            skill_cache_volume="y-point-skill-cache",
+            skill_cache_volume="loom-skill-cache",
             storage_dir=str(tmp_path / "cache"),
         ),
     )
@@ -273,7 +273,7 @@ def test_sanitize_metadata_label_enforces_k8s_rules_and_avoids_collisions() -> N
 
 @pytest.mark.anyio
 async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """带只读卷直建会话沙箱时，传给 OpenSandbox 的 metadata['y_point_scope'] 必须经过 K8s label 规范化。"""
+    """带只读卷直建会话沙箱时，传给 OpenSandbox 的 metadata['loom_scope'] 必须经过 K8s label 规范化。"""
     captured: dict[str, object] = {}
 
     class _FakeFiles:
@@ -294,7 +294,7 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
         CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            skill_cache_volume="y-point-skill-cache",
+            skill_cache_volume="loom-skill-cache",
         )
     )
     mount = SandboxSkillMount(
@@ -307,7 +307,7 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
     cs = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",
-        skill_cache_volume="y-point-skill-cache",
+        skill_cache_volume="loom-skill-cache",
     )
     plan = resolve_mount_plan(
         tenant_id=1,
@@ -321,7 +321,7 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
     assert inst.instance_id == "sbx-meta-1"
     meta = captured.get("metadata")
     assert isinstance(meta, dict)
-    label = meta.get("y_point_scope")
+    label = meta.get("loom_scope")
     assert isinstance(label, str)
     assert label == _sanitize_metadata_label(scope_key)
     assert ":" not in label

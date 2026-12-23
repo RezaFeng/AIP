@@ -110,7 +110,7 @@ def test_build_caller_identity_headers_requires_signing_key() -> None:
         build_caller_identity_headers(McpCallerIdentity(user_id=1, username="u"), "")
 
 
-def test_validate_header_name_rejects_x_y_point_prefix() -> None:
+def test_validate_header_name_rejects_x_loom_prefix() -> None:
     assert validate_header_name("X-Custom-Header") == "x-custom-header"
     for bad in ("x-agent-user-id", "X-Agent-Signature", "X-AGENT-PURPOSE"):
         with pytest.raises(ValueError, match="保留字段"):

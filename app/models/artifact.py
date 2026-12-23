@@ -13,11 +13,11 @@ class Artifact(CustomBaseModel):
 
     __table_name__ = "artifact"
     __table_args__ = (
-        UniqueConstraint("run_id", "publication_key", name="uq_yp_artifact_run_publication_key"),
-        Index("ix_yp_artifact_state_expires", "state", "expires_at"),
-        Index("ix_yp_artifact_owner_quota", "owner_id", "state", "is_deleted", "expires_at", "byte_size"),
-        Index("ix_yp_artifact_owner_sha256", "owner_id", "sha256"),
-        Index("ix_yp_artifact_owner_filename", "owner_id", "filename"),
+        UniqueConstraint("run_id", "publication_key", name="uq_loom_artifact_run_publication_key"),
+        Index("ix_loom_artifact_state_expires", "state", "expires_at"),
+        Index("ix_loom_artifact_owner_quota", "owner_id", "state", "is_deleted", "expires_at", "byte_size"),
+        Index("ix_loom_artifact_owner_sha256", "owner_id", "sha256"),
+        Index("ix_loom_artifact_owner_filename", "owner_id", "filename"),
         {
             "comment": "用户附件与运行产物表",
         },

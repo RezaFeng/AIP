@@ -237,7 +237,7 @@ class DatabaseRunQueue:
                 cands = list(base_rows)
 
                 # 首轮扫描满额时补扫高优（handoff/P0）队列，防止单租户后台洪峰遮蔽其他租户与交互任务；
-                # 所有扫描均以 state 为等值前导列并按 (create_time, id) 升序，确保命中 ix_yp_agent_run_state_created_id。
+                # 所有扫描均以 state 为等值前导列并按 (create_time, id) 升序，确保命中 ix_loom_agent_run_state_created_id。
                 if len(base_rows) >= scan_limit:
                     for row in (await db.execute(_build_scan(and_(queued_pred, _high_priority_predicate())))).all():
                         rid = str(row.id)

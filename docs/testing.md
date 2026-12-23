@@ -4,7 +4,7 @@
 
 ## 1. 数据库迁移（PostgreSQL 16 / SQLite）
 
-SQLAlchemy ORM 模型平铺在 `app/models/`（共 **53 张业务表**），Alembic 线性迁移链位于 `migrations/versions/`，自 `migrations/versions/001_initial.py` 顺序演进至 `migrations/versions/026_child_output_files.py`，兼容 PostgreSQL 16 与 SQLite。步骤快照表 `yp_run_step_snapshot`、分块表 `yp_thread_message_chunk` 与副作用操作台账表 `yp_run_tool_action` 位于同一业务库中。
+SQLAlchemy ORM 模型平铺在 `app/models/`（共 **53 张业务表**），Alembic 单一基线位于 `migrations/versions/001_initial.py`，兼容 PostgreSQL 16 与 SQLite。步骤快照表 `loom_run_step_snapshot`、分块表 `loom_thread_message_chunk` 与副作用操作台账表 `loom_run_tool_action` 位于同一业务库中。
 
 常用迁移状态与 PG 16 三角色 RLS 校验命令：
 
@@ -57,7 +57,7 @@ docker compose --env-file .env.example -f docker/docker-compose.yml -f docker/do
 uv run pytest -q -m "not e2e and not slow" --ignore=tests/test_architecture_imports.py
 
 # 3. postgres-migrations-and-rls：指定 PG16 环境变量实测迁移、RLS、pgvector RRF 与并发锁
-#    设置 POSTGRESQL_* 与 YPOINT_MEMORY_PG_URL 后执行：
+#    设置 POSTGRESQL_* 与 LOOM_MEMORY_PG_URL 后执行：
 uv run pytest -q \
   tests/db/test_db_schema.py \
   tests/db/test_migration_upgrades_and_pg_rls.py \
@@ -97,5 +97,5 @@ uv run pytest -q -m "e2e or slow"
 | 工具装配、动作绑定审批、副作用台账与溢出限制 | `tests/tools/` |
 | 分布式 Worker、公平准入、租约围栏与快照回收 | `tests/worker/` |
 | 部署编排、预检、探针与 Worker 隔离 | `tests/ops/` |
-| Alembic 迁移链（`001`–`026`）与 PG 16 RLS | `tests/db/test_db_schema.py`、`tests/db/test_migration_upgrades_and_pg_rls.py` |
+| Alembic 迁移链（`001`）与 PG 16 RLS | `tests/db/test_db_schema.py`、`tests/db/test_migration_upgrades_and_pg_rls.py` |
 | 跨模块端到端全链路回归 | `tests/e2e/test_harness_and_sessions.py` |

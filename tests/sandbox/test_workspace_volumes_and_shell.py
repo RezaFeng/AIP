@@ -822,7 +822,7 @@ async def test_opensandbox_copy_file_to_local_streams_chunks_and_enforces_max_by
 
     inst._run_fs_helper = _fake_run_fs_helper  # type: ignore[method-assign]
 
-    # 1. 正常分块流式写入并清理 /tmp/.yp-read-*
+    # 1. 正常分块流式写入并清理 /tmp/.loom-read-*
     dest_ok = tmp_path / "ok.bin"
     written = await inst.copy_file_to_local("output/ok.bin", dest_ok, max_bytes=1024, chunk_size=8)
     assert written == reported_byte_size
@@ -830,7 +830,7 @@ async def test_opensandbox_copy_file_to_local_streams_chunks_and_enforces_max_by
     assert len(helper_calls) == 1
     assert helper_calls[0][0] == "copy_read"
     stage_path_1 = helper_calls[0][1][2]
-    assert stage_path_1.startswith("/tmp/.yp-read-")
+    assert stage_path_1.startswith("/tmp/.loom-read-")
     assert stream_calls == [(stage_path_1, 8)]
     assert deleted_paths == [stage_path_1]
 

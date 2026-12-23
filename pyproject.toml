@@ -1,8 +1,8 @@
 # 项目依赖与工具配置的统一清单。
 [project]
-name = "y-point"
+name = "loom"
 version = "0.1.0"
-description = "Y-Point Agent 后端服务"
+description = "Loom Agent 后端服务"
 readme = "README.md"
 requires-python = ">=3.12"
 

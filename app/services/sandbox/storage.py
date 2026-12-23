@@ -197,7 +197,7 @@ def _atomic_write_sync(ws_dir: Path, clean_rel: str, data: bytes, *, max_bytes: 
             if mode == 0o444:
                 with suppress(OSError):
                     os.chmod(parts[-1], 0o600, dir_fd=pfd)
-        tmp = f".yp-tmp-{uuid4().hex}"
+        tmp = f".loom-tmp-{uuid4().hex}"
         try:
             with os.fdopen(os.open(tmp, _WR_EXCL, 0o600, dir_fd=pfd), "wb") as fp:
                 fp.write(data)

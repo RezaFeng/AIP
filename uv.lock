@@ -1269,6 +1269,118 @@ wheels = [
 ]
 
 [[package]]
+name = "loom"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "ag-ui-protocol" },
+    { name = "aiosqlite" },
+    { name = "alembic" },
+    { name = "anyio" },
+    { name = "asyncpg" },
+    { name = "authlib" },
+    { name = "bcrypt" },
+    { name = "boto3" },
+    { name = "croniter" },
+    { name = "cryptography" },
+    { name = "email-validator" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "jsonschema" },
+    { name = "loguru" },
+    { name = "mcp" },
+    { name = "openai" },
+    { name = "openpyxl" },
+    { name = "opensandbox", extra = ["pool-redis"] },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
+    { name = "pillow" },
+    { name = "pydantic-ai-harness" },
+    { name = "pydantic-ai-slim", extra = ["ag-ui", "mcp", "openai"] },
+    { name = "pydantic-evals" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt" },
+    { name = "pymupdf" },
+    { name = "python-docx" },
+    { name = "python-multipart" },
+    { name = "python-pptx" },
+    { name = "pyyaml" },
+    { name = "redis" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+local-sandbox = [
+    { name = "docxtpl" },
+    { name = "markdown" },
+    { name = "pdfplumber" },
+    { name = "reportlab" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "reportlab" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "ag-ui-protocol", specifier = ">=1.0.0,<2" },
+    { name = "aiosqlite", specifier = ">=0.20.0" },
+    { name = "alembic", specifier = ">=1.14.1" },
+    { name = "anyio", specifier = ">=4.5,<5" },
+    { name = "asyncpg", specifier = ">=0.30.0" },
+    { name = "authlib", specifier = ">=1.3,<2" },
+    { name = "bcrypt", specifier = ">=4.2.0" },
+    { name = "boto3", specifier = ">=1.40,<2" },
+    { name = "croniter", specifier = ">=2.0.0" },
+    { name = "cryptography", specifier = ">=50.0.2" },
+    { name = "docxtpl", marker = "extra == 'local-sandbox'", specifier = ">=0.20,<0.21" },
+    { name = "email-validator", specifier = ">=2.3.0" },
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "httpx", specifier = ">=0.27.2" },
+    { name = "jsonschema", specifier = ">=4.0,<5" },
+    { name = "loguru", specifier = ">=0.7.2" },
+    { name = "markdown", marker = "extra == 'local-sandbox'", specifier = ">=3.11.2" },
+    { name = "mcp", specifier = ">=1.30.0,<2" },
+    { name = "openai", specifier = ">=2,<4" },
+    { name = "openpyxl", specifier = ">=3.1.5" },
+    { name = "opensandbox", extras = ["pool-redis"], specifier = ">=1.3.0,<2" },
+    { name = "opentelemetry-api", specifier = ">=1.30,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.30,<2" },
+    { name = "opentelemetry-sdk", specifier = ">=1.30,<2" },
+    { name = "pdfplumber", marker = "extra == 'local-sandbox'", specifier = ">=0.11,<1" },
+    { name = "pillow", specifier = ">=13,<14" },
+    { name = "pydantic-ai-harness", specifier = ">=0.81,<1" },
+    { name = "pydantic-ai-slim", extras = ["openai", "mcp", "ag-ui"], specifier = ">=2.81,<3" },
+    { name = "pydantic-evals", specifier = ">=2.81,<3" },
+    { name = "pydantic-settings", specifier = ">=2.5.2" },
+    { name = "pyjwt", specifier = ">=2.10,<3" },
+    { name = "pymupdf", specifier = ">=1.28,<2" },
+    { name = "python-docx", specifier = ">=1.2.0" },
+    { name = "python-multipart", specifier = ">=0.0.20,<1" },
+    { name = "python-pptx", specifier = ">=1.0.2,<2" },
+    { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "redis", specifier = ">=5.0.8" },
+    { name = "reportlab", marker = "extra == 'local-sandbox'", specifier = ">=5.1.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.6" },
+]
+provides-extras = ["local-sandbox"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.3.2" },
+    { name = "reportlab", specifier = ">=5.1.0" },
+    { name = "ruff", specifier = ">=0.11" },
+    { name = "ty", specifier = ">=1.4.0" },
+]
+
+[[package]]
 name = "lxml"
 version = "6.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -3118,116 +3230,4 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/9c/fb/31bdbf3737222d92ef7d2db4d50089b2253dbbb63ceb6d20a4447f6b7ed0/xlsxwriter-3.3.1.tar.gz", hash = "sha256:0867761912cceac76f97ffa76eeda18c623ae9217f601be8512f55b1af4bdb6e", size = 223040, upload-time = "2026-10-28T22:52:46.592Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/eb/1e6af9959a567901a7e7c7cef2e75883e487df223ed67f9a8977ff863bd8/xlsxwriter-3.3.1-py3-none-any.whl", hash = "sha256:8e2c89e59d733fe59e112317218c64fbbc276d90a8c144ebd6f7fa15e7ab184a", size = 180583, upload-time = "2026-10-28T22:52:45.048Z" },
-]
-
-[[package]]
-name = "y-point"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "ag-ui-protocol" },
-    { name = "aiosqlite" },
-    { name = "alembic" },
-    { name = "anyio" },
-    { name = "asyncpg" },
-    { name = "authlib" },
-    { name = "bcrypt" },
-    { name = "boto3" },
-    { name = "croniter" },
-    { name = "cryptography" },
-    { name = "email-validator" },
-    { name = "fastapi" },
-    { name = "httpx" },
-    { name = "jsonschema" },
-    { name = "loguru" },
-    { name = "mcp" },
-    { name = "openai" },
-    { name = "openpyxl" },
-    { name = "opensandbox", extra = ["pool-redis"] },
-    { name = "opentelemetry-api" },
-    { name = "opentelemetry-exporter-otlp-proto-http" },
-    { name = "opentelemetry-sdk" },
-    { name = "pillow" },
-    { name = "pydantic-ai-harness" },
-    { name = "pydantic-ai-slim", extra = ["ag-ui", "mcp", "openai"] },
-    { name = "pydantic-evals" },
-    { name = "pydantic-settings" },
-    { name = "pyjwt" },
-    { name = "pymupdf" },
-    { name = "python-docx" },
-    { name = "python-multipart" },
-    { name = "python-pptx" },
-    { name = "pyyaml" },
-    { name = "redis" },
-    { name = "sqlalchemy", extra = ["asyncio"] },
-    { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.optional-dependencies]
-local-sandbox = [
-    { name = "docxtpl" },
-    { name = "markdown" },
-    { name = "pdfplumber" },
-    { name = "reportlab" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "reportlab" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "ag-ui-protocol", specifier = ">=1.0.0,<2" },
-    { name = "aiosqlite", specifier = ">=0.20.0" },
-    { name = "alembic", specifier = ">=1.14.1" },
-    { name = "anyio", specifier = ">=4.5,<5" },
-    { name = "asyncpg", specifier = ">=0.30.0" },
-    { name = "authlib", specifier = ">=1.3,<2" },
-    { name = "bcrypt", specifier = ">=4.2.0" },
-    { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "croniter", specifier = ">=2.0.0" },
-    { name = "cryptography", specifier = ">=50.0.2" },
-    { name = "docxtpl", marker = "extra == 'local-sandbox'", specifier = ">=0.20,<0.21" },
-    { name = "email-validator", specifier = ">=2.3.0" },
-    { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "httpx", specifier = ">=0.27.2" },
-    { name = "jsonschema", specifier = ">=4.0,<5" },
-    { name = "loguru", specifier = ">=0.7.2" },
-    { name = "markdown", marker = "extra == 'local-sandbox'", specifier = ">=3.11.2" },
-    { name = "mcp", specifier = ">=1.30.0,<2" },
-    { name = "openai", specifier = ">=2,<4" },
-    { name = "openpyxl", specifier = ">=3.1.5" },
-    { name = "opensandbox", extras = ["pool-redis"], specifier = ">=1.3.0,<2" },
-    { name = "opentelemetry-api", specifier = ">=1.30,<2" },
-    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.30,<2" },
-    { name = "opentelemetry-sdk", specifier = ">=1.30,<2" },
-    { name = "pdfplumber", marker = "extra == 'local-sandbox'", specifier = ">=0.11,<1" },
-    { name = "pillow", specifier = ">=13,<14" },
-    { name = "pydantic-ai-harness", specifier = ">=0.81,<1" },
-    { name = "pydantic-ai-slim", extras = ["openai", "mcp", "ag-ui"], specifier = ">=2.81,<3" },
-    { name = "pydantic-evals", specifier = ">=2.81,<3" },
-    { name = "pydantic-settings", specifier = ">=2.5.2" },
-    { name = "pyjwt", specifier = ">=2.10,<3" },
-    { name = "pymupdf", specifier = ">=1.28,<2" },
-    { name = "python-docx", specifier = ">=1.2.0" },
-    { name = "python-multipart", specifier = ">=0.0.20,<1" },
-    { name = "python-pptx", specifier = ">=1.0.2,<2" },
-    { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "redis", specifier = ">=5.0.8" },
-    { name = "reportlab", marker = "extra == 'local-sandbox'", specifier = ">=5.1.0" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.6" },
-]
-provides-extras = ["local-sandbox"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.3.2" },
-    { name = "reportlab", specifier = ">=5.1.0" },
-    { name = "ruff", specifier = ">=0.11" },
-    { name = "ty", specifier = ">=1.4.0" },
 ]

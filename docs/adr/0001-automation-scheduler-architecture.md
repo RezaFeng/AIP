@@ -4,8 +4,8 @@ We store **Automation** schedules (`trigger_type`, `trigger_config`, `next_run_a
 
 ## Considered Options
 
-- **APScheduler 3/4**: Duplicates job storage and distributed locking alongside `yp_distributed_lease` and `WorkerRuntime`, introduces multi-worker lock coordination quirks (3.x) or evolving APIs (4.x), and still requires custom bridging into `AgentRun`.
-- **Temporal / Celery Beat**: Requires deploying and operating an additional server cluster or broker container in `docker/docker-compose.yml`, creating split-brain run state alongside Y-Point's existing durable `AgentRun` queue and single-DB `RunStepSnapshot` (`yp_run_step_snapshot`) checkpoints.
+- **APScheduler 3/4**: Duplicates job storage and distributed locking alongside `loom_distributed_lease` and `WorkerRuntime`, introduces multi-worker lock coordination quirks (3.x) or evolving APIs (4.x), and still requires custom bridging into `AgentRun`.
+- **Temporal / Celery Beat**: Requires deploying and operating an additional server cluster or broker container in `docker/docker-compose.yml`, creating split-brain run state alongside Loom's existing durable `AgentRun` queue and single-DB `RunStepSnapshot` (`loom_run_step_snapshot`) checkpoints.
 
 ## Consequences
 

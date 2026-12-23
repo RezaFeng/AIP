@@ -129,13 +129,13 @@ def resolve_env_files(env_name: str | None = None) -> list[Path]:
 
 class _BaseConfigCore(BaseSettings):
     model_config = BASE_SETTINGS_CONFIG
-    DOCS_TITLE: str = "y-point"
-    DOCS_DESCRIPTION: str = "Y-Point Agent 后端 API"
-    DOCS_SUMMARY: str = "Y-Point Pydantic AI Agent 后端服务"
+    DOCS_TITLE: str = "loom"
+    DOCS_DESCRIPTION: str = "Loom Agent 后端 API"
+    DOCS_SUMMARY: str = "Loom Pydantic AI Agent 后端服务"
     DOCS_VERSION: str = "2.0.0"
     DOCS_OPENAPI_URL: str = "/api/v2/openapi.json"
     DOCS_ENABLE: bool = True
-    APP_NAME: str = "y-point"
+    APP_NAME: str = "loom"
     ENV: str = DEFAULT_ENV
     SECRET_KEY: str = _D.run.secret_key
     CREDENTIAL_ENCRYPTION_KEY: str = ""
@@ -150,7 +150,7 @@ class _BaseConfigCore(BaseSettings):
     POSTGRESQL_USERNAME: str = Field(default="postgres", validation_alias=AliasChoices("POSTGRESQL_USERNAME", "POSTGRES_USER"))
     POSTGRESQL_PASSWORD: str = Field(default="password", validation_alias=AliasChoices("POSTGRESQL_PASSWORD", "POSTGRES_PASSWORD"))
     POSTGRESQL_PORT: int = 5432
-    POSTGRESQL_DATABASE: str = Field(default="y_point", validation_alias=AliasChoices("POSTGRESQL_DATABASE", "POSTGRES_DB"))
+    POSTGRESQL_DATABASE: str = Field(default="loom", validation_alias=AliasChoices("POSTGRESQL_DATABASE", "POSTGRES_DB"))
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
     REDIS_PWD: str = ""

@@ -16,7 +16,7 @@ uv sync --locked --group dev --extra local-sandbox
 
 ## 2. 准备 `.env` 配置
 
-Y-Point 遵循 12-Factor 配置规则（实现见 [app/core/config.py](../app/core/config.py) 的 `resolve_env_files`）：优先读取环境变量 `ENV_FILE` 指定的路径，否则读取仓库根目录 `.env`，若均不存在则直接使用进程环境变量与代码默认值。
+Loom 遵循 12-Factor 配置规则（实现见 [app/core/config.py](../app/core/config.py) 的 `resolve_env_files`）：优先读取环境变量 `ENV_FILE` 指定的路径，否则读取仓库根目录 `.env`，若均不存在则直接使用进程环境变量与代码默认值。
 
 从唯一模板 `.env.example` 复制一份本地 `.env`（已被 `.gitignore` 忽略，切勿提交到 Git）：
 
@@ -27,7 +27,7 @@ cp .env.example .env
 本地开发建议修改 `.env` 中的以下几项：
 
 1. **数据库**：系统单轨使用 PostgreSQL（推荐直接用 Docker 启动 `db`、`redis` 与 `rustfs`），填写 `POSTGRESQL_*` 连接参数（或 `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB`）。
-2. **纯 S3 对象存储（RustFS）**：所有上传文件、交付产物、Skill 包与沙箱休眠快照统一通过 S3 协议读写（无本地持久化磁盘模式）。本地开发通过 `docker compose --env-file .env -f docker/docker-compose.yml up -d db redis rustfs` 启动默认 RustFS（`127.0.0.1:9000` S3 API / `127.0.0.1:9001` Console），与 `.env.example` 中默认 `ARTIFACT_S3_ENDPOINT_URL=http://127.0.0.1:9000` 及 `rustfsadmin`/`rustfsadmin` 开箱匹配；首次使用前可执行 `uv run python -c "from app.core.config import get_config; from app.services.artifacts.blob import ensure_s3_bucket; ensure_s3_bucket(get_config().to_artifact_settings())"` 自动创建 `y-point` 桶（也可在 `http://127.0.0.1:9001` 控制台查看）。自动化测试由 `tests/conftest.py` 自动注入离线内存 S3 客户端，无需启动外部 RustFS。
+2. **纯 S3 对象存储（RustFS）**：所有上传文件、交付产物、Skill 包与沙箱休眠快照统一通过 S3 协议读写（无本地持久化磁盘模式）。本地开发通过 `docker compose --env-file .env -f docker/docker-compose.yml up -d db redis rustfs` 启动默认 RustFS（`127.0.0.1:9000` S3 API / `127.0.0.1:9001` Console），与 `.env.example` 中默认 `ARTIFACT_S3_ENDPOINT_URL=http://127.0.0.1:9000` 及 `rustfsadmin`/`rustfsadmin` 开箱匹配；首次使用前可执行 `uv run python -c "from app.core.config import get_config; from app.services.artifacts.blob import ensure_s3_bucket; ensure_s3_bucket(get_config().to_artifact_settings())"` 自动创建 `loom` 桶（也可在 `http://127.0.0.1:9001` 控制台查看）。自动化测试由 `tests/conftest.py` 自动注入离线内存 S3 客户端，无需启动外部 RustFS。
 3. **安全密钥**：替换 `SECRET_KEY`（至少 32 字符）并填入有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY`：
    ```bash
    uv run python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
@@ -38,7 +38,7 @@ cp .env.example .env
 
 ## 3. 初始化数据库与管理员
 
-应用 Alembic 线性迁移链（`migrations/versions/001_initial.py` 至 `migrations/versions/026_child_output_files.py`）并创建首位管理员（已有管理员时跳过第二条命令）：
+应用 Alembic 单一基线 `migrations/versions/001_initial.py`并创建首位管理员（已有管理员时跳过第二条命令）：
 
 ```bash
 uv run alembic upgrade head

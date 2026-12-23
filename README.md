@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/logos.png" alt="Y-Point 标识" width="80" height="80" />
+  <img src="docs/logos.png" alt="Loom 标识" width="80" height="80" />
 </p>
 
-# Y-Point
+# Loom
 
 **可自行部署的纯后端 AI Agent 运行平台（FastAPI + 独立 Worker），基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 构建。**
 
-Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话持久化、跨 Worker 弹性子代理委派、算存分离沙箱执行与无人值守自动化调度。独立前端工作台维护在外部仓库 **`nashu-aip`**（消费 V2 原生 `GET`/`POST` HTTP 接口与 `@ag-ui/core` 1.0 SSE 事件流）；后端内置离线可用的 Swagger UI（`/docs`），开箱即可调试与对接。
+Loom 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话持久化、跨 Worker 弹性子代理委派、算存分离沙箱执行与无人值守自动化调度。独立前端工作台维护在外部仓库 **`nashu-aip`**（消费 V2 原生 `GET`/`POST` HTTP 接口与 `@ag-ui/core` 1.0 SSE 事件流）；后端内置离线可用的 Swagger UI（`/docs`），开箱即可调试与对接。
 
 [快速开始](#快速开始) · [系统架构](#系统架构) · [文档总览](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
@@ -63,7 +63,7 @@ docker compose --env-file .env -f docker/docker-compose.yml exec api python -m a
 
 ```bash
 # 1. 启用独立 OpenSandbox 容器沙箱（先构建代码沙箱镜像）
-docker build -f docker/Dockerfile.code-sandbox -t y-point-code-sandbox:1 .
+docker build -f docker/Dockerfile.code-sandbox -t loom-code-sandbox:1 .
 docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
 
 # 2. 启用离线 Arize Phoenix OTLP 遥测看板（http://127.0.0.1:6006）

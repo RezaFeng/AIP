@@ -406,7 +406,7 @@ async def test_high_expansion_xlsx_uploads_and_submits_without_host_decompressio
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """解压超 60 MiB 的合法高压缩比 Excel 可通过上传门禁与发消息控制面预检，零宿主机提取且在沙箱运行走 Pointer-Only。"""
-    settings = ArtifactStorageSettings(s3_bucket="y-point")
+    settings = ArtifactStorageSettings(s3_bucket="loom")
     raw_xlsx = _build_high_expansion_xlsx_bytes(target_uncompressed_bytes=62 * 1024 * 1024)
     assert len(raw_xlsx) < 2 * 1024 * 1024
 
@@ -515,7 +515,7 @@ async def test_code_sandbox_routes_all_non_image_attachments_to_pointer_only_for
     tmp_path: Path,
 ) -> None:
     """具备代码沙箱能力时，个人与群聊运行均将非图片附件走 Pointer-Only 清单，不内联正文，且保留完整性校验。"""
-    settings = ArtifactStorageSettings(s3_bucket="y-point")
+    settings = ArtifactStorageSettings(s3_bucket="loom")
     xlsx_art = await save_test_upload(_build_xlsx_bytes(50), 1, filename="lines.xlsx", settings=settings)
     pdf_art = await save_test_upload(_build_pdf_bytes(), 1, filename="forecast.pdf", settings=settings)
     txt_art = await save_test_upload(("详细说明正文" * 200).encode("utf-8"), 1, filename="notes.txt", settings=settings)
@@ -585,7 +585,7 @@ async def test_code_sandbox_routes_all_non_image_attachments_to_pointer_only_for
 @pytest.mark.anyio
 async def test_readonly_file_tool_pointers_utf8_text_and_inlines_binary_office(tmp_path: Path) -> None:
     """仅有 read_file 而无代码沙箱时：UTF-8 文本走 Pointer-Only，二进制 Office/PDF 回退有界文本内联。"""
-    settings = ArtifactStorageSettings(s3_bucket="y-point")
+    settings = ArtifactStorageSettings(s3_bucket="loom")
     csv_art = await save_test_upload(b"col1,col2\nalpha,100\n", 1, filename="data.csv", settings=settings)
     xlsx_art = await save_test_upload(_build_xlsx_bytes(5), 1, filename="small.xlsx", settings=settings)
 
@@ -629,7 +629,7 @@ async def test_pure_chat_fallback_caps_inline_text_and_short_circuits_at_zero_bu
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """无工具回退路径受 max_inline_tokens 约束；预算耗尽后后续附件直接短路为清单，不拉取 S3。"""
-    settings = ArtifactStorageSettings(s3_bucket="y-point")
+    settings = ArtifactStorageSettings(s3_bucket="loom")
     big_xlsx = await save_test_upload(_build_xlsx_bytes(120), 1, filename="huge.xlsx", settings=settings)
     second_txt = await save_test_upload(b"never-fetched-body", 1, filename="second.txt", settings=settings)
 

@@ -141,7 +141,7 @@ async def list_eligible_text_models(db: _DB, *, model_id: int | None = None, def
 
 
 def platform_granted_model_ids_subquery(tenant_id: int) -> Select[tuple[int]]:
-    tbl, now = Base.metadata.tables["yp_resource_grant"], shanghai_now(naive=True)
+    tbl, now = Base.metadata.tables["loom_resource_grant"], shanghai_now(naive=True)
     c, grs = tbl.c, [(GranteeType.PLATFORM_ALL.value, "*"), (GranteeType.TENANT.value, str(int(tenant_id)))]
     w = (c.tenant_id.is_(None), c.resource_type == ResourceType.MODEL.value, c.is_deleted == 0)
     w += (or_(c.expires_at.is_(None), c.expires_at > now), tuple_(c.grantee_type, c.grantee_id).in_(grs))

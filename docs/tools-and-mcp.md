@@ -26,7 +26,7 @@ sequenceDiagram
         G-->>M: "返回结构化拒答 JSON"
     else "允许执行"
         G->>L: "获取 GLOBAL=32 / USER=8 / RUN=4 租约"
-        G->>B: "预留根预算并写入 yp_run_tool_action (dispatching)"
+        G->>B: "预留根预算并写入 loom_run_tool_action (dispatching)"
         G->>H: "执行工具 (含 effective_tool_timeout)"
         H-->>G: "原始返回 / 异常"
         G->>B: "结算操作台账 (succeeded / failed / unknown)"
@@ -38,7 +38,7 @@ sequenceDiagram
     end
 ```
 
-- **操作台账状态机**：[app/services/tools/invocation.py](../app/services/tools/invocation.py) 在 `yp_run_tool_action` 中记录每次工具调用的状态（`prepared`、`waiting_approval`、`authorized`、`rejected`、`dispatching`、`succeeded`、`failed`、`unknown`）与失败处置语义（`not_sent`、`remote_persistent_failure`、`uncertain`），支撑崩溃恢复判定、批处理幂等去重与审计追溯。
+- **操作台账状态机**：[app/services/tools/invocation.py](../app/services/tools/invocation.py) 在 `loom_run_tool_action` 中记录每次工具调用的状态（`prepared`、`waiting_approval`、`authorized`、`rejected`、`dispatching`、`succeeded`、`failed`、`unknown`）与失败处置语义（`not_sent`、`remote_persistent_failure`、`uncertain`），支撑崩溃恢复判定、批处理幂等去重与审计追溯。
 - **敏感脱敏与大结果溢出**：[app/services/tools/definitions.py](../app/services/tools/definitions.py) 在落盘事件预览与返回上下文前对敏感键名执行脱敏（`redact_sensitive_value`）；超长工具输出按阈值自动溢出转存为受控文件，避免单次大返回撑爆上下文窗口。
 
 ## 内置与领域 ToolSource 目录

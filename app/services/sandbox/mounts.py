@@ -67,10 +67,10 @@ class SandboxCommandTimeoutError(TimeoutError):
 
 
 def current_deployment_id(settings: CodeSandboxSettings | None = None) -> str:
-    if cleaned := "".join(c if c.isalnum() or c in "._-" else "-" for c in os.environ.get("Y_POINT_DEPLOYMENT_ID", "").strip()).strip("._-"):
+    if cleaned := "".join(c if c.isalnum() or c in "._-" else "-" for c in os.environ.get("LOOM_DEPLOYMENT_ID", "").strip()).strip("._-"):
         return cleaned[:48]
-    seed = f"{settings.service_url.strip()}|{settings.storage_dir.strip()}|{settings.image.strip()}" if settings else "y-point-default"
-    return f"yp-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+    seed = f"{settings.service_url.strip()}|{settings.storage_dir.strip()}|{settings.image.strip()}" if settings else "loom-default"
+    return f"loom-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
 
 
 def build_creation_marker(*, deployment_id: str, lease_id: int, generation: int, provisioning_token: str) -> str:
@@ -88,9 +88,7 @@ class ProvisioningIdentity:
 
     def remote_metadata(self, *, sanitized_scope: str) -> dict[str, str]:
         vals = ("1", self.deployment_id, str(self.tenant_id), sanitized_scope, str(self.lease_id), str(self.generation), self.creation_marker)
-        return dict(
-            zip(("y_point_managed", "y_point_deployment", "y_point_tenant", "y_point_scope", "y_point_lease_id", "y_point_generation", "y_point_marker"), vals)
-        )
+        return dict(zip(("loom_managed", "loom_deployment", "loom_tenant", "loom_scope", "loom_lease_id", "loom_generation", "loom_marker"), vals))
 
 
 def _norm(
@@ -110,7 +108,7 @@ def _norm(
             raise ValueError(f"path 必须是合法的 /{root} 单级文件名")
         return norm
     parts = [p for p in norm.split("/") if p]
-    if not parts or any(p in {".", ".."} or (no_hidden and p.startswith(".")) or (no_internal and p.startswith(".yp-")) for p in parts):
+    if not parts or any(p in {".", ".."} or (no_hidden and p.startswith(".")) or (no_internal and p.startswith(".loom-")) for p in parts):
         raise ValueError("path 包含不允许的路径段")
     return "/".join(parts)
 
@@ -150,11 +148,11 @@ def walk_regular_files_sync(root: Path, *, skip_hidden: bool = False, skip_inter
             d
             for d in sorted(dns)
             if not os.path.islink(os.path.join(dp, d))
-            and not ((skip_hidden and d.startswith(".")) or (skip_internal and (d.startswith(".yp-") or d == ".pydantic-ai-harness")))
+            and not ((skip_hidden and d.startswith(".")) or (skip_internal and (d.startswith(".loom-") or d == ".pydantic-ai-harness")))
         ]
         for fn in sorted(fns):
             full = Path(dp) / fn
-            if not ((skip_hidden and fn.startswith(".")) or (skip_internal and fn.startswith(".yp-")) or full.is_symlink()):
+            if not ((skip_hidden and fn.startswith(".")) or (skip_internal and fn.startswith(".loom-")) or full.is_symlink()):
                 try:
                     if stat.S_ISREG((st := full.lstat()).st_mode):
                         items.append((full.relative_to(base).as_posix(), full, st))

@@ -235,7 +235,7 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
 
         def _before_exec(_conn, _cursor, statement, parameters, _context, _executemany):
             upper = statement.lstrip().upper()
-            if upper.startswith("SELECT") and "FROM yp_agent_run" in statement and "ORDER BY" in upper and "EXPLAIN" not in upper:
+            if upper.startswith("SELECT") and "FROM loom_agent_run" in statement and "ORDER BY" in upper and "EXPLAIN" not in upper:
                 captured.append((statement, parameters))
 
         event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
@@ -253,7 +253,7 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
             for sql, params in captured:
                 plan_rows = (await connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}", params)).all()
                 details = " | ".join(str(row[-1]) for row in plan_rows)
-                assert "ix_yp_agent_run_state_created_id" in details, details
+                assert "ix_loom_agent_run_state_created_id" in details, details
                 assert "USE TEMP B-TREE FOR ORDER BY" not in details, details
     finally:
         await engine.dispose()

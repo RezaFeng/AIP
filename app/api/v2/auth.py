@@ -33,7 +33,7 @@ import app.services.auth.identity as idn
 import app.services.auth.sso as sso
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-BROWSER_REFRESH_COOKIE = "yp_browser_refresh"
+BROWSER_REFRESH_COOKIE = "loom_browser_refresh"
 BROWSER_COOKIE_PATH = "/api/v2/auth/sessions"
 _Db = Annotated[AsyncSession, Depends(get_db_session)]
 _User = Annotated[Admin, Depends(get_current_user)]

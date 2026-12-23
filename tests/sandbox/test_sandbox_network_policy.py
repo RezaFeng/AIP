@@ -91,7 +91,7 @@ def test_compose_and_opensandbox_template_use_isolated_custom_sandbox_network() 
         assert "sandbox_egress" not in (services[svc_name].get("networks") or [])
 
     toml_cfg = tomllib.loads((REPO_ROOT / "docker" / "opensandbox.toml.example").read_text(encoding="utf-8"))
-    assert toml_cfg["docker"]["network_mode"] == "y-point-sandbox"
+    assert toml_cfg["docker"]["network_mode"] == "loom-sandbox"
 
 
 def test_code_execution_tool_description_reflects_network_policy() -> None:

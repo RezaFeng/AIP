@@ -22,7 +22,7 @@ class TenantScopeRequiredError(RuntimeError):
     pass
 
 
-_TENANT_SCOPE: ContextVar[TenantScopeState] = ContextVar("yp_tenant_scope", default=TenantScopeState())
+_TENANT_SCOPE: ContextVar[TenantScopeState] = ContextVar("loom_tenant_scope", default=TenantScopeState())
 
 
 def get_tenant_scope() -> TenantScopeState:

@@ -60,7 +60,7 @@ def _s3_settings(**overrides: Any) -> ArtifactStorageSettings:
         "s3_region": "us-east-1",
         "s3_access_key_id": "test",
         "s3_secret_access_key": "secret",
-        "s3_prefix": "y-point/artifacts/",
+        "s3_prefix": "loom/artifacts/",
     }
     params.update(overrides)
     return ArtifactStorageSettings(**params)
@@ -73,7 +73,7 @@ def _patch_s3_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cfg, "ARTIFACT_S3_REGION", "us-east-1")
     monkeypatch.setattr(cfg, "ARTIFACT_S3_ACCESS_KEY_ID", "test")
     monkeypatch.setattr(cfg, "ARTIFACT_S3_SECRET_ACCESS_KEY", "secret")
-    monkeypatch.setattr(cfg, "ARTIFACT_S3_PREFIX", "y-point/artifacts/")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_PREFIX", "loom/artifacts/")
 
 
 @pytest.mark.anyio
@@ -88,7 +88,7 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="s3-owner", password="not-used", role="user", status=1, is_deleted=0))
             uploaded = await save_upload(UploadFile(file=io.BytesIO(b"private input"), filename="input.txt"), 1, settings=s3_settings)
-            assert fake_s3.get_bytes("private-test", f"y-point/artifacts/{uploaded.storage_key}") == b"private input"
+            assert fake_s3.get_bytes("private-test", f"loom/artifacts/{uploaded.storage_key}") == b"private input"
             db.add(uploaded)
             run = await create_run(db, 1, input_text="生成产物")
             claimed = await claim_run(db, run.id)
@@ -106,7 +106,7 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
             assert response.headers["x-content-type-options"] == "nosniff"
             assert response.headers["etag"] == f'"{uploaded.sha256}"'
         generated = await publish_generated_artifact(sessions, run.id, "export", "export.txt", b"export", settings=s3_settings)
-        assert fake_s3.get_bytes("private-test", f"y-point/artifacts/{generated.storage_key}") == b"export"
+        assert fake_s3.get_bytes("private-test", f"loom/artifacts/{generated.storage_key}") == b"export"
         assert await private_blob_store.read_blob(generated.storage_key, max_bytes=6, settings=s3_settings) == b"export"
         with pytest.raises(ValueError, match="读取限制"):
             await private_blob_store.read_blob(generated.storage_key, max_bytes=3, settings=s3_settings)
@@ -119,16 +119,16 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert fake_s3.objects("private-test") == before
 
         old_time = datetime.now(timezone.utc) - timedelta(hours=2)
-        fake_s3.seed_object("private-test", f"y-point/artifacts/{'a' * 32}", b"orphan", last_modified=old_time)
+        fake_s3.seed_object("private-test", f"loom/artifacts/{'a' * 32}", b"orphan", last_modified=old_time)
         fake_s3.seed_object("private-test", "other-service/" + "b" * 32, b"keep", last_modified=old_time)
         expired, orphaned = await prune_artifacts(sessions, settings=s3_settings)
         assert expired == 0 and orphaned == 1
-        assert not fake_s3.exists("private-test", f"y-point/artifacts/{'a' * 32}")
+        assert not fake_s3.exists("private-test", f"loom/artifacts/{'a' * 32}")
         assert fake_s3.exists("private-test", "other-service/" + "b" * 32)
 
         async with sessions() as db:
             await artifact_api.delete_artifact_route(uploaded.id, actor=cast(Admin, SimpleNamespace(id=1)), db=db)
-        assert not fake_s3.exists("private-test", f"y-point/artifacts/{uploaded.storage_key}")
+        assert not fake_s3.exists("private-test", f"loom/artifacts/{uploaded.storage_key}")
 
         with monkeypatch.context() as patcher:
 
@@ -174,18 +174,18 @@ async def test_s3_orphan_scan_paginates(tmp_path: Path, fake_s3: InMemoryS3Clien
                     ),
                 )
         old_time = datetime.now(timezone.utc) - timedelta(hours=2)
-        fake_s3.seed_object("private-test", f"y-point/artifacts/{'0' * 32}", b"first", last_modified=old_time)
-        fake_s3.seed_object("private-test", f"y-point/artifacts/{'a' * 32}", b"second", last_modified=old_time)
-        fake_s3.seed_object("private-test", f"y-point/artifacts/{'b' * 32}", b"third", last_modified=old_time)
-        fake_s3.seed_object("private-test", f"y-point/artifacts/{'c' * 32}", b"fourth", last_modified=old_time)
+        fake_s3.seed_object("private-test", f"loom/artifacts/{'0' * 32}", b"first", last_modified=old_time)
+        fake_s3.seed_object("private-test", f"loom/artifacts/{'a' * 32}", b"second", last_modified=old_time)
+        fake_s3.seed_object("private-test", f"loom/artifacts/{'b' * 32}", b"third", last_modified=old_time)
+        fake_s3.seed_object("private-test", f"loom/artifacts/{'c' * 32}", b"fourth", last_modified=old_time)
         fake_s3.seed_object("private-test", "other-service/" + "c" * 32, b"untouched", last_modified=old_time)
 
         expired, orphaned = await prune_artifacts(sessions, limit=2, settings=s3_settings)
         assert (expired, orphaned) == (0, 2)
         assert len(fake_s3.list_calls) == 2
-        assert fake_s3.list_calls[1]["ContinuationToken"] == f"y-point/artifacts/{'a' * 32}"
+        assert fake_s3.list_calls[1]["ContinuationToken"] == f"loom/artifacts/{'a' * 32}"
         remaining = fake_s3.objects("private-test")
-        assert {key[-32:] for key in remaining if key.startswith("y-point/artifacts/")} == {"0" * 32, "a" * 32}
+        assert {key[-32:] for key in remaining if key.startswith("loom/artifacts/")} == {"0" * 32, "a" * 32}
         assert "other-service/" + "c" * 32 in remaining
     finally:
         await engine.dispose()

@@ -121,7 +121,7 @@ class _ControlledRemoteBackend:
         meta = (
             identity.remote_metadata(sanitized_scope=scope_key)
             if identity is not None
-            else {"y_point_managed": "1", "y_point_deployment": self.deployment_id, "y_point_scope": scope_key}
+            else {"loom_managed": "1", "loom_deployment": self.deployment_id, "loom_scope": scope_key}
         )
         inst = _ControlledRemoteInstance(sid, self, meta)
         storage = InMemorySandboxFiles()
@@ -406,11 +406,11 @@ async def test_interleaved_gc_rounds_reclaim_right_pool_foreign_and_unproven_pre
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=2),
             metadata={
-                "y_point_managed": "1",
-                "y_point_deployment": "dep-main",
-                "y_point_lease_id": str(active_id),
-                "y_point_generation": "2",
-                "y_point_marker": "marker-gen2",
+                "loom_managed": "1",
+                "loom_deployment": "dep-main",
+                "loom_lease_id": str(active_id),
+                "loom_generation": "2",
+                "loom_marker": "marker-gen2",
             },
         ),
         # 同租约行的旧代次 gen=1 孤儿 -> 应当被回收
@@ -419,11 +419,11 @@ async def test_interleaved_gc_rounds_reclaim_right_pool_foreign_and_unproven_pre
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=5),
             metadata={
-                "y_point_managed": "1",
-                "y_point_deployment": "dep-main",
-                "y_point_lease_id": str(active_id),
-                "y_point_generation": "1",
-                "y_point_marker": "marker-gen1",
+                "loom_managed": "1",
+                "loom_deployment": "dep-main",
+                "loom_lease_id": str(active_id),
+                "loom_generation": "1",
+                "loom_marker": "marker-gen1",
             },
         ),
         # 异部署容器 -> 保留并报告 skipped_foreign
@@ -432,11 +432,11 @@ async def test_interleaved_gc_rounds_reclaim_right_pool_foreign_and_unproven_pre
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=5),
             metadata={
-                "y_point_managed": "1",
-                "y_point_deployment": "dep-other-cluster",
-                "y_point_lease_id": "777",
-                "y_point_generation": "1",
-                "y_point_marker": "marker-foreign",
+                "loom_managed": "1",
+                "loom_deployment": "dep-other-cluster",
+                "loom_lease_id": "777",
+                "loom_generation": "1",
+                "loom_marker": "marker-foreign",
             },
         ),
         # 缺失标记（归属不明） -> 保留并报告 skipped_unproven
@@ -444,21 +444,21 @@ async def test_interleaved_gc_rounds_reclaim_right_pool_foreign_and_unproven_pre
             id="sbx-no-marker",
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=5),
-            metadata={"y_point_managed": "1"},
+            metadata={"loom_managed": "1"},
         ),
         # 预热池在用空闲容器 -> 保留并报告 skipped_pool
         "sbx-pool-idle": _RemoteEntry(
             id="sbx-pool-idle",
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=1),
-            metadata={"y_point_managed": "1", "y_point_deployment": "dep-main", "y_point_pool": "pool-a"},
+            metadata={"loom_managed": "1", "loom_deployment": "dep-main", "loom_pool": "pool-a"},
         ),
         # 旧无代次标记指向已有新代次的租约 -> 绝不误杀新代次资源，报告 skipped_unproven
         "sbx-legacy-on-new-lease": _RemoteEntry(
             id="sbx-legacy-on-new-lease",
             state="RUNNING",
             created_at=now_utc - timedelta(minutes=5),
-            metadata={"y_point_managed": "1", "y_point_lease_id": str(active_id)},
+            metadata={"loom_managed": "1", "loom_lease_id": str(active_id)},
         ),
     }
 
@@ -651,24 +651,24 @@ async def test_gc_and_cleanup_preserve_active_owner_metadata_mismatch_and_tenant
                     "id": "sbx-active-mismatch",
                     "state": "RUNNING",
                     "metadata": {
-                        "y_point_deployment": dep_id,
-                        "y_point_tenant": "1",
-                        "y_point_lease_id": str(active_id),
-                        "y_point_generation": "999",
-                        "y_point_marker": "x" * 32,
+                        "loom_deployment": dep_id,
+                        "loom_tenant": "1",
+                        "loom_lease_id": str(active_id),
+                        "loom_generation": "999",
+                        "loom_marker": "x" * 32,
                     },
                     "created_at": now - timedelta(hours=2),
                 },
-                # 2) 非活跃租约 hib_lease，但远端 y_point_tenant=2 与账本 tenant_id=1 不一致 -> 必须记 skipped_unproven 不查杀
+                # 2) 非活跃租约 hib_lease，但远端 loom_tenant=2 与账本 tenant_id=1 不一致 -> 必须记 skipped_unproven 不查杀
                 {
                     "id": "sbx-tenant-mismatch",
                     "state": "RUNNING",
                     "metadata": {
-                        "y_point_deployment": dep_id,
-                        "y_point_tenant": "2",
-                        "y_point_lease_id": str(hib_id),
-                        "y_point_generation": "1",
-                        "y_point_marker": "z" * 32,
+                        "loom_deployment": dep_id,
+                        "loom_tenant": "2",
+                        "loom_lease_id": str(hib_id),
+                        "loom_generation": "1",
+                        "loom_marker": "z" * 32,
                     },
                     "created_at": now - timedelta(hours=2),
                 },
@@ -682,7 +682,7 @@ async def test_gc_and_cleanup_preserve_active_owner_metadata_mismatch_and_tenant
     assert report["skipped_unproven"] == 2
     assert killed_ids == []
 
-    # 3) cleanup_provisioning_leak 遇到 y_point_tenant 失配时必须保留并报告 skipped_unproven
+    # 3) cleanup_provisioning_leak 遇到 loom_tenant 失配时必须保留并报告 skipped_unproven
     os_backend = OpenSandboxBackend(settings.code_sandbox)
     cleanup_killed: list[str] = []
 
@@ -692,11 +692,11 @@ async def test_gc_and_cleanup_preserve_active_owner_metadata_mismatch_and_tenant
                 "id": "sbx-wrong-tenant",
                 "state": "RUNNING",
                 "metadata": {
-                    "y_point_deployment": dep_id,
-                    "y_point_tenant": "99",
-                    "y_point_lease_id": str(active_id),
-                    "y_point_generation": "2",
-                    "y_point_marker": "a" * 32,
+                    "loom_deployment": dep_id,
+                    "loom_tenant": "99",
+                    "loom_lease_id": str(active_id),
+                    "loom_generation": "2",
+                    "loom_marker": "a" * 32,
                 },
             }
         ]

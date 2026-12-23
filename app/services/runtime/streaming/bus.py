@@ -18,8 +18,8 @@ from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.db.redis_client import get_redis_pool
 
 _REDIS_STREAM_MAXLEN, _REDIS_STREAM_ACTIVE_TTL, _REDIS_STREAM_TERMINAL_TTL = 4096, 3600, 300
-_STREAM_NOTIFY_CHANNEL, _HUB_FALLBACK_POLL_SECONDS = "yp:stream:notify", 2.0
-WORKER_WAKEUP_STREAM_KEY, WORKER_CONTROL_STREAM_KEY = "ypoint:worker:wakeup", "ypoint:worker:control"
+_STREAM_NOTIFY_CHANNEL, _HUB_FALLBACK_POLL_SECONDS = "loom:stream:notify", 2.0
+WORKER_WAKEUP_STREAM_KEY, WORKER_CONTROL_STREAM_KEY = "loom:worker:wakeup", "loom:worker:control"
 _WAKEUP_STREAM_MAXLEN, _CONTROL_STREAM_MAXLEN, _CONTROL_BACKFILL_MS, _CONTROL_BACKFILL_COUNT = 128, 256, 60_000, 64
 _BLACKBOARD_REV_TTL_SECONDS = 3600
 ProviderInvalidateCallback = Callable[[int, bool, str, int | None], None]
@@ -46,11 +46,11 @@ def blackboard_scope_keys(session_id: str | None, project_id: str | None) -> tup
 
 
 def run_stream_key(run_id: str) -> str:
-    return f"ypoint:run_stream:{run_id}"
+    return f"loom:run_stream:{run_id}"
 
 
 def run_tail_seq_key(run_id: str) -> str:
-    return f"ypoint:run_tail_seq:{run_id}"
+    return f"loom:run_tail_seq:{run_id}"
 
 
 def _decode_str(raw: bytes | str) -> str:
@@ -274,7 +274,7 @@ class WorkerWakeupSubscription:
 async def bump_blackboard_revision(scope_key: str) -> int:
     if not (cleaned := (scope_key or "").strip()):
         return 0
-    redis, key = await get_redis_pool(), f"ypoint:blackboard:rev:{cleaned}"
+    redis, key = await get_redis_pool(), f"loom:blackboard:rev:{cleaned}"
     if callable(pipe_fn := getattr(redis, "pipeline", None)):
         async with pipe_fn(transaction=False) as pipe:
             pipe.incr(key)
@@ -288,7 +288,7 @@ async def bump_blackboard_revision(scope_key: str) -> int:
 async def get_blackboard_revision(scope_key: str) -> int:
     if not (cleaned := (scope_key or "").strip()):
         return 0
-    raw = await asyncio.wait_for((await get_redis_pool()).get(f"ypoint:blackboard:rev:{cleaned}"), timeout=0.3)
+    raw = await asyncio.wait_for((await get_redis_pool()).get(f"loom:blackboard:rev:{cleaned}"), timeout=0.3)
     return int(_decode_str(raw)) if raw is not None else 0
 
 

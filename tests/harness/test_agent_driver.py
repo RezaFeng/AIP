@@ -142,7 +142,7 @@ async def test_stage4a_plain_text_multi_tool_control_and_partial_approval(tmp_pa
         assert isinstance(text_msgs[-1], ModelResponse) and text_msgs[-1].text == "你好，纯文本完成"
         assert finished_text.model_call_count == 1
 
-        # 2) 仅控制工具（提交 control 快照，不写 yp_run_tool_action 台账）
+        # 2) 仅控制工具（提交 control 快照，不写 loom_run_tool_action 台账）
         async with env.sessions.begin() as db:
             r_ctrl = await create_run(db, 1, input_text="仅调用控制工具")
         finished_ctrl = await execute_text_run(

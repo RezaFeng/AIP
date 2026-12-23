@@ -103,7 +103,9 @@ def fake_redis(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryRedisClient]
 def fake_s3(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryS3Client]:
     """为每条测试自动注入独立内存 S3 客户端，100% 离线覆盖真实 S3 存储路径。"""
     cfg = get_config()
-    buckets = {cfg.ARTIFACT_S3_BUCKET or "y-point", "y-point"}
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_BUCKET", "loom")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_PREFIX", "loom/artifacts/")
+    buckets = {"loom"}
     client = InMemoryS3Client(initial_buckets=buckets)
     _blob_module.clear_s3_client_cache()
     _derived_module.clear_derived_l1_cache()

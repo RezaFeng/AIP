@@ -838,7 +838,7 @@ class SandboxWorkspaceBackend(
 
             yield await asyncio.to_thread(_probe)
             return
-        fd, tmp_s = await asyncio.to_thread(tempfile.mkstemp, suffix=Path(rel).suffix, prefix="yp-ws-read-")
+        fd, tmp_s = await asyncio.to_thread(tempfile.mkstemp, suffix=Path(rel).suffix, prefix="loom-ws-read-")
         os.close(fd)
         tmp = Path(os.fsdecode(tmp_s))
         try:

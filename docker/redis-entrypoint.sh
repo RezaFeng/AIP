@@ -12,7 +12,7 @@ case "${REDIS_MAXMEMORY:-256mb}" in
     *[!a-zA-Z0-9]*) echo "Redis 内存配置格式不受支持" >&2; exit 1 ;;
 esac
 
-cat > /tmp/y-point-redis.conf <<EOF
+cat > /tmp/loom-redis.conf <<EOF
 bind 0.0.0.0
 protected-mode yes
 port 6379
@@ -27,4 +27,4 @@ maxmemory-policy noeviction
 requirepass $REDIS_PASS
 EOF
 
-exec redis-server /tmp/y-point-redis.conf
+exec redis-server /tmp/loom-redis.conf

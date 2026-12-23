@@ -16,7 +16,7 @@ class Tenant(CustomBaseModel):
     __tenant_scope__ = "global"
     __table_args__ = (
         Index(
-            "uq_yp_tenant_slug_active",
+            "uq_loom_tenant_slug_active",
             "slug",
             unique=True,
             sqlite_where=text("is_deleted = 0"),
@@ -55,7 +55,7 @@ class OrgUnit(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_org_unit_tenant_code_active",
+            "uq_loom_org_unit_tenant_code_active",
             "tenant_id",
             "code",
             unique=True,
@@ -63,7 +63,7 @@ class OrgUnit(CustomBaseModel):
             postgresql_where=text("is_deleted = 0"),
         ),
         Index(
-            "uq_yp_org_unit_tenant_ext_active",
+            "uq_loom_org_unit_tenant_ext_active",
             "tenant_id",
             "external_id",
             unique=True,
@@ -71,7 +71,7 @@ class OrgUnit(CustomBaseModel):
             postgresql_where=text("external_id IS NOT NULL AND is_deleted = 0"),
         ),
         Index(
-            "ix_yp_org_unit_tenant_path",
+            "ix_loom_org_unit_tenant_path",
             "tenant_id",
             "path",
             postgresql_ops={"path": "varchar_pattern_ops"},
@@ -105,7 +105,7 @@ class TenantMember(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_tenant_member_tenant_user_active",
+            "uq_loom_tenant_member_tenant_user_active",
             "tenant_id",
             "user_id",
             unique=True,
@@ -113,7 +113,7 @@ class TenantMember(CustomBaseModel):
             postgresql_where=text("is_deleted = 0"),
         ),
         Index(
-            "uq_yp_tenant_member_tenant_emp_active",
+            "uq_loom_tenant_member_tenant_emp_active",
             "tenant_id",
             "employee_no",
             unique=True,
@@ -149,7 +149,7 @@ class MemberOrgAffiliation(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "uq_yp_member_org_aff_pair_active",
+            "uq_loom_member_org_aff_pair_active",
             "tenant_id",
             "user_id",
             "org_unit_id",
@@ -158,7 +158,7 @@ class MemberOrgAffiliation(CustomBaseModel):
             postgresql_where=text("is_deleted = 0"),
         ),
         Index(
-            "uq_yp_member_org_aff_single_primary",
+            "uq_loom_member_org_aff_single_primary",
             "tenant_id",
             "user_id",
             unique=True,

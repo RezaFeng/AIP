@@ -26,7 +26,7 @@ class ArtifactUploadInitOut(BaseModel):
     artifact_id: str = Field(description="预分配的文件 ID，直传完成后用于调用确认接口", examples=[_EX_ID])
     upload_url: str = Field(
         description="S3 SigV4 预签名直传 PUT 地址",
-        examples=["https://s3.example.com/y-point/y-point/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo"],
+        examples=["https://s3.example.com/loom/loom/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo"],
     )
     method: Literal["PUT"] = Field(default="PUT", description="直传使用的 HTTP 方法", examples=["PUT"])
     headers: dict[str, str] = Field(description="直传 PUT 请求必须原样携带的请求头", examples=[{"Content-Type": "application/pdf"}])

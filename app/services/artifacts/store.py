@@ -53,7 +53,7 @@ from app.services.auth.authorization import ArtifactPublishLimits as _Lim, resol
 _A, _R, _M, _MA = Artifact, AgentRun, AgentRunMessage, AgentMessageAttachment
 _Sess = async_sessionmaker[AsyncSession]
 _T = TypeVar("_T")
-ORPHAN_GRACE_SECONDS, _PRUNE_REDIS_LOCK_KEY, _PRUNE_REDIS_LOCK_TTL = 3600, "yp:lock:artifact_prune", 55
+ORPHAN_GRACE_SECONDS, _PRUNE_REDIS_LOCK_KEY, _PRUNE_REDIS_LOCK_TTL = 3600, "loom:lock:artifact_prune", 55
 _PRUNE_RELEASE_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 _RANGE_HEADER_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
 
@@ -716,7 +716,7 @@ async def stage_generated_artifact(
         byte_size, digest = len(data), hashlib.sha256(data).hexdigest()
 
         def _write_tmp() -> Path:
-            with tempfile.NamedTemporaryFile(mode="wb", prefix=f"yp-gen-{uuid4().hex}-", suffix=".tmp", delete=False) as s:
+            with tempfile.NamedTemporaryFile(mode="wb", prefix=f"loom-gen-{uuid4().hex}-", suffix=".tmp", delete=False) as s:
                 s.write(data)
                 return Path(s.name)
 

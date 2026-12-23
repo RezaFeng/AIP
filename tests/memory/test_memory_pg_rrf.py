@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""真 PostgreSQL（pgvector/pgvector:pg16）单表 yp_memory_item SQL CTE 双路 RRF、范围与租户过滤、SKIP LOCKED 领取实测。
+"""真 PostgreSQL（pgvector/pgvector:pg16）单表 loom_memory_item SQL CTE 双路 RRF、范围与租户过滤、SKIP LOCKED 领取实测。
 
-需设置 YPOINT_MEMORY_PG_URL（如 postgresql+asyncpg://postgres:pw@127.0.0.1:55731/ypmem）指向临时库，否则跳过。
+需设置 LOOM_MEMORY_PG_URL（如 postgresql+asyncpg://postgres:pw@127.0.0.1:55731/ypmem）指向临时库，否则跳过。
 """
 
 from __future__ import annotations
@@ -31,10 +31,10 @@ from app.services.memory.store_pg import (
 )
 from tests.memory.support import StubEmbedder, StubResolver, item_of
 
-PG_URL = os.environ.get("YPOINT_MEMORY_PG_URL")
-pytestmark = pytest.mark.skipif(not PG_URL, reason="未配置 YPOINT_MEMORY_PG_URL 临时 PostgreSQL")
+PG_URL = os.environ.get("LOOM_MEMORY_PG_URL")
+pytestmark = pytest.mark.skipif(not PG_URL, reason="未配置 LOOM_MEMORY_PG_URL 临时 PostgreSQL")
 
-TABLES = [Base.metadata.tables[name] for name in ("yp_memory_scope", "yp_memory_item", "yp_memory_evidence", "yp_memory_job")]
+TABLES = [Base.metadata.tables[name] for name in ("loom_memory_scope", "loom_memory_item", "loom_memory_evidence", "loom_memory_job")]
 DIM = 7
 
 
@@ -131,7 +131,7 @@ async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_session
         async with pg_sessions.begin() as db:
             await db.execute(
                 text(
-                    "INSERT INTO yp_memory_item "
+                    "INSERT INTO loom_memory_item "
                     "(id, tenant_id, scope_id, kind, subject, content, search_text, revision, state, pinned, origin, "
                     "create_time, update_time, is_deleted, status) "
                     "SELECT 100000 + g, 1, 10, 'fact', '填充', '填充记录 ' || g, '填充记录 ' || g, 1, 'active', false, 'manual', now(), now(), 0, 1 "

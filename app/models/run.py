@@ -16,19 +16,19 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime
 class AgentRun(CustomBaseModel):
     __table_name__ = "agent_run"
     __table_args__ = (
-        UniqueConstraint("owner_id", "request_key", name="uq_yp_agent_run_owner_request_key"),
-        UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
-        Index("ix_yp_agent_run_session_parent_created", "session_id", "parent_run_id", "create_time", "id"),
-        Index("ix_yp_agent_run_session_thread_created", "session_id", "thread_id", "create_time", "id"),
-        Index("ix_yp_agent_run_parent_state", "parent_run_id", "state"),
-        Index("ix_yp_agent_run_created_id", "create_time", "id"),
-        Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
-        Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
-        Index("ix_yp_agent_run_state_worker_id", "state", "worker_id"),
-        Index("ix_yp_agent_run_state_queue_expires", "state", "queue_expires_at"),
-        Index("ix_yp_agent_run_space_state_created", "space_id", "parent_run_id", "state", "create_time"),
+        UniqueConstraint("owner_id", "request_key", name="uq_loom_agent_run_owner_request_key"),
+        UniqueConstraint("active_thread_id", name="uq_loom_agent_run_active_thread_id"),
+        Index("ix_loom_agent_run_session_parent_created", "session_id", "parent_run_id", "create_time", "id"),
+        Index("ix_loom_agent_run_session_thread_created", "session_id", "thread_id", "create_time", "id"),
+        Index("ix_loom_agent_run_parent_state", "parent_run_id", "state"),
+        Index("ix_loom_agent_run_created_id", "create_time", "id"),
+        Index("ix_loom_agent_run_state_created_id", "state", "create_time", "id"),
+        Index("ix_loom_agent_run_state_lease_expires", "state", "lease_expires_at"),
+        Index("ix_loom_agent_run_state_worker_id", "state", "worker_id"),
+        Index("ix_loom_agent_run_state_queue_expires", "state", "queue_expires_at"),
+        Index("ix_loom_agent_run_space_state_created", "space_id", "parent_run_id", "state", "create_time"),
         Index(
-            "ix_yp_agent_run_active_queue",
+            "ix_loom_agent_run_active_queue",
             "state",
             "create_time",
             "id",
@@ -227,7 +227,7 @@ class AgentRun(CustomBaseModel):
         String(36),
         nullable=True,
         index=True,
-        comment="当前持有执行权的 Worker 实例 ID（关联 yp_run_worker_heartbeat.id）",
+        comment="当前持有执行权的 Worker 实例 ID（关联 loom_run_worker_heartbeat.id）",
     )
     lease_epoch: Mapped[int] = mapped_column(
         Integer,
@@ -294,7 +294,7 @@ class AgentRun(CustomBaseModel):
 class AgentRunEvent(CustomBaseModel):
     __table_name__ = "agent_run_event"
     __table_args__ = (
-        UniqueConstraint("run_id", "sequence", name="uq_yp_agent_run_event_run_sequence"),
+        UniqueConstraint("run_id", "sequence", name="uq_loom_agent_run_event_run_sequence"),
         Index("ix_run_event_run_type_state_seq", "run_id", "event_type", "state", "sequence"),
         Index("ix_run_event_run_call_type_seq", "run_id", "tool_call_id", "event_type", "sequence"),
         Index("ix_run_event_run_ag_ui_seq", "run_id", "ag_ui_seq"),
@@ -329,7 +329,7 @@ class AgentRunEvent(CustomBaseModel):
 class AgentRunMessage(CustomBaseModel):
     __table_name__ = "agent_run_message"
     __table_args__ = (
-        UniqueConstraint("run_id", "role", name="uq_yp_agent_run_message_run_role"),
+        UniqueConstraint("run_id", "role", name="uq_loom_agent_run_message_run_role"),
         {
             "comment": "智能体运行可见消息表",
         },
@@ -346,9 +346,9 @@ class AgentRunMessage(CustomBaseModel):
 class AgentMessageAttachment(CustomBaseModel):
     __table_name__ = "agent_message_attachment"
     __table_args__ = (
-        UniqueConstraint("message_id", "artifact_id", name="uq_yp_agent_message_attachment_message_artifact"),
-        UniqueConstraint("message_id", "position", name="uq_yp_agent_message_attachment_message_position"),
-        Index("ix_yp_agent_message_attachment_artifact_id", "artifact_id"),
+        UniqueConstraint("message_id", "artifact_id", name="uq_loom_agent_message_attachment_message_artifact"),
+        UniqueConstraint("message_id", "position", name="uq_loom_agent_message_attachment_message_position"),
+        Index("ix_loom_agent_message_attachment_artifact_id", "artifact_id"),
         {
             "comment": "会话用户消息的上传文件引用",
         },
@@ -367,18 +367,18 @@ class AgentMessageAttachment(CustomBaseModel):
 class RunInterrupt(CustomBaseModel):
     __table_name__ = "run_interrupt"
     __table_args__ = (
-        UniqueConstraint("run_id", "checkpoint_id", name="uq_yp_run_interrupt_run_checkpoint"),
-        Index("ix_yp_run_interrupt_state_kind_created", "state", "kind", "create_time"),
-        Index("ix_yp_run_interrupt_state_expires", "state", "expires_at"),
+        UniqueConstraint("run_id", "checkpoint_id", name="uq_loom_run_interrupt_run_checkpoint"),
+        Index("ix_loom_run_interrupt_state_kind_created", "state", "kind", "create_time"),
+        Index("ix_loom_run_interrupt_state_expires", "state", "expires_at"),
         Index(
-            "ix_yp_run_interrupt_pending_resume",
+            "ix_loom_run_interrupt_pending_resume",
             "kind",
             "resume_at",
             sqlite_where=text("state = 'pending' AND is_deleted = 0"),
             postgresql_where=text("state = 'pending' AND is_deleted = 0"),
         ),
         Index(
-            "ix_yp_run_interrupt_pending_corr",
+            "ix_loom_run_interrupt_pending_corr",
             "tenant_id",
             "correlation_key",
             sqlite_where=text("state = 'pending' AND correlation_key IS NOT NULL AND is_deleted = 0"),
@@ -425,7 +425,7 @@ class RunWorkerHeartbeat(CustomBaseModel):
     __table_name__ = "run_worker_heartbeat"
     __tenant_scope__ = "global"
     __table_args__ = (
-        Index("ix_yp_worker_hb_stopped_last_seen", "stopped_at", "last_seen_at"),
+        Index("ix_loom_worker_hb_stopped_last_seen", "stopped_at", "last_seen_at"),
         {
             "comment": "运行执行器心跳表",
         },
@@ -469,8 +469,8 @@ class RunStepSnapshot(CustomBaseModel):
 
     __table_name__ = "run_step_snapshot"
     __table_args__ = (
-        Index("ix_yp_run_step_snapshot_thread_created_id", "thread_id", "create_time", "id"),
-        Index("ix_yp_run_step_snapshot_run_step", "run_id", "step_index"),
+        Index("ix_loom_run_step_snapshot_thread_created_id", "thread_id", "create_time", "id"),
+        Index("ix_loom_run_step_snapshot_run_step", "run_id", "step_index"),
         {
             "comment": "智能体运行单库事务步骤快照表",
         },
@@ -516,8 +516,8 @@ class ThreadMessageChunk(CustomBaseModel):
     __table_name__ = "thread_message_chunk"
     __tenant_scope__ = "strict"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "thread_id", "chunk_seq", name="uq_yp_thread_message_chunk_seq"),
-        Index("ix_yp_thread_message_chunk_thread_seq", "thread_id", "chunk_seq"),
+        UniqueConstraint("tenant_id", "thread_id", "chunk_seq", name="uq_loom_thread_message_chunk_seq"),
+        Index("ix_loom_thread_message_chunk_thread_seq", "thread_id", "chunk_seq"),
         {
             "comment": "线程消息历史追加分块表",
         },
@@ -544,11 +544,11 @@ class RunToolAction(CustomBaseModel):
             "run_id",
             "committed_step_id",
             "step_seq",
-            name="uq_yp_run_tool_action_step_seq",
+            name="uq_loom_run_tool_action_step_seq",
         ),
-        Index("ix_yp_run_tool_action_run_step", "run_id", "committed_step_id", "step_seq"),
-        Index("ix_yp_run_tool_action_tenant_state", "tenant_id", "state", "update_time"),
-        Index("ix_yp_run_tool_action_run_call", "run_id", "tool_call_id"),
+        Index("ix_loom_run_tool_action_run_step", "run_id", "committed_step_id", "step_seq"),
+        Index("ix_loom_run_tool_action_tenant_state", "tenant_id", "state", "update_time"),
+        Index("ix_loom_run_tool_action_run_call", "run_id", "tool_call_id"),
         {
             "comment": "有副作用工具操作记录表",
         },

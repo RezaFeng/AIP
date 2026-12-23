@@ -62,7 +62,7 @@ def test_protocols_module_is_pure_leaf_and_index_has_no_scan_cap() -> None:
     index_src = (REPO_ROOT / "app" / "services" / "memory" / "index_pg.py").read_text(encoding="utf-8")
     assert "MAX_SCAN_ROWS" not in index_src and "with tenant_scope(" in index_src
     assert "SqliteLexicalMemoryIndex" not in index_src and "_SameDatabaseProjectionStore" not in index_src
-    assert "yp_memory_projection" not in index_src and "yp_memory_item" in index_src
+    assert "loom_memory_projection" not in index_src and "loom_memory_item" in index_src
     service_src = (REPO_ROOT / "app" / "services" / "memory" / "service.py").read_text(encoding="utf-8")
     assert "800" not in service_src
     assert "index_pg" not in service_src
@@ -191,7 +191,7 @@ async def test_hot_switch_between_index_backends_and_embedding_rebuild(tmp_path:
         assert [i.item_id for i in switched.items] == [item]
         assert switched.semantic_enabled
 
-        # rebuild_memory_index：向量已就位时返回 0；模拟缺向量或代际切换时扫 yp_memory_item 入队并回填
+        # rebuild_memory_index：向量已就位时返回 0；模拟缺向量或代际切换时扫 loom_memory_item 入队并回填
         await drain_memory_jobs(m.deps)
         with tenant_scope(1):
             async with m.sessions() as db:
@@ -290,7 +290,7 @@ def test_pg_hybrid_search_sql_uses_single_table_vector_hnsw_and_gin_trgm() -> No
         embedding_key="m1:d1536",
     )
     sql_1536, params_1536 = build_pg_hybrid_search_sql(q1536, has_trgm=True, has_vector=True, has_halfvec=True)
-    assert "yp_memory_item" in sql_1536 and "yp_memory_projection" not in sql_1536
+    assert "loom_memory_item" in sql_1536 and "loom_memory_projection" not in sql_1536
     assert "embedding_json" not in sql_1536
     assert "s.state = 'active'" in sql_1536 and "s.is_deleted = 0" in sql_1536
     assert "s.embedding_revision = s.revision" in sql_1536

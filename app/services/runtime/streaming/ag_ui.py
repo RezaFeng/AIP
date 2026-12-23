@@ -341,21 +341,21 @@ class AGUIEventBridge:
         self._consumer_task = None
         if self._t_start_ns > 0:
             record_span(
-                "yp.stream.bridge",
+                "loom.stream.bridge",
                 self._t_start_ns,
                 time.time_ns(),
                 context=self._otel_ctx,
                 attributes={
-                    "yp.run_id": self._run_id,
-                    "yp.stream.events_total": self._events_total,
-                    "yp.stream.live_frames": self._live_frames,
-                    "yp.stream.pg_batches": self._pg_batches,
-                    "yp.stream.pg_persist_ms_total": round(self._pg_persist_ms_total, 3),
-                    "yp.stream.pg_persist_ms_max": round(self._pg_persist_ms_max, 3),
-                    "yp.stream.queue_wait_ms_total": round(self._queue_wait_ms_total, 3),
-                    "yp.stream.queue_wait_ms_max": round(self._queue_wait_ms_max, 3),
-                    "yp.stream.error": type(error).__name__ if error is not None else None,
-                    "yp.stream.cancelled": cancelled,
+                    "loom.run_id": self._run_id,
+                    "loom.stream.events_total": self._events_total,
+                    "loom.stream.live_frames": self._live_frames,
+                    "loom.stream.pg_batches": self._pg_batches,
+                    "loom.stream.pg_persist_ms_total": round(self._pg_persist_ms_total, 3),
+                    "loom.stream.pg_persist_ms_max": round(self._pg_persist_ms_max, 3),
+                    "loom.stream.queue_wait_ms_total": round(self._queue_wait_ms_total, 3),
+                    "loom.stream.queue_wait_ms_max": round(self._queue_wait_ms_max, 3),
+                    "loom.stream.error": type(error).__name__ if error is not None else None,
+                    "loom.stream.cancelled": cancelled,
                 },
             )
 

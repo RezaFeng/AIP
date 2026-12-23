@@ -394,7 +394,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
     pg_port = int(os.getenv("PG_TEST_PORT", str(cfg_url.port or 5432)))
     pg_user = os.getenv("PG_TEST_USER", cfg_url.username or "postgres")
     pg_pass = os.getenv("PG_TEST_PASSWORD", cfg_url.password or "")
-    db_name = f"yp_stage5d_{uuid4().hex[:10]}"
+    db_name = f"loom_stage5d_{uuid4().hex[:10]}"
 
     admin_conn = await asyncpg.connect(host=pg_host, port=pg_port, user=pg_user, password=pg_pass, database="postgres")
     try:
@@ -558,7 +558,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
             for label, n_agents, n_skills in (("1k", 1000, 1000), ("10k", 10000, 2000)):
                 await _seed_up_to(n_agents, n_skills)
                 async with engine.begin() as conn:
-                    await conn.execute(text("ANALYZE yp_agent_config, yp_resource_grant, yp_skill, yp_skill_version"))
+                    await conn.execute(text("ANALYZE loom_agent_config, loom_resource_grant, loom_skill, loom_skill_version"))
                 with tenant_scope(1):
                     async with sessions() as db:
                         # Agent 分页实测
@@ -600,7 +600,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
                                     """
                                 EXPLAIN (ANALYZE, FORMAT TEXT)
                                 SELECT a.id
-                                FROM yp_agent_config a
+                                FROM loom_agent_config a
                                 WHERE a.tenant_id = 1
                                   AND a.space_id IS NULL
                                   AND a.is_deleted = 0
@@ -610,7 +610,7 @@ async def test_pg16_1k_10k_pagination_constant_sql_and_explain(monkeypatch: pyte
                                   AND a.published_snapshot IS NOT NULL
                                   AND a.id IN (
                                       SELECT DISTINCT g.resource_id
-                                      FROM yp_resource_grant g
+                                      FROM loom_resource_grant g
                                       WHERE g.resource_type = 'agent'
                                         AND g.tenant_id = 1
                                         AND g.is_deleted = 0

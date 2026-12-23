@@ -11,10 +11,10 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime
 class AgentSession(CustomBaseModel):
     __table_name__ = "agent_session"
     __table_args__ = (
-        UniqueConstraint("thread_id", name="uq_yp_agent_session_thread_id"),
-        Index("ix_yp_agent_session_owner_list", "owner_id", "is_deleted", "archived", "update_time", "id"),
-        Index("ix_yp_agent_session_owner_project_list", "owner_id", "project_id", "is_deleted", "archived", "update_time", "id"),
-        Index("ix_yp_agent_session_space_active", "space_id", "agent_id", "is_deleted", "archived", "update_time"),
+        UniqueConstraint("thread_id", name="uq_loom_agent_session_thread_id"),
+        Index("ix_loom_agent_session_owner_list", "owner_id", "is_deleted", "archived", "update_time", "id"),
+        Index("ix_loom_agent_session_owner_project_list", "owner_id", "project_id", "is_deleted", "archived", "update_time", "id"),
+        Index("ix_loom_agent_session_space_active", "space_id", "agent_id", "is_deleted", "archived", "update_time"),
         {
             "comment": "智能体与通用对话会话表",
         },
@@ -82,7 +82,7 @@ class SessionInboxEvent(CustomBaseModel):
     __tenant_scope__ = "strict"
     __table_args__ = (
         Index(
-            "ix_yp_session_inbox_pending_due",
+            "ix_loom_session_inbox_pending_due",
             "state",
             "due_at",
             "thread_id",
@@ -90,7 +90,7 @@ class SessionInboxEvent(CustomBaseModel):
             postgresql_where=text("state IN ('pending', 'claimed', 'dispatched') AND is_deleted = 0"),
         ),
         Index(
-            "uq_yp_session_inbox_source",
+            "uq_loom_session_inbox_source",
             "tenant_id",
             "session_id",
             "source_kind",

@@ -107,13 +107,13 @@ async def test_redis_zset_lease_concurrency_acquire_and_release(monkeypatch: pyt
     monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
 
     t1 = await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.5, lease_ttl_seconds=5.0)
-    assert t1 is not None and len(zsets["ypoint:provider:conc:88"]) == 1
+    assert t1 is not None and len(zsets["loom:provider:conc:88"]) == 1
 
     with pytest.raises(ModelCircuitOpenError):
         await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.08, lease_ttl_seconds=5.0)
 
     await registry.release_concurrency_slot(88, t1)
-    assert zsets["ypoint:provider:conc:88"] == {}
+    assert zsets["loom:provider:conc:88"] == {}
 
 
 @pytest.mark.anyio
@@ -498,7 +498,7 @@ async def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monke
 
     await registry.sync_cooldowns_from_redis([901, 902, 901])
     assert len(mget_calls) == 1
-    assert mget_calls[0] == ["ypoint:model:cooldown:901", "ypoint:model:cooldown:902"]
+    assert mget_calls[0] == ["loom:model:cooldown:901", "loom:model:cooldown:902"]
     assert registry.is_cooling(901) is True
     assert registry.is_cooling(902) is False
 

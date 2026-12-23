@@ -53,7 +53,7 @@ ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
 ToolHandler = Callable[["ToolContext", dict[str, Any]], Awaitable[ToolExecutionOutput]]
 DeferredResumeFormatter = Callable[[Mapping[str, Any], Mapping[str, Any]], str]
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable["ResolvedToolset"]]
-_ACTIVE_TOOL_CONTEXT: ContextVar["ToolContext | None"] = ContextVar("_ypoint_active_tool_context", default=None)
+_ACTIVE_TOOL_CONTEXT: ContextVar["ToolContext | None"] = ContextVar("_loom_active_tool_context", default=None)
 
 
 def active_tool_context() -> "ToolContext | None":

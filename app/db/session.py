@@ -278,7 +278,7 @@ async def probe_pg_service_role(
     conn: Any,
     *,
     service_role: Literal["migrate", "api", "worker"],
-    probe_table: str = "yp_agent_run",
+    probe_table: str = "loom_agent_run",
 ) -> PgRoleProbeResult:
     row = (
         (
