@@ -3596,7 +3596,7 @@ export interface components {
             /**
              * Tool Timeout Seconds
              * @description 单次工具执行超时秒数
-             * @example 30
+             * @example 120
              */
             tool_timeout_seconds?: number;
             /**
@@ -3795,7 +3795,7 @@ export interface components {
             /**
              * Tool Timeout Seconds
              * @description 单次工具执行超时秒数
-             * @example 30
+             * @example 120
              */
             tool_timeout_seconds: number;
             /**
@@ -4105,7 +4105,7 @@ export interface components {
             /**
              * Tool Timeout Seconds
              * @description 单次工具执行超时秒数
-             * @example 30
+             * @example 120
              */
             tool_timeout_seconds?: number | null;
             /**
@@ -4664,7 +4664,7 @@ export interface components {
             /**
              * Upload Url
              * @description S3 SigV4 预签名直传 PUT 地址
-             * @example https://s3.example.com/y-point/y-point/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo
+             * @example https://s3.example.com/loom/loom/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo
              */
             upload_url: string;
             /**
@@ -6704,6 +6704,33 @@ export interface components {
              * @example shared
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+        };
+        /** DeliveryCheck */
+        DeliveryCheck: {
+            /**
+             * Path
+             * @description 最终交付文件的 /workspace 绝对路径
+             * @example /workspace/output/report.pdf
+             */
+            path: string;
+            /**
+             * Metric
+             * @description 交付物实测指标
+             * @example bytes
+             */
+            metric: string;
+            /**
+             * Minimum
+             * @description 用户要求的下限，精确值时与 maximum 相同
+             * @example 10
+             */
+            minimum: number;
+            /**
+             * Maximum
+             * @description 验收上限
+             * @example 12
+             */
+            maximum?: number | null;
         };
         /** DiscoveredModelOut */
         DiscoveredModelOut: {
@@ -11650,7 +11677,7 @@ export interface components {
             /**
              * Tool Timeout Seconds
              * @description 单次工具执行最长秒数
-             * @example 30
+             * @example 120
              */
             tool_timeout_seconds: number;
             /**
@@ -14791,7 +14818,7 @@ export interface components {
             /**
              * Redirect Uri
              * @description OIDC 认证完成后的回调地址
-             * @example https://ypoint.corp.internal/sso/callback
+             * @example https://loom.corp.internal/sso/callback
              */
             redirect_uri: string;
             /**
@@ -14807,7 +14834,7 @@ export interface components {
             /**
              * Authorization Url
              * @description 包含 state、nonce 与 PKCE code_challenge 的完整 OIDC 授权跳转地址
-             * @example https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=ypoint
+             * @example https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=loom
              */
             authorization_url: string;
             /**
@@ -14847,7 +14874,7 @@ export interface components {
             /**
              * Redirect Uri
              * @description 可选的回调地址核对项（若提供必须与授权阶段一致）
-             * @example https://ypoint.corp.internal/sso/callback
+             * @example https://loom.corp.internal/sso/callback
              * @example null
              */
             redirect_uri?: string | null;
@@ -14976,7 +15003,7 @@ export interface components {
             /**
              * Client Id
              * @description OIDC 客户端 ID
-             * @example ypoint-platform
+             * @example loom-platform
              */
             client_id: string;
             /**
@@ -14999,7 +15026,7 @@ export interface components {
              * Allowed Redirect Uris
              * @description 允许的回调地址白名单（为空时不限制回调地址）
              * @example [
-             *       "https://ypoint.corp.internal/sso/callback"
+             *       "https://loom.corp.internal/sso/callback"
              *     ]
              */
             allowed_redirect_uris?: string[];
@@ -15079,7 +15106,7 @@ export interface components {
             /**
              * Client Id
              * @description OIDC 客户端 ID
-             * @example ypoint-platform
+             * @example loom-platform
              */
             client_id?: string | null;
             /**
@@ -15103,7 +15130,7 @@ export interface components {
              * Allowed Redirect Uris
              * @description 允许的回调地址白名单
              * @example [
-             *       "https://ypoint.corp.internal/sso/callback"
+             *       "https://loom.corp.internal/sso/callback"
              *     ]
              */
             allowed_redirect_uris?: string[];
@@ -15894,6 +15921,12 @@ export interface components {
              * @example []
              */
             acceptance_criteria?: string[];
+            /**
+             * Delivery Checks
+             * @description 按交付文件实测的量化验收条件
+             * @example []
+             */
+            delivery_checks?: components["schemas"]["DeliveryCheck"][];
             /**
              * Decisions
              * @description 已确认关键决策列表

@@ -125,7 +125,7 @@ export function buildChatEntries(
   return entries;
 }
 
-/** 将 y-point 的提问/回答条目映射为 assistant-ui ThreadMessageLike。 */
+/** 将 Loom 的提问/回答条目映射为 assistant-ui ThreadMessageLike。 */
 export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   if (entry.kind === 'user') {
     const { turn } = entry;

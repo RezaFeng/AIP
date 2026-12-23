@@ -11,7 +11,7 @@ export const runStateLabels: Record<RunState, string> = {
   timed_out: '已超时',
 };
 
-/** 文案与 y-point 自带前端保持一致。 */
+/** 文案与 Loom 后端保持一致。 */
 const failureLabels: Record<string, string> = {
   runtime_error: '任务执行环境或工具初始化异常，请稍后重试',
   agent_access_revoked: '目标 AI员工当前不可用或已失去在当前空间的执行权限',

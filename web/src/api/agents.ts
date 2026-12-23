@@ -13,7 +13,7 @@ export type BindingsUpgradeInput = components['schemas']['AgentBindingsUpgradeIn
 export type BindingsUpgradeResult = components['schemas']['AgentBindingsUpgradeOut'];
 export type DefaultAgentSummary = components['schemas']['DefaultAgentSummaryOut'];
 
-/** 每个智能体最多关联的技能数（y-point 限制）。 */
+/** 每个智能体最多关联的技能数（Loom 限制）。 */
 export const MAX_AGENT_SKILLS = 16;
 
 export type AvailableModel = Model;

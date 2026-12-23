@@ -1,0 +1,25 @@
+ARG NODE_IMAGE=node:22-alpine
+ARG NGINX_IMAGE=nginx:1.27-alpine
+
+FROM ${NODE_IMAGE} AS build
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ENV npm_config_registry=${NPM_REGISTRY}
+RUN corepack enable && corepack prepare pnpm@10.34.9 --activate
+WORKDIR /web
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+COPY web/patches ./patches
+COPY web/public ./public
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
+COPY web/index.html web/vite.config.ts web/components.json web/tsconfig*.json ./
+COPY web/src ./src
+RUN pnpm build
+
+FROM ${NGINX_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="Loom Web Console" \
+      org.opencontainers.image.authors="loom"
+COPY docker/nginx.web.conf /etc/nginx/nginx.conf
+COPY --from=build /web/dist /usr/share/nginx/html
+USER 101:101
+EXPOSE 8080
+CMD ["nginx", "-g", "daemon off;"]

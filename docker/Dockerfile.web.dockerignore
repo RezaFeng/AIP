@@ -1,0 +1,16 @@
+*
+!web/package.json
+!web/pnpm-lock.yaml
+!web/pnpm-workspace.yaml
+!web/patches/
+!web/patches/**
+!web/index.html
+!web/vite.config.ts
+!web/tsconfig*.json
+!web/components.json
+!web/public/
+!web/public/**
+web/public/file-viewer/
+!web/src/
+!web/src/**
+!docker/nginx.web.conf

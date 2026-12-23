@@ -1,23 +1,22 @@
-# 南枢
+# 元贝前端（Loom `web/`）
 
-南方电网内部智能体平台前端，后端为 [y-point](../y-point)。术语见 [GLOSSARY.md](./GLOSSARY.md)，架构决策见 [docs/adr](./docs/adr)。
+Loom 统一仓库内的前端应用（基于 React 19、Vite 8、Tailwind CSS v4、shadcn/ui 与 assistant-ui）。术语见 [GLOSSARY.md](./GLOSSARY.md)，架构决策见 [docs/adr](./docs/adr)，UI 规范见 [docs/ui-standards.md](./docs/ui-standards.md)。
 
 ## 开发
 
 ```bash
-pnpm install
-pnpm dev          # http://127.0.0.1:5180，/api 代理到 y-point（默认 127.0.0.1:7769）
+pnpm --dir web install
+pnpm --dir web dev          # http://127.0.0.1:5180，/api 代理到 127.0.0.1:18080，/loom 代理到 127.0.0.1:19000
+pnpm --dir web gen:api      # 从仓库根 app.main:app 重新生成 src/api/schema.generated.ts
 ```
 
-y-point 需同时启动 API（`uv run python local_run.py`）与 worker（`uv run python -m app.cli.run_worker`）。
-代理目标可通过 `API_PROXY_TARGET` 覆盖。
-
-> 本地用 SQLite 联调时，建议以 `DEBUG=False` 启动 y-point 的 API 与 worker（环境变量优先于 .env）。
-> `DEBUG=True` 会输出全部 SQL 日志，项目位于 Windows 盘（/mnt/*）时 I/O 很慢，
-> 较长的回答会因 SQLite 锁等待导致 worker 心跳失败，运行被回收为 `lease_expired`。
+代理目标可通过环境变量 `API_PROXY_TARGET`、`S3_PROXY_TARGET` 覆盖。生产容器部署由仓库根目录 `docker compose --env-file .env -f docker/docker-compose.yml up -d` 统一拉起。
 
 ## 检查
 
 ```bash
-pnpm typecheck && pnpm lint
+pnpm --dir web format
+pnpm --dir web typecheck
+pnpm --dir web lint
+pnpm --dir web build
 ```

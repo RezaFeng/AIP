@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-本手册说明如何用 Docker Compose 在本机或 Linux 内网服务器部署 Loom 纯后端（API + 独立 Worker）。所有容器配置放在 `docker/` 目录，环境变量集中放在仓库根目录的 `.env` 文件。前端工作台 `nashu-aip` 单独部署后对接本服务。
+本手册说明如何用 Docker Compose 在本机或 Linux 内网服务器一键部署 Loom 统一前后端（API + 独立 Worker + Web 前端）。所有容器配置放在 `docker/` 目录，环境变量集中放在仓库根目录的 `.env` 文件。前端工作台 `nashu-aip` 单独部署后对接本服务。
 
 ## 1. 需要什么前提
 
@@ -13,8 +13,10 @@
 | 文件 | 用途 |
 | --- | --- |
 | `docker/Dockerfile` | API / Worker 统一后端镜像（Python 3.12 + 生产依赖，运行用户 `10001:10001` `loom`）。 |
+| `docker/Dockerfile.web`、`docker/Dockerfile.web.dockerignore` | 前端 `web/` 构建与非特权 Nginx 托管镜像（运行用户 `101:101`，只读根文件系统）。 |
+| `docker/nginx.web.conf` | Nginx 同源反代配置：静态资源、`/api/`（关闭缓冲支持 SSE）、`/loom/`（透传 `Host` 支持 S3 SigV4 直传）。 |
 | `docker/Dockerfile.code-sandbox` | 代码沙箱镜像（预装 CJK 字体、文档/PDF 库、常用 CLI 工具和 `sandbox/loom_fs.py`）。 |
-| `docker/docker-compose.yml` | 主编排：`db`（PostgreSQL 16 + pgvector）、`redis`（Redis 7.4）、`rustfs`（S3 对象存储）、`migrate`、`api`、`worker`，以及可选 `--profile sandbox`、`--profile observability`。 |
+| `docker/docker-compose.yml` | 主编排：`db`（PostgreSQL 16 + pgvector）、`redis`（Redis 7.4）、`rustfs`（S3 对象存储）、`migrate`、`api`、`worker`、`web`，以及可选 `--profile sandbox`、`--profile observability`。 |
 | `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件，改代码后直接重启 `api` / `worker`。 |
 | `docker/entrypoint.sh`、`docker/preflight.py` | 启动预检：检查密钥强度与 S3 凭据，自动建桶并配置 Bucket CORS，清理 `/tmp/loom-*` 遗留临时文件。 |
 | `docker/healthcheck.py` | `api`（`/health/live`）与 `worker`（数据库心跳）健康探针。 |
@@ -52,6 +54,7 @@ ARTIFACT_S3_SECRET_ACCESS_KEY=<独立S3密钥>
 # DOCKER_ARTIFACT_S3_ENDPOINT_URL=https://s3.example.internal
 
 LOOM_BIND_IP=0.0.0.0
+LOOM_WEB_PORT=5180
 LOOM_HTTP_PORT=18080
 # 前端经纯 HTTP 访问且使用 Cookie 会话时设为 False：
 # STREAM_COOKIE_SECURE=False
@@ -71,7 +74,7 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d
 docker compose --env-file .env -f docker/docker-compose.yml ps
 ```
 
-启动顺序：`db` 与 `rustfs` 就绪 → `migrate` 执行预检并跑 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）后退出 → `redis` 就绪 → `api` 与 `worker` 上线。
+启动顺序：`db` 与 `rustfs` 就绪 → `migrate` 执行预检并跑 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）后退出 → `redis` 就绪 → `api` 与 `worker` 上线 → `web` 托管前端并反代 `/api/` 与 `/loom/`（默认 `http://127.0.0.1:5180`）。
 
 ## 3. 创建首位管理员并检查健康
 

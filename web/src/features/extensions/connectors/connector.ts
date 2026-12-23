@@ -272,7 +272,7 @@ const RESERVED_HEADERS = new Set([
   'referer',
   'user-agent',
 ]);
-const RESERVED_PREFIXES = ['mcp-', 'sec-', 'proxy-', 'x-forwarded-', 'forwarded', 'x-y-point-'];
+const RESERVED_PREFIXES = ['mcp-', 'sec-', 'proxy-', 'x-forwarded-', 'forwarded', 'x-agent-'];
 
 /** Header 名称的校验（与后端规则一致）：合法字符、保留字段、大小写重复、与 API Key 同名。 */
 export function headerNameError(name: string, others: string[], apiKeyHeader?: string) {

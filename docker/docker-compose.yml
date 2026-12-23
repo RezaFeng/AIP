@@ -212,6 +212,38 @@ services:
       retries: 4
       start_period: 45s
 
+  web:
+    image: ${LOOM_WEB_IMAGE:-loom-web:local}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.web
+    init: true
+    ports:
+      - "${LOOM_BIND_IP:-127.0.0.1}:${LOOM_WEB_PORT:-5180}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ ALL ]
+    security_opt: [ no-new-privileges:true ]
+    pids_limit: 128
+    mem_limit: ${LOOM_WEB_MEMORY:-256m}
+    cpus: ${LOOM_WEB_CPUS:-1.0}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      api:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: [ CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1" ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    logging: *logging
+    networks: [ backend ]
+
   sandbox:
     profiles: [ "sandbox" ]
     image: ${LOOM_OPENSANDBOX_SERVER_IMAGE:-opensandbox/server:release-1.3.0}

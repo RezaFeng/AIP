@@ -76,9 +76,8 @@ def test_app_never_imports_legacy_langchain_or_psycopg() -> None:
 
 
 def test_purified_backend_architecture_invariants() -> None:
-    """强约束：纯后端目录结构与已彻底删除的过渡模块/模型不得回潮。"""
+    """强约束：单仓目录结构（后端核心 + 统一前端 web/）与已彻底删除的过渡模块/模型不得回潮。"""
     for removed_rel in (
-        "web",
         "deploy",
         "loom_cli",
         "scripts",
@@ -117,6 +116,7 @@ def test_purified_backend_architecture_invariants() -> None:
     ):
         assert not (REPO_ROOT / removed_rel).exists(), f"已清理目录或文件不应存在: {removed_rel}"
 
+    assert (REPO_ROOT / "web" / "package.json").is_file()
     assert (REPO_ROOT / "docker" / "docker-compose.yml").is_file()
     assert (APP_ROOT / "composition.py").is_file()
     assert (APP_ROOT / "core" / "registry.py").is_file()
@@ -1548,7 +1548,7 @@ def test_no_legacy_brand_identifiers_remain() -> None:
     skip_suffixes = {".png", ".jpg", ".jpeg", ".ico", ".gif", ".webp", ".svg", ".js", ".css", ".woff", ".woff2"}
     violations: list[str] = []
     for rel in tracked:
-        if rel in {"LICENSE", "uv.lock"} or Path(rel).suffix.lower() in skip_suffixes:
+        if rel in {"LICENSE", "uv.lock", "web/pnpm-lock.yaml"} or Path(rel).suffix.lower() in skip_suffixes:
             continue
         p = REPO_ROOT / rel
         if not p.is_file():

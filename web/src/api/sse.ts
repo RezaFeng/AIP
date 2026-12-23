@@ -112,24 +112,24 @@ export async function* readRunStream(
       yield { kind: 'frame', frame: { sequence, event: JSON.parse(msg.data) as AGUIEvent } };
       continue;
     }
-    if (msg.event === 'y-point.run-state') {
+    if (msg.event === 'agent.run-state') {
       yield { kind: 'run-state', run: JSON.parse(msg.data) as RunSummary };
       continue;
     }
-    if (msg.event === 'y-point.resource') {
+    if (msg.event === 'agent.resource') {
       const payload = JSON.parse(msg.data) as { artifactId?: string };
       yield { kind: 'resource', artifactId: payload.artifactId };
       continue;
     }
-    if (msg.event === 'y-point.blackboard') {
+    if (msg.event === 'agent.blackboard') {
       yield { kind: 'blackboard', blackboard: JSON.parse(msg.data) as BlackboardSnapshot };
       continue;
     }
-    if (msg.event === 'y-point.subagent-state') {
+    if (msg.event === 'agent.subagent-state') {
       yield { kind: 'subagent-state', run: JSON.parse(msg.data) as RunSummary };
       continue;
     }
-    if (msg.event === 'y-point.subagent-frame') {
+    if (msg.event === 'agent.subagent-frame') {
       const payload = JSON.parse(msg.data) as {
         runId?: string;
         sequence?: number;
@@ -148,7 +148,7 @@ export async function* readRunStream(
       }
       continue;
     }
-    if (msg.event === 'y-point.subagent-resource') {
+    if (msg.event === 'agent.subagent-resource') {
       const payload = JSON.parse(msg.data) as { runId?: string; artifactId?: string };
       if (typeof payload.runId === 'string') {
         yield { kind: 'subagent-resource', runId: payload.runId, artifactId: payload.artifactId };

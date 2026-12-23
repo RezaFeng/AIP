@@ -1,4 +1,4 @@
-export const TOOL_ACTIVITY_TYPE = 'yp.tool_activity';
+export const TOOL_ACTIVITY_TYPE = 'agent.tool_activity';
 
 export type ToolOperation =
   'read' | 'write' | 'edit' | 'list' | 'search' | 'mkdir' | 'delete' | 'move' | 'command' | 'other';
@@ -65,7 +65,7 @@ function languageFromPath(path?: string): string {
   return EXT_LANGUAGES[base.slice(dot + 1).toLowerCase()] ?? 'text';
 }
 
-/** 校验并投影后端 ACTIVITY_SNAPSHOT(yp.tool_activity) 的负载。 */
+/** 校验并投影后端 ACTIVITY_SNAPSHOT(agent.tool_activity) 的负载。 */
 export function parseToolActivity(
   content: unknown,
 ): { toolCallId: string; activity: ToolActivity } | null {

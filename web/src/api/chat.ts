@@ -156,8 +156,8 @@ async function openStreamRun(
     signal: options.signal,
   });
   if (!response.ok) await unwrap(response);
-  const runId = response.headers.get('X-Y-Point-Run-ID');
-  const after = Number(response.headers.get('X-Y-Point-After') ?? '0');
+  const runId = response.headers.get('X-Agent-Run-ID');
+  const after = Number(response.headers.get('X-Agent-After') ?? '0');
   if (!runId || !response.body || !Number.isSafeInteger(after) || after < 0) {
     throw new ApiError('运行事件流缺少运行标识', response.status);
   }

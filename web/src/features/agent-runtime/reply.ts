@@ -116,7 +116,7 @@ export interface Reply {
   elapsedMs?: number;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
   startedAt?: number;
-  /** 累计消耗 token，运行中随 y-point.run-state 更新。 */
+  /** 累计消耗 token，运行中随 agent.run-state 更新。 */
   totalTokens?: number;
   /** 回答完成时间（助手消息的创建时间）。 */
   finishedAt?: string;

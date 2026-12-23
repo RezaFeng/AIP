@@ -27,8 +27,8 @@ from tests.support.s3 import InMemoryS3Client
 ROOT = REPO_ROOT
 
 
-def test_docker_directory_layout_and_pure_backend_assets() -> None:
-    """确认所有容器编排与启动脚本收口在 docker/ 下，根目录无旧版编排或前端残留。"""
+def test_docker_directory_layout_and_monorepo_assets() -> None:
+    """确认容器编排与启动脚本收口在 docker/ 下，根目录包含统一前端 web/ 且无旧版编排残留。"""
     assert not (ROOT / "Dockerfile").exists()
     assert not (ROOT / "Dockerfile.sandbox").exists()
     assert not (ROOT / "Dockerfile.code-sandbox").exists()
@@ -37,7 +37,7 @@ def test_docker_directory_layout_and_pure_backend_assets() -> None:
     assert not (ROOT / "docker-compose.production.yml").exists()
     assert not (ROOT / "docker-compose.sandbox.yml").exists()
     assert not (ROOT / "deploy").exists()
-    assert not (ROOT / "web").exists()
+    assert (ROOT / "web" / "package.json").is_file()
     assert not (ROOT / "loom_cli").exists()
     assert not (ROOT / "Makefile").exists()
     assert not (ROOT / "local_run.py").exists()
@@ -49,6 +49,9 @@ def test_docker_directory_layout_and_pure_backend_assets() -> None:
     for rel in (
         "docker/Dockerfile",
         "docker/Dockerfile.code-sandbox",
+        "docker/Dockerfile.web",
+        "docker/Dockerfile.web.dockerignore",
+        "docker/nginx.web.conf",
         "docker/docker-compose.yml",
         "docker/docker-compose.local.yml",
         "docker/entrypoint.sh",
@@ -59,7 +62,7 @@ def test_docker_directory_layout_and_pure_backend_assets() -> None:
         ".env.example",
         ".dockerignore",
     ):
-        assert (ROOT / rel).is_file(), f"缺少纯后端部署资产: {rel}"
+        assert (ROOT / rel).is_file(), f"缺少部署资产: {rel}"
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="需要 Docker Compose")
@@ -75,10 +78,13 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
     assert base.returncode == 0, base.stderr
     base_cfg = json.loads(base.stdout)
     services = base_cfg["services"]
-    assert set(services) == {"db", "redis", "rustfs", "migrate", "api", "worker"}
-    assert "web" not in services
+    assert set(services) == {"db", "redis", "rustfs", "migrate", "api", "worker", "web"}
     assert "sandbox" not in services
     assert "phoenix" not in services
+    web_svc = services["web"]
+    assert web_svc["read_only"] is True
+    assert web_svc["cap_drop"] == ["ALL"]
+    assert any(p["target"] == 8080 for p in web_svc["ports"])
     rustfs = services["rustfs"]
     assert any(p["target"] == 9000 for p in rustfs["ports"])
     assert any(p["target"] == 9001 for p in rustfs["ports"])

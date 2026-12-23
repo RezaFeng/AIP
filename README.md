@@ -5,7 +5,7 @@
 <h1 align="center">Loom</h1>
 
 <p align="center">
-  可自行部署的 AI Agent 后端运行平台（FastAPI + 独立 Worker），基于 Pydantic AI 2.81.0 与 pydantic-ai-harness 0.81.0。
+  可自行部署的 AI Agent 运行平台（FastAPI + 独立 Worker + 统一 Web 前端），基于 Pydantic AI 2.81.0 与 pydantic-ai-harness 0.81.0。
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 把一个 Demo 级聊天机器人搬进真实团队，很快就会撞上几件麻烦事：网页刷新或服务发版，跑了一半的长任务直接断掉；同时派出多个子 Agent 干活，它们要么共用一个目录互相改坏文件，要么父任务原地死等把并发槽占满；模型一旦接上外部写工具或用户上传的文件，还必须解决审批防篡改、多租户隔离和提示词注入。
 
-Loom 专门处理这些后台运行问题。它把只负责收发请求的 API 和真正执行任务的独立 Worker 拆开，状态与检查点存在 PostgreSQL，文件与沙箱工作区快照放在 S3，实时输出经 Redis 推送。独立前端工作台维护在外部仓库 `nashu-aip`，所有响应头、SSE 事件和 MCP 身份透传头都采用通用的 `agent` / `x-agent-` 命名，不和具体产品名绑定。
+Loom 专门处理这些后台运行问题。它把只负责收发请求的 API 和真正执行任务的独立 Worker 拆开，状态与检查点存在 PostgreSQL，文件与沙箱工作区快照放在 S3，实时输出经 Redis 推送。前端工作台位于本仓 `web/` 目录，通过统一 Compose 编排同源反代 `/api/` 与 `/loom/` 一键拉起；所有响应头、SSE 事件和 MCP 身份透传头仍采用通用的 `agent` / `x-agent-` 命名，不和具体产品名绑定。
 
 ## 能做什么
 
@@ -62,7 +62,7 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d
 docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
-默认 API 地址为 `http://127.0.0.1:18080`（健康检查 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 后可离线访问 `/docs`）；配套的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）和 `127.0.0.1:9001`（控制台）。
+默认统一入口为 `http://127.0.0.1:5180`（Nginx 托管 `web/` 构建产物，并同源反代 `/api/` 与 `/loom/`）。后端 API 另行暴露在 `http://127.0.0.1:18080`（健康检查 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 后可离线访问 `/docs`）；配套的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）和 `127.0.0.1:9001`（控制台）。
 
 ### 2. 按需启用沙箱或追踪看板
 

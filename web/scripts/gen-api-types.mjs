@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptsDir, '..');
-const yPointRoot = path.resolve(repoRoot, '..', 'y-point');
+const backendRoot = path.resolve(repoRoot, '..');
 const outputPath = path.join(repoRoot, 'src', 'api', 'schema.generated.ts');
-const tmpSchemaPath = path.join(os.tmpdir(), `ypoint-openapi-${process.pid}.json`);
+const tmpSchemaPath = path.join(os.tmpdir(), `loom-openapi-${process.pid}.json`);
 
 async function loadOpenApiJson() {
   const file = process.env.OPENAPI_FILE;
@@ -21,8 +21,8 @@ async function loadOpenApiJson() {
     if (!res.ok) throw new Error(`拉取 ${url} 失败：HTTP ${res.status}`);
     return res.text();
   }
-  const pythonBin = fs.existsSync(path.join(yPointRoot, '.venv', 'bin', 'python'))
-    ? path.join(yPointRoot, '.venv', 'bin', 'python')
+  const pythonBin = fs.existsSync(path.join(backendRoot, '.venv', 'bin', 'python'))
+    ? path.join(backendRoot, '.venv', 'bin', 'python')
     : 'python3';
   return execFileSync(
     pythonBin,
@@ -30,7 +30,7 @@ async function loadOpenApiJson() {
       '-c',
       'import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False))',
     ],
-    { cwd: yPointRoot, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 },
+    { cwd: backendRoot, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 },
   );
 }
 
