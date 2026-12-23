@@ -21,6 +21,7 @@ from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.run import AgentRun
 from app.services.auth.authorization import DelegationLimits, ToolPolicyFacts, resolve_delegation_limits
 from app.services.runtime.lifecycle import TERMINAL_STATES
+from app.services.tools.definitions import check_output_schema
 from app.services.tools.bindings import ToolCatalogEntry, ToolContext
 
 DELEGATE_TO_AGENT_TOOL = "delegate_to_agent"
@@ -81,7 +82,7 @@ class DelegationTaskIn(BaseModel):
     enable_subagent_delegation: bool = Field(default=False, description="是否允许临时子代理继续向下委派。")
     workspace_mode: AgentWorkspaceMode | None = Field(default=None, description="工作区隔离模式（isolated/readonly/shared）。")
     input_artifact_ids: list[str] | None = Field(default=None, description="显式挂载到 /input/ 的产物 ID 列表。")
-    output_schema: dict[str, Any] | None = Field(default=None, description="可选 JSON Schema 输出约束。")
+    output_schema: dict[str, Any] | None = Field(default=None, description="最终答复须为符合此内联 JSON Schema 的纯 JSON，省略 $schema 与引用。")
     model_tier: ModelTier = Field(default="inherit", description="模型分档路由（inherit/fast/balanced/reasoning）。")
     plan_item_id: str | None = Field(default=None, min_length=1, max_length=64, description="绑定的父任务清单步骤 ID。", examples=["step-1", None])
 
@@ -91,6 +92,8 @@ class DelegationTaskIn(BaseModel):
             raise ValueError("临时动态子代理（agent_id 为空）必须提供 role 角色名")
         if self.agent_id is not None and (self.role or self.system_prompt):
             raise ValueError("委派系统已建专职 Agent 时不需要提供 role 或 system_prompt")
+        if self.output_schema is not None:
+            check_output_schema(self.output_schema)
         if self.plan_item_id is not None:
             self.plan_item_id = self.plan_item_id.strip() or None
         return self

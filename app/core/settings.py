@@ -106,7 +106,7 @@ class RunRuntimeSettings:
     session_allow_all: bool = True
     force_tool_approval: bool = False  # noqa: E702
     max_parallel_subagents: int = 4
-    max_subagents_per_wave: int = 4
+    max_subagents_per_wave: int = 8
     max_map_items_per_call: int = 24  # noqa: E702
     max_subagents_per_turn: int = 24
     max_subagents_per_session_window: int = 48

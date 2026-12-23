@@ -37,6 +37,20 @@ from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns
 
 
+@pytest.mark.anyio
+@pytest.mark.slow
+async def test_delegated_output_contract_retries_invalid_text(tmp_path: Path) -> None:
+    async with environment(tmp_path) as (sessions, _, _):
+        async with sessions.begin() as db:
+            run = await create_run(db, 1, input_text="返回结果", agent_system_prompt="", agent_max_output_tokens=None, model_id=1)
+            run.output_schema = {"type": "object", "required": ["result"]}
+        model = ScriptedChatModel([ai_text("{}"), ai_text('{"result":42}')])
+        finished = await execute_text_run(sessions, run.id, model)
+        assert finished.state == RunState.COMPLETED
+        assert len(model.seen_messages) == 2
+        assert "missing_fields" in str(model.seen_messages[-1])
+
+
 def test_task_list_terminal_reconciliation_and_inheritance() -> None:
     """验证终态收敛（completed/failed/timed_out/cancelled/running）与跨轮未完成清单继承。"""
     snapshot = {

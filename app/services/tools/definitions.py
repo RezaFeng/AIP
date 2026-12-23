@@ -9,7 +9,8 @@ import re
 from time import perf_counter
 from typing import Any, Literal
 import httpx
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, SchemaError
+from pydantic_core import from_json
 from loguru import logger
 from pydantic import ValidationError as PydanticValidationError
 from pydantic_ai.exceptions import ModelRetry
@@ -311,6 +312,32 @@ def collect_json_schema_issues(
         for e in errors[:max_issues]
     ]
     return issues, len(errors) > max_issues
+
+
+def check_output_schema(schema: dict[str, Any]) -> None:
+    # 子任务提供的契约必须自包含，避免解析外部引用。
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.keys() & {"$ref", "$dynamicRef", "$recursiveRef", "$schema"}:
+                raise ValueError("请使用内联 JSON Schema（Draft 2020-12），省略方言声明和引用。")
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise ValueError(f"无效的 output_schema，检查 {list(exc.path)}") from None
+
+
+def output_schema_error(schema: dict[str, Any], answer: str) -> str | None:
+    try:
+        value = from_json(answer, allow_inf_nan=False)
+    except ValueError:
+        return "请仅返回符合 output_schema 的 JSON 值，去掉 Markdown 围栏和解释。"
+    issues, _ = collect_json_schema_issues(schema, value, include_missing_fields=True)
+    return f"请按 output_schema 修正 JSON：{issues}" if issues else None
 
 
 def validate_tool_arguments(schema: dict, arguments: dict) -> None:

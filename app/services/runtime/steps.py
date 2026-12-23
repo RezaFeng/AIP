@@ -132,6 +132,7 @@ from app.services.runtime.interrupts import build_native_ask_user_result, comput
 from app.services.runtime.lifecycle import bind_terminal_closed_checkpoint, peek_run_steering
 from app.services.runtime.streaming.ag_ui import AGUIEventBridge
 from app.services.tools.bindings import ResolvedToolset, ToolResolver, format_deferred_resume_result, prompt_groups_for_tool_names
+from app.services.tools.definitions import output_schema_error
 from app.services.tools.execution import make_cjk_tool_search
 from app.services.tools.invocation import (
     PlannedToolActionInput,
@@ -1271,6 +1272,15 @@ async def run_harness_loop(
         retries=AgentRetries(tools=50, output=1),
         end_strategy="graceful",
     )
+    if cfg.output_schema is not None:
+        schema = cfg.output_schema
+
+        @agent.output_validator
+        def validate_delegated_output(output: Any) -> Any:
+            if isinstance(output, str) and (error := output_schema_error(schema, output)):
+                raise ModelRetry(error)
+            return output
+
     bridge = AGUIEventBridge(
         sessions=deps.sessions,
         run_id=cfg.run_id,

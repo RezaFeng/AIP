@@ -184,10 +184,10 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
 
         # 0. 动态 JSON Schema 的 maxItems 严格对齐运行时配置（避免模型按旧上限白跑一轮 ModelRetry）
         del_schema = del_tool.tool_def.parameters_json_schema
-        assert del_schema["properties"]["tasks"]["maxItems"] == 4
+        assert del_schema["properties"]["tasks"]["maxItems"] == 8
 
-        # 1. 一次性派发 16 个子任务被动态 Schema 上限（maxItems=4）在入口直接拦截，0 条入库
-        with pytest.raises(ModelRetry, match="at most 4 items"):
+        # 1. 一次性派发 16 个子任务被动态 Schema 上限（maxItems=8）在入口直接拦截，0 条入库
+        with pytest.raises(ModelRetry, match="at most 8 items"):
             await invoke_tool(
                 del_tool,
                 ctx,
@@ -200,8 +200,8 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             children = list((await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == main_id))).all())
             assert children == []
 
-        # 2. 分 6 波（每波 4 个，background=True + 默认 shared）达到单主轮上限 24
-        for wave in range(6):
+        # 2. 分 3 波（每波 8 个，background=True）达到单主轮上限 24
+        for wave in range(3):
             res_raw = await invoke_tool(
                 del_tool,
                 ctx,
@@ -214,16 +214,16 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
                             "instruction": f"write chapter {wave}-{i}",
                             "enable_code_execution": False,
                         }
-                        for i in range(4)
+                        for i in range(8)
                     ],
                 },
             )
             res = json.loads(res_raw)
             assert res["background"] is True
-            assert len(res["dispatched"]) == 4
+            assert len(res["dispatched"]) == 8
             assert all(item["workspace_mode"] == AgentWorkspaceMode.READONLY.value for item in res["dispatched"])
 
-        # 3. 第 7 波（第 25 个子代理）命中单主轮上限 24
+        # 3. 第 4 波（第 25 个子代理）命中单主轮上限 24
         with pytest.raises(ModelRetry, match="本轮派生子代理已达上限"):
             await invoke_tool(
                 del_tool,

@@ -20,7 +20,7 @@ import app.core.enums.tool as _et
 from app.core.execution import AttemptRef, RunConflictError, attempt_from_run, get_run_event_sink, get_run_task_list_store, parse_shanghai_naive_datetime
 from app.core.registry import PluginSlot
 from app.models.base import shanghai_now
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunMessage
 import app.schemas.task_list as _tl
 from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts, ToolSearchMetadata
 import app.services.tools.bindings as _tb
@@ -40,7 +40,17 @@ from app.services.tools.definitions import (
 )
 
 SLEEP_EXECUTION_TOOL, UPDATE_TASK_CONTEXT_TOOL, _SHANGHAI_TZ = "sleep_execution", "update_task_context", ZoneInfo("Asia/Shanghai")
-_PLANNING_TOOL_NAMES = ("write_plan", "read_plan", "add_task", "update_task_status", "update_task_statuses", "remove_task")
+_PLANNING_TOOL_NAMES = (
+    "write_plan",
+    "read_plan",
+    "add_task",
+    "update_task_status",
+    "update_task_statuses",
+    "remove_task",
+    "add_subtask",
+    "set_dependency",
+    "get_available_tasks",
+)
 _TS = _er.TaskItemStatus
 _Meta: TypeAlias = dict[str, tuple[list[str], list[str], str]]
 _PLAN_TO_PUBLIC = {
@@ -115,6 +125,8 @@ def _merge_item_links(items: list[dict[str, Any]], item_id: str, runs: Sequence[
         return False, False
     er, ea = _clean_strs(tgt.get("assigned_run_ids")), _clean_strs(tgt.get("deliverable_artifact_ids"))
     mr, ma = (_clean_strs([*er, *runs]) if runs is not None else er), (_clean_strs([*ea, *arts]) if arts is not None else ea)
+    if mr != er and tgt.get("status") in ("pending", "failed"):
+        tgt["status"] = _TS.IN_PROGRESS.value
     tgt.update({**({"assigned_run_ids": mr} if runs is not None else {}), **({"deliverable_artifact_ids": ma} if arts is not None else {})})
     return True, (mr != er or ma != ea)
 
@@ -279,6 +291,17 @@ class RunPlanStore:
                 self._snapshot = base
                 return res
             nxt = {**self._norm(nxt), "revision": int(base.get("revision") or 0) + 1}
+            if run is not None and run.session_id and not run.parent_run_id and not run.space_id and not run.automation_id and not nxt.get("original_request"):
+                previous = run.task_list or {}
+                source = previous.get("inherited_from_run_id") if previous.get("task_id") == nxt["task_id"] else None
+                request = await db.scalar(
+                    select(AgentRunMessage.content)
+                    .where(AgentRunMessage.run_id == (source or run.id), AgentRunMessage.role == "user", AgentRunMessage.is_deleted == 0)
+                    .order_by(AgentRunMessage.create_time)
+                    .limit(1)
+                )
+                if request:
+                    nxt["original_request"] = request if len(request) <= 2048 else request[:1024] + "…[节选]…" + request[-1024:]
             await get_run_task_list_store().persist_run_task_list(db, self._run_id, self._attempt, nxt)
             self._snapshot = nxt
         await get_run_event_sink().notify_run_event(self._run_id)
@@ -419,6 +442,8 @@ async def link_run_task_metadata(
     if not all(_merge_item_links(items, cid, new_runs, new_arts)):
         return False
     updated = {**run.task_list, "version": int(run.task_list.get("version") or 1), "revision": int(run.task_list.get("revision") or 0) + 1, "items": items}
+    if new_runs:
+        updated.pop("inherited_from_run_id", None)
     if attempt is not None or (run.state == _er.RunState.RUNNING and run.lease_token):
         await get_run_task_list_store().persist_run_task_list(db, run.id, attempt or attempt_from_run(run), updated)
     elif run.state in (_er.RunState.INTERRUPTED, _er.RunState.QUEUED) and not run.lease_token:
@@ -447,7 +472,7 @@ async def link_run_task_metadata(
 
 
 PLANNING_TOOL_DESCRIPTIONS: dict[str, str] = {
-    "write_plan": "创建或整体替换当前运行的结构化 DAG 任务计划（支持 parent_id 层级与 depends_on 前置依赖；3 步以上复杂工作使用）。",
+    "write_plan": "创建或整体替换当前运行的结构化 DAG 任务计划（支持 parent_id 层级与 depends_on 前置依赖）。",
     "read_plan": "读取当前任务计划的全部步骤（含 id、内容、状态、parent_id 与 depends_on）及完成度摘要。",
     "add_task": "在不重写整张计划的前提下追加 1 个 pending 状态的新步骤（支持 parent_id 与 depends_on）。",
     "update_task_status": "按步骤 id 实时更新单个步骤状态（开始前设 in_progress，彻底完成后立即设 completed）。",

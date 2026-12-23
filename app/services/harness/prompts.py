@@ -140,12 +140,13 @@ _COMMUNICATION_STYLE_BULLETS: dict[ExecutionMode, str] = {
 COMMUNICATING_AND_REPORTING_SECTION = f"# 结果汇报与沟通风格\n{_REPORTING_TRUTH_BULLET}\n{_COMMUNICATION_STYLE_BULLETS['interactive']}"
 PROMPT_GROUP_POLICIES: dict[str, str] = {
     "task_list": (
-        "- 结构化任务清单（write_plan / update_task_status）：3 步及以上任务优先建立清单，同时仅保持 1 步为 in_progress；"
+        "- 结构化任务清单（write_plan / update_task_status）：复杂任务覆盖用户完整交付范围，勿自行缩为样例或阶段方案。"
+        "主控串行步骤保持一个 in_progress，并行分支按实际状态推进。"
         "每步完成并验证后立即标记 completed。仅追问时保留进度，实际推进时才更新步骤；切换到独立任务时先用 update_task_context(start_new_task=true)。"
     ),
     "delegation": (
-        "- 子代理委派克制：几步工具调用可完成的检索、局部修改或单次校验直接在当前上下文完成；"
-        "仅在确需独立并行子任务或隔离大体积上下文时调用 delegate_to_agent。"
+        "- 评估任务依赖和规模。有多个工作量较大、输入就绪且互不冲突的分支时，主动批量调用 delegate_to_agent 并行推进，无需等待用户提醒。"
+        "需要隔离大量上下文时也可委派。短任务、强依赖或写入冲突的步骤自行处理。主控负责整合与验收。"
     ),
     "sandbox": (
         "- 文件与沙箱：优先使用 list_files/grep/read_file/edit_file 等专用工具而非 Shell；/input 与 /skills 只读，/workspace 可写，"
@@ -322,12 +323,12 @@ def build_system_prompt(
     if small:
         hints = ["无依赖工具可并行调用，有依赖须串行。"]
         for k, txt in (
-            ("task_list", "多步复杂任务用 write_plan/update_task_status 维护单步 in_progress。"),
+            ("task_list", "用 write_plan/update_task_status 跟踪完整交付目标，串行单步 in_progress，并行分支分别跟踪。"),
             (
                 "sandbox",
                 "优先用 list_files/grep/read_file/edit_file；/input 与 /skills 只读，/workspace 可写，交付物写 /workspace/output/ 或调 present_files。",
             ),
-            ("delegation", "仅在确需独立并行子任务时克制调用 delegate_to_agent。"),
+            ("delegation", "主动用 delegate_to_agent 并行推进独立且工作量大的分支，短任务或强依赖步骤自行处理。"),
             ("progressive_loading", "延迟工具须先调 search_tools 加载 Schema。"),
         ):
             if k in active:

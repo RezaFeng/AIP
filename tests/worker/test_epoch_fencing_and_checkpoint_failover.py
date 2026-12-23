@@ -66,7 +66,7 @@ def test_config_ssot_and_cross_layer_timing_invariants() -> None:
     assert from_cfg.worker.maintenance_lease_seconds == 45
     assert from_cfg.worker.fallback_lease_seconds == 300
     assert from_cfg.worker.job_lease_seconds == 120
-    assert from_cfg.run.max_subagents_per_wave == 4
+    assert from_cfg.run.max_subagents_per_wave == 8
     assert from_cfg.code_sandbox.max_concurrent_creates == 2
 
     with pytest.raises(ValidationError):

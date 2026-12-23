@@ -126,6 +126,7 @@ class RuntimeRunConfig:
     agent_id: int | None = None
     automation_id: str | None = None
     project_instructions: str | None = None
+    output_schema: dict[str, Any] | None = None
 
     @classmethod
     def from_run(
@@ -167,6 +168,7 @@ class RuntimeRunConfig:
             run.agent_id,
             run.automation_id,
             run.project_instructions,
+            getattr(run, "output_schema", None),
         )
 
     def input_budget(self) -> int | None:

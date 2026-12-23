@@ -32,6 +32,7 @@ from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run, create_run
 from app.services.sessions.delegation import (
+    build_child_deliveries,
     make_delegation_tool,
     on_delegation_run_state_changed,
     register_delegation_plugins,
@@ -105,6 +106,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
     start_new_task 暂停 Task B -> resume_task_id 完整恢复 Task A -> rewind 重建账本。
     """
     register_session_plugins()
+    register_delegation_plugins()
     async with v2_test_env(tmp_path, db_name="a1_task01_e2e.db", seed_default_model=True, seed_default_agent=True) as env:
         headers = env.auth("admin")
         sess_out = (await env.client.post("/api/v2/sessions", json={"title": "多目标生命周期验收"}, headers=headers)).json()
@@ -156,6 +158,9 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         fin_a = await execute_text_run(env.sessions, run_a_id, model_a, resolve_tools=resolver)
         assert fin_a.state == RunState.COMPLETED
         assert isinstance(fin_a.task_list, dict)
+        assert fin_a.task_list["original_request"] == "开始执行华东冷链审计 Task A"
+        assert len(model_a.seen_messages) == 4
+        assert "计划仍有未完成步骤" in str(model_a.seen_messages[-1])
         task_a_id = fin_a.task_list["task_id"]
 
         # 模拟下一轮显式 resume_task_id 续接 Task A 执行到一半被用户取消
@@ -308,6 +313,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
             str(part.content) for msg in model_d.seen_messages[0] if isinstance(msg, ModelRequest) for part in msg.parts if isinstance(part, UserPromptPart)
         )
         # 会话级 task_ledger_json L2 锚点注入已下线：恢复后的单次运行通过 AgentRun.task_list 持有完整任务快照
+        assert "开始执行华东冷链审计 Task A" in wire_d
         assert "仅使用2026审计口径" in wire_d and "art-east-1" in wire_d
         assert "<task_progress_ledger>" not in wire_d
 
@@ -520,6 +526,8 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
         )
         deleg_tool = make_delegation_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
         with tenant_scope(1):
+            definition = await deleg_tool.prepare_tool_def(SimpleNamespace())
+            assert definition and "当前容器并发上限" in str(definition.description) and "可启动 ['ephemeral']" in str(definition.description)
             raw_res = await deleg_tool.function(
                 SimpleNamespace(deps=tool_ctx, tool_call_id="call-t02-dup"),
                 tasks=[
@@ -557,6 +565,7 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
                 p_row = await db.get(AgentRun, parent_id)
                 assert p_row is not None and isinstance(p_row.task_list, dict)
                 by_id = {it["id"]: it for it in p_row.task_list["items"]}
+                assert by_id["ephemeral"]["status"] == "in_progress"
                 assert by_id["east"]["assigned_run_ids"] == [child_east_id]
                 assert by_id["south"]["assigned_run_ids"] == [child_south_id]
                 assert by_id["ephemeral"]["assigned_run_ids"] == [child_ephemeral_id]
@@ -624,6 +633,9 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
             with tenant_scope(1):
                 p_final = await db.get(AgentRun, parent_id)
                 assert p_final is not None and isinstance(p_final.task_list, dict)
+                children = [await db.get(AgentRun, rid) for rid in (child_east_id, child_south_id, child_ephemeral_id)]
+                results = await build_child_deliveries(db, [child for child in children if child])
+                assert [r.get("plan_item_id") for r in results] == ["east", "south", None]
                 final_by_id = {it["id"]: it for it in p_final.task_list["items"]}
                 assert set(final_by_id.keys()) == {"south", "east"}
                 assert final_by_id["south"]["deliverable_artifact_ids"] == [art_south]

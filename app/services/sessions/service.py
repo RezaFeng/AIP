@@ -407,7 +407,7 @@ class _TaskContextEnricher:
         if not facts:
             return []
         facts["task_id"] = plan.get("task_id")
-        content = "当前任务记录（仅作参考，以用户本轮要求为准）" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        content = "历史任务记录（按最新要求核验原始目标与进度）" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
         return [ContextFragment(f"task:{run.id}", ContextLayer.L2, "task", content, f"tenant:{run.tenant_id}")]
 
 

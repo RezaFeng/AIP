@@ -70,14 +70,16 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import acknowledge_cancel, request_cancel
 from app.services.runtime.steps import RunExecutionContext, persist_closed_interrupted_snapshot, set_run_execution_phase
 import app.services.tools.builtin.workspace as workspace_tools
+from app.schemas.task_list import unfinished_steps
 from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError, pending_delivery_checks, publish_workspace_output_deliverables
-from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
+from app.services.tools.definitions import ToolCapacityError, ToolExecutionError, output_schema_error
 from app.services.tools.invocation import ToolExecutionTimeoutError, build_reconciliation_action_item, list_run_non_settled_actions
 
 _ALLOWED_FAILURE_CODES = frozenset(
     {
         *RunModelFailureReason,
         *RunRuntimeFailureReason,
+        "invalid_output",
         "checkpoint_error",
         "checkpoint_mismatch",
         "runtime_error",
@@ -453,6 +455,8 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
         )
     if outstanding := pending_delivery_checks(ctx.resolved_toolset.capabilities, active.task_list):
         final_text = "交付验收未通过。\n\n" + "\n".join(f"- {reason}" for reason in outstanding)
+    elif active.session_id and not active.parent_run_id and (remaining := unfinished_steps(active.task_list)):
+        final_text = "计划尚未完成，剩余步骤：" + "、".join(remaining) + "。\n\n" + final_text
     if skipped:
         final_text = f"{final_text.rstrip()}\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布：\n" + "\n".join(
             f"> - `{i.get('filename', '')}`：{i.get('reason', '校验未通过')}" for i in skipped
@@ -518,6 +522,9 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
                         raise RunConflictError("候选步骤快照不存在或已失效")
                 settled_states = {ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value}
                 converged_states = settled_states | {ToolActionState.UNKNOWN.value}
+                if cur.output_schema is not None and output_schema_error(cur.output_schema, final_text):
+                    await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
+                    return await fail_run(db, ctx.run_id, ctx.attempt, "invalid_output", checkpoint_id=outcome.checkpoint_id)
                 final_payload = FinalResult(
                     answer=final_text,
                     final_checkpoint_id=outcome.checkpoint_id,

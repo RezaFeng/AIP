@@ -185,6 +185,8 @@ def extract_task_ledger_context(snapshot: Mapping[str, Any] | None) -> dict[str,
     if not isinstance(snapshot, Mapping):
         return {}
     result: dict[str, Any] = {}
+    if original := snapshot.get("original_request"):
+        result["original_request"] = original
     if isinstance(obj := snapshot.get("objective"), str) and obj.strip():
         result["objective"] = obj.strip()
     for key in ("constraints", "acceptance_criteria", "decisions"):
@@ -201,6 +203,8 @@ def merge_task_ledger_context(base_context: Mapping[str, Any] | None, override_c
     """合并长期任务上下文：标量/约束按非空覆盖，decisions 与 evidence 保序去重归并。"""
     base, over = extract_task_ledger_context(base_context), extract_task_ledger_context(override_context)
     merged: dict[str, Any] = {}
+    if original := base.get("original_request") or over.get("original_request"):
+        merged["original_request"] = original
     if obj := over.get("objective") or base.get("objective"):
         merged["objective"] = obj
     for key in ("constraints", "acceptance_criteria", "delivery_checks"):
@@ -303,6 +307,17 @@ def _norm_item(raw: Mapping[str, Any], idx: int, status: str) -> dict[str, Any]:
         if vals := _clean_str_list(raw.get(key)):
             entry[key] = vals
     return entry
+
+
+def unfinished_steps(plan: Mapping[str, Any] | None) -> list[str]:
+    if not plan or plan.get("inherited_from_run_id") or plan.get("task_status", "active") != "active":
+        return []
+    return [item["id"] for item in plan.get("items", ()) if item.get("status", "pending") in _AUTO_UNFINISHED]
+
+
+def blocked_steps(items: Sequence[Mapping[str, Any]]) -> set[str]:
+    done = {item["id"] for item in items if item.get("status") in _SATISFIED_DEP}
+    return {item["id"] for item in items if set(item.get("depends_on") or ()) - done}
 
 
 def prepare_inherited_task_list(

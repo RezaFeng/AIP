@@ -3,6 +3,7 @@
 
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -12,7 +13,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.tools import Tool
+from pydantic_ai.tools import Tool, ToolDefinition
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +38,7 @@ from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrup
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SubagentRunSubmitIn
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
-from app.schemas.task_list import summarize_task_list_progress
+from app.schemas.task_list import blocked_steps, summarize_task_list_progress, unfinished_steps
 import app.services.agents.service as _ag
 import app.services.artifacts.access as _aa
 import app.services.artifacts.codecs as _ac
@@ -378,6 +379,8 @@ def build_delegation_prompt_fragment(
     lines = [
         "# 子代理委派协议",
         f"- 单次 `delegate_to_agent` 最多派发 {max(1, int(max_wave_size))} 个子任务；专职填 agent_id，临时子代理必填 role。",
+        "- 有计划时用 plan_item_id 指向已就绪步骤。独立分支可一批提交，超出并发空位的任务自动排队补位。"
+        "仍有后续批次时用 wait=any，保存 pending_run_ids 并用 await_subagents 收齐。",
         "- 子代理看不到完整会话历史。简报应包含独立执行所需的目标、输入、工作区边界和验收要求。",
         "- 临时子代理默认使用隔离工作区，禁用代码执行时默认只读。协作空间禁止 shared。",
         "- 同一任务的修正用 send_message_to_subagent 续接已结束的子代理。独立复核使用新子代理并提供原始材料。",
@@ -397,7 +400,7 @@ def _format_child_input(task: _st.DelegationTaskIn, user_message: str, *, passed
     if passed_artifacts:
         hdr += f"上游直通输入产物：{_artifact_refs(passed_artifacts)}\n"
     if task.output_schema is not None:
-        hdr += f"结构化输出约束：\n{json.dumps(task.output_schema, ensure_ascii=False)}\n"
+        hdr += f"最终仅返回符合以下 JSON Schema 的纯 JSON：\n{json.dumps(task.output_schema, ensure_ascii=False)}\n"
     out = f"{hdr}\n用户原始需求：\n{user_message}" if user_message else hdr
     if len(out) > _st.MAX_CHILD_INPUT_CHARS:
         raise ValueError(f"委派指令长度超过上限（{_st.MAX_CHILD_INPUT_CHARS} 字符）")
@@ -710,6 +713,9 @@ async def _build_child_deliveries(
             await db.execute(select(_Msg.run_id, _Msg.content).where(_Msg.run_id.in_(tids), _Msg.role == _ec.MessageRole.ASSISTANT, _Msg.is_deleted == 0))
         ).all()
     }
+    parent_ids = {by_id[cid].parent_run_id for cid in tids}
+    plans = await db.scalars(select(_Run.task_list).where(_Run.id.in_(parent_ids)))
+    step_by_child = {rid: item["id"] for plan in plans if plan for item in plan.get("items", []) for rid in item.get("assigned_run_ids", [])}
     names = await _load_agent_names(db, [by_id[cid].agent_id for cid in tids])
     arts_by = await _as.list_ready_deliverables_by_runs(db, tids)
     c_ids = [cid for cid in tids if by_id[cid].state == _RS.CANCELLED]
@@ -731,6 +737,8 @@ async def _build_child_deliveries(
         )
         entry: dict[str, Any] = {"run_id": cid, "thread_id": ch.thread_id, "agent_id": ch.agent_id, "name": lbl, "task": ch.display_name or lbl}
         entry |= {"state": ch.state, "failure_code": ch.failure_code, "workspace_mode": ch.workspace_mode, "answer": ans, "truncated": trunc, "artifacts": arts}
+        if cid in step_by_child:
+            entry["plan_item_id"] = step_by_child[cid]
         if full_id is not None:
             entry["full_output_artifact_id"], entry["full_output_filename"] = full_id, full_name
         if _is_infra_failure(ch):
@@ -862,10 +870,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         term = [c for c in cids if c in by_id and by_id[c].state in _rl.TERMINAL_STATES]
         pend = [c for c in cids if c not in by_id or by_id[c].state not in _rl.TERMINAL_STATES]
         esc_human, deliver_ids = [], term if (wait_mode == "any" or pend) else cids
-        if wait_mode == "any" and not term:
-            span.set_attribute("yp.delegation.resolved", False)
-            return False
-        if wait_mode != "any" and pend:
+        if pend and (wait_mode != "any" or not term):
             i_ids = [c for c in pend if c in by_id and by_id[c].state == _RS.INTERRUPTED]
             intrs = (
                 {r.run_id: r for r in (await db.scalars(select(_Intr).where(_Intr.run_id.in_(i_ids), _Intr.state == _IS.PENDING, _Intr.is_deleted == 0))).all()}
@@ -1118,14 +1123,12 @@ async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> s
                 "用户本轮显式 @ 了以下专职智能体，请先调用 delegate_to_agent 委派："
                 + "、".join(f"agent_id={m}（{names.get(m, f'Agent #{m}')}）" for m in missing)
             )
-    s_stmt = (
-        select(_Run)
-        .where(_Run.parent_run_id == run.id, _Run.execution_mode != _BG, _Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES))
-        .order_by(_Run.create_time, _Run.id)
-        .limit(16)
-    )
+    s_stmt = select(_Run).where(_Run.parent_run_id == run.id, _Run.is_deleted == 0, _Run.state.not_in(_rl.TERMINAL_STATES)).order_by(_Run.create_time, _Run.id)
+    children = (await db.scalars(s_stmt)).all()
+    if not children and run.session_id and not run.parent_run_id and (remaining := unfinished_steps(run.task_list)):
+        corrs.append("计划仍有未完成步骤：" + "、".join(remaining) + "。核对原始要求和实际成果，继续执行并更新进度。确有阻塞时说明原因和剩余工作。")
     if active_sync := [
-        c for c in (await db.scalars(s_stmt)).all() if not (c.state == _RS.INTERRUPTED and c.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS)
+        c for c in children if c.execution_mode != _BG and not (c.state == _RS.INTERRUPTED and c.active_interrupt_kind in HUMAN_WAIT_INTERRUPT_KINDS)
     ]:
         corrs.append("仍有未结束的子代理：" + "、".join(f"{c.display_name or '子代理'}（run_id={c.id}, state={c.state}）" for c in active_sync))
     return ("系统约束校验未通过：" + "\n".join(corrs)) if corrs else None
@@ -1697,6 +1700,14 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                 same_container_clause=_same_run_container_clause,
                 delegation_limits=limits,
             )
+            items = (parent.task_list or {}).get("items", [])
+            blocked = blocked_steps(items)
+            eligible = [i["id"] for i in items if i["status"] in ("pending", "in_progress", "failed") and i["id"] not in blocked]
+            for task in tasks:
+                if task.plan_item_id is None and len(eligible) == 1:
+                    task.plan_item_id = eligible[0]
+                if (items or task.plan_item_id) and task.plan_item_id not in eligible:
+                    raise ModelRetry(f"请为每个子任务指定依赖已满足的 plan_item_id，可选步骤：{eligible}。必要时先更新计划。")
             req_ids, is_space = {t.agent_id for t in tasks if t.agent_id is not None}, parent.space_id is not None
             if any(t.agent_id is None for t in tasks) and not allow_ad_hoc:
                 raise ModelRetry("当前轮次禁止派生临时动态子代理")
@@ -1753,6 +1764,7 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
                     sk |= {"execution_mode": exec_mode, "thread_id": None, "artifacts": c_arts, "context_ids": ctx_ids, "require_mcp_approval": None}
                     sk |= {"mcp_settings": ctx.settings.mcp, "run_settings": ctx.settings.run, "model_tier": item.model_tier, "tier_model_cache": tier_cache}
                     child = await _spawn_child_run(db, **sk, max_delegation_depth_override=limits.max_depth)
+                    child.output_schema = item.output_schema
                 _rl.queue_run_notification(db, child.id)
                 out.append(child)
             await _link_parent_task_metadata(
@@ -1774,9 +1786,38 @@ def make_delegation_tool(context: _tb.ToolContext, *, allowed_agent_ids: frozens
         f"单独调用本工具，将最多 {mw} 个独立子任务合并到同一 tasks 数组并行委派。"
         "默认等待全部结束，wait='any' 在任一子任务结束时返回。background=true 立即返回任务句柄，可用 await_subagents 等待结果。"
     )
-    return _tb.make_native_tool(
+
+    async def prepare_delegation(_ctx: Any, definition: ToolDefinition) -> ToolDefinition:
+        async with context.sessions() as db:
+            parent = await db.get(_Run, context.run_id)
+            if parent is None:
+                return definition
+            rows = await db.execute(
+                select(_Run.id, _Run.state).where(
+                    _same_run_container_clause(parent),
+                    _Run.parent_run_id.is_not(None),
+                    _Run.is_deleted == 0,
+                    _Run.state.not_in(_rl.TERMINAL_STATES),
+                )
+            )
+            states = dict(rows.all())
+            items = (parent.task_list or {}).get("items", [])
+        limit = get_max_parallel_subagents()
+        busy = sum(state in SUBAGENT_SLOT_ACTIVE_STATES for state in states.values())
+        queued = sum(state == _RS.QUEUED for state in states.values())
+        facts = f"当前容器并发上限 {limit}，空位 {max(0, limit - busy)}，排队 {queued}。超出空位可排队。"
+        if items:
+            blocked = blocked_steps(items)
+            assigned = [i["id"] for i in items if any(rid in states for rid in i.get("assigned_run_ids", []))]
+            ready = [i["id"] for i in items if i["status"] == "pending" and i["id"] not in blocked and i["id"] not in assigned]
+            facts += f"可启动 {ready}，已委派在途 {assigned}，依赖未满足 {sorted(blocked)}。指定 plan_item_id，避免重复派发。"
+        return replace(definition, description=desc + facts)
+
+    tool = _tb.make_native_tool(
         name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=_st.delegate_args_model(mw), base_context=context
     )
+    tool.prepare = prepare_delegation
+    return tool
 
 
 def make_await_subagents_tool(context: _tb.ToolContext) -> Tool[Any]:
