@@ -4,16 +4,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
 from loguru import logger
+from opentelemetry.trace import Span
 from pydantic_ai import Agent, AgentRetries, DeferredToolRequests, DeferredToolResults, RunContext as AgentRunContext, ToolApproved, ToolDenied
 from pydantic_ai.capabilities import (
     TRANSIENT_MODEL_ERRORS,
@@ -100,6 +101,7 @@ from app.services.harness.state import (
     chunk_sha256,
     close_interrupted_messages,
     resolve_snapshot_messages,
+    deserialize_messages,
     serialize_single_message,
     strip_unclosed_trailing_tool_calls,
 )
@@ -146,8 +148,6 @@ _DENY_UNAPPROVED_MESSAGE = "策略拒绝：当前未获批准执行该工具，�
 _REJECTED_TOOL_MESSAGE = "用户拒绝执行该操作；请调整方案，勿重复调用。"
 _IN_CONTEXT_COMPACTION_ACTIVE: ContextVar[bool] = ContextVar("in_context_compaction_active", default=False)
 _CHUNK_QUERY_BATCH_SIZE = 200
-_MSG_SERIALIZATION_CACHE_LIMIT = 512
-_MSG_SERIALIZATION_CACHE: OrderedDict[int, tuple[ModelMessage, str, str]] = OrderedDict()
 
 
 def _is_retryable_pre_emit_timeout(error: Exception) -> bool:
@@ -360,20 +360,6 @@ async def _resolve_snapshot_tenant_id(db: AsyncSession, *, run_id: str, tenant_i
     raise RuntimeError(f"无法解析步骤快照租户上下文 (run_id={run_id!r}, mode={scope.mode.value})")
 
 
-def _serialize_message_cached(msg: ModelMessage) -> tuple[str, str]:
-    key = id(msg)
-    cached = _MSG_SERIALIZATION_CACHE.get(key)
-    if cached is not None and cached[0] is msg:
-        _MSG_SERIALIZATION_CACHE.move_to_end(key)
-        return cached[1], cached[2]
-    raw = serialize_single_message(msg)
-    sha = chunk_sha256(raw)
-    _MSG_SERIALIZATION_CACHE[key] = (msg, raw, sha)
-    while len(_MSG_SERIALIZATION_CACHE) > _MSG_SERIALIZATION_CACHE_LIMIT:
-        _MSG_SERIALIZATION_CACHE.popitem(last=False)
-    return raw, sha
-
-
 async def save_step_snapshot(
     db: AsyncSession,
     *,
@@ -392,9 +378,10 @@ async def save_step_snapshot(
     with harness_span(
         "yp.step.snapshot",
         attributes={"yp.run_id": run_id, "yp.step.node_name": node_name, "yp.step.index": int(step_index), "yp.step.message_count": len(state.messages)},
-    ):
+    ) as span:
         return await _save_step_snapshot_inner(
             db,
+            span=span,
             thread_id=thread_id,
             run_id=run_id,
             owner_id=owner_id,
@@ -412,6 +399,7 @@ async def save_step_snapshot(
 async def _save_step_snapshot_inner(
     db: AsyncSession,
     *,
+    span: Span,
     thread_id: str,
     run_id: str,
     owner_id: int,
@@ -435,107 +423,100 @@ async def _save_step_snapshot_inner(
         if fenced_run_id is None:
             raise RunConflictError("运行执行世代围栏已失效，拒绝写入过期快照")
     eff_tid = await _resolve_snapshot_tenant_id(db, run_id=run_id, tenant_id=tenant_id)
-    serialized_items = [_serialize_message_cached(msg) for msg in state.messages]
-    refs: list[int] = []
-    if serialized_items:
-        sha_to_seq: dict[str, int] = {}
-        if parent_checkpoint_id and isinstance(
-            raw_prev := await db.scalar(
-                select(RunStepSnapshot.message_refs_json).where(
-                    RunStepSnapshot.id == parent_checkpoint_id,
-                    RunStepSnapshot.tenant_id == eff_tid,
-                    RunStepSnapshot.thread_id == thread_id,
-                    RunStepSnapshot.is_deleted == 0,
-                )
-            ),
-            list,
-        ):
-            parent_seqs = list(dict.fromkeys(int(x) for x in raw_prev))
-            for offset in range(0, len(parent_seqs), _CHUNK_QUERY_BATCH_SIZE):
-                batch = parent_seqs[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
-                rows = (
-                    await db.execute(
-                        select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256).where(
-                            ThreadMessageChunk.tenant_id == eff_tid,
-                            ThreadMessageChunk.thread_id == thread_id,
-                            ThreadMessageChunk.is_deleted == 0,
-                            ThreadMessageChunk.chunk_seq.in_(batch),
-                        )
-                    )
-                ).all()
-                for seq, sha in rows:
-                    if isinstance(sha, str) and sha and sha not in sha_to_seq:
-                        sha_to_seq[sha] = int(seq)
-        missing_shas = list(dict.fromkeys(sha for _, sha in serialized_items if sha not in sha_to_seq))
-        for offset in range(0, len(missing_shas), _CHUNK_QUERY_BATCH_SIZE):
-            batch_shas = missing_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
-            rows = (
-                await db.execute(
-                    select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256)
-                    .where(
-                        ThreadMessageChunk.tenant_id == eff_tid,
-                        ThreadMessageChunk.thread_id == thread_id,
-                        ThreadMessageChunk.is_deleted == 0,
-                        ThreadMessageChunk.content_sha256.in_(batch_shas),
-                    )
-                    .order_by(ThreadMessageChunk.chunk_seq.asc())
-                )
-            ).all()
-            for seq, sha in rows:
-                if isinstance(sha, str) and sha and sha not in sha_to_seq:
-                    sha_to_seq[sha] = int(seq)
-        to_insert = [idx for idx, (_, sha) in enumerate(serialized_items) if sha not in sha_to_seq]
-        if to_insert:
-            await tx_advisory_lock(db, f"thread_chunk:{eff_tid}:{thread_id}")
-            recheck_shas = list(dict.fromkeys(serialized_items[idx][1] for idx in to_insert if serialized_items[idx][1] not in sha_to_seq))
-            for offset in range(0, len(recheck_shas), _CHUNK_QUERY_BATCH_SIZE):
-                batch_shas = recheck_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
-                rows = (
-                    await db.execute(
-                        select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256)
-                        .where(
-                            ThreadMessageChunk.tenant_id == eff_tid,
-                            ThreadMessageChunk.thread_id == thread_id,
-                            ThreadMessageChunk.is_deleted == 0,
-                            ThreadMessageChunk.content_sha256.in_(batch_shas),
-                        )
-                        .order_by(ThreadMessageChunk.chunk_seq.asc())
-                    )
-                ).all()
-                for seq, sha in rows:
-                    if isinstance(sha, str) and sha and sha not in sha_to_seq:
-                        sha_to_seq[sha] = int(seq)
-            to_insert = [idx for idx in to_insert if serialized_items[idx][1] not in sha_to_seq]
-        if to_insert:
-            next_seq = (
-                int(
-                    await db.scalar(
-                        select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
-                            ThreadMessageChunk.tenant_id == eff_tid, ThreadMessageChunk.thread_id == thread_id
-                        )
-                    )
-                    or 0
-                )
-                + 1
+    # 与 GC 使用同一线程锁，确保引用检查、分块分配和快照写入在同一事务内完成。
+    scope = (eff_tid, thread_id, run_id)
+    lock_start = perf_counter()
+    if state.messages:
+        await tx_advisory_lock(db, f"thread_chunk:{eff_tid}:{thread_id}")
+    lookup_start = perf_counter()
+    lock_ms = (lookup_start - lock_start) * 1000
+    previous = {}
+    if parent_checkpoint_id and state.snapshot_scope == (*scope, parent_checkpoint_id):
+        # flush 后仍可能回滚，只有可见的父快照才可作为引用来源。
+        if await db.scalar(
+            select(RunStepSnapshot.id).where(
+                RunStepSnapshot.id == parent_checkpoint_id,
+                RunStepSnapshot.tenant_id == eff_tid,
+                RunStepSnapshot.thread_id == thread_id,
+                RunStepSnapshot.run_id == run_id,
+                RunStepSnapshot.is_deleted == 0,
             )
-            for idx in to_insert:
-                raw, sha = serialized_items[idx]
-                if sha in sha_to_seq:
-                    continue
-                db.add(
-                    ThreadMessageChunk(
-                        tenant_id=eff_tid,
-                        thread_id=thread_id,
-                        chunk_seq=next_seq,
-                        run_id=run_id,
-                        message_json=raw,
-                        byte_size=len(raw.encode("utf-8")),
-                        content_sha256=sha,
-                    )
+        ):
+            previous = state.snapshot_refs
+    lookup_seconds = perf_counter() - lookup_start
+    serialization_start = perf_counter()
+    refs: list[int] = []
+    cached: dict[int, tuple[ModelMessage, int]] = {}
+    pending: dict[str, str] = {}
+    missing: list[tuple[int, str]] = []
+    for index, message in enumerate(state.messages):
+        entry = previous.get(id(message))
+        if entry is not None and entry[0] == message:
+            cached[id(message)] = entry
+            refs.append(entry[1])
+        else:
+            raw = serialize_single_message(message)
+            digest = chunk_sha256(raw)
+            pending[digest] = raw
+            missing.append((index, digest))
+            refs.append(0)
+
+    lookup_start = perf_counter()
+    serialization_ms = (lookup_start - serialization_start) * 1000
+    sha_to_seq: dict[str, int] = {}
+    digests = list(pending)
+    for offset in range(0, len(digests), _CHUNK_QUERY_BATCH_SIZE):
+        rows = await db.execute(
+            select(ThreadMessageChunk.content_sha256, ThreadMessageChunk.chunk_seq)
+            .where(
+                ThreadMessageChunk.tenant_id == eff_tid,
+                ThreadMessageChunk.thread_id == thread_id,
+                ThreadMessageChunk.is_deleted == 0,
+                ThreadMessageChunk.content_sha256.in_(digests[offset : offset + _CHUNK_QUERY_BATCH_SIZE]),
+            )
+            .order_by(ThreadMessageChunk.chunk_seq)
+        )
+        for digest, seq in rows:
+            if digest is not None:
+                sha_to_seq.setdefault(digest, seq)
+    lookup_seconds += perf_counter() - lookup_start
+    new_chunks = 0
+    new_bytes = 0
+    if len(sha_to_seq) < len(pending):
+        last_seq = (
+            await db.scalar(
+                select(func.max(ThreadMessageChunk.chunk_seq)).where(ThreadMessageChunk.tenant_id == eff_tid, ThreadMessageChunk.thread_id == thread_id)
+            )
+            or 0
+        )
+        for digest, raw in pending.items():
+            if digest in sha_to_seq:
+                continue
+            new_chunks += 1
+            size = len(raw.encode("utf-8"))
+            new_bytes += size
+            sha_to_seq[digest] = last_seq + new_chunks
+            db.add(
+                ThreadMessageChunk(
+                    tenant_id=eff_tid, thread_id=thread_id, run_id=run_id, chunk_seq=sha_to_seq[digest], message_json=raw, byte_size=size, content_sha256=digest
                 )
-                sha_to_seq[sha] = next_seq
-                next_seq += 1
-        refs = [sha_to_seq[sha] for _, sha in serialized_items]
+            )
+    for index, digest in missing:
+        refs[index] = sha_to_seq[digest]
+        # 对比独立副本，避免原地改写消息后复用旧内容。
+        cached[id(state.messages[index])] = (deserialize_messages(pending[digest])[0], refs[index])
+    span.set_attributes(
+        {
+            "yp.snapshot.cache_hits": len(refs) - len(missing),
+            "yp.snapshot.cache_misses": len(missing),
+            "yp.snapshot.new_chunks": new_chunks,
+            "yp.snapshot.reused_refs": len(refs) - new_chunks,
+            "yp.snapshot.new_chunk_bytes": new_bytes,
+            "yp.snapshot.lookup_ms": lookup_seconds * 1000,
+            "yp.snapshot.serialization_ms": serialization_ms,
+            "yp.snapshot.lock_ms": lock_ms,
+        }
+    )
     snap = RunStepSnapshot(
         id=str(uuid4()),
         tenant_id=eff_tid,
@@ -552,6 +533,8 @@ async def _save_step_snapshot_inner(
     )
     db.add(snap)
     await db.flush()
+    state.snapshot_scope = (*scope, snap.id)
+    state.snapshot_refs = cached
     return snap
 
 

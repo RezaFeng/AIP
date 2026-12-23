@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 from pydantic import BaseModel
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
@@ -18,7 +20,7 @@ from app.core.settings import AppSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import RunStepSnapshot, ThreadMessageChunk
+from app.models.run import RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.models.session import AgentSession
 from app.services.runtime import steps as harness_context
 from app.services.harness.state import HarnessState, resolve_snapshot_messages, serialize_messages
@@ -269,6 +271,34 @@ async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked(
                 parent_checkpoint_id=s_a2.id,
             )
             run_a.checkpoint_id = s_a3.id
+            protected = []
+            for name in ("approval", "uncertain"):
+                protected.append(
+                    await save_step_snapshot(
+                        db,
+                        thread_id=run_a.thread_id,
+                        run_id=run_a.id,
+                        owner_id=1,
+                        node_name=name,
+                        step_index=0,
+                        state=HarnessState(messages=[m_u1]),
+                    )
+                )
+            db.add(RunInterrupt(id="approval", run_id=run_a.id, owner_id=1, checkpoint_id=protected[0].id, payload={}))
+            db.add(
+                RunToolAction(
+                    id="uncertain",
+                    run_id=run_a.id,
+                    committed_step_id=protected[1].id,
+                    step_seq=0,
+                    tool_call_id="write",
+                    tool_name="write_file",
+                    args_digest="abc",
+                    effect="write",
+                    recovery="manual",
+                    state="unknown",
+                )
+            )
 
             db.add(AgentSession(id="sess-a-main", owner_id=1, thread_id=run_a.thread_id, title="main", committed_checkpoint_id=s_a3.id))
             db.add(AgentSession(id="sess-a-fork", owner_id=1, thread_id="fork-thread-a", title="fork", source_checkpoint_id=s_a2.id))
@@ -344,6 +374,8 @@ async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked(
         assert stats["chunks_deleted"] == 2
 
         async with sessions() as db:
+            for item in protected:
+                assert await db.get(RunStepSnapshot, item.id) is not None
             assert await db.get(RunStepSnapshot, s_a1.id) is None
             kept_a2 = await db.get(RunStepSnapshot, s_a2.id)
             kept_a3 = await db.get(RunStepSnapshot, s_a3.id)
@@ -385,6 +417,9 @@ async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
 
         calls: list[ModelMessage] = []
         orig_serialize = harness_context.serialize_single_message
+        metrics = {}
+        span = Mock(set_attributes=metrics.update)
+        monkeypatch.setattr(harness_context, "harness_span", lambda *args, **kwargs: nullcontext(span))
 
         def _counting_serialize(msg: ModelMessage) -> str:
             calls.append(msg)
@@ -423,10 +458,14 @@ async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
                 tenant_id=1,
             )
             assert len(calls) == 3
+            assert metrics["yp.snapshot.cache_hits"] == 2
+            assert metrics["yp.snapshot.cache_misses"] == metrics["yp.snapshot.new_chunks"] == 1
+            assert metrics["yp.snapshot.new_chunk_bytes"] == len(orig_serialize(m3).encode())
+            assert metrics["yp.snapshot.lookup_ms"] >= 0
 
             compacted = ModelRequest(parts=[UserPromptPart(content="u1-compacted")])
             state.messages = [compacted, m2, m3]
-            await save_step_snapshot(
+            s3 = await save_step_snapshot(
                 db,
                 thread_id=run.thread_id,
                 run_id=run.id,
@@ -438,6 +477,50 @@ async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
                 tenant_id=1,
             )
             assert len(calls) == 4
+            m2.parts = [TextPart(content="edited")]
+            changed = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="model",
+                step_index=4,
+                state=state,
+                parent_checkpoint_id=s3.id,
+                tenant_id=1,
+            )
+            assert len(calls) == 5
+            assert "edited" in extract_all_text(await load_snapshot_messages(db, changed))
+            assert "edited" not in extract_all_text(await load_snapshot_messages(db, s2))
+
+        async with sessions() as db:
+            state.messages.append(ModelRequest(parts=[UserPromptPart(content="rolled-back")]))
+            rolled = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="action",
+                step_index=5,
+                state=state,
+                parent_checkpoint_id=changed.id,
+                tenant_id=1,
+            )
+            rolled_id = rolled.id
+            await db.rollback()
+        async with sessions.begin() as db:
+            retried = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="action",
+                step_index=5,
+                state=state,
+                parent_checkpoint_id=rolled_id,
+                tenant_id=1,
+            )
+            assert "rolled-back" in extract_all_text(await load_snapshot_messages(db, retried))
 
         with system_cross_tenant_scope("test_missing_tenant"):
             async with sessions.begin() as db:

@@ -13,10 +13,12 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.run import InterruptState, ToolActionState
 from app.core.settings import ArtifactStorageSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.db.session import tx_advisory_lock
 from app.models.base import Base, shanghai_now
-from app.models.run import AgentRun, DistributedLease, RunStepSnapshot, ThreadMessageChunk
+from app.models.run import AgentRun, DistributedLease, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.services.runtime.attempts import build_orphaned_run_candidates_query
 from app.services.runtime.lifecycle import TERMINAL_STATES, db_shanghai_now, flush_post_commit_signals, pop_post_commit_signals
 from app.services.runtime.recovery import recover_orphaned_run
@@ -178,27 +180,43 @@ async def prune_terminal_step_snapshots(
                 with tenant_scope(t):
                     async with sessions.begin() as db:
                         run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.tenant_id == t).with_for_update())
+                        if not run or run.is_deleted or run.state not in TERMINAL_STATES:
+                            continue
+                        await tx_advisory_lock(db, f"thread_chunk:{t}:{th}")
                         snaps = (
-                            list(
-                                (
-                                    await db.scalars(
-                                        select(RunStepSnapshot)
-                                        .where(
-                                            RunStepSnapshot.tenant_id == t,
-                                            RunStepSnapshot.run_id == run_id,
-                                            RunStepSnapshot.thread_id == th,
-                                            RunStepSnapshot.is_deleted == 0,
-                                        )
-                                        .order_by(RunStepSnapshot.step_index.asc())
-                                    )
-                                ).all()
+                            await db.execute(
+                                select(RunStepSnapshot.id, RunStepSnapshot.step_index, RunStepSnapshot.message_refs_json)
+                                .where(
+                                    RunStepSnapshot.tenant_id == t,
+                                    RunStepSnapshot.run_id == run_id,
+                                    RunStepSnapshot.thread_id == th,
+                                    RunStepSnapshot.is_deleted == 0,
+                                )
+                                .order_by(RunStepSnapshot.step_index.asc())
                             )
-                            if (run and run.is_deleted == 0 and run.state in TERMINAL_STATES)
-                            else []
-                        )
+                        ).all()
                         max_step = max((int(s.step_index) for s in snaps), default=-1)
-                        cands = [s for s in snaps if int(s.step_index) < max_step and run is not None and s.id != run.checkpoint_id] if len(snaps) > 1 else []
-                        prot: set[str] = set()
+                        cands = [s for s in snaps if s.step_index < max_step and s.id != run.checkpoint_id]
+                        prot = set(
+                            await db.scalars(
+                                select(RunInterrupt.checkpoint_id).where(
+                                    RunInterrupt.tenant_id == t,
+                                    RunInterrupt.run_id == run_id,
+                                    RunInterrupt.is_deleted == 0,
+                                    RunInterrupt.state == InterruptState.PENDING,
+                                )
+                            )
+                        )
+                        prot.update(
+                            await db.scalars(
+                                select(RunToolAction.committed_step_id).where(
+                                    RunToolAction.tenant_id == t,
+                                    RunToolAction.run_id == run_id,
+                                    RunToolAction.is_deleted == 0,
+                                    RunToolAction.state.not_in((ToolActionState.SUCCEEDED, ToolActionState.REJECTED, ToolActionState.FAILED)),
+                                )
+                            )
+                        )
                         for off in range(0, len(cands), _GC_BATCH):
                             b = [s.id for s in cands[off : off + _GC_BATCH]]
                             if sess_tbl is not None:
@@ -240,17 +258,20 @@ async def prune_terminal_step_snapshots(
                         )
                         del_chunks = 0
                         if cand_seqs:
-                            live = (
-                                await db.scalars(
-                                    select(RunStepSnapshot.message_refs_json).where(
-                                        RunStepSnapshot.tenant_id == t,
-                                        RunStepSnapshot.thread_id == th,
-                                        RunStepSnapshot.is_deleted == 0,
-                                        RunStepSnapshot.message_refs_json.is_not(None),
-                                    )
+                            live = await db.stream_scalars(
+                                select(RunStepSnapshot.message_refs_json).where(
+                                    RunStepSnapshot.tenant_id == t,
+                                    RunStepSnapshot.thread_id == th,
+                                    RunStepSnapshot.is_deleted == 0,
+                                    RunStepSnapshot.message_refs_json.is_not(None),
                                 )
-                            ).all()
-                            if orphans := sorted(cand_seqs - {int(q) for refs in live if isinstance(refs, list) for q in refs}):
+                            )
+                            async for refs in live:
+                                cand_seqs.difference_update(int(q) for q in refs or ())
+                                if not cand_seqs:
+                                    break
+                            await live.close()
+                            if orphans := sorted(cand_seqs):
                                 del_chunks = int(
                                     (
                                         await db.execute(

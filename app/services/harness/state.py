@@ -71,6 +71,10 @@ class HarnessState:
     unconfirmed_writes: list[dict[str, Any]] = field(default_factory=list)
     cursor: dict[str, Any] | None = None
 
+    # 仅保存上一步的消息副本及引用，随运行上下文释放，不进入持久化状态。
+    snapshot_scope: tuple[int, str, str, str] | None = field(default=None, init=False, repr=False, compare=False)
+    snapshot_refs: dict[int, tuple[ModelMessage, int]] = field(default_factory=dict, init=False, repr=False, compare=False)
+
     def to_state_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             k: dict(v) if isinstance(v, dict) else ([dict(i) if isinstance(i, dict) else i for i in v] if isinstance(v, list) else v)
