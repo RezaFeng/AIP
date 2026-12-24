@@ -13,11 +13,11 @@
 | 文件 | 用途 |
 | --- | --- |
 | `docker/Dockerfile` | API / Worker 统一后端镜像（Python 3.12 + 生产依赖，运行用户 `10001:10001` `loom`）。 |
-| `docker/Dockerfile.web`、`docker/Dockerfile.web.dockerignore` | 前端 `web/` 构建与非特权 Nginx 托管镜像（运行用户 `101:101`，只读根文件系统）。 |
+| `docker/Dockerfile.web`、`docker/Dockerfile.web.dockerignore` | 前端 `web/` 构建与非特权 Nginx 托管镜像（`deps` 阶段供本地热挂载复用，最终 `runtime` 阶段运行用户 `101:101`，只读根文件系统）。 |
 | `docker/nginx.web.conf` | Nginx 同源反代配置：静态资源、`/api/`（关闭缓冲支持 SSE）、`/loom/`（透传 `Host` 支持 S3 SigV4 直传）。 |
 | `docker/Dockerfile.code-sandbox` | 代码沙箱镜像（预装 CJK 字体、文档/PDF 库、常用 CLI 工具和 `sandbox/loom_fs.py`）。 |
 | `docker/docker-compose.yml` | 主编排：`db`（PostgreSQL 16 + pgvector）、`redis`（Redis 7.4）、`rustfs`（S3 对象存储）、`phoenix`（Arize Phoenix OTLP 追踪看板，默认必选）、`migrate`、`api`、`worker`、`web`，以及可选 `--profile sandbox`。 |
-| `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件，改代码后直接重启 `api` / `worker`。 |
+| `docker/docker-compose.local.yml` | 本地开发全栈热挂载覆盖文件：后端改代码后直接重启 `api` / `worker`，前端 `web` 以 Vite HMR 实时热更新（仅依赖锁文件变更时需重打基础镜像）。 |
 | `docker/entrypoint.sh`、`docker/preflight.py` | 启动预检：检查密钥强度与 S3 凭据，自动建桶并配置 Bucket CORS，清理 `/tmp/loom-*` 遗留临时文件。 |
 | `docker/healthcheck.py` | `api`（`/health/live`）与 `worker`（数据库心跳）健康探针。 |
 | `docker/redis-entrypoint.sh` | 从环境变量生成 Redis 配置（开启 AOF，不把密码放命令行）。 |
@@ -123,6 +123,8 @@ Compose 会创建独立网络 `loom-sandbox`（默认 `enable_icc=false`）。�
 Compose 默认启动 `phoenix`（监听 `http://127.0.0.1:6006`）并自动为 `api` 与 `worker` 注入 `OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces`，无需额外传 `--profile observability`；如需对接外部 OTLP 后端，在 `.env` 显式覆盖 `OTEL_EXPORTER_OTLP_ENDPOINT` 即可。
 
 ### 启用沙箱或本地热挂载
+
+前端 `web` 在热挂载模式下以 Vite HMR 实时生效，后端代码变更只需重启 `api` / `worker`：
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d

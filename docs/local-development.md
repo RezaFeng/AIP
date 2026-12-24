@@ -69,12 +69,17 @@ pnpm --dir web dev
 
 ## 4. 混合容器调试
 
-如果想在容器里调试全栈源码热挂载：
+如果想在容器里调试全栈源码热挂载，叠加 `docker/docker-compose.local.yml`：
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+# 后端代码变更后直接重启即可（无需重建镜像）
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
 ```
+
+- **后端（`api` / `worker` / `migrate`）**：基于 `loom-server-base:local`（`docker/Dockerfile` 的 `runtime-base` 阶段），只读挂载 `app/`、`migrations/`、`sandbox/`、`docker/`、`alembic.ini`。
+- **前端（`web`）**：基于 `loom-web-dev:local`（`docker/Dockerfile.web` 的 `deps` 阶段），只读挂载 `web/src`、`web/public`、`web/index.html`、`web/vite.config.ts`、`web/components.json`、`web/tsconfig*.json`，以 Vite HMR 运行（自动代理 `/api` → `http://api:8000`、`/loom` → `http://rustfs:9000`），保存即热更新，无需重启容器。
+- **重打镜像时机**：仅在 `pyproject.toml`/`uv.lock` 或 `web/package.json`/`web/pnpm-lock.yaml` 变更时，才需要重建对应基础镜像（若宿主机通过本地代理出网，构建时附带 `--network=host` 与代理 `--build-arg`）。
 
 ## 5. 常用检查
 

@@ -1,7 +1,8 @@
-# 本地开发覆盖文件：仅构建 runtime-base 依赖层，并实时只读挂载仓库源码。
+# 本地开发覆盖文件：后端仅构建 runtime-base 依赖层并只读挂载源码，前端仅构建 deps 依赖层并以 Vite HMR 热挂载源码。
 # 用法：docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 
 x-local-server: &local-server
+  image: ${LOOM_SERVER_BASE_IMAGE:-loom-server-base:local}
   build:
     context: ..
     dockerfile: docker/Dockerfile
@@ -49,3 +50,72 @@ services:
 
   worker:
     <<: *local-server
+
+  web:
+    image: ${LOOM_WEB_DEV_IMAGE:-loom-web-dev:local}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.web
+      target: deps
+    command: [ pnpm, dev, --host, 0.0.0.0, --port, "8080" ]
+    environment:
+      API_PROXY_TARGET: http://api:8000
+      S3_PROXY_TARGET: http://rustfs:9000
+    volumes:
+      - type: bind
+        source: ../web/src
+        target: /web/src
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/public
+        target: /web/public
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/index.html
+        target: /web/index.html
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/vite.config.ts
+        target: /web/vite.config.ts
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/components.json
+        target: /web/components.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/tsconfig.json
+        target: /web/tsconfig.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/tsconfig.app.json
+        target: /web/tsconfig.app.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web/tsconfig.node.json
+        target: /web/tsconfig.node.json
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: false
+    pids_limit: 512
+    mem_limit: ${LOOM_WEB_DEV_MEMORY:-1g}
+    healthcheck:
+      test: [ CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1" ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s

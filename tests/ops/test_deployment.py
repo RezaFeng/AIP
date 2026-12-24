@@ -146,6 +146,11 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
     for svc_name in ("migrate", "api", "worker"):
         ro_mounts = {v["target"] for v in local_services[svc_name]["volumes"] if v.get("read_only")}
         assert {"/app/app", "/app/migrations", "/app/sandbox", "/app/docker", "/app/alembic.ini"} <= ro_mounts
+    web_local = local_services["web"]
+    web_ro_mounts = {v["target"] for v in web_local["volumes"] if v.get("read_only")}
+    assert {"/web/src", "/web/public", "/web/index.html", "/web/vite.config.ts"} <= web_ro_mounts
+    assert web_local["environment"]["API_PROXY_TARGET"] == "http://api:8000"
+    assert web_local["environment"]["S3_PROXY_TARGET"] == "http://rustfs:9000"
 
 
 def test_preflight_validates_production_secrets_and_s3_storage(

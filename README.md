@@ -71,7 +71,7 @@ docker compose --env-file .env -f docker/docker-compose.yml exec api python -m a
 docker build -f docker/Dockerfile.code-sandbox -t loom-code-sandbox:1 .
 docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
 
-# 本地源码热挂载调试
+# 本地全栈源码热挂载调试（后端重启生效，前端 web 支持 Vite HMR）
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 ```
 

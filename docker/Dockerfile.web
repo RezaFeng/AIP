@@ -1,7 +1,7 @@
 ARG NODE_IMAGE=node:24-alpine
 ARG NGINX_IMAGE=nginx:alpine
 
-FROM ${NODE_IMAGE} AS build
+FROM ${NODE_IMAGE} AS deps
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ENV npm_config_registry=${NPM_REGISTRY}
 RUN npm install -g pnpm@10.34.9
@@ -11,6 +11,8 @@ COPY web/patches ./patches
 COPY web/public ./public
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
+
+FROM deps AS build
 COPY web/index.html web/vite.config.ts web/components.json web/tsconfig*.json ./
 COPY web/src ./src
 RUN pnpm build && find /web/dist -name '*.map' -delete
