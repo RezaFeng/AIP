@@ -36,6 +36,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
+from app.schemas.artifact import normalize_annotation_inputs, normalize_annotations_for_storage, summarize_artifact_annotations
 from app.schemas.run import compute_run_elapsed_ms
 import app.schemas.space as sc
 from app.schemas.task_list import TaskListSnapshotOut
@@ -333,6 +334,7 @@ async def serialize_space_messages(db: AsyncSession, rows: Sequence[CollabMessag
                 sender_agent_id=m.sender_agent_id,
                 sender_name=sname,
                 content="" if wd else m.content,
+                annotations=[] if wd else list(m.annotations or ()),
                 mentions=mentions,
                 artifact_ids=[] if wd else list(m.artifact_ids or ()),
                 reply_to_seq=m.reply_to_seq,
@@ -650,6 +652,7 @@ async def launch_space_task_run(
     handoff_reason: str | None = None,
     artifacts: Sequence[Any] = (),
     context_artifact_ids: set[str] | None = None,
+    annotations: Sequence[dict[str, Any]] = (),
     extra_skill_ids: Sequence[int] = (),
     require_mcp_approval: bool = False,
     thinking_mode_override: ModelThinkingMode | str | None = None,
@@ -745,6 +748,7 @@ async def launch_space_task_run(
         public_shared_only=(is_asst and cred_actor is None),
         artifacts=artifacts,
         context_artifact_ids=context_artifact_ids,
+        annotations=annotations,
         filter_vision=False,
     )
 
@@ -848,7 +852,7 @@ async def post_space_message(
         )
         if existing is None:
             return None
-        if existing.content != body.content:
+        if existing.content != body.content or normalize_annotation_inputs(existing.annotations) != normalize_annotation_inputs(body.annotations):
             raise _err(409, "相同幂等键提交了不同的消息内容", error_code="IDEMPOTENCY_CONFLICT")
         runs = list(
             (
@@ -873,10 +877,17 @@ async def post_space_message(
     if body.reply_to_seq is not None and replied is None:
         raise _err(404, "引用的群消息不存在", code=10002)
     try:
-        artifacts = await art_a.load_accessible_artifacts_by_ids(db, actor.id, body.artifact_ids)
+        uploaded_artifacts = await art_a.load_accessible_artifacts_by_ids(db, actor.id, body.artifact_ids)
+        annotated_artifacts = (
+            await art_a.load_annotatable_artifacts(db, actor.id, [a.artifact_id for a in body.annotations], space_id=space_id) if body.annotations else []
+        )
     except art_cd.ArtifactNotFoundError as exc:
         raise _err(404, str(exc), code=10002) from None
-    context_ids = set(body.context_artifact_ids)
+    norm_annotations = normalize_annotations_for_storage(body.annotations, {a.id: a for a in annotated_artifacts})
+    summary_text = body.content.strip() or summarize_artifact_annotations(norm_annotations)
+    artifacts, context_ids = art_ctx.merge_annotated_artifacts(
+        uploaded_artifacts, set(body.context_artifact_ids), annotated_artifacts, settings=artifact_settings
+    )
     mentions, valid_uids, targets, suppress_ambient = await _select_participants(
         db, space, body, artifacts=artifacts, context_ids=context_ids, replied_msg=replied, artifact_settings=artifact_settings
     )
@@ -888,7 +899,7 @@ async def post_space_message(
                 space,
                 target_agent_id=t.agent_id,
                 target_name=t.display_name,
-                message_content=body.content,
+                message_content=summary_text,
                 explicit_session_id=body.session_id,
                 replied_msg=replied,
             )
@@ -908,8 +919,9 @@ async def post_space_message(
         sender_type=SpaceSenderType.USER.value,
         sender_user_id=actor.id,
         content=body.content,
+        annotations=norm_annotations,
         mentions=mentions,
-        artifact_ids=[a.id for a in artifacts],
+        artifact_ids=[a.id for a in uploaded_artifacts],
         reply_to_seq=body.reply_to_seq,
         idempotency_key=idempotency_key,
         payload=payload,
@@ -924,7 +936,7 @@ async def post_space_message(
         if (replayed := await _replay()) is not None:
             return replayed
         raise
-    await sp_s.update_space_last_message_metadata(db, space_id, seq=msg_seq, preview=body.content, message_at=now)
+    await sp_s.update_space_last_message_metadata(db, space_id, seq=msg_seq, preview=summary_text, message_at=now)
     if valid_uids:
         await sp_s.update_member_last_mention_seq(db, space_id, valid_uids, msg_seq)
     for art in artifacts:
@@ -961,6 +973,7 @@ async def post_space_message(
             trigger_message_seq=msg_seq,
             artifacts=artifacts,
             context_artifact_ids=t.context_artifact_ids,
+            annotations=norm_annotations,
             extra_skill_ids=body.skill_ids,
             require_mcp_approval=body.require_mcp_approval,
             thinking_mode_override=body.thinking_mode,
@@ -1012,7 +1025,7 @@ async def post_space_message(
             .limit(1)
         )
         if not sp_r.should_skip_ambient_prefilter(
-            body.content, valid_uids, has_artifacts=bool(artifacts), replied_sender_type=replied.sender_type if replied else None, prev_sender_type=prev_type
+            summary_text, valid_uids, has_artifacts=bool(artifacts), replied_sender_type=replied.sender_type if replied else None, prev_sender_type=prev_type
         ):
             await db.execute(
                 update(CollabMessage)

@@ -26,6 +26,7 @@ from app.core.settings import MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND, RunRuntimeSett
 from app.core.telemetry import current_traceparent
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
+from app.schemas.artifact import normalize_annotation_inputs
 from app.services.runtime.attempts import (
     TERMINAL_STATES,
     AttemptRef,
@@ -130,6 +131,7 @@ async def create_run(
     thread_id: str | None = None,
     request_key: str | None = None,
     input_text: str | None = None,
+    annotations: Sequence[dict[str, Any]] | None = None,
     model_timeout_seconds: int | None | EllipsisType = ...,
     tool_timeout_seconds: int | None = None,
     max_queue_wait_seconds: int | None = None,
@@ -176,7 +178,8 @@ async def create_run(
         )
     ):
         raise ValueError("会话运行缺少配置快照")
-    if input_text is not None and (not input_text.strip() or len(input_text) > MAX_RUN_INPUT_CHARS):
+    norm_annotations = [dict(item) for item in (annotations or ())]
+    if input_text is not None and (len(input_text) > MAX_RUN_INPUT_CHARS or (not input_text.strip() and not norm_annotations)):
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode, norm_wm = ModelThinkingMode(agent_thinking_mode), AgentWorkspaceMode(workspace_mode).value
     norm_ts = RunTriggerSource(trigger_source or (RunTriggerSource.DELEGATION.value if parent_run_id else RunTriggerSource.USER.value)).value
@@ -238,16 +241,20 @@ async def create_run(
                 or (thread_id is not None and ex.thread_id != thread_id)
             ):
                 return False
-            if (
-                input_text is not None
-                and await db.scalar(
-                    select(AgentRunMessage.content).where(
-                        AgentRunMessage.run_id == ex.id, AgentRunMessage.role == MessageRole.USER, AgentRunMessage.is_deleted == 0
+            if input_text is not None:
+                saved_msg = (
+                    await db.execute(
+                        select(AgentRunMessage.content, AgentRunMessage.annotations).where(
+                            AgentRunMessage.run_id == ex.id, AgentRunMessage.role == MessageRole.USER, AgentRunMessage.is_deleted == 0
+                        )
                     )
-                )
-                != input_text
-            ):
-                return False
+                ).first()
+                if (
+                    saved_msg is None
+                    or saved_msg[0] != input_text
+                    or normalize_annotation_inputs(saved_msg[1]) != normalize_annotation_inputs(norm_annotations)
+                ):
+                    return False
             if initial_event_details is not None:
                 saved = await db.scalar(
                     select(AgentRunEvent.details).where(AgentRunEvent.run_id == ex.id, AgentRunEvent.sequence == 1, AgentRunEvent.is_deleted == 0)
@@ -361,7 +368,7 @@ async def create_run(
         ]
     )
     if input_text is not None:
-        db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text))
+        db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text, annotations=norm_annotations))
     await db.flush()
     return run
 

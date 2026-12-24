@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { FileRef, RunStream } from '@/api/chat';
+import type { ArtifactAnnotationOut, FileRef, RunStream } from '@/api/chat';
 import { createElapsedAnchor, emptyReply, type Reply } from '@/features/agent-runtime/reply';
 import {
   isObserving,
@@ -16,6 +16,7 @@ export interface SubagentOptimisticTurn {
   runId: string;
   text: string;
   attachments: FileRef[];
+  annotations?: ArtifactAnnotationOut[];
   createdAt: string;
 }
 

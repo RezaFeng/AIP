@@ -6,6 +6,7 @@ import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { AnnotationDraftChips } from '@/features/agent-runtime/ArtifactAnnotationsCard';
 import { ComposerStartControls } from '@/features/agent-runtime/Composer';
 import { ComposerMentionInput } from '@/features/agent-runtime/MentionInput';
 import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
@@ -26,6 +27,7 @@ const ApprovalCard = lazy(() =>
 );
 
 export interface ChatComposerTopState {
+  annotationScope?: string;
   pendingApproval?: Approval;
   activeTaskList?: TaskListSnapshot;
   subagents?: SubagentThreadView[];
@@ -106,6 +108,7 @@ function SessionScrollToBottom() {
 
 function SessionComposerTop() {
   const {
+    annotationScope,
     pendingApproval,
     activeTaskList,
     subagents,
@@ -120,6 +123,8 @@ function SessionComposerTop() {
 
   return (
     <>
+      <AnnotationDraftChips scope={annotationScope} />
+
       <ApprovalDock dockKey={pendingApproval?.id}>
         {pendingApproval && (
           <Suspense fallback={null}>

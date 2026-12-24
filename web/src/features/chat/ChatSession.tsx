@@ -7,6 +7,7 @@ import {
   runApi,
   sessionApi,
   terminalStates,
+  type ArtifactAnnotationOut,
   type FileRef,
   type Session,
   type SessionRewindResult,
@@ -17,6 +18,14 @@ import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
+import {
+  buildAnnotationFallbackSummary,
+  chatAnnotationScope,
+  toAnnotationPayload,
+  useAnnotationDraftStore,
+  useRegisterAnnotationSender,
+  useScopeDraftAnnotations,
+} from '@/features/agent-runtime/annotationDraftStore';
 import { blackboardIndicatorTone } from '@/features/agent-runtime/BlackboardPanel';
 import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
 import { downloadFile } from '@/features/agent-runtime/download';
@@ -225,6 +234,8 @@ function ChatConversation({
 
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
   const effectiveSessionId = routeSessionId ?? effectiveSession?.id;
+  const annotationScope = chatAnnotationScope(effectiveSessionId);
+  const draftAnnotations = useScopeDraftAnnotations(annotationScope);
   const turns = useTurns(effectiveSessionId);
   const sessionFilesQuery = useSessionFiles(effectiveSessionId);
   const subagentsQuery = useSessionSubagents(effectiveSessionId);
@@ -542,8 +553,9 @@ function ChatConversation({
   );
 
   const sendFirst = useCallback(
-    async (input: ChatInput, files: FileRef[]) => {
-      const title = input.text.slice(0, TITLE_LENGTH);
+    async (input: ChatInput, files: FileRef[], annotationOuts: ArtifactAnnotationOut[] = []) => {
+      const titleSource = input.text.trim() || buildAnnotationFallbackSummary(annotationOuts);
+      const title = titleSource.slice(0, TITLE_LENGTH);
       const questionId = randomUuid();
       const draftRunId = randomUuid();
       const mentioned = employees
@@ -558,6 +570,7 @@ function ChatConversation({
           id: questionId,
           content: input.text,
           attachments: files,
+          annotations: annotationOuts,
           mentionedAgents: mentioned,
           createTime: new Date().toISOString(),
         },
@@ -571,6 +584,9 @@ function ChatConversation({
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
+        useAnnotationDraftStore
+          .getState()
+          .migrateScope(chatAnnotationScope(null), chatAnnotationScope(created.id));
         void trackRun(
           created.id,
           { ...emptyReply(stream.runId), ...directAgent, elapsedAnchor },
@@ -622,22 +638,54 @@ function ChatConversation({
   );
 
   const handleNewMessage = useCallback(
-    async (input: ChatInput, files: FileRef[]) => {
+    async (input: ChatInput, files: FileRef[], annotationOuts: ArtifactAnnotationOut[] = []) => {
       if (effectiveSessionId) {
         const mentioned = employees
           .filter((e) => (input.mentionedAgentIds ?? []).includes(e.id))
           .map((e) => ({ id: e.id, name: e.name }));
-        await send(input, files, mentioned);
+        await send(input, files, mentioned, annotationOuts);
         if (!unmountedRef.current) {
           setMentionedAgentIds([]);
           setSelectedSkillIds([]);
         }
       } else {
-        await sendFirst(input, files);
+        await sendFirst(input, files, annotationOuts);
       }
     },
     [effectiveSessionId, employees, send, sendFirst],
   );
+
+  const sendAnnotationsDirect = useCallback(
+    async (items: ArtifactAnnotationOut[], { clearDrafts }: { clearDrafts: boolean }) => {
+      if (effectiveSession?.archived) {
+        toast.info('当前对话已归档，请取消归档后再发送批注');
+        throw new Error('当前对话已归档');
+      }
+      const normalizedInput: ChatInput = {
+        text: '',
+        modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
+        files: [],
+        annotations: toAnnotationPayload(items),
+        mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
+        skillIds: selectedSkillIds.length > 0 ? selectedSkillIds : undefined,
+        thinkingMode: submittedThinkingMode,
+      };
+      await handleNewMessage(normalizedInput, [], items);
+      if (clearDrafts) {
+        useAnnotationDraftStore.getState().clearScope(annotationScope);
+      }
+    },
+    [
+      annotationScope,
+      draftSelectedModel,
+      effectiveSession,
+      handleNewMessage,
+      mentionedAgentIds,
+      selectedSkillIds,
+      submittedThinkingMode,
+    ],
+  );
+  useRegisterAnnotationSender(annotationScope, sendAnnotationsDirect);
 
   const resend = useCallback(
     async (turn: Turn, text?: string) => {
@@ -772,6 +820,7 @@ function ChatConversation({
   const actions = useMemo<ChatActions>(
     () => ({
       sessionId: effectiveSessionId ?? '',
+      annotationScope,
       agentName: defaultAgent?.name || '元贝助手',
       decide,
       previewFile: tabs.openPreview,
@@ -779,7 +828,14 @@ function ChatConversation({
         downloadFile(file).catch((error: Error) => toast.error(error.message)),
       openSubagent: tabs.openSubagent,
     }),
-    [effectiveSessionId, defaultAgent?.name, decide, tabs.openPreview, tabs.openSubagent],
+    [
+      effectiveSessionId,
+      annotationScope,
+      defaultAgent?.name,
+      decide,
+      tabs.openPreview,
+      tabs.openSubagent,
+    ],
   );
 
   const modelOptions = useMemo<ModelOption[]>(
@@ -823,6 +879,7 @@ function ChatConversation({
 
   const composerTopState = useMemo<ChatComposerTopState>(
     () => ({
+      annotationScope,
       pendingApproval,
       activeTaskList,
       subagents: mergedSubagents,
@@ -835,6 +892,7 @@ function ChatConversation({
       onQueuedUpdated: handleRefreshQueued,
     }),
     [
+      annotationScope,
       pendingApproval,
       activeTaskList,
       mergedSubagents,
@@ -915,6 +973,7 @@ function ChatConversation({
         <Thread
           turnAnchor="bottom"
           autoFocus={isNewChat}
+          allowEmptySend={draftAnnotations.length > 0}
           cancelAction={
             effectiveSessionId && running ? { onCancel: () => void cancel() } : undefined
           }
@@ -964,6 +1023,7 @@ function ChatConversation({
       subagentsByThreadId={subagentsByThreadId}
       latestGeneratedByName={latestGeneratedByName}
       uploadIds={uploadIds}
+      annotationScope={annotationScope}
       files={
         <Suspense fallback={null}>
           <SessionFiles

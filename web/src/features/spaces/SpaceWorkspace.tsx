@@ -85,6 +85,7 @@ type SpaceWorkspaceTabs = ReturnType<typeof useSpaceWorkspaceTabs>;
 
 interface Props {
   tabs: SpaceWorkspaceTabs;
+  annotationScope?: string;
   taskCount: number;
   taskTone: SubagentTone;
   fileCount: number;
@@ -117,6 +118,7 @@ const PREVIEW_LOADING = (
 /** 协作群右侧独立抽屉：复用统一标签头部与 LRU 保活文件预览容器。 */
 export function SpaceWorkspace({
   tabs,
+  annotationScope,
   taskCount,
   taskTone,
   fileCount,
@@ -301,6 +303,7 @@ export function SpaceWorkspace({
           activeKey={activeKey}
           showFiles={tabs.section === 'files'}
           fallback={PREVIEW_LOADING}
+          annotationScope={annotationScope}
           onDownload={onDownloadFile}
         />
         {!activeIsOpenFileTab && contentByKey.get(activeKey)}

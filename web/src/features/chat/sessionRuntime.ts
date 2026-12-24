@@ -2,8 +2,14 @@ import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui
 import { createElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
-import type { FileRef, ThinkingMode } from '@/api/chat';
+import type { ArtifactAnnotationOut, FileRef, ThinkingMode } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
+import {
+  chatAnnotationScope,
+  getScopeDraftAnnotations,
+  toAnnotationPayload,
+  useAnnotationDraftStore,
+} from '@/features/agent-runtime/annotationDraftStore';
 import {
   createSessionAttachmentAdapter,
   extractAppendPayload,
@@ -46,7 +52,11 @@ interface Options {
   mentionedAgentIds: number[];
   skillIds: number[];
   thinkingMode?: ThinkingMode | null;
-  onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
+  onNew: (
+    input: ChatInput,
+    attachments: FileRef[],
+    annotationOuts?: ArtifactAnnotationOut[],
+  ) => Promise<void>;
   onEdit: (turn: Turn, text: string) => Promise<void> | void;
   onReload: (turn: Turn) => Promise<void> | void;
   onCancel: () => Promise<void> | void;
@@ -91,6 +101,7 @@ export function useSessionRuntime({
   const liveReply = useSessionReply(sessionId);
 
   const modelIdRef = useRef(modelId);
+  const sessionIdRef = useRef(sessionId);
   const employeesRef = useRef(employees);
   const skillsRef = useRef(skills);
   const mentionedRef = useRef(mentionedAgentIds);
@@ -99,13 +110,14 @@ export function useSessionRuntime({
   const onNewRef = useRef(onNew);
   useEffect(() => {
     modelIdRef.current = modelId;
+    sessionIdRef.current = sessionId;
     employeesRef.current = employees;
     skillsRef.current = skills;
     mentionedRef.current = mentionedAgentIds;
     skillIdsRef.current = skillIds;
     thinkingModeRef.current = thinkingMode;
     onNewRef.current = onNew;
-  }, [modelId, employees, skills, mentionedAgentIds, skillIds, thinkingMode, onNew]);
+  }, [sessionId, modelId, employees, skills, mentionedAgentIds, skillIds, thinkingMode, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache, hiddenRunIds),
@@ -120,12 +132,15 @@ export function useSessionRuntime({
     convertMessage: convertChatEntry,
     adapters: { attachments },
     onNew: async (msg) => {
+      const scope = chatAnnotationScope(sessionIdRef.current);
+      const draftAnnotations = getScopeDraftAnnotations(scope);
       const { input, attachments: optimisticFiles } = extractAppendPayload(
         msg,
         modelIdRef.current ?? undefined,
         mentionedRef.current,
         skillIdsRef.current,
         thinkingModeRef.current,
+        { allowEmptyText: draftAnnotations.length > 0 },
       );
       const parsed = parseMentionReferences(input.text, {
         employees: employeesRef.current,
@@ -135,14 +150,29 @@ export function useSessionRuntime({
         ...new Set([...(input.mentionedAgentIds ?? []), ...parsed.mentionedIds]),
       ].slice(0, 8);
       const mergedSkillIds = [...new Set([...(input.skillIds ?? []), ...parsed.skillIds])];
+      const annotationOuts: ArtifactAnnotationOut[] = draftAnnotations.map((item) => ({
+        artifact_id: item.artifact_id,
+        filename: item.filename,
+        media_type: item.media_type,
+        kind: item.kind,
+        locator: item.locator,
+        quote: item.quote,
+        prefix: item.prefix,
+        suffix: item.suffix,
+        comment: item.comment,
+      }));
       const normalizedInput: ChatInput = {
         ...input,
         mentionedAgentIds: mergedAgentIds,
         skillIds: mergedSkillIds,
+        ...(annotationOuts.length > 0 ? { annotations: toAnnotationPayload(annotationOuts) } : {}),
       };
       attachments.reset();
       try {
-        await onNewRef.current(normalizedInput, optimisticFiles);
+        await onNewRef.current(normalizedInput, optimisticFiles, annotationOuts);
+        if (draftAnnotations.length > 0) {
+          useAnnotationDraftStore.getState().clearScope(scope);
+        }
       } catch (error) {
         toast.error((error as Error).message);
         throw error;

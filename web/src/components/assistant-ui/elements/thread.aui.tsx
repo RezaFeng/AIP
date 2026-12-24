@@ -67,6 +67,7 @@ export type ThreadProps = {
   turnAnchor?: 'top' | 'bottom' | undefined;
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
+  allowEmptySend?: boolean | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
@@ -109,6 +110,7 @@ export const Thread: FC<ThreadProps> = ({
   turnAnchor = 'top',
   placeholder,
   cancelAction,
+  allowEmptySend = false,
   viewportRef,
   onViewportScroll,
   beforeMessages,
@@ -125,6 +127,7 @@ export const Thread: FC<ThreadProps> = ({
         turnAnchor={turnAnchor}
         placeholder={placeholder}
         cancelAction={cancelAction}
+        allowEmptySend={allowEmptySend}
         viewportRef={viewportRef}
         onViewportScroll={onViewportScroll}
         beforeMessages={beforeMessages}
@@ -141,6 +144,7 @@ const ThreadRoot: FC<{
   turnAnchor: 'top' | 'bottom';
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
+  allowEmptySend?: boolean | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
@@ -152,6 +156,7 @@ const ThreadRoot: FC<{
   turnAnchor,
   placeholder,
   cancelAction,
+  allowEmptySend = false,
   viewportRef,
   onViewportScroll,
   beforeMessages,
@@ -292,6 +297,7 @@ const ThreadRoot: FC<{
               autoFocus={autoFocus}
               placeholder={placeholder}
               cancelAction={cancelAction}
+              allowEmptySend={allowEmptySend}
             />
           </ThreadPrimitive.ViewportFooter>
         </div>
@@ -316,7 +322,8 @@ const Composer: FC<{
   autoFocus: boolean;
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
-}> = ({ compact, autoFocus, placeholder, cancelAction }) => {
+  allowEmptySend?: boolean | undefined;
+}> = ({ compact, autoFocus, placeholder, cancelAction, allowEmptySend = false }) => {
   const { ComposerInput } = useContext(ThreadComponentsContext);
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
@@ -349,7 +356,11 @@ const Composer: FC<{
               aria-label="输入消息"
             />
           )}
-          <ComposerAction compact={compact} cancelAction={cancelAction} />
+          <ComposerAction
+            compact={compact}
+            cancelAction={cancelAction}
+            allowEmptySend={allowEmptySend}
+          />
         </div>
       </ComposerPrimitive.AttachmentDropzone>
     </ComposerPrimitive.Root>
@@ -359,7 +370,8 @@ const Composer: FC<{
 const ComposerAction: FC<{
   compact: boolean;
   cancelAction?: ComposerCancelAction | undefined;
-}> = ({ compact, cancelAction }) => {
+  allowEmptySend?: boolean | undefined;
+}> = ({ compact, cancelAction, allowEmptySend = false }) => {
   const { ComposerActionStart, ComposerActionEnd } = useContext(ThreadComponentsContext);
   const isSending = useAuiState(
     (s) =>
@@ -369,7 +381,8 @@ const ComposerAction: FC<{
   const hasUploadingAttachment = useAuiState((s) =>
     s.composer.attachments.some((a) => a.status.type === 'running'),
   );
-  const showSteerCancel = Boolean(cancelAction && !hasText);
+  const canSubmitContent = hasText || allowEmptySend;
+  const showSteerCancel = Boolean(cancelAction && !canSubmitContent);
 
   return (
     <div
@@ -402,7 +415,7 @@ const ComposerAction: FC<{
         ) : (
           <>
             <AuiIf condition={(s) => !s.composer.canCancel}>
-              <ComposerPrimitive.Send asChild disabled={!hasText || hasUploadingAttachment}>
+              <ComposerPrimitive.Send asChild disabled={!canSubmitContent || hasUploadingAttachment}>
                 <Button
                   type="button"
                   variant="default"

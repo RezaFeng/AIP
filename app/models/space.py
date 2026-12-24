@@ -250,6 +250,13 @@ class CollabMessage(CustomBaseModel):
     sender_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发送方人类用户 ID")
     sender_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发送方智能体 ID；空值表示内置群助手")
     content: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="消息正文内容")
+    annotations: Mapped[list[dict]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="群消息附带的交付物结构化批注列表（含定位与原文摘录快照）",
+    )
     mentions: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list, comment="结构化 @ 提及清单")
     artifact_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, comment="消息关联的文件产物 ID 列表")
     reply_to_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="引用的前置消息序号")

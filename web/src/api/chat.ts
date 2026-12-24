@@ -13,18 +13,71 @@ import type { Capability, Model, ModelDefaultSlot, ThinkingMode } from './models
 import type { components } from './schema.generated';
 import { readRunStream } from './sse';
 
+export type ArtifactVisibility = components['schemas']['ArtifactVisibility'];
+type SessionFile = components['schemas']['SessionFileOut'];
+
+export type ArtifactAnnotationKind =
+  | 'text_selection'
+  | 'page'
+  | 'slide'
+  | 'spreadsheet_range';
+
+export interface ArtifactAnnotationLocator {
+  page?: number | null;
+  slide?: number | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  sheet_id?: number | null;
+  sheet_name?: string | null;
+  cell_range?: string | null;
+  start_row?: number | null;
+  start_col?: number | null;
+  end_row?: number | null;
+  end_col?: number | null;
+}
+
+export interface ArtifactAnnotationIn {
+  artifact_id: string;
+  kind: ArtifactAnnotationKind;
+  locator: ArtifactAnnotationLocator;
+  quote?: string;
+  prefix?: string;
+  suffix?: string;
+  comment: string;
+}
+
+export interface ArtifactAnnotationOut extends ArtifactAnnotationIn {
+  filename: string;
+  media_type: string;
+}
+
 export type Session = components['schemas']['SessionOut'];
-export type SessionMessage = components['schemas']['SessionMessageOut'];
-export type SessionMessagesPage = components['schemas']['SessionMessagesPageOut'];
+export type SessionMessage = Omit<components['schemas']['SessionMessageOut'], 'annotations'> & {
+  annotations?: ArtifactAnnotationOut[];
+};
+export type SessionMessagesPage = Omit<components['schemas']['SessionMessagesPageOut'], 'items'> & {
+  items: SessionMessage[];
+};
 type SessionRewindInput = components['schemas']['SessionRewindIn'];
 export type SessionRewindResult = components['schemas']['SessionRewindOut'];
-type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
+type SessionRunSubmitInput = Omit<components['schemas']['SessionRunSubmitIn'], 'annotations'> & {
+  annotations?: ArtifactAnnotationIn[];
+};
 type SessionCancelResult = components['schemas']['SessionCancelOut'];
 export type SubagentRunSummary = components['schemas']['SubagentRunSummaryOut'];
 export type SubagentThreadSummary = components['schemas']['SubagentThreadSummaryOut'];
-export type SubagentThreadTurn = components['schemas']['SubagentThreadTurnOut'];
-type SubagentThreadDetail = components['schemas']['SubagentThreadDetailOut'];
-type SubagentRunSubmitInput = components['schemas']['SubagentRunSubmitIn'];
+export type SubagentThreadTurn = Omit<
+  components['schemas']['SubagentThreadTurnOut'],
+  'annotations'
+> & {
+  annotations?: ArtifactAnnotationOut[];
+};
+type SubagentThreadDetail = Omit<components['schemas']['SubagentThreadDetailOut'], 'turns'> & {
+  turns: SubagentThreadTurn[];
+};
+type SubagentRunSubmitInput = Omit<components['schemas']['SubagentRunSubmitIn'], 'annotations'> & {
+  annotations?: ArtifactAnnotationIn[];
+};
 export type MentionedAgent = components['schemas']['MentionedAgentOut'];
 export type ApprovalScope = components['schemas']['SessionApprovalScope'];
 export type TaskListSnapshot = components['schemas']['TaskListSnapshotOut'];
@@ -37,8 +90,6 @@ type RuntimeLimits = components['schemas']['RuntimeLimitsOut'];
 export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
 export type TriggerSource = components['schemas']['RunTriggerSource'];
 export type ExecutionMode = components['schemas']['RunExecutionMode'];
-export type ArtifactVisibility = components['schemas']['ArtifactVisibility'];
-type SessionFile = components['schemas']['SessionFileOut'];
 
 export type RunState = components['schemas']['RunState'];
 export type InterruptKind = components['schemas']['InterruptKind'];

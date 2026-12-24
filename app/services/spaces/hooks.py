@@ -29,6 +29,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
+from app.schemas.artifact import summarize_artifact_annotations
 from app.schemas.blackboard import BlackboardSharedFileOut, build_topic_digest_payload, format_blackboard_file_line
 import app.services.agents.service as ag_svc
 import app.services.artifacts.access as art_a
@@ -204,7 +205,7 @@ async def _load_timeline_lines(db: AsyncSession, base_conds: Sequence[Any]) -> l
         unames = await s_bb.load_user_names_map(db, [m.sender_user_id for m in batch], seed=unames)
         anames = await s_bb.load_agent_names_map(db, [m.sender_agent_id for m in batch], seed=anames)
         for m in batch:
-            if not (snippet := (m.content or "").strip()):
+            if not (snippet := (m.content or "").strip() or summarize_artifact_annotations(m.annotations or ())):
                 continue
             who = (
                 unames.get(int(m.sender_user_id), f"用户#{m.sender_user_id}")
@@ -539,9 +540,14 @@ async def _space_run_completion_hook(
     )
     await _archive_items(db, run.space_id, archive_items, message_seq=seq)
     if run.session_id and (updater := _SESSION_DIGEST_UPDATER.get()) is not None:
-        goal = await db.scalar(
-            select(AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER, AgentRunMessage.is_deleted == 0)
-        )
+        u_row = (
+            await db.execute(
+                select(AgentRunMessage.content, AgentRunMessage.annotations).where(
+                    AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER, AgentRunMessage.is_deleted == 0
+                )
+            )
+        ).first()
+        goal = (str(u_row[0] or "").strip() or summarize_artifact_annotations(u_row[1] or ())) if u_row is not None else ""
         await updater(
             db,
             run.session_id,

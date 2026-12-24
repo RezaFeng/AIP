@@ -40,6 +40,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunToolAction
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SubagentRunSubmitIn
+from app.schemas.artifact import normalize_annotation_inputs, normalize_annotations_for_storage
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
 from app.schemas.task_list import blocked_steps, summarize_task_list_progress, unfinished_steps
 import app.services.agents.service as _ag
@@ -614,6 +615,7 @@ async def _spawn_child_run(
     require_mcp_approval: bool | None,
     mcp_settings: McpSettings | None,
     run_settings: RunRuntimeSettings | None,
+    annotations: Sequence[dict[str, Any]] = (),
     specialist: AgentConfig | None = None,
     actor_name: str | None = None,
     source_run: AgentRun | None = None,
@@ -700,7 +702,7 @@ async def _spawn_child_run(
     sw |= {"space_id": parent.space_id, "triggered_by_user_id": parent.triggered_by_user_id, "credential_actor_id": cred, "cancel_epoch": ep}
     sw |= {"trigger_message_seq": parent.trigger_message_seq, "delivery_target_session_id": parent.delivery_target_session_id or parent.session_id}
     sw |= {"binding_actor_id": space_t.credential_actor_id if space_t else int(parent.credential_actor_id or parent.owner_id), "mcp_settings": mcp_settings}
-    sw |= {"access_tier": tier, "artifacts": artifacts, "context_artifact_ids": context_ids, "after_create": _reserve}
+    sw |= {"access_tier": tier, "artifacts": artifacts, "context_artifact_ids": context_ids, "annotations": list(annotations), "after_create": _reserve}
     return await _svc.spawn_supervised_run(db, **sw)
 
 
@@ -1210,15 +1212,21 @@ async def _resolve_subagent_retry(
             expected_thinking is None and body.thinking_mode is not None and ex.agent_thinking_mode != body.thinking_mode.value
         ):
             return False
+        expected_artifact_ids = list(dict.fromkeys([*body.artifact_ids, *(a.artifact_id for a in body.annotations)]))
+        actual_ctx = {r.artifact_id for r in refs if r.included_in_context}
+        explicit_ctx = set(body.context_artifact_ids)
+        ann_ids = {a.artifact_id for a in body.annotations}
         return (
             ex.session_id == session_id
             and ex.thread_id == thread_id
             and ex.parent_run_id is not None
             and msg is not None
             and msg.content == body.input_text
+            and normalize_annotation_inputs(msg.annotations) == normalize_annotation_inputs(body.annotations)
             and ex.require_mcp_approval == body.require_mcp_approval
-            and [r.artifact_id for r in refs] == body.artifact_ids
-            and {r.artifact_id for r in refs if r.included_in_context} == set(body.context_artifact_ids)
+            and [r.artifact_id for r in refs] == expected_artifact_ids
+            and explicit_ctx <= actual_ctx
+            and (actual_ctx - explicit_ctx) <= ann_ids
         )
 
     lookup = await _rl.lookup_run_by_request_key(db, owner_id=owner_id, request_key=idempotency_key, is_equivalent=_eq)
@@ -1286,9 +1294,25 @@ async def create_user_subagent_run(
     )
     ctx_ids = set(body.context_artifact_ids)
     try:
-        arts = await _ax.uploaded_artifacts(db, oid, body.artifact_ids) if body.artifact_ids else []
-        if arts:
-            _ax.check_context_files(arts, ctx_ids, supports_vision=(_em.ModelCapability.VISION in effective_capabilities(model)), settings=artifact_settings)
+        uploaded = await _ax.uploaded_artifacts(db, oid, body.artifact_ids) if body.artifact_ids else []
+        if uploaded:
+            _ax.check_context_files(
+                uploaded, ctx_ids, supports_vision=(_em.ModelCapability.VISION in effective_capabilities(model)), settings=artifact_settings
+            )
+        annotated_arts = (
+            await _aa.load_annotatable_artifacts(
+                db,
+                oid,
+                [a.artifact_id for a in body.annotations],
+                session_id=sid,
+                project_id=pid,
+                space_id=latest.space_id,
+            )
+            if body.annotations
+            else []
+        )
+        norm_annotations = normalize_annotations_for_storage(body.annotations, {a.id: a for a in annotated_arts})
+        arts, ctx_ids = _ax.merge_annotated_artifacts(uploaded, ctx_ids, annotated_arts, settings=artifact_settings)
     except _ac.ArtifactError as exc:
         st, cd = next(((s, c) for cls, s, c in _ARTIFACT_HTTP_ERRORS if isinstance(exc, cls)), (400, 10006))
         raise CustomException(status_code=st, custom_code=cd, detail=str(exc)) from None
@@ -1299,7 +1323,14 @@ async def create_user_subagent_run(
             "display_name": latest.display_name or (sp.name if sp else "临时子代理"),
             "workspace_mode": latest.workspace_mode,
         }
-        sk |= {"trigger_source": _TS.USER_DIRECT.value, "execution_mode": _SYNC, "thread_id": thread_id, "artifacts": arts, "context_ids": ctx_ids}
+        sk |= {
+            "trigger_source": _TS.USER_DIRECT.value,
+            "execution_mode": _SYNC,
+            "thread_id": thread_id,
+            "artifacts": arts,
+            "context_ids": ctx_ids,
+            "annotations": norm_annotations,
+        }
         sk |= {
             "require_mcp_approval": body.require_mcp_approval,
             "thinking_mode_override": body.thinking_mode.value if body.thinking_mode is not None else None,

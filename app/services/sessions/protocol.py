@@ -203,7 +203,11 @@ async def load_subagent_thread_detail(db: AsyncSession, session: AgentSession, t
         d.update(interrupt_kind=InterruptKind(p[1]) if p else None, pending_interrupt_id=p[0] if p else None)
         d.update(input_text=um.content if um else "", answer=am.content if am else "")
         d.update(partial_content=pm.get("partial_content", ""), reasoning_content=pm.get("reasoning_content", ""), task_list=r.task_list)
-        d.update(attachments=atts_by_msg.get(um.id, []) if um else [], artifacts=arts_by_msg.get(am.id, []) if am else [])
+        d.update(
+            attachments=atts_by_msg.get(um.id, []) if um else [],
+            annotations=list(um.annotations or ()) if um else [],
+            artifacts=arts_by_msg.get(am.id, []) if am else [],
+        )
         d.update(frames=frames_map.get(r.id, []), event_seq=seqs.get(r.id, 0))
         d.update(created_at=r.create_time, started_at=r.started_at, finished_at=r.finished_at, elapsed_ms=_elapsed(r))
         turns.append(_as.SubagentThreadTurnOut.model_validate(d))
@@ -246,7 +250,12 @@ async def _build_session_message_items(db: AsyncSession, session_id: str, owner_
         d.update(handoff_from_run_id=lbl.handoff_from_run_id if lbl else None, handoff_from_agent_name=ag_names.get(ho_aid) if ho_aid is not None else None)
         d.update(handoff_reason=lbl.handoff_reason if lbl else None, model_id=lbl.model_id if lbl else None)
         d.update(model_name=lbl.display_name if lbl else None, provider_name=lbl.provider_name if lbl else None, task_list=lbl.task_list if lbl else None)
-        d.update(attachments=atts.get(m.id, []), artifacts=arts.get(m.id, []), subagents=subs.get(m.run_id, []))
+        d.update(
+            attachments=atts.get(m.id, []),
+            annotations=list(m.annotations or ()) if m.role == MessageRole.USER else [],
+            artifacts=arts.get(m.id, []),
+            subagents=subs.get(m.run_id, []),
+        )
         d["mentioned_agents"] = [{"id": int(mid), "name": ag_names.get(int(mid), f"Agent #{mid}")} for mid in m_ids if isinstance(mid, int) and mid > 0]
         d.update(reasoning_content=pm.get("reasoning_content", ""), partial_content=pm.get("partial_content", ""))
         d.update(run_state=pm.get("run_state"), failure_code=pm.get("failure_code"))

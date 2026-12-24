@@ -9,9 +9,10 @@ import type { ApprovalDecision } from './submit';
  */
 export interface ChatActions {
   sessionId: string;
+  annotationScope?: string;
   agentName: string;
   decide: (decision: ApprovalDecision) => Promise<void>;
-  previewFile: (file: FileRef) => void;
+  previewFile: (file: FileRef, options?: { scope?: string }) => void;
   downloadFile: (file: FileRef) => void;
   openSubagent: (target: SubagentTabTarget) => void;
 }

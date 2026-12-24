@@ -136,6 +136,39 @@ async def load_accessible_artifacts_by_ids(db: AsyncSession, actor_id: int, arti
     return [by_id[a] for a in ordered]
 
 
+async def load_annotatable_artifacts(
+    db: AsyncSession,
+    actor_id: int,
+    artifact_ids: Sequence[str],
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    space_id: str | None = None,
+) -> list[Artifact]:
+    """校验批注引用的文件均处于 READY 状态且在当前作用域内对 actor_id 可访问（缺失或越权抛 ArtifactNotFoundError）。"""
+    if not (ordered := list(dict.fromkeys(a for a in artifact_ids if a))):
+        return []
+    if space_id is not None:
+        return await load_accessible_artifacts_by_ids(db, actor_id, ordered)
+    rows = list((await db.scalars(select(_A).where(_A.id.in_(ordered)))).all())
+    allowed = await filter_accessible_artifacts(db, actor_id, rows, check_run=False, check_validity=True)
+    in_scope = {a.id for a in rows if a.id in allowed and a.owner_id == actor_id and a.source == _O.UPLOAD and a.run_id is None}
+    if session_id is not None and (missing := [a for a in ordered if a in allowed and a not in in_scope]):
+        sess_rids = set((await db.scalars(select(_R.id).where(_R.session_id == session_id, _R.owner_id == actor_id, _R.is_deleted == 0))).all())
+        if sess_rids:
+            in_scope.update(a.id for a in rows if a.id in missing and a.owner_id == actor_id and a.source == _O.GENERATED and a.run_id in sess_rids)
+            att_stmt = _join_msg_attachments(select(_A.id), with_run=True).where(
+                _A.id.in_(missing), _R.session_id == session_id, _R.owner_id == actor_id, _R.is_deleted == 0
+            )
+            in_scope.update((await db.scalars(att_stmt)).all())
+    if project_id is not None and [a for a in ordered if a in allowed and a not in in_scope]:
+        probe = _R(owner_id=actor_id, project_id=project_id, session_id=session_id)
+        if scoped := await load_scoped_artifact_ids(db, probe):
+            in_scope.update(set(scoped) & set(ordered))
+    _req(len(by_id := {a.id: a for a in rows if a.id in allowed and a.id in in_scope}) == len(ordered), "存在不存在或无权批注的文件", ArtifactNotFoundError)
+    return [by_id[a] for a in ordered]
+
+
 def normalize_extra_input_ids(raw_ids: Sequence[str] | None) -> list[str]:
     cleaned = list(dict.fromkeys(i.strip() for i in (raw_ids or ()) if isinstance(i, str) and i.strip()))
     _req(len(cleaned) <= MAX_EXTRA_INPUT_ARTIFACTS, f"单次最多额外指定 {MAX_EXTRA_INPUT_ARTIFACTS} 个输入文件")

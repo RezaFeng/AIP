@@ -20,7 +20,7 @@ from app.core.enums.space import (
 from app.core.http import UtcDatetime
 from app.core.settings import MAX_UPLOAD_FILES
 from app.schemas.agent import AgentMcpConnectionIn
-from app.schemas.artifact import ArtifactId
+from app.schemas.artifact import ArtifactAnnotationIn, ArtifactAnnotationOut, ArtifactId
 from app.schemas.task_list import TaskListSnapshotOut
 
 SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -324,7 +324,9 @@ class SpaceMentionItemOut(BaseModel):
 
 class SpaceMessageCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    content: str = Field(min_length=1, max_length=32768, description="群消息正文内容", examples=["@电网调度助手 请分析今日负荷峰谷"])
+    content: str = Field(
+        default="", min_length=0, max_length=32768, description="群消息正文内容（携带批注时可为空）", examples=["@电网调度助手 请分析今日负荷峰谷"]
+    )
     mention_agent_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮显式 @ 唤醒的专职智能体 ID 列表", examples=[[1]])
     mention_space_assistant: bool = Field(default=False, description="本轮是否显式 @ 唤醒空间内置群助手", examples=[False, True])
     mention_user_ids: list[int] = Field(default_factory=list, max_length=50, description="本轮显式 @ 提醒的真人成员 ID 列表", examples=[[2]])
@@ -332,6 +334,7 @@ class SpaceMessageCreateIn(BaseModel):
     reply_to_seq: int | None = Field(default=None, gt=0, description="引用的前置消息序号", examples=[5, None])
     artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="关联的新上传或既有群文件产物 ID 列表", examples=[[]])
     context_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="需注入模型上下文的文件产物 ID 子集", examples=[[]])
+    annotations: list[ArtifactAnnotationIn] = Field(default_factory=list, max_length=50, description="本轮附带的交付物结构化批注列表", examples=[[]])
     skill_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮临时附加的 Skill ID 列表", examples=[[]])
     require_mcp_approval: bool = Field(default=False, description="本轮是否强制所有 MCP 调用均走审批", examples=[False])
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="本轮思考模式与强度覆盖", examples=["auto", "disabled", None])
@@ -350,6 +353,8 @@ class SpaceMessageCreateIn(BaseModel):
 
     @model_validator(mode="after")
     def _val_ctx(self) -> "SpaceMessageCreateIn":
+        if not self.content.strip() and not self.annotations:
+            raise ValueError("请输入内容或至少添加一条交付物批注")
         if set(self.context_artifact_ids) - set(self.artifact_ids):
             raise ValueError("context_artifact_ids 必须是 artifact_ids 的子集")
         return self
@@ -364,6 +369,7 @@ class SpaceMessageOut(BaseModel):
     sender_agent_id: int | None = Field(default=None, description="发送方智能体 ID；空值表示内置群助手", examples=[None])
     sender_name: str = Field(description="发送方展示名称", examples=["张工"])
     content: str = Field(description="消息正文（已撤回时为空字符串）", examples=["请汇总今日负荷报告"])
+    annotations: list[ArtifactAnnotationOut] = Field(default_factory=list, description="群消息附带的交付物结构化批注列表", examples=[[]])
     mentions: list[SpaceMentionItemOut] = Field(default_factory=list, description="结构化 @ 提及清单", examples=[[]])
     artifact_ids: list[str] = Field(default_factory=list, description="关联产物 ID 列表", examples=[[]])
     reply_to_seq: int | None = Field(default=None, description="引用的前置消息序号", examples=[None])

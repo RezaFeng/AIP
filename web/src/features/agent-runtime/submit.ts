@@ -1,5 +1,11 @@
 import type { ThinkingMode } from '@/api/agents';
-import { runApi, sessionApi, type ApprovalScope, type InterruptResolveInput } from '@/api/chat';
+import {
+  runApi,
+  sessionApi,
+  type ApprovalScope,
+  type ArtifactAnnotationIn,
+  type InterruptResolveInput,
+} from '@/api/chat';
 import { useUiStore } from '@/layouts/uiStore';
 
 /** 输入框提交的内容：附件已上传，mentionedAgentIds / skillIds 为本轮临时指定的 AI员工与技能。 */
@@ -7,6 +13,7 @@ export interface ChatInput {
   text: string;
   modelId?: number;
   files: { id: string; inContext: boolean }[];
+  annotations?: ArtifactAnnotationIn[];
   mentionedAgentIds?: number[];
   skillIds?: number[];
   thinkingMode?: ThinkingMode | null;
@@ -16,6 +23,7 @@ function buildRunPayload({
   text,
   modelId,
   files,
+  annotations = [],
   mentionedAgentIds = [],
   skillIds = [],
   thinkingMode,
@@ -30,6 +38,7 @@ function buildRunPayload({
     skill_ids: skillIds,
     mentioned_agent_ids: mentionedAgentIds,
     start_new_task: false,
+    ...(annotations.length > 0 ? { annotations } : {}),
   };
 }
 
