@@ -36,6 +36,8 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { ArtifactAnnotationsCard } from '@/features/agent-runtime/ArtifactAnnotationsCard';
+import { useChatActions } from '@/features/agent-runtime/chatContext';
 import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
 import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
 import {
@@ -112,6 +114,7 @@ export function SpaceTaskTab({
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
+  const { annotationScope } = useChatActions();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -449,6 +452,14 @@ export function SpaceTaskTab({
                   )
                 )}
               </div>
+              {triggerMessage?.annotations && triggerMessage.annotations.length > 0 && (
+                <ArtifactAnnotationsCard
+                  annotations={triggerMessage.annotations}
+                  annotationScope={annotationScope}
+                  align="end"
+                  className="max-w-[90%] md:max-w-[90%]"
+                />
+              )}
               {(queuedEditedText ?? triggerMessage?.content) && (
                 <div className="max-w-[90%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
                   {queuedEditedText ?? triggerMessage?.content}

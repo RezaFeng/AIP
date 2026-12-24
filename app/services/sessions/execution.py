@@ -22,10 +22,12 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn
+from app.schemas.artifact import normalize_annotation_inputs, normalize_annotations_for_storage, summarize_artifact_annotations
 from app.schemas.task_list import prepare_resumed_task_list
 import app.services.agents.service as _ag
+from app.services.artifacts.access import load_annotatable_artifacts
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import IMAGE_CONTEXT_MEDIA_TYPES, check_context_files, uploaded_artifacts
+from app.services.artifacts.context import IMAGE_CONTEXT_MEDIA_TYPES, check_context_files, merge_annotated_artifacts, uploaded_artifacts
 from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
 from app.services.runtime.lifecycle import TERMINAL_STATES, RunConflictError, SubmissionLookupStatus, lookup_run_by_request_key
@@ -95,17 +97,23 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
         intent_ok = (
             CanonicalTaskIntent.from_event_dict(seq1["submitted_task_intent"]) == incoming_intent if has_intent else (seq1 is None or isinstance(seq1, Mapping))
         )
+        expected_artifact_ids = list(dict.fromkeys([*body.artifact_ids, *(a.artifact_id for a in body.annotations)]))
+        actual_ctx = {r.artifact_id for r in refs if r.included_in_context}
+        explicit_ctx = set(body.context_artifact_ids)
+        ann_ids = {a.artifact_id for a in body.annotations}
         return (
             run.session_id == session_id
             and (is_direct or body.model_id is None or run.model_id == body.model_id)
             and msg is not None
             and msg.content == body.input_text
+            and normalize_annotation_inputs(msg.annotations) == normalize_annotation_inputs(body.annotations)
             and run.require_mcp_approval == body.require_mcp_approval
             and (body.thinking_mode is None or run.agent_thinking_mode == body.thinking_mode.value)
             and (is_direct or [int(x) for x in (run.mentioned_agent_ids or ())] == expected_mentions)
             and intent_ok
-            and [r.artifact_id for r in refs] == body.artifact_ids
-            and {r.artifact_id for r in refs if r.included_in_context} == set(body.context_artifact_ids)
+            and [r.artifact_id for r in refs] == expected_artifact_ids
+            and explicit_ctx <= actual_ctx
+            and (actual_ctx - explicit_ctx) <= ann_ids
         )
 
     lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=body.request_key, is_equivalent=_is_equivalent)
@@ -258,10 +266,24 @@ async def create_session_run(
 
     supports_vision = ModelCapability.VISION in effective_capabilities(run_model)
     try:
-        if artifacts := await uploaded_artifacts(db, owner_id, body.artifact_ids):
-            if is_direct and not supports_vision and any(i.id in context_ids and i.media_type in IMAGE_CONTEXT_MEDIA_TYPES for i in artifacts):
+        uploaded = await uploaded_artifacts(db, owner_id, body.artifact_ids)
+        if uploaded:
+            if is_direct and not supports_vision and any(i.id in context_ids and i.media_type in IMAGE_CONTEXT_MEDIA_TYPES for i in uploaded):
                 raise _conflict(f"专职智能体「{run_agent.name}」有效模型不支持识图，无法直接处理图片附件")
-            check_context_files(artifacts, context_ids, supports_vision=supports_vision, settings=artifact_settings)
+            check_context_files(uploaded, context_ids, supports_vision=supports_vision, settings=artifact_settings)
+        annotated_arts = (
+            await load_annotatable_artifacts(
+                db,
+                owner_id,
+                [a.artifact_id for a in body.annotations],
+                session_id=session_id,
+                project_id=session.project_id,
+            )
+            if body.annotations
+            else []
+        )
+        normalized_annotations = normalize_annotations_for_storage(body.annotations, {a.id: a for a in annotated_arts})
+        artifacts, context_ids = merge_annotated_artifacts(uploaded, context_ids, annotated_arts, settings=artifact_settings)
     except ArtifactError as exc:
         status, code = next(((s, c) for cls, s, c in _ARTIFACT_EXC_STATUS if isinstance(exc, cls)), (400, 10006))
         raise CustomException(status_code=status, custom_code=code, detail=str(exc)) from None
@@ -281,7 +303,7 @@ async def create_session_run(
         and session.source_session_id is None
         and await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session_id).limit(1)) is None
     ):
-        updates["title"] = " ".join(body.input_text.strip().split())[:40] or "新对话"
+        updates["title"] = " ".join(body.input_text.strip().split())[:40] or summarize_artifact_annotations(normalized_annotations)[:40] or "新对话"
 
     try:
         epoch, has_active = await _claim_session_and_expire_inbox(db, session, owner_id, updates)
@@ -300,7 +322,7 @@ async def create_session_run(
                 um.ag_ui_message_id = protocol_user_message_id
 
         kw: dict[str, Any] = {"actor_id": owner_id, "agent": run_agent, "model": run_model, "session_id": session_id, "thread_id": session.thread_id}
-        kw.update(input_text=body.input_text, request_key=body.request_key, require_mcp_approval=body.require_mcp_approval)
+        kw.update(input_text=body.input_text, request_key=body.request_key, require_mcp_approval=body.require_mcp_approval, annotations=normalized_annotations)
         kw.update(agent_system_prompt=_svc.format_agent_frozen_prompt(run_agent, user_name=actor.username))
         kw.update(agent_thinking_mode=body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode)
         kw.update(workspace_mode=run_ws, mentioned_agent_ids=run_mentions, automation_id=automation_id, automation_approval_policy=automation_approval_policy)

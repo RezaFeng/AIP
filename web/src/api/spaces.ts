@@ -9,6 +9,8 @@ import type {
 } from './automations';
 import {
   uploadArtifactsDirect,
+  type ArtifactAnnotationIn,
+  type ArtifactAnnotationOut,
   type BatchArtifactUploadOptions,
   type BlackboardSnapshot,
 } from './chat';
@@ -45,10 +47,21 @@ type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
 type SpaceAgentThreadReset = components['schemas']['SpaceAgentThreadResetOut'];
 export type SpaceSession = components['schemas']['SpaceSessionOut'];
 export type SpaceMention = components['schemas']['SpaceMentionItemOut'];
-export type SpaceMessage = components['schemas']['SpaceMessageOut'];
-export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateIn'];
-type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreateOut'];
-export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
+export type SpaceMessage = Omit<components['schemas']['SpaceMessageOut'], 'annotations'> & {
+  annotations?: ArtifactAnnotationOut[];
+};
+export type SpaceMessageCreateInput = Omit<
+  components['schemas']['SpaceMessageCreateIn'],
+  'annotations'
+> & {
+  annotations?: ArtifactAnnotationIn[];
+};
+type SpaceMessageCreateResult = Omit<components['schemas']['SpaceMessageCreateOut'], 'message'> & {
+  message: SpaceMessage;
+};
+export type SpaceMessagesPage = Omit<components['schemas']['SpaceMessagesPageOut'], 'items'> & {
+  items: SpaceMessage[];
+};
 export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
 export type SpaceFile = components['schemas']['SpaceFileOut'];
 type SpaceFilesAttachInput = components['schemas']['SpaceFilesAttachIn'];

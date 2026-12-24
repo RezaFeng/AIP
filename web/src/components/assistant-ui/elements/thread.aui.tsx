@@ -10,18 +10,22 @@ import {
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
+  useAui,
   useAuiState,
   type AssistantState,
 } from '@assistant-ui/react';
 import { ArrowUpIcon, SquareIcon } from 'lucide-react';
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ComponentType,
   type FC,
+  type FormEvent,
   type ReactNode,
   type Ref,
   type UIEventHandler,
@@ -67,6 +71,8 @@ export type ThreadProps = {
   turnAnchor?: 'top' | 'bottom' | undefined;
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
+  allowEmptySend?: boolean | undefined;
+  onEmptySend?: (() => void | Promise<void>) | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
@@ -109,6 +115,8 @@ export const Thread: FC<ThreadProps> = ({
   turnAnchor = 'top',
   placeholder,
   cancelAction,
+  allowEmptySend = false,
+  onEmptySend,
   viewportRef,
   onViewportScroll,
   beforeMessages,
@@ -125,6 +133,8 @@ export const Thread: FC<ThreadProps> = ({
         turnAnchor={turnAnchor}
         placeholder={placeholder}
         cancelAction={cancelAction}
+        allowEmptySend={allowEmptySend}
+        onEmptySend={onEmptySend}
         viewportRef={viewportRef}
         onViewportScroll={onViewportScroll}
         beforeMessages={beforeMessages}
@@ -141,6 +151,8 @@ const ThreadRoot: FC<{
   turnAnchor: 'top' | 'bottom';
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
+  allowEmptySend?: boolean | undefined;
+  onEmptySend?: (() => void | Promise<void>) | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
@@ -152,6 +164,8 @@ const ThreadRoot: FC<{
   turnAnchor,
   placeholder,
   cancelAction,
+  allowEmptySend = false,
+  onEmptySend,
   viewportRef,
   onViewportScroll,
   beforeMessages,
@@ -292,6 +306,8 @@ const ThreadRoot: FC<{
               autoFocus={autoFocus}
               placeholder={placeholder}
               cancelAction={cancelAction}
+              allowEmptySend={allowEmptySend}
+              onEmptySend={onEmptySend}
             />
           </ThreadPrimitive.ViewportFooter>
         </div>
@@ -316,10 +332,54 @@ const Composer: FC<{
   autoFocus: boolean;
   placeholder?: string | undefined;
   cancelAction?: ComposerCancelAction | undefined;
-}> = ({ compact, autoFocus, placeholder, cancelAction }) => {
+  allowEmptySend?: boolean | undefined;
+  onEmptySend?: (() => void | Promise<void>) | undefined;
+}> = ({ compact, autoFocus, placeholder, cancelAction, allowEmptySend = false, onEmptySend }) => {
   const { ComposerInput } = useContext(ThreadComponentsContext);
+  const aui = useAui();
+  const [emptySending, setEmptySending] = useState(false);
+  const emptySendingRef = useRef(false);
+
+  const triggerEmptySend = useCallback(async () => {
+    if (!allowEmptySend || !onEmptySend || emptySendingRef.current) return;
+    const composerState = aui.composer().getState();
+    const threadState = aui.thread().getState();
+    const hasUploading = composerState.attachments.some((a) => a.status.type === 'running');
+    if (
+      threadState.isDisabled ||
+      hasUploading ||
+      composerState.text.trim().length > 0 ||
+      composerState.attachments.length > 0
+    ) {
+      return;
+    }
+    emptySendingRef.current = true;
+    setEmptySending(true);
+    try {
+      await onEmptySend();
+    } finally {
+      emptySendingRef.current = false;
+      setEmptySending(false);
+    }
+  }, [allowEmptySend, aui, onEmptySend]);
+
+  const handleFormSubmit = useCallback(
+    (event: FormEvent<HTMLFormElement>) => {
+      if (!allowEmptySend || !onEmptySend) return;
+      const composerState = aui.composer().getState();
+      if (!composerState.text.trim() && composerState.attachments.length === 0) {
+        event.preventDefault();
+        void triggerEmptySend();
+      }
+    },
+    [allowEmptySend, aui, onEmptySend, triggerEmptySend],
+  );
+
   return (
-    <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
+    <ComposerPrimitive.Root
+      onSubmit={handleFormSubmit}
+      className="aui-composer-root relative flex w-full flex-col"
+    >
       <ComposerPrimitive.AttachmentDropzone asChild>
         <div
           data-slot="aui_composer-shell"
@@ -349,7 +409,14 @@ const Composer: FC<{
               aria-label="输入消息"
             />
           )}
-          <ComposerAction compact={compact} cancelAction={cancelAction} />
+          <ComposerAction
+            compact={compact}
+            cancelAction={cancelAction}
+            allowEmptySend={allowEmptySend}
+            hasEmptySendHandler={Boolean(onEmptySend)}
+            emptySending={emptySending}
+            onTriggerEmptySend={triggerEmptySend}
+          />
         </div>
       </ComposerPrimitive.AttachmentDropzone>
     </ComposerPrimitive.Root>
@@ -359,17 +426,34 @@ const Composer: FC<{
 const ComposerAction: FC<{
   compact: boolean;
   cancelAction?: ComposerCancelAction | undefined;
-}> = ({ compact, cancelAction }) => {
+  allowEmptySend?: boolean | undefined;
+  hasEmptySendHandler?: boolean | undefined;
+  emptySending?: boolean | undefined;
+  onTriggerEmptySend?: (() => Promise<void>) | undefined;
+}> = ({
+  compact,
+  cancelAction,
+  allowEmptySend = false,
+  hasEmptySendHandler = false,
+  emptySending = false,
+  onTriggerEmptySend,
+}) => {
   const { ComposerActionStart, ComposerActionEnd } = useContext(ThreadComponentsContext);
   const isSending = useAuiState(
     (s) =>
       s.composer.submission !== undefined && !(s.thread.isRunning && s.thread.capabilities.cancel),
   );
   const hasText = useAuiState((s) => s.composer.text.trim().length > 0);
+  const hasAttachments = useAuiState((s) => s.composer.attachments.length > 0);
+  const isThreadDisabled = useAuiState((s) => s.thread.isDisabled);
   const hasUploadingAttachment = useAuiState((s) =>
     s.composer.attachments.some((a) => a.status.type === 'running'),
   );
-  const showSteerCancel = Boolean(cancelAction && !hasText);
+  const useDirectEmptySend = Boolean(
+    allowEmptySend && hasEmptySendHandler && onTriggerEmptySend && !hasText && !hasAttachments,
+  );
+  const canSubmitContent = hasText || hasAttachments || useDirectEmptySend;
+  const showSteerCancel = Boolean(cancelAction && !canSubmitContent);
 
   return (
     <div
@@ -402,17 +486,35 @@ const ComposerAction: FC<{
         ) : (
           <>
             <AuiIf condition={(s) => !s.composer.canCancel}>
-              <ComposerPrimitive.Send asChild disabled={!hasText || hasUploadingAttachment}>
+              {useDirectEmptySend ? (
                 <Button
                   type="button"
                   variant="default"
                   size="icon-sm"
+                  loading={emptySending}
+                  disabled={isThreadDisabled || hasUploadingAttachment || emptySending}
+                  onClick={() => void onTriggerEmptySend?.()}
                   className="aui-composer-send shrink-0 rounded-full"
                   aria-label="发送"
                 >
-                  <ArrowUpIcon className="aui-composer-send-icon size-4" />
+                  {!emptySending && <ArrowUpIcon className="aui-composer-send-icon size-4" />}
                 </Button>
-              </ComposerPrimitive.Send>
+              ) : (
+                <ComposerPrimitive.Send
+                  asChild
+                  disabled={!canSubmitContent || hasUploadingAttachment}
+                >
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="icon-sm"
+                    className="aui-composer-send shrink-0 rounded-full"
+                    aria-label="发送"
+                  >
+                    <ArrowUpIcon className="aui-composer-send-icon size-4" />
+                  </Button>
+                </ComposerPrimitive.Send>
+              )}
             </AuiIf>
             <AuiIf condition={(s) => s.composer.canCancel}>
               <ComposerPrimitive.Cancel asChild>

@@ -92,6 +92,8 @@
   --nw-private: #7050d8;
   --nw-private-bg: #f5f3ff;
   --nw-private-border: #ddd6fe;
+  --nw-annotation-highlight: rgb(245 158 11 / 0.24);
+  --nw-annotation-highlight-active: rgb(34 100 229 / 0.24);
 }
 
 @theme inline {
@@ -311,4 +313,12 @@
 .nw-cv-step {
   content-visibility: auto;
   contain-intrinsic-size: auto 28px;
+}
+
+::highlight(nw-annotation-staged) {
+  background-color: var(--nw-annotation-highlight);
+}
+
+::highlight(nw-annotation-active) {
+  background-color: var(--nw-annotation-highlight-active);
 }

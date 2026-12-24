@@ -232,12 +232,14 @@ export function WorkspacePreviewPane({
   activeKey,
   showFiles,
   fallback,
+  annotationScope,
   onDownload,
 }: {
-  tabs: Array<{ key: string; file: FileRef }>;
+  tabs: Array<{ key: string; file: FileRef; annotationScope?: string }>;
   activeKey: string;
   showFiles: boolean;
   fallback: ReactNode;
+  annotationScope?: string;
   onDownload: (file: FileRef) => void;
 }) {
   const [recentKeys, setRecentKeys] = useState<string[]>([]);
@@ -266,6 +268,7 @@ export function WorkspacePreviewPane({
               <FilePreview
                 key={tab.file.artifact_id}
                 file={tab.file}
+                annotationScope={tab.annotationScope ?? annotationScope}
                 onDownload={() => onDownload(tab.file)}
               />
             </Suspense>

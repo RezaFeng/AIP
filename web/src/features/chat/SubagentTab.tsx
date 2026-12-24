@@ -15,6 +15,7 @@ import {
   runApi,
   sessionApi,
   terminalStates,
+  type ArtifactAnnotationOut,
   type FileRef,
   type InterruptKind,
   type RunState,
@@ -27,8 +28,18 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import {
+  dispatchAnnotationsForScope,
+  getScopeDraftAnnotations,
+  subagentAnnotationScope,
+  toAnnotationPayload,
+  useAnnotationDraftStore,
+  useRegisterAnnotationSender,
+  useScopeDraftAnnotations,
+} from '@/features/agent-runtime/annotationDraftStore';
 import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
 import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { AnnotationDraftChips } from '@/features/agent-runtime/ArtifactAnnotationsCard';
 import {
   createSessionAttachmentAdapter,
   extractAppendPayload,
@@ -101,9 +112,11 @@ interface QueuedMessage {
   text: string;
   files: { id: string; inContext: boolean }[];
   attachments: FileRef[];
+  annotations?: ArtifactAnnotationOut[];
 }
 
 interface SubagentSlotState {
+  annotationScope?: string;
   running: boolean;
   canSteer: boolean;
   disabled: boolean;
@@ -190,6 +203,7 @@ function turnFromSubagentTurn(turn: SubagentThreadTurn): Turn {
       id: `sub-q-${turn.run_id}`,
       content: turn.input_text || '',
       attachments: (turn.attachments ?? []).map(fileRefOf),
+      annotations: turn.annotations ?? [],
       mentionedAgents: [],
       createTime: turn.created_at ?? '',
       delegation: turn.trigger_source === 'delegation',
@@ -204,8 +218,15 @@ function SubagentScrollToBottom() {
 }
 
 function SubagentComposerTop() {
-  const { pendingApproval, taskList, queued, onUpdateQueue, onClearQueue, onDecideInterrupt } =
-    useContext(SubagentSlotContext);
+  const {
+    annotationScope,
+    pendingApproval,
+    taskList,
+    queued,
+    onUpdateQueue,
+    onClearQueue,
+    onDecideInterrupt,
+  } = useContext(SubagentSlotContext);
 
   const queuedItems = useMemo<QueuedDockItem[]>(
     () =>
@@ -227,6 +248,8 @@ function SubagentComposerTop() {
 
   return (
     <>
+      <AnnotationDraftChips scope={annotationScope} />
+
       <ApprovalDock dockKey={pendingApproval?.id}>
         {pendingApproval && (
           <ApprovalCard approval={pendingApproval} onDecide={onDecideInterrupt} />
@@ -292,6 +315,8 @@ export function SubagentTab({
 }: Props) {
   const parentActions = useChatActions();
   const cache = useChatCache();
+  const annotationScope = subagentAnnotationScope(sessionId, threadId);
+  const draftAnnotations = useScopeDraftAnnotations(annotationScope);
   const detailQuery = useSubagentDetail(sessionId, threadId, true);
   const detail = detailQuery.data;
   const liveSubagent = useRunObservations((s) =>
@@ -418,6 +443,7 @@ export function SubagentTab({
       text: string,
       files: { id: string; inContext: boolean }[],
       optimisticFiles: FileRef[],
+      annotationOuts: ArtifactAnnotationOut[] = [],
     ) => {
       setSubmitting(true);
       try {
@@ -426,6 +452,9 @@ export function SubagentTab({
           require_mcp_approval: useUiStore.getState().confirmTools,
           artifact_ids: files.map((f) => f.id),
           context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
+          ...(annotationOuts.length > 0
+            ? { annotations: toAnnotationPayload(annotationOuts) }
+            : {}),
         });
         void cache.refreshSubagents(sessionId);
         void trackSubagentRun(
@@ -436,6 +465,7 @@ export function SubagentTab({
             runId: stream.runId,
             text,
             attachments: optimisticFiles,
+            annotations: annotationOuts,
             createdAt: new Date().toISOString(),
           },
           liveCallbacks,
@@ -450,12 +480,38 @@ export function SubagentTab({
     [cache, liveCallbacks, sessionId, threadId],
   );
 
+  const sendAnnotationsDirect = useCallback(
+    async (items: ArtifactAnnotationOut[], { clearDrafts }: { clearDrafts: boolean }) => {
+      if (sessionArchived) {
+        toast.info('当前对话已归档，取消归档后可继续沟通');
+        throw new Error('当前对话已归档');
+      }
+      if (blockedByMain) {
+        setQueued((prev) =>
+          prev
+            ? {
+                ...prev,
+                annotations: [...(prev.annotations ?? []), ...items],
+              }
+            : { text: '', files: [], attachments: [], annotations: items },
+        );
+        if (clearDrafts) useAnnotationDraftStore.getState().clearScope(annotationScope);
+        toast.info('已加入排队，主控本轮汇总完成后将自动发送');
+        return;
+      }
+      await dispatchDirectTurn('', [], [], items);
+      if (clearDrafts) useAnnotationDraftStore.getState().clearScope(annotationScope);
+    },
+    [annotationScope, blockedByMain, dispatchDirectTurn, sessionArchived],
+  );
+  useRegisterAnnotationSender(annotationScope, sendAnnotationsDirect);
+
   useEffect(() => {
     if (!queued || sessionArchived || blockedByMain || canSteer || submitting) return;
     const pending = queued;
     const timer = setTimeout(() => {
       setQueued(null);
-      void dispatchDirectTurn(pending.text, pending.files, pending.attachments);
+      void dispatchDirectTurn(pending.text, pending.files, pending.attachments, pending.annotations);
     }, 0);
     return () => clearTimeout(timer);
   }, [blockedByMain, canSteer, dispatchDirectTurn, queued, sessionArchived, submitting]);
@@ -488,6 +544,7 @@ export function SubagentTab({
             id: `sub-q-${optimisticTurn.runId}`,
             content: optimisticTurn.text,
             attachments: optimisticTurn.attachments,
+            annotations: optimisticTurn.annotations ?? [],
             mentionedAgents: [],
             createTime: optimisticTurn.createdAt,
           },
@@ -554,10 +611,29 @@ export function SubagentTab({
     convertMessage: convertChatEntry,
     adapters: { attachments: attachmentAdapter },
     onNew: async (msg) => {
-      const { input, attachments: optimisticFiles } = extractAppendPayload(msg, undefined, [], []);
+      const drafts = getScopeDraftAnnotations(annotationScope);
+      const { input, attachments: optimisticFiles } = extractAppendPayload(
+        msg,
+        undefined,
+        [],
+        [],
+        undefined,
+        { allowEmptyText: drafts.length > 0 },
+      );
+      const annotationOuts: ArtifactAnnotationOut[] = drafts.map((item) => ({
+        artifact_id: item.artifact_id,
+        filename: item.filename,
+        media_type: item.media_type,
+        kind: item.kind,
+        locator: item.locator,
+        quote: item.quote,
+        prefix: item.prefix,
+        suffix: item.suffix,
+        comment: item.comment,
+      }));
       attachmentAdapter.reset();
 
-      if (canSteerRef.current && activeRunIdRef.current) {
+      if (canSteerRef.current && activeRunIdRef.current && annotationOuts.length === 0) {
         setSubmitting(true);
         try {
           await runApi.steer(activeRunIdRef.current, input.text);
@@ -576,17 +652,25 @@ export function SubagentTab({
         setQueued((prev) =>
           prev
             ? {
-                text: `${prev.text}\n${input.text}`,
+                text: [prev.text, input.text].filter(Boolean).join('\n'),
                 files: [...prev.files, ...input.files],
                 attachments: [...prev.attachments, ...optimisticFiles],
+                annotations: [...(prev.annotations ?? []), ...annotationOuts],
               }
-            : { text: input.text, files: input.files, attachments: optimisticFiles },
+            : {
+                text: input.text,
+                files: input.files,
+                attachments: optimisticFiles,
+                annotations: annotationOuts,
+              },
         );
+        if (drafts.length > 0) useAnnotationDraftStore.getState().clearScope(annotationScope);
         toast.info('已加入排队，主控本轮汇总完成后将自动发送');
         return;
       }
 
-      await dispatchDirectTurn(input.text, input.files, optimisticFiles);
+      await dispatchDirectTurn(input.text, input.files, optimisticFiles, annotationOuts);
+      if (drafts.length > 0) useAnnotationDraftStore.getState().clearScope(annotationScope);
     },
   });
 
@@ -598,10 +682,13 @@ export function SubagentTab({
   const subActions = useMemo<ChatActions>(
     () => ({
       ...parentActions,
+      annotationScope,
       agentName: detail?.agent_name || title,
       decide: handleDecideInterrupt,
+      previewFile: (file, options) =>
+        parentActions.previewFile(file, { scope: options?.scope ?? annotationScope }),
     }),
-    [detail?.agent_name, handleDecideInterrupt, parentActions, title],
+    [annotationScope, detail?.agent_name, handleDecideInterrupt, parentActions, title],
   );
 
   const activeTaskList = useMemo<TaskListSnapshot | undefined>(() => {
@@ -612,6 +699,7 @@ export function SubagentTab({
 
   const slotState = useMemo<SubagentSlotState>(
     () => ({
+      annotationScope,
       running: isRunning,
       canSteer,
       disabled: sessionArchived,
@@ -623,6 +711,7 @@ export function SubagentTab({
       onDecideInterrupt: handleDecideInterrupt,
     }),
     [
+      annotationScope,
       activeTaskList,
       canSteer,
       handleDecideInterrupt,
@@ -642,9 +731,11 @@ export function SubagentTab({
     ? '当前对话已归档，取消归档后可继续沟通'
     : canSteer
       ? '运行中可随时补充上下文或调整要求，Enter 发送…'
-      : blockedByMain
-        ? '共享工作区需等待主控本轮完成，发送后将自动排队…'
-        : `继续向「${title}」补充上下文或提问，Enter 发送…`;
+      : draftAnnotations.length > 0
+        ? `已暂存 ${draftAnnotations.length} 处批注，按 Enter 可直接发送给「${title}」，也可补充说明…`
+        : blockedByMain
+          ? '共享工作区需等待主控本轮完成，发送后将自动排队…'
+          : `继续向「${title}」补充上下文或提问，Enter 发送…`;
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
@@ -722,6 +813,15 @@ export function SubagentTab({
               <Thread
                 turnAnchor="bottom"
                 autoFocus={false}
+                allowEmptySend={draftAnnotations.length > 0}
+                onEmptySend={
+                  draftAnnotations.length > 0 && !sessionArchived && !submitting && !canSteer
+                    ? () =>
+                        dispatchAnnotationsForScope(annotationScope, draftAnnotations, {
+                          clearDrafts: true,
+                        }).then(() => undefined)
+                    : undefined
+                }
                 placeholder={placeholder}
                 cancelAction={cancelAction}
                 components={SUBAGENT_THREAD_COMPONENTS}

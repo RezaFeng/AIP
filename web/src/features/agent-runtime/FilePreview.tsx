@@ -5,6 +5,9 @@ import type { FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { detectPreviewFormat } from './annotationCapture';
+import { useScopeDraftAnnotations } from './annotationDraftStore';
+import { ArtifactAnnotationOverlay } from './ArtifactAnnotationOverlay';
 import { artifactFileQueryOptions, isDocxFile, needsAllOfficeFonts } from './filePreviewPrefetch';
 import { Markdown } from './Markdown';
 import { ensureAllOfficeFonts, ensureOfficeFonts } from './officeFonts';
@@ -17,6 +20,7 @@ const DOCK_SURFACE = 'bg-background/95 shadow-[var(--nw-floating-shadow)]';
 
 interface Props {
   file: FileRef;
+  annotationScope?: string;
   onDownload: (file: FileRef) => void;
 }
 
@@ -32,12 +36,14 @@ function PreviewSpinner() {
 }
 
 /** 会话文件预览：带鉴权取回原件后按需渲染；Markdown 不加载重型办公预览引擎。 */
-export function FilePreview({ file, onDownload }: Props) {
+export function FilePreview({ file, annotationScope, onDownload }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   // 每次重试都重新挂载预览器并生成新的 File，避免沿用已失效的数据
   const [attempt, setAttempt] = useState(0);
   const source = useQuery(artifactFileQueryOptions(file));
+  const drafts = useScopeDraftAnnotations(annotationScope);
   const hasBinaryData = Boolean(source.data && source.data.text === undefined);
+  const format = detectPreviewFormat(file.filename, file.media_type);
 
   // 待原件下载完成后再注入字体表，避免 2.74 MB 字体 CSS 在 HTTP/1.1 下抢占原件带宽
   useEffect(() => {
@@ -95,6 +101,7 @@ export function FilePreview({ file, onDownload }: Props) {
             key={`${file.artifact_id}-${attempt}`}
             source={source.data.blob}
             file={file}
+            annotationScope={annotationScope}
             stage={stage}
             download={download}
             onRetry={() => setAttempt((n) => n + 1)}
@@ -102,9 +109,21 @@ export function FilePreview({ file, onDownload }: Props) {
         </Suspense>
       ) : (
         <>
-          <div className="h-full overflow-y-auto bg-background py-6 pr-18 pl-6">
+          <div
+            className={cn(
+              'h-full overflow-y-auto bg-background py-6 pr-18 pl-6',
+              drafts.length > 0 && 'pt-14',
+            )}
+          >
             <Markdown content={source.data.text} streaming={false} />
           </div>
+          <ArtifactAnnotationOverlay
+            file={file}
+            format={format}
+            scope={annotationScope}
+            stageRef={stage}
+            sourceText={source.data.text}
+          />
           <div
             className={cn(
               'absolute top-1/2 right-4 z-[2] flex -translate-y-1/2 flex-col items-center gap-1 rounded-full p-2',

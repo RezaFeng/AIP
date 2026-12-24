@@ -4,6 +4,7 @@ import {
   runApi,
   sessionApi,
   terminalStates,
+  type ArtifactAnnotationOut,
   type BlackboardSnapshot,
   type FileRef,
   type MentionedAgent,
@@ -90,7 +91,12 @@ export function useLiveRun(
   }, [activeRunId, sessionId, finish, onResource, onSubagentChange, onBlackboard]);
 
   const send = useCallback(
-    (input: ChatInput, attachments?: FileRef[], mentionedAgents?: MentionedAgent[]) => {
+    (
+      input: ChatInput,
+      attachments?: FileRef[],
+      mentionedAgents?: MentionedAgent[],
+      annotationOuts?: ArtifactAnnotationOut[],
+    ) => {
       if (!sessionId) return Promise.resolve();
       return submitting(sessionId, async () => {
         const active = liveRunOf(sessionId);
@@ -135,6 +141,7 @@ export function useLiveRun(
         cache.appendSubmittedTurn(sessionId, stream.runId, {
           content: input.text,
           attachments,
+          annotations: annotationOuts,
           mentionedAgents,
           ...directAgent,
         });

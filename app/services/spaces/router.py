@@ -32,6 +32,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.space import CollabMessage, CollabSpace
+from app.schemas.artifact import summarize_artifact_annotations
 import app.schemas.blackboard as bb_s
 from app.schemas.blackboard import format_interrupted_prompt_state as format_interrupted_run_state, is_human_waiting_interrupt
 from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
@@ -409,7 +410,8 @@ async def prepare_space_target_session_routing(
     )
 
     def _fmt(m: CollabMessage) -> str:
-        return f"[#{m.seq}]({_speaker(m, umap, amap)}): {(m.content or '').strip()[:160]}"
+        body = (m.content or "").strip() or summarize_artifact_annotations(m.annotations or ())
+        return f"[#{m.seq}]({_speaker(m, umap, amap)}): {body[:160]}"
 
     packed_ctx, ctx_ov = pack_items_within_budget(recent_nf, budget.timeline_tokens, render_fn=_fmt)
     ctx_lines = ([f"… 另有 {ctx_ov} 条早期讨论未展开"] if ctx_ov else []) + [_fmt(m) for m in reversed(packed_ctx)]
@@ -610,7 +612,8 @@ async def prepare_ambient_space_routing_context(db: AsyncSession, space_id: str,
         tags = ([f"reply_to=#{m.reply_to_seq}"] if m.reply_to_seq is not None else []) + ([f"附带文件x{len(m.artifact_ids)}"] if m.artifact_ids else [])
         if m_users := [str(i.get("name") or i.get("id")) for i in (m.mentions or ()) if isinstance(i, dict) and i.get("type") == "user"]:
             tags.append(f"@真人:{','.join(m_users)}")
-        return f"[#{m.seq}]({_speaker(m, umap, amap)}{(' ' + ' '.join(tags)) if tags else ''}): {(m.content or '').strip()[:lim]}"
+        body = (m.content or "").strip() or summarize_artifact_annotations(m.annotations or ())
+        return f"[#{m.seq}]({_speaker(m, umap, amap)}{(' ' + ' '.join(tags)) if tags else ''}): {body[:lim]}"
 
     packed_hist, h_ov = pack_items_within_budget([m for m in recent_nf if m.seq < trigger_seq], budget.timeline_tokens, render_fn=_fmt)
     h_lines = ([f"… 另有 {h_ov} 条早期讨论未展开"] if h_ov else []) + [_fmt(m) for m in reversed(packed_hist)]

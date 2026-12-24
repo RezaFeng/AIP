@@ -1,6 +1,7 @@
 import { EventType, type AGUIEvent } from '@ag-ui/core';
 import type {
   ApprovalScope,
+  ArtifactAnnotationOut,
   ArtifactVisibility,
   CallKind,
   CallStatus,
@@ -198,6 +199,7 @@ export interface Question {
   id: string;
   content: string;
   attachments: FileRef[];
+  annotations?: ArtifactAnnotationOut[];
   mentionedAgents: MentionedAgent[];
   createTime: string;
   /** 子智能体线程内由主控委派发起的首轮指令。 */
@@ -393,6 +395,7 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
           id: msg.id,
           content: msg.content,
           attachments: (msg.attachments ?? []).map(fileRefOf),
+          annotations: msg.annotations ?? [],
           mentionedAgents: msg.mentioned_agents ?? [],
           createTime: msg.created_at ?? '',
           triggerSource: msg.trigger_source ?? null,

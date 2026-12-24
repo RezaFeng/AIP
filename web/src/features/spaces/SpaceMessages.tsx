@@ -33,6 +33,9 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { buildAnnotationFallbackSummary } from '@/features/agent-runtime/annotationDraftStore';
+import { ArtifactAnnotationsCard } from '@/features/agent-runtime/ArtifactAnnotationsCard';
+import { useChatActions } from '@/features/agent-runtime/chatContext';
 import { FileChips } from '@/features/agent-runtime/FileChip';
 import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
 import {
@@ -218,6 +221,8 @@ function SpaceReplyQuote({
     const cleaned = cleanTopicTitle(message.content);
     if (cleaned) {
       preview = cleaned;
+    } else if (message.annotations?.length) {
+      preview = buildAnnotationFallbackSummary(message.annotations);
     } else if (message.artifact_ids?.length) {
       preview = `[附件 ${message.artifact_ids.length} 个]`;
     } else {
@@ -265,6 +270,7 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
   optimistic?: SpaceOptimisticMeta;
 }) {
   const actions = useContext(SpaceMessageActionsContext);
+  const { annotationScope } = useChatActions();
   const isOptimistic = Boolean(isSelf && optimistic);
   const isSending = isSelf && optimistic?.status === 'sending';
   const isFailed = isSelf && optimistic?.status === 'failed';
@@ -278,6 +284,7 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
   const totalMessages = useAuiState((s) => s.thread.messages.length);
   const skipOffscreen = !isOptimistic && !isHighlighted && index < totalMessages - 8;
   const attachments = useSpaceFileRefs(msg.artifact_ids, isSelf);
+  const annotations = msg.annotations ?? [];
 
   if (msg.withdrawn) {
     return (
@@ -328,6 +335,15 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
           ) : (
             <FileChips files={attachments} />
           ))}
+
+        {annotations.length > 0 && (
+          <ArtifactAnnotationsCard
+            annotations={annotations}
+            annotationScope={annotationScope}
+            align={isSelf ? 'end' : 'start'}
+            className="max-w-full md:max-w-full"
+          />
+        )}
 
         {msg.content &&
           (isSelf ? (

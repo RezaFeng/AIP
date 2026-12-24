@@ -18,6 +18,7 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { ArtifactAnnotationsCard } from '@/features/agent-runtime/ArtifactAnnotationsCard';
 import { useChatActions } from '@/features/agent-runtime/chatContext';
 import type {
   ArtifactsPartData,
@@ -49,9 +50,12 @@ export const UserTurnMessage = memo(function UserTurnMessage() {
   const totalMessages = useAuiState((s) => s.thread.messages.length);
   const [expanded, setExpanded] = useState(false);
 
+  const { sessionId, annotationScope } = useChatActions();
   const isDelegation = Boolean(turn?.question.delegation);
   const isHandoff = Boolean(turn?.question.handoffFromRunId);
   const content = turn?.question.content ?? '';
+  const annotations = turn?.question.annotations ?? [];
+  const hasAnnotations = annotations.length > 0;
   const isLongDelegation = isDelegation && (content.length > 180 || content.split('\n').length > 4);
   const skipOffscreen =
     Boolean(turn && terminalStates.has(turn.reply.state)) && index < totalMessages - 6;
@@ -140,21 +144,30 @@ export const UserTurnMessage = memo(function UserTurnMessage() {
           <FileChips files={turn.question.attachments} align="end" />
         </div>
       )}
-      <UserMessageBubble variant="self" className="max-w-[88%] md:max-w-[80%]">
-        <div className={cn(isLongDelegation && !expanded && 'line-clamp-3')}>
-          <MessagePrimitive.Parts />
-        </div>
-        {isLongDelegation && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((prev) => !prev)}
-            className="mt-1.5 block cursor-pointer text-xs font-medium text-primary hover:underline"
-          >
-            {expanded ? '收起委派指令' : '展开完整委派指令'}
-          </button>
-        )}
-      </UserMessageBubble>
+      {hasAnnotations && (
+        <ArtifactAnnotationsCard
+          annotations={annotations}
+          annotationScope={annotationScope ?? (sessionId ? `chat:${sessionId}` : undefined)}
+          align="end"
+        />
+      )}
+      {(content.trim().length > 0 || !hasAnnotations) && (
+        <UserMessageBubble variant="self" className="max-w-[88%] md:max-w-[80%]">
+          <div className={cn(isLongDelegation && !expanded && 'line-clamp-3')}>
+            <MessagePrimitive.Parts />
+          </div>
+          {isLongDelegation && (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((prev) => !prev)}
+              className="mt-1.5 block cursor-pointer text-xs font-medium text-primary hover:underline"
+            >
+              {expanded ? '收起委派指令' : '展开完整委派指令'}
+            </button>
+          )}
+        </UserMessageBubble>
+      )}
       {turn && <QuestionActions turn={turn} />}
     </MessagePrimitive.Root>
   );
@@ -341,8 +354,10 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
         </time>
       )}
       <div className="flex items-center gap-1">
-        <CopyActionButton text={turn.question.content} />
-        {canEdit &&
+        {turn.question.content.trim().length > 0 && (
+          <CopyActionButton text={turn.question.content} />
+        )}
+        {canEdit && turn.question.content.trim().length > 0 &&
           (rewindable ? (
             <Tooltip>
               <ActionBarPrimitive.Edit asChild>

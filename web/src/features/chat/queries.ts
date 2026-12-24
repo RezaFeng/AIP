@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import {
   sessionApi,
+  type ArtifactAnnotationOut,
   type BlackboardSnapshot,
   type FileRef,
   type MentionedAgent,
@@ -197,6 +198,7 @@ export function useChatCache() {
         input: {
           content: string;
           attachments?: FileRef[];
+          annotations?: ArtifactAnnotationOut[];
           mentionedAgents?: MentionedAgent[];
           agentId?: number | null;
           agentName?: string | null;
@@ -233,6 +235,7 @@ export function useChatCache() {
               included_in_context: file.included_in_context ?? true,
             })),
             mentioned_agents: input.mentionedAgents ?? [],
+            annotations: input.annotations ?? [],
             artifacts: [],
             subagents: [],
           };

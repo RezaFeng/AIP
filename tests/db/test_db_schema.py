@@ -22,16 +22,18 @@ def _run_alembic(db_path: Path, *args: str) -> None:
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     """验证 Loom 单一基线 001_initial.py 在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
     version_files = sorted(p.name for p in (REPO_ROOT / "migrations" / "versions").glob("*.py"))
-    assert version_files == ["001_initial.py", "002_skill_and_mcp_tool_display_name.py"], (
-        f"迁移文件应为 ['001_initial.py', '002_skill_and_mcp_tool_display_name.py']，实际: {version_files}"
-    )
+    assert version_files == [
+        "001_initial.py",
+        "002_skill_and_mcp_tool_display_name.py",
+        "003_message_artifact_annotations.py",
+    ], f"迁移文件应为 ['001_initial.py', '002_skill_and_mcp_tool_display_name.py', '003_message_artifact_annotations.py']，实际: {version_files}"
 
     alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["002"], f"迁移链应为单一 head ['002']，实际: {heads}"
+    assert heads == ["003"], f"迁移链应为单一 head ['003']，实际: {heads}"
     revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
-    assert revisions == ["001", "002"], f"迁移链应为 ['001', '002']，实际: {revisions}"
+    assert revisions == ["001", "002", "003"], f"迁移链应为 ['001', '002', '003']，实际: {revisions}"
 
     db_path = tmp_path / "loom_schema.db"
     _run_alembic(db_path, "upgrade", "head")
@@ -131,6 +133,12 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
 
         mcp_tool_cols = {col["name"] for col in inspector.get_columns("loom_mcp_connection_tool")}
         assert "display_name" in mcp_tool_cols
+
+        run_msg_cols = {col["name"] for col in inspector.get_columns("loom_agent_run_message")}
+        assert "annotations" in run_msg_cols
+
+        collab_msg_cols = {col["name"] for col in inspector.get_columns("loom_collab_message")}
+        assert "annotations" in collab_msg_cols
     finally:
         engine.dispose()
 

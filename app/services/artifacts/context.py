@@ -159,17 +159,55 @@ async def _load_run_user_attachments(db: AsyncSession, run_id: str, owner_id: in
     return list((await db.scalars(stmt.order_by(_MA.position))).all())
 
 
+def merge_annotated_artifacts(
+    uploaded: Sequence[Artifact],
+    explicit_context_ids: AbstractSet[str],
+    annotated: Sequence[Artifact],
+    *,
+    settings: _Cfg | None = None,
+) -> tuple[list[Artifact], set[str]]:
+    """合并显式上传附件与批注引用的文件（去重），并在配额内为非图片文本型批注文件开启上下文内联。"""
+    merged: list[Artifact] = []
+    seen: set[str] = set()
+    for art in (*uploaded, *annotated):
+        if art.id not in seen:
+            seen.add(art.id)
+            merged.append(art)
+    ctx_ids = set(explicit_context_ids)
+    limit = _cd.context_max_bytes(settings)
+    inline_count = sum(1 for a in merged if a.id in ctx_ids and a.media_type in _cd.CONTEXT_MEDIA_TYPES)
+    txt_bytes = sum(a.byte_size for a in merged if a.id in ctx_ids and a.media_type in {"text/plain", "text/markdown"})
+    for art in annotated:
+        if art.id in ctx_ids or art.media_type not in _cd.CONTEXT_MEDIA_TYPES or art.media_type in IMAGE_CONTEXT_MEDIA_TYPES:
+            continue
+        if inline_count >= _cd.MAX_FILES:
+            continue
+        extra_txt = art.byte_size if art.media_type in {"text/plain", "text/markdown"} else 0
+        if txt_bytes + extra_txt > limit:
+            continue
+        ctx_ids.add(art.id)
+        inline_count += 1
+        txt_bytes += extra_txt
+    return merged, ctx_ids
+
+
+async def load_run_attachment_sandbox_names(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:
+    """返回本轮运行绑定附件在 /input/ 目录下的确定性安全文件名映射。"""
+    if not (all_refs := await _load_run_user_attachments(db, run_id, owner_id)):
+        return {}
+    used: set[str] = set()
+    return {r.artifact_id: safe_input_filename(r.filename, used) for r in all_refs}
+
+
 async def _load_run_referenced_artifacts(
     db: AsyncSession, run_id: str, owner_id: int, artifact_ids: Sequence[str], *, media_types: AbstractSet[str] | None = None
 ) -> list[Artifact]:
     if not (ids := list(dict.fromkeys(artifact_ids))):
         return []
     conds: list[Any] = [_A.id.in_(ids), *ready_artifact_conds(), *([_A.media_type.in_(media_types)] if media_types is not None else ())]
-    if await db.scalar(select(_R.space_id).where(_R.id == run_id)) is not None:
-        raw = list((await db.scalars(select(_A).where(*conds))).all())
-        allowed = await filter_accessible_artifacts(db, owner_id, raw, check_run=False, check_validity=True)
-        return [i for i in raw if i.id in allowed]
-    return list((await db.scalars(select(_A).where(*conds, _A.owner_id == owner_id, _A.source == _O.UPLOAD, _A.run_id.is_(None)))).all())
+    raw = list((await db.scalars(select(_A).where(*conds))).all())
+    allowed = await filter_accessible_artifacts(db, owner_id, raw, check_run=False, check_validity=True)
+    return [i for i in raw if i.id in allowed]
 
 
 async def load_model_attachment_context(
@@ -256,7 +294,7 @@ async def load_run_context_artifact_ids(db: AsyncSession, owner_id: int, run_ids
 async def load_message_attachments(db: AsyncSession, owner_id: int, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
     if not message_ids or not (refs := (await db.scalars(select(_MA).where(_MA.message_id.in_(message_ids)).order_by(_MA.message_id, _MA.position))).all()):
         return {}
-    aq = select(_A.id).where(_A.id.in_([r.artifact_id for r in refs]), _A.owner_id == owner_id, _A.source == _O.UPLOAD, *ready_artifact_conds())
+    aq = select(_A.id).where(_A.id.in_([r.artifact_id for r in refs]), _A.owner_id == owner_id, *ready_artifact_conds())
     avail = set((await db.scalars(aq)).all())
     by_msg: dict[int, list[dict[str, Any]]] = {}
     for r in refs:

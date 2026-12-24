@@ -341,6 +341,13 @@ class AgentRunMessage(CustomBaseModel):
     role: Mapped[str] = mapped_column(String(16), nullable=False, comment="消息角色：user 或 assistant")
     ag_ui_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="公开 AG-UI 消息 ID，用于完整历史一致性校验")
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="用户输入或最终可见回答")
+    annotations: Mapped[list[dict]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="消息附带的交付物结构化批注列表（含定位与原文摘录快照）",
+    )
 
 
 class AgentMessageAttachment(CustomBaseModel):

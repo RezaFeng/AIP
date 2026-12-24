@@ -208,13 +208,14 @@ export function extractAppendPayload(
   mentionedAgentIds: number[],
   skillIds: number[],
   thinkingMode?: ThinkingMode | null,
+  options?: { allowEmptyText?: boolean },
 ): { input: ChatInput; attachments: FileRef[] } {
   const text = msg.content
     .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
     .map((part) => part.text)
     .join('\n')
     .trim();
-  if (!text) {
+  if (!text && !options?.allowEmptyText) {
     toast.warning('请输入提问内容');
     throw new Error('请输入提问内容');
   }

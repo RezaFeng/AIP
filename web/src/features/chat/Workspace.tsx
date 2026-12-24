@@ -27,7 +27,7 @@ const FILE_PREFIX = 'file:';
 const SUBAGENT_PREFIX = 'subagent:';
 
 type DynamicTab =
-  | { kind: 'file'; key: string; file: FileRef }
+  | { kind: 'file'; key: string; file: FileRef; annotationScope?: string }
   | { kind: 'subagent'; key: string; threadId: string; title: string };
 
 const sectionOfTab = (tab: DynamicTab): ChatWorkspaceSection =>
@@ -49,11 +49,16 @@ export function useWorkspaceTabs() {
   const openSubagents = useCallback(() => openRoot('subagents'), [openRoot]);
 
   const openPreview = useCallback(
-    (file: FileRef) => {
+    (file: FileRef, options?: { scope?: string }) => {
       const key = `${FILE_PREFIX}${file.artifact_id}`;
-      openTab({ kind: 'file', key, file }, (tabs) => {
+      const annotationScope = options?.scope;
+      openTab({ kind: 'file', key, file, annotationScope }, (tabs) => {
         if (tabs.some((t) => t.key === key)) {
-          return tabs.map((t) => (t.key === key && t.kind === 'file' ? { ...t, file } : t));
+          return tabs.map((t) =>
+            t.key === key && t.kind === 'file'
+              ? { ...t, file, annotationScope: annotationScope ?? t.annotationScope }
+              : t,
+          );
         }
         const sameNameIdx = tabs.findIndex(
           (t) =>
@@ -63,9 +68,11 @@ export function useWorkspaceTabs() {
             !t.file.included_in_context,
         );
         if (sameNameIdx !== -1) {
-          return tabs.map((t, idx) => (idx === sameNameIdx ? { kind: 'file', key, file } : t));
+          return tabs.map((t, idx) =>
+            idx === sameNameIdx ? { kind: 'file', key, file, annotationScope } : t,
+          );
         }
-        return [...tabs, { kind: 'file', key, file }];
+        return [...tabs, { kind: 'file', key, file, annotationScope }];
       });
     },
     [openTab],
@@ -117,6 +124,7 @@ interface Props {
   subagentsByThreadId: ReadonlyMap<string, SubagentThreadView>;
   latestGeneratedByName?: ReadonlyMap<string, FileRef>;
   uploadIds?: ReadonlySet<string>;
+  annotationScope?: string;
   onDownload: (file: FileRef) => void;
 }
 
@@ -141,6 +149,7 @@ export function Workspace({
   subagentsByThreadId,
   latestGeneratedByName,
   uploadIds,
+  annotationScope,
   onDownload,
 }: Props) {
   const rootItem: DrawerTabItem =
@@ -197,7 +206,11 @@ export function Workspace({
 
   const openFileTabs = tabs.dynamicTabs
     .filter((tab): tab is Extract<DynamicTab, { kind: 'file' }> => tab.kind === 'file')
-    .map((tab) => ({ key: tab.key, file: resolveFile(tab.file) }));
+    .map((tab) => ({
+      key: tab.key,
+      file: resolveFile(tab.file),
+      annotationScope: tab.annotationScope,
+    }));
   const items = [rootItem, ...sectionDynamicItems];
   const activeKey = items.some((i) => i.key === tabs.active) ? tabs.active : rootItem.key;
   const activeIsOpenFileTab =
@@ -273,6 +286,7 @@ export function Workspace({
           activeKey={activeKey}
           showFiles={tabs.section === 'files'}
           fallback={PREVIEW_SPINNER}
+          annotationScope={annotationScope}
           onDownload={onDownload}
         />
         {!activeIsOpenFileTab && contentByKey.get(activeKey)}

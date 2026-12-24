@@ -15,7 +15,13 @@ from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTri
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
 from app.core.settings import MAX_UPLOAD_FILES
-from app.schemas.artifact import ArtifactId, ArtifactReferenceOut, GeneratedArtifactReferenceOut
+from app.schemas.artifact import (
+    ArtifactAnnotationIn,
+    ArtifactAnnotationOut,
+    ArtifactId,
+    ArtifactReferenceOut,
+    GeneratedArtifactReferenceOut,
+)
 from app.schemas.task_list import TaskListSnapshotOut
 
 SessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -159,11 +165,12 @@ class SessionRunSubmitIn(BaseModel):
     """领域原生会话运行提交请求体。"""
 
     model_config = ConfigDict(extra="forbid")
-    input_text: str = Field(min_length=1, max_length=MAX_RUN_INPUT_CHARS, description="本轮用户输入", examples=["请总结需求"])
+    input_text: str = Field(default="", min_length=0, max_length=MAX_RUN_INPUT_CHARS, description="本轮用户输入（携带批注时可为空）", examples=["请总结需求"])
     model_id: PositiveId | None = Field(default=None, description="预期会话模型 ID", examples=[1, None])
     require_mcp_approval: bool = Field(default=False, strict=True, description="是否要求全部 MCP 工具审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="引用的已上传私有文件 ID", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="进入上下文的附件 ID", examples=[[]])
+    annotations: list[ArtifactAnnotationIn] = Field(default_factory=list, max_length=50, description="本轮附带的交付物结构化批注列表", examples=[[]])
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="思考模式覆盖", examples=["auto", None])
     skill_ids: list[PositiveId] = Field(default_factory=list, max_length=32, description="临时挂载的 Skill ID 列表", examples=[[]])
     mentioned_agent_ids: list[PositiveId] = Field(default_factory=list, max_length=8, description="显式 @ 的专职智能体 ID 列表", examples=[[]])
@@ -172,6 +179,8 @@ class SessionRunSubmitIn(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> "SessionRunSubmitIn":
+        if not self.input_text.strip() and not self.annotations:
+            raise ValueError("请输入内容或至少添加一条交付物批注")
         _validate_attachments(self.artifact_ids, self.context_artifact_ids)
         self.resume_task_id = CanonicalTaskIntent.from_submission(start_new_task=self.start_new_task, resume_task_id=self.resume_task_id).resume_task_id
         self.skill_ids = list(dict.fromkeys(self.skill_ids))
@@ -193,14 +202,19 @@ class SubagentRunSubmitIn(BaseModel):
     """用户在子代理线程内直接发起新一轮对话的提交请求体。"""
 
     model_config = ConfigDict(extra="forbid")
-    input_text: str = Field(min_length=1, max_length=MAX_RUN_INPUT_CHARS, description="补充指令或提问内容", examples=["请核查不可抗力条款"])
+    input_text: str = Field(
+        default="", min_length=0, max_length=MAX_RUN_INPUT_CHARS, description="补充指令或提问内容（携带批注时可为空）", examples=["请核查不可抗力条款"]
+    )
     require_mcp_approval: bool = Field(default=False, strict=True, description="是否要求全部 MCP 调用审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="引用的已上传私有文件 ID", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="进入上下文的附件 ID", examples=[[]])
+    annotations: list[ArtifactAnnotationIn] = Field(default_factory=list, max_length=50, description="本轮附带的交付物结构化批注列表", examples=[[]])
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="思考模式覆盖", examples=["auto", None])
 
     @model_validator(mode="after")
     def _validate(self) -> "SubagentRunSubmitIn":
+        if not self.input_text.strip() and not self.annotations:
+            raise ValueError("请输入内容或至少添加一条交付物批注")
         _validate_attachments(self.artifact_ids, self.context_artifact_ids)
         return self
 
@@ -268,6 +282,7 @@ class SubagentThreadTurnOut(BaseModel):
     reasoning_content: str = Field(default="", description="公开思考正文", examples=[""])
     task_list: TaskListSnapshotOut | None = Field(default=None, description="动态任务清单快照", examples=[None])
     attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="引用附件", examples=[[]])
+    annotations: list[ArtifactAnnotationOut] = Field(default_factory=list, description="本轮附带的交付物结构化批注列表", examples=[[]])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="生成产物", examples=[[]])
     frames: list[dict[str, Any]] = Field(default_factory=list, description="AG-UI 过程事件帧", examples=[[]])
     event_seq: int = Field(default=0, ge=0, description="最新源事件序号", examples=[12])
@@ -330,6 +345,7 @@ class SessionMessageOut(BaseModel):
     run_finished_at: UtcDatetime | None = Field(default=None, description="运行结束时间（UTC）", examples=[None])
     elapsed_ms: int | None = Field(default=None, ge=0, description="运行总耗时（毫秒）", examples=[84000, None])
     attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="上传文件附件", examples=[[]])
+    annotations: list[ArtifactAnnotationOut] = Field(default_factory=list, description="消息附带的交付物结构化批注列表", examples=[[]])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="助手生成产物", examples=[[]])
 
 

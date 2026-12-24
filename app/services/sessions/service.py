@@ -29,6 +29,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SessionCancelOut, SessionCreateIn, SessionOut, SessionPageOut, SessionRewindOut, SessionUpdateIn
+from app.schemas.artifact import summarize_artifact_annotations
 from app.schemas.blackboard import build_topic_digest_payload
 from app.schemas.task_list import extract_task_ledger_context, get_session_task_record, rebuild_session_task_ledger_from_runs
 import app.services.agents.service as _ag
@@ -348,10 +349,14 @@ async def _record_session_run_topic_digest(
     if run.session_id is None or run.project_id is not None or run.space_id is not None or run.parent_run_id is not None:
         return
     msgs = (
-        await db.execute(select(AgentRunMessage.role, AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.is_deleted == 0))
+        await db.execute(
+            select(AgentRunMessage.role, AgentRunMessage.content, AgentRunMessage.annotations).where(
+                AgentRunMessage.run_id == run.id, AgentRunMessage.is_deleted == 0
+            )
+        )
     ).all()
-    user_goal = next((str(c or "") for r, c in msgs if r == MessageRole.USER.value), "")
-    answer = next((str(c or "") for r, c in msgs if r == MessageRole.ASSISTANT.value), "")
+    user_goal = next((str(c or "").strip() or summarize_artifact_annotations(ann or ()) for r, c, ann in msgs if r == MessageRole.USER.value), "")
+    answer = next((str(c or "") for r, c, _ann in msgs if r == MessageRole.ASSISTANT.value), "")
     ordered = [*[c for c in await list_child_runs(db, run.id) if c.execution_mode == RunExecutionMode.SYNC.value and c.state == RunState.COMPLETED], run]
     deliv_map = await list_ready_deliverables_by_runs(db, [r.id for r in ordered])
     raw_arts = (
@@ -900,6 +905,7 @@ async def spawn_supervised_run(
     model: ModelCatalog,
     input_text: str,
     request_key: str,
+    annotations: Sequence[dict[str, Any]] = (),
     agent: AgentConfig | None = None,
     binding_agent: AgentConfig | None = None,
     binding_actor_id: int | None = None,
@@ -962,7 +968,7 @@ async def spawn_supervised_run(
     loc = locals()
     kwargs: dict[str, Any] = {k: loc[k] for k in _SPAWN_PASSTHROUGH}
     kwargs.update(agent_id=agent.id if agent is not None else None, model_id=model.id, agent_system_prompt=prompt, workspace_mode=ws)
-    kwargs.update(agent_builtin_capabilities=caps, cancel_epoch=max(0, int(cancel_epoch or 0)))
+    kwargs.update(agent_builtin_capabilities=caps, cancel_epoch=max(0, int(cancel_epoch or 0)), annotations=list(annotations))
     for param, attr in (*_SPAWN_AG_FALLBACKS.items(), *((k, k) for k in _SPAWN_TIMEOUTS)):
         kwargs[param] = _ag_or(loc[param], agent, attr)
     opt_vals = (

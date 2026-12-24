@@ -24,6 +24,7 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.space import CollabMessage, CollabSpace
+from app.schemas.artifact import summarize_artifact_annotations
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactNotFoundError
@@ -115,10 +116,12 @@ async def _load_actor_display(db: AsyncSession, actor_id: int, cached: str = "")
 
 
 async def _load_msg_artifacts(db: AsyncSession, actor_id: int, msg: CollabMessage, worker_id: str) -> list[Any]:
-    if not msg.artifact_ids:
+    ann_ids = [str(a["artifact_id"]) for a in (msg.annotations or ()) if isinstance(a, dict) and a.get("artifact_id")]
+    merged_ids = list(dict.fromkeys([*(msg.artifact_ids or ()), *ann_ids]))
+    if not merged_ids:
         return []
     try:
-        return list(await load_accessible_artifacts_by_ids(db, actor_id, list(msg.artifact_ids)))
+        return list(await load_accessible_artifacts_by_ids(db, actor_id, merged_ids))
     except ArtifactNotFoundError as exc:
         logger.warning("协作空间路由忽略不可访问附件 worker_id={} space_id={} seq={}: {}", worker_id, msg.space_id, msg.seq, exc)
         return []
@@ -191,6 +194,7 @@ async def _commit_routed_target_dispatch(
                 trigger_source=trigger_source,
                 artifacts=artifacts,
                 context_artifact_ids=context_artifact_ids,
+                annotations=list(msg.annotations or ()),
                 extra_skill_ids=extra_skill_ids,
                 require_mcp_approval=require_mcp_approval,
                 thinking_mode_override=thinking_mode_override,
@@ -272,7 +276,13 @@ async def _execute_explicit(
         for aid, name, _cids in target_specs:
             prepared.append(
                 await prepare_space_target_session_routing(
-                    ro_db, space, target_agent_id=aid, target_name=name, message_content=msg.content, replied_msg=replied, before_seq=claim.seq
+                    ro_db,
+                    space,
+                    target_agent_id=aid,
+                    target_name=name,
+                    message_content=msg.content.strip() or summarize_artifact_annotations(msg.annotations or ()),
+                    replied_msg=replied,
+                    before_seq=claim.seq,
                 )
             )
 
@@ -427,7 +437,11 @@ async def _execute_ambient(
         raw_ctx = {
             str(a)
             for a in (
-                (msg.payload.get("context_artifact_ids") if isinstance(msg.payload, dict) and msg.payload.get("context_artifact_ids") else msg.artifact_ids)
+                (
+                    msg.payload.get("context_artifact_ids")
+                    if isinstance(msg.payload, dict) and msg.payload.get("context_artifact_ids")
+                    else [a.id for a in artifacts]
+                )
                 or ()
             )
         }
@@ -445,7 +459,10 @@ async def _execute_ambient(
             target_aid=target_aid,
             candidate_session_id=target.session_id if target.session_action == "continue" else None,
             allow_queue_when_reusing=True,
-            topic_title=derive_space_topic_title(target.topic_title or msg.content, SPACE_ASSISTANT_NAME),
+            topic_title=derive_space_topic_title(
+                target.topic_title or msg.content or summarize_artifact_annotations(msg.annotations or ()),
+                SPACE_ASSISTANT_NAME,
+            ),
             artifacts=artifacts,
             context_artifact_ids=ctx_ids,
             trigger_source=RunTriggerSource.AMBIENT.value,

@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronUp,
   Maximize,
+  MessageSquarePlus,
   Minimize,
   Search,
   X,
@@ -25,6 +26,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { detectPreviewFormat } from './annotationCapture';
+import {
+  ArtifactAnnotationOverlay,
+  type AnnotationOverlayHandle,
+} from './ArtifactAnnotationOverlay';
 import { isDocxFile } from './filePreviewPrefetch';
 import { ensureOfficeFontsForDocxNames } from './officeFonts';
 
@@ -67,6 +73,7 @@ export const PREVIEW_DOCK_SURFACE = 'bg-background/95 shadow-[var(--nw-floating-
 interface FileViewerStageProps {
   source: Blob;
   file: FileRef;
+  annotationScope?: string;
   stage: RefObject<HTMLDivElement | null>;
   download: ReactNode;
   onRetry: () => void;
@@ -75,16 +82,19 @@ interface FileViewerStageProps {
 export function FileViewerStage({
   source,
   file: ref,
+  annotationScope,
   stage,
   download,
   onRetry,
 }: FileViewerStageProps) {
   const [file] = useState(() => new File([source], ref.filename, { type: ref.media_type }));
   const viewer = useRef<FileViewerHandle>(null);
+  const annotationRef = useRef<AnnotationOverlayHandle>(null);
   const { state, onStateChange } = useFileViewerState();
   const [searching, setSearching] = useState(false);
   const fullscreen = useFullscreen(stage);
   const zoom = state.zoom;
+  const format = detectPreviewFormat(ref.filename, ref.media_type);
 
   useEffect(() => {
     const el = stage.current;
@@ -140,12 +150,46 @@ export function FileViewerStage({
         />
       )}
 
+      <ArtifactAnnotationOverlay
+        file={ref}
+        format={format}
+        scope={annotationScope}
+        stageRef={stage}
+        viewerRef={viewer}
+        viewerReady={state.ready}
+        controlRef={annotationRef}
+      />
+
       <div
         className={cn(
           'absolute top-1/2 right-4 z-[2] flex -translate-y-1/2 flex-col items-center gap-1 rounded-full p-2',
           PREVIEW_DOCK_SURFACE,
         )}
       >
+        {state.ready && annotationScope && format === 'pdf' && (
+          <FloatButton
+            title="批注当前页"
+            onClick={() => annotationRef.current?.openCurrentPage()}
+          >
+            <MessageSquarePlus className="size-[18px]" />
+          </FloatButton>
+        )}
+        {state.ready && annotationScope && format === 'pptx' && (
+          <FloatButton
+            title="批注当前幻灯片"
+            onClick={() => annotationRef.current?.openCurrentSlide()}
+          >
+            <MessageSquarePlus className="size-[18px]" />
+          </FloatButton>
+        )}
+        {state.ready && annotationScope && format === 'spreadsheet' && (
+          <FloatButton
+            title="批注表格区域"
+            onClick={() => annotationRef.current?.openSpreadsheetRange()}
+          >
+            <MessageSquarePlus className="size-[18px]" />
+          </FloatButton>
+        )}
         {state.ready && (
           <FloatButton title="搜索" active={searching} onClick={() => setSearching(!searching)}>
             <Search className="size-[18px]" />
