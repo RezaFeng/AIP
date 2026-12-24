@@ -3,6 +3,7 @@ import { memo, useMemo } from 'react';
 import type { ArtifactAnnotationOut, FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Badge } from '@/components/ui/badge';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import {
   annotationFileRef,
@@ -81,30 +82,54 @@ export const ArtifactAnnotationsCard = memo(function ArtifactAnnotationsCard({
               const locatorLabel = formatAnnotationLocator(item);
               const quote = item.quote?.trim();
               return (
-                <button
+                <div
                   key={`${group.artifactId}-${idx}`}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => handleOpen(item)}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
+                      e.preventDefault();
+                      handleOpen(item);
+                    }
+                  }}
                   className="flex w-full cursor-pointer flex-col gap-1 px-3 py-2 text-left transition-colors hover:bg-[var(--nw-primary-subtle)]/35 focus-visible:bg-[var(--nw-primary-subtle)]/40 focus-visible:outline-none"
                 >
-                  <div className="flex items-center gap-1.5">
-                    <Badge
-                      variant="outline"
-                      className="rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
-                    >
-                      {locatorLabel}
-                    </Badge>
-                    <span className="text-xs text-[var(--nw-text-tertiary)]">点击定位</span>
-                  </div>
+                  {locatorLabel && (
+                    <div className="flex items-center gap-1.5">
+                      <Badge
+                        variant="outline"
+                        className="rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
+                      >
+                        {locatorLabel}
+                      </Badge>
+                      <span className="text-xs text-[var(--nw-text-tertiary)]">点击定位</span>
+                    </div>
+                  )}
                   {quote && (
-                    <p className="line-clamp-2 border-l-2 border-[var(--nw-primary-border)] pl-2 text-xs text-muted-foreground">
-                      {quote}
-                    </p>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <p className="line-clamp-2 border-l-2 border-[var(--nw-primary-border)] pl-2 text-xs text-muted-foreground" />
+                        }
+                      >
+                        {quote}
+                      </TooltipTrigger>
+                      <TooltipContent
+                        side="top"
+                        align="start"
+                        className="max-w-md px-3 py-2 text-left text-pretty"
+                      >
+                        <div className="max-h-60 overflow-y-auto break-words whitespace-pre-wrap leading-relaxed">
+                          {quote}
+                        </div>
+                      </TooltipContent>
+                    </Tooltip>
                   )}
                   <p className="text-ui break-words whitespace-pre-wrap text-foreground">
                     {item.comment}
                   </p>
-                </button>
+                </div>
               );
             })}
           </div>

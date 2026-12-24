@@ -224,7 +224,7 @@ export function formatAnnotationLocator(
     const end = locator.end_line && locator.end_line > locator.start_line ? locator.end_line : null;
     parts.push(end ? `L${locator.start_line}-L${end}` : `L${locator.start_line}`);
   }
-  return parts.length > 0 ? parts.join(' · ') : '选中文本';
+  return parts.join(' · ');
 }
 
 export function buildAnnotationFallbackSummary(annotations: ArtifactAnnotationOut[]): string {

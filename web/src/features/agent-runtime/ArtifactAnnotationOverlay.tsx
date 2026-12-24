@@ -31,6 +31,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   captureAnnotationFromSelection,
   collectOpenShadowRoots,
@@ -443,6 +444,18 @@ export function ArtifactAnnotationOverlay({
     }
   };
 
+  const editorLocatorLabel = editor
+    ? editor.kind === 'spreadsheet_range'
+      ? formatAnnotationLocator({
+          kind: 'spreadsheet_range',
+          locator: {
+            sheet_name: editor.sheetName,
+            cell_range: editor.rangeInput?.trim() || 'A1:D10',
+          },
+        })
+      : formatAnnotationLocator(editor)
+    : '';
+
   return (
     <>
       {drafts.length > 0 && (
@@ -494,12 +507,14 @@ export function ArtifactAnnotationOverlay({
                         <span className="truncate text-xs font-medium text-foreground">
                           {item.filename}
                         </span>
-                        <Badge
-                          variant="outline"
-                          className="shrink-0 rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
-                        >
-                          {locatorLabel}
-                        </Badge>
+                        {locatorLabel && (
+                          <Badge
+                            variant="outline"
+                            className="shrink-0 rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
+                          >
+                            {locatorLabel}
+                          </Badge>
+                        )}
                       </button>
                       <Button
                         type="button"
@@ -525,9 +540,28 @@ export function ArtifactAnnotationOverlay({
                       </Button>
                     </div>
                     {item.quote && (
-                      <p className="line-clamp-1 border-l-2 border-[var(--nw-primary-border)] pl-2 text-xs text-muted-foreground">
-                        {item.quote}
-                      </p>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <p
+                              onClick={() => handleJumpDraft(item)}
+                              className="line-clamp-1 cursor-pointer border-l-2 border-[var(--nw-primary-border)] pl-2 text-xs text-muted-foreground"
+                            />
+                          }
+                        >
+                          {item.quote}
+                        </TooltipTrigger>
+                        <TooltipContent
+                          data-annotation-ui="true"
+                          side="bottom"
+                          align="start"
+                          className="max-w-md px-3 py-2 text-left text-pretty"
+                        >
+                          <div className="max-h-60 overflow-y-auto break-words whitespace-pre-wrap leading-relaxed">
+                            {item.quote}
+                          </div>
+                        </TooltipContent>
+                      </Tooltip>
                     )}
                     {isEditing ? (
                       <div className="flex items-center gap-1.5">
@@ -601,20 +635,17 @@ export function ArtifactAnnotationOverlay({
           className="absolute z-[5] flex max-w-[calc(100%-24px)] flex-col gap-2.5 rounded-xl border border-border bg-popover p-3 shadow-[var(--nw-floating-shadow)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <Badge
-              variant="outline"
-              className="rounded-sm border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
-            >
-              {editor.kind === 'spreadsheet_range'
-                ? formatAnnotationLocator({
-                    kind: 'spreadsheet_range',
-                    locator: {
-                      sheet_name: editor.sheetName,
-                      cell_range: editor.rangeInput?.trim() || 'A1:D10',
-                    },
-                  })
-                : formatAnnotationLocator(editor)}
-            </Badge>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="shrink-0 text-xs font-medium text-foreground">添加批注</span>
+              {editorLocatorLabel && (
+                <Badge
+                  variant="outline"
+                  className="truncate rounded-sm border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
+                >
+                  {editorLocatorLabel}
+                </Badge>
+              )}
+            </div>
             <Button
               type="button"
               variant="ghost"
@@ -665,9 +696,25 @@ export function ArtifactAnnotationOverlay({
           )}
 
           {editor.kind !== 'spreadsheet_range' && editor.quote && (
-            <p className="line-clamp-3 rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
-              {editor.quote}
-            </p>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <p className="line-clamp-3 rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground" />
+                }
+              >
+                {editor.quote}
+              </TooltipTrigger>
+              <TooltipContent
+                data-annotation-ui="true"
+                side="top"
+                align="start"
+                className="max-w-md px-3 py-2 text-left text-pretty"
+              >
+                <div className="max-h-60 overflow-y-auto break-words whitespace-pre-wrap leading-relaxed">
+                  {editor.quote}
+                </div>
+              </TooltipContent>
+            </Tooltip>
           )}
 
           <Textarea
