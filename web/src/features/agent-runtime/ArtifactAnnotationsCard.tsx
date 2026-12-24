@@ -164,7 +164,7 @@ export const AnnotationDraftChips = memo(function AnnotationDraftChips({
     >
       <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
         <Highlighter className="size-3.5 text-primary" aria-hidden="true" />
-        待发批注
+        已暂存批注
       </span>
       {groups.map((group) => {
         const first = group.items[0];
@@ -180,6 +180,7 @@ export const AnnotationDraftChips = memo(function AnnotationDraftChips({
                   artifactId: first.artifact_id,
                   filename: first.filename,
                   scope,
+                  openDraftId: first.id,
                   target: {
                     kind: first.kind,
                     locator: first.locator,

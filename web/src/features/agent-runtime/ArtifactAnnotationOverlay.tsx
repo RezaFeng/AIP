@@ -1,8 +1,5 @@
 import type { FileViewerHandle } from '@file-viewer/react';
 import {
-  Check,
-  ChevronDown,
-  ChevronUp,
   Highlighter,
   MessageSquarePlus,
   Pencil,
@@ -14,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type Ref,
@@ -26,19 +24,24 @@ import type {
   ArtifactAnnotationOut,
   FileRef,
 } from '@/api/chat';
-import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import {
+  cacheLiveAnnotationRange,
   captureAnnotationFromSelection,
+  clearAnnotationHighlights,
   collectOpenShadowRoots,
   getCurrentPdfPage,
   getCurrentPptxSlide,
   getCurrentSpreadsheetSheet,
   jumpViewerToAnnotation,
+  removeCachedAnnotationRange,
+  resolveAnnotationAnchor,
+  syncAnnotationHighlights,
   type PreviewFormat,
 } from './annotationCapture';
 import {
@@ -65,6 +68,7 @@ interface PendingDraftEditor {
   quote: string;
   prefix: string;
   suffix: string;
+  range?: Range | null;
   rangeInput?: string;
   sheetId?: number;
   sheetName?: string | null;
@@ -78,8 +82,27 @@ interface FloatingPill {
   quote: string;
   prefix: string;
   suffix: string;
+  range?: Range | null;
   top: number;
   left: number;
+}
+
+interface VisiblePin {
+  id: string;
+  orderNo: number;
+  left: number;
+  top: number;
+  popoverLeft: number;
+  popoverTop: number;
+}
+
+interface FallbackHighlightBox {
+  key: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  active: boolean;
 }
 
 interface ArtifactAnnotationOverlayProps {
@@ -106,7 +129,10 @@ function clampPopoverPosition(stage: HTMLElement, rect: DOMRect) {
   const prefersBelow = relBottom + 10 + POPOVER_MAX_EST_HEIGHT <= stageRect.height;
   const top = prefersBelow
     ? Math.max(52, relBottom + 8)
-    : Math.max(52, Math.min(stageRect.height - POPOVER_MAX_EST_HEIGHT - 12, relTop - POPOVER_MAX_EST_HEIGHT - 8));
+    : Math.max(
+        52,
+        Math.min(stageRect.height - POPOVER_MAX_EST_HEIGHT - 12, relTop - POPOVER_MAX_EST_HEIGHT - 8),
+      );
   return { left, top };
 }
 
@@ -116,11 +142,29 @@ function clampPillPosition(stage: HTMLElement, rect: DOMRect) {
   const relTop = rect.top - stageRect.top;
   const relBottom = rect.bottom - stageRect.top;
   const left = Math.min(Math.max(12, stageRect.width - 128), Math.max(12, relCenterX));
-  const top = relTop > 56 ? relTop - 40 : Math.min(stageRect.height - 52, Math.max(12, relBottom + 8));
+  const top =
+    relTop > 56 ? relTop - 40 : Math.min(stageRect.height - 52, Math.max(12, relBottom + 8));
   return { left, top };
 }
 
-/** 预览区全格式批注浮层：支持选区「添加批注」、页/幻灯片/表格区域批注与「待发送批注（N）」清单。 */
+function samePins(a: VisiblePin[], b: VisiblePin[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].orderNo !== b[i].orderNo ||
+      a[i].left !== b[i].left ||
+      a[i].top !== b[i].top ||
+      a[i].popoverLeft !== b[i].popoverLeft ||
+      a[i].popoverTop !== b[i].popoverTop
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 预览区 Word 式批注浮层：选区持续高亮、填写框（暂存 / 发送对话）、顺序编号圆点与顶部快捷定位条。 */
 export function ArtifactAnnotationOverlay({
   file,
   format,
@@ -144,18 +188,42 @@ export function ArtifactAnnotationOverlay({
   const [editor, setEditor] = useState<PendingDraftEditor | null>(null);
   const [comment, setComment] = useState('');
   const [sending, setSending] = useState(false);
-  const [listExpanded, setListExpanded] = useState(false);
+  const [activePinId, setActivePinId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [visiblePins, setVisiblePins] = useState<VisiblePin[]>([]);
+  const [fallbackBoxes, setFallbackBoxes] = useState<FallbackHighlightBox[]>([]);
+
   const lastCopiedSnippetRef = useRef('');
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const orderedDrafts = useMemo(
+    () => drafts.map((draft, idx) => ({ draft, orderNo: idx + 1 })),
+    [drafts],
+  );
+
+  const currentFileDrafts = useMemo(
+    () =>
+      orderedDrafts.filter(
+        ({ draft }) => draft.artifact_id === file.artifact_id || draft.filename === file.filename,
+      ),
+    [file.artifact_id, file.filename, orderedDrafts],
+  );
+
+  const activeEntry = useMemo(
+    () => (activePinId ? currentFileDrafts.find((e) => e.draft.id === activePinId) ?? null : null),
+    [activePinId, currentFileDrafts],
+  );
 
   const openEditorCentered = useCallback(
     (partial: Omit<PendingDraftEditor, 'top' | 'left'>) => {
       const stage = stageRef.current;
       const left = stage ? Math.max(12, Math.round((stage.clientWidth - POPOVER_WIDTH) / 2)) : 16;
       setPill(null);
+      setActivePinId(null);
+      setEditingId(null);
       setComment('');
       setEditor({ ...partial, top: 64, left });
     },
@@ -217,6 +285,12 @@ export function ArtifactAnnotationOverlay({
     }
   }, [editor]);
 
+  useEffect(() => {
+    if (editingId) {
+      window.requestAnimationFrame(() => editTextareaRef.current?.focus());
+    }
+  }, [editingId]);
+
   // 监听预览区内的文本选区与表格复制快照（兼容 light DOM 与 open ShadowRoot）
   useEffect(() => {
     if (!scope) return;
@@ -240,6 +314,7 @@ export function ArtifactAnnotationOverlay({
         quote: captured.quote,
         prefix: captured.prefix,
         suffix: captured.suffix,
+        range: captured.range,
         ...pos,
       });
     };
@@ -286,7 +361,167 @@ export function ArtifactAnnotationOverlay({
     };
   }, [format, scope, sourceText, stageRef, viewerReady]);
 
-  // 消费来自消息卡片/草稿芯片/待发清单的回跳请求
+  // 同步正文高亮背景与顺序编号悬浮圆点位置（仅由事件驱动 rAF 合批，无常驻循环）
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !scope) return;
+
+    if (currentFileDrafts.length === 0 && !editor?.range) {
+      clearAnnotationHighlights();
+      return;
+    }
+
+    let rafId: number | null = null;
+    const syncLayout = () => {
+      rafId = null;
+      const stageRect = stage.getBoundingClientRect();
+      if (stageRect.width <= 0 || stageRect.height <= 0) return;
+
+      const stagedRanges: Range[] = [];
+      const activeRanges: Range[] = [];
+      const nextPins: VisiblePin[] = [];
+      const nextFallback: FallbackHighlightBox[] = [];
+      let sheetPinIdx = 0;
+
+      if (
+        editor?.range &&
+        editor.range.startContainer.isConnected &&
+        editor.range.endContainer.isConnected
+      ) {
+        activeRanges.push(editor.range);
+        try {
+          for (const [idx, r] of Array.from(editor.range.getClientRects()).entries()) {
+            if (r.width <= 0 || r.height <= 0) continue;
+            nextFallback.push({
+              key: `editor-${idx}`,
+              left: Math.round(r.left - stageRect.left),
+              top: Math.round(r.top - stageRect.top),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              active: true,
+            });
+          }
+        } catch {
+          // 忽略跨节点测量异常
+        }
+      }
+
+      const maxPinLeft = Math.max(10, Math.round(stageRect.width - 62));
+
+      for (const { draft, orderNo } of currentFileDrafts) {
+        const anchor = resolveAnnotationAnchor(stage, format, viewerRef?.current ?? null, draft);
+        if (!anchor) continue;
+
+        const isActive = activePinId === draft.id;
+        if (anchor.range) {
+          if (isActive) activeRanges.push(anchor.range);
+          else stagedRanges.push(anchor.range);
+
+          for (const [idx, r] of anchor.clientRects.entries()) {
+            nextFallback.push({
+              key: `${draft.id}-${idx}`,
+              left: Math.round(r.left - stageRect.left),
+              top: Math.round(r.top - stageRect.top),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              active: isActive,
+            });
+          }
+        }
+
+        let rawLeft: number;
+        let rawTop: number;
+        if (draft.kind === 'spreadsheet_range') {
+          rawLeft = Math.max(10, Math.round(stageRect.width - 84));
+          rawTop = 16 + sheetPinIdx * 26;
+          sheetPinIdx += 1;
+        } else if (anchor.pinRect) {
+          rawLeft =
+            draft.kind === 'text_selection'
+              ? Math.round(anchor.pinRect.right - stageRect.left - 2)
+              : Math.round(anchor.pinRect.left - stageRect.left);
+          rawTop =
+            draft.kind === 'text_selection'
+              ? Math.round(anchor.pinRect.top - stageRect.top - 10)
+              : Math.round(anchor.pinRect.top - stageRect.top);
+        } else {
+          continue;
+        }
+
+        if (rawTop < -6 || rawTop > stageRect.height - 18) continue;
+
+        let left = Math.min(maxPinLeft, Math.max(10, rawLeft));
+        let top = Math.max(8, rawTop);
+
+        for (const prev of nextPins) {
+          if (Math.abs(prev.top - top) < 22 && Math.abs(prev.left - left) < 22) {
+            if (prev.left + 22 <= maxPinLeft) {
+              left = prev.left + 22;
+            } else {
+              top = prev.top + 22;
+            }
+          }
+        }
+
+        const popPos = clampPopoverPosition(
+          stage,
+          new DOMRect(stageRect.left + left, stageRect.top + top, 20, 20),
+        );
+        nextPins.push({
+          id: draft.id,
+          orderNo,
+          left,
+          top,
+          popoverLeft: popPos.left,
+          popoverTop: popPos.top,
+        });
+      }
+
+      const cssHighlightApplied = syncAnnotationHighlights(stage, stagedRanges, activeRanges);
+      setFallbackBoxes((prev) =>
+        cssHighlightApplied ? (prev.length === 0 ? prev : []) : nextFallback,
+      );
+      setVisiblePins((prev) => (samePins(prev, nextPins) ? prev : nextPins));
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncLayout);
+    };
+
+    scheduleSync();
+
+    const shadowRoots = collectOpenShadowRoots(stage);
+    stage.addEventListener('scroll', scheduleSync, true);
+    for (const sr of shadowRoots) {
+      sr.addEventListener('scroll', scheduleSync, true);
+    }
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
+    resizeObserver?.observe(stage);
+
+    const mutationObserver =
+      typeof MutationObserver !== 'undefined' ? new MutationObserver(scheduleSync) : null;
+    mutationObserver?.observe(stage, { childList: true, subtree: true });
+    for (const sr of shadowRoots) {
+      mutationObserver?.observe(sr, { childList: true, subtree: true });
+    }
+
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      stage.removeEventListener('scroll', scheduleSync, true);
+      for (const sr of shadowRoots) {
+        sr.removeEventListener('scroll', scheduleSync, true);
+      }
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+    };
+  }, [activePinId, currentFileDrafts, editor?.range, format, scope, stageRef, viewerReady, viewerRef]);
+
+  useEffect(() => () => clearAnnotationHighlights(), []);
+
+  // 消费来自消息卡片/草稿芯片/顶部快捷条的回跳请求
   useEffect(() => {
     if (!pendingJump || !viewerReady) return;
     const sameFile =
@@ -298,12 +533,35 @@ export function ArtifactAnnotationOverlay({
 
     const seq = pendingJump.seq;
     const target = pendingJump.target;
+    const openDraftId = pendingJump.openDraftId;
     clearJump(seq);
+    let openTimer: number | null = null;
     const timer = window.setTimeout(() => {
-      void jumpViewerToAnnotation(format, stage, viewerRef?.current ?? null, target);
+      void jumpViewerToAnnotation(format, stage, viewerRef?.current ?? null, target).then(() => {
+        if (openDraftId) {
+          openTimer = window.setTimeout(() => {
+            setEditor(null);
+            setEditingId(null);
+            setActivePinId(openDraftId);
+          }, 140);
+        }
+      });
     }, 60);
-    return () => window.clearTimeout(timer);
-  }, [clearJump, file.artifact_id, file.filename, format, pendingJump, scope, stageRef, viewerReady, viewerRef]);
+    return () => {
+      window.clearTimeout(timer);
+      if (openTimer !== null) window.clearTimeout(openTimer);
+    };
+  }, [
+    clearJump,
+    file.artifact_id,
+    file.filename,
+    format,
+    pendingJump,
+    scope,
+    stageRef,
+    viewerReady,
+    viewerRef,
+  ]);
 
   if (!scope) return null;
 
@@ -317,12 +575,15 @@ export function ArtifactAnnotationOverlay({
       32,
     );
     const pos = clampPopoverPosition(stage, anchorRect);
+    setActivePinId(null);
+    setEditingId(null);
     setEditor({
       kind: pill.kind,
       locator: pill.locator,
       quote: pill.quote,
       prefix: pill.prefix,
       suffix: pill.suffix,
+      range: pill.range,
       ...pos,
     });
     setPill(null);
@@ -373,31 +634,34 @@ export function ArtifactAnnotationOverlay({
     };
   };
 
-  const handleAddToQueue = () => {
+  const handleStageDraft = () => {
     const built = buildAnnotationFromEditor();
     if (!built) return;
-    addDraft(scope, built);
+    const created = addDraft(scope, built);
+    cacheLiveAnnotationRange(created.id, editor?.range);
     setEditor(null);
     setComment('');
-    toast.success('已加入待发送批注清单');
   };
 
-  const handleSendImmediately = async () => {
+  const handleSendToConversation = async () => {
     const built = buildAnnotationFromEditor();
     if (!built || sending) return;
     setSending(true);
     try {
-      const payload: ArtifactAnnotationOut = built;
-      const dispatched = await dispatchAnnotationsForScope(scope, [payload], {
-        clearDrafts: false,
+      const batch: ArtifactAnnotationOut[] = [...drafts, built];
+      const dispatched = await dispatchAnnotationsForScope(scope, batch, {
+        clearDrafts: true,
       });
       if (!dispatched) {
-        addDraft(scope, built);
-        toast.info('当前对话暂不支持直接发送，已加入待发清单');
+        const created = addDraft(scope, built);
+        cacheLiveAnnotationRange(created.id, editor?.range);
+        toast.info('当前对话暂不支持直接发送，已暂存批注');
       } else {
-        toast.success('已发送批注修订');
+        for (const item of drafts) removeCachedAnnotationRange(item.id);
+        toast.success(`已发送 ${batch.length} 处批注到对话`);
       }
       setEditor(null);
+      setActivePinId(null);
       setComment('');
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '发送批注失败');
@@ -414,23 +678,46 @@ export function ArtifactAnnotationOverlay({
         clearDrafts: true,
       });
       if (!dispatched) {
-        toast.warning('当前对话上下文未就绪，请从输入框发送');
+        toast.warning('当前对话上下文未就绪，请直接从输入框回车发送');
         return;
       }
-      setListExpanded(false);
-      toast.success(`已发送 ${drafts.length} 处批注修订`);
+      for (const item of drafts) removeCachedAnnotationRange(item.id);
+      setActivePinId(null);
+      toast.success(`已发送 ${drafts.length} 处批注到对话`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '发送批注修订失败');
+      toast.error(error instanceof Error ? error.message : '发送批注失败');
     } finally {
       setSending(false);
     }
   };
 
   const handleJumpDraft = (draft: DraftArtifactAnnotation) => {
+    const sameFile = draft.artifact_id === file.artifact_id || draft.filename === file.filename;
+    if (sameFile) {
+      const stage = stageRef.current;
+      setEditor(null);
+      setEditingId(null);
+      if (stage) {
+        void jumpViewerToAnnotation(format, stage, viewerRef?.current ?? null, {
+          kind: draft.kind,
+          locator: draft.locator,
+          quote: draft.quote,
+          prefix: draft.prefix,
+          suffix: draft.suffix,
+        }).then(() => {
+          setActivePinId(draft.id);
+        });
+      } else {
+        setActivePinId(draft.id);
+      }
+      return;
+    }
+
     requestJump({
       artifactId: draft.artifact_id,
       filename: draft.filename,
       scope,
+      openDraftId: draft.id,
       target: {
         kind: draft.kind,
         locator: draft.locator,
@@ -439,9 +726,7 @@ export function ArtifactAnnotationOverlay({
         suffix: draft.suffix,
       },
     });
-    if (draft.artifact_id !== file.artifact_id) {
-      previewFile(annotationFileRef(draft), { scope });
-    }
+    previewFile(annotationFileRef(draft), { scope });
   };
 
   const editorLocatorLabel = editor
@@ -456,160 +741,269 @@ export function ArtifactAnnotationOverlay({
       : formatAnnotationLocator(editor)
     : '';
 
+  const renderedPins = currentFileDrafts.length > 0 ? visiblePins : [];
+  const renderedFallbackBoxes =
+    currentFileDrafts.length > 0 || editor?.range ? fallbackBoxes : [];
+
+  const activePinCoords = activeEntry
+    ? renderedPins.find((pin) => pin.id === activeEntry.draft.id) ?? null
+    : null;
+  const activePopoverPos = activeEntry
+    ? activePinCoords
+      ? { top: activePinCoords.popoverTop, left: activePinCoords.popoverLeft }
+      : { top: 56, left: 16 }
+    : null;
+  const activeLocatorLabel = activeEntry ? formatAnnotationLocator(activeEntry.draft) : '';
+
   return (
     <>
-      {drafts.length > 0 && (
+      {renderedFallbackBoxes.length > 0 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-[1] overflow-hidden"
+        >
+          {renderedFallbackBoxes.map((box) => (
+            <div
+              key={box.key}
+              style={{
+                left: box.left,
+                top: box.top,
+                width: box.width,
+                height: box.height,
+              }}
+              className={cn(
+                'absolute rounded-sm',
+                box.active
+                  ? 'bg-[var(--nw-annotation-highlight-active)]'
+                  : 'bg-[var(--nw-annotation-highlight)]',
+              )}
+            />
+          ))}
+        </div>
+      )}
+
+      {orderedDrafts.length > 0 && (
         <div
           data-annotation-ui="true"
-          className="absolute inset-x-3 top-3 z-[3] overflow-hidden rounded-xl border border-[var(--nw-primary-border)] bg-card/95 shadow-[var(--nw-floating-shadow)]"
+          className="absolute top-3 left-3 z-[3] flex max-w-[calc(100%-24px)] items-center gap-1.5 rounded-full border border-[var(--nw-primary-border)] bg-card/95 py-1 pr-1.5 pl-2.5 shadow-[var(--nw-floating-shadow)]"
         >
-          <div className="flex items-center justify-between gap-2 px-3 py-2">
-            <button
-              type="button"
-              onClick={() => setListExpanded((prev) => !prev)}
-              className="flex min-w-0 cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground"
-            >
-              <Highlighter className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-              <span className="truncate tabular-nums">待发送批注（{drafts.length}）</span>
-              {listExpanded ? (
-                <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
-              ) : (
-                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-              )}
-            </button>
-            <Button
-              type="button"
-              size="xs"
-              loading={sending}
-              onClick={() => void handleSendAllDrafts()}
-              className="h-7 shrink-0 gap-1 rounded-full px-3 text-xs"
-            >
-              {!sending && <Send className="size-3" />}
-              一键发送修订
-            </Button>
-          </div>
-
-          {listExpanded && (
-            <div className="max-h-56 divide-y divide-border overflow-y-auto border-t border-border bg-background">
-              {drafts.map((item) => {
-                const isEditing = editingId === item.id;
-                const locatorLabel = formatAnnotationLocator(item);
-                return (
-                  <div key={item.id} className="flex flex-col gap-1.5 px-3 py-2">
-                    <div className="flex items-center gap-1.5">
+          <Highlighter className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="shrink-0 text-xs font-medium text-foreground">已暂存</span>
+          <div className="flex max-w-52 items-center gap-1 overflow-x-auto py-0.5">
+            {orderedDrafts.map(({ draft, orderNo }) => {
+              const isSelected = activePinId === draft.id;
+              return (
+                <Tooltip key={draft.id}>
+                  <TooltipTrigger
+                    render={
                       <button
                         type="button"
-                        onClick={() => handleJumpDraft(item)}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-                        title="点击跳转至对应位置"
-                      >
-                        <FileTypeIcon name={item.filename} size={13} />
-                        <span className="truncate text-xs font-medium text-foreground">
-                          {item.filename}
-                        </span>
-                        {locatorLabel && (
-                          <Badge
-                            variant="outline"
-                            className="shrink-0 rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
-                          >
-                            {locatorLabel}
-                          </Badge>
+                        aria-label={`定位第 ${orderNo} 处批注`}
+                        onClick={() => handleJumpDraft(draft)}
+                        className={cn(
+                          'inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-[11px] font-semibold tabular-nums transition-colors',
+                          isSelected
+                            ? 'bg-primary text-primary-foreground'
+                            : 'border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-primary hover:text-primary-foreground',
                         )}
-                      </button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="编辑批注"
-                        onClick={() => {
-                          setEditingId(item.id);
-                          setEditingText(item.comment);
-                        }}
-                      >
-                        <Pencil className="size-3" />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="删除批注"
-                        className="text-muted-foreground hover:text-destructive"
-                        onClick={() => removeDraft(scope, item.id)}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
+                      />
+                    }
+                  >
+                    {orderNo}
+                  </TooltipTrigger>
+                  <TooltipContent
+                    data-annotation-ui="true"
+                    side="bottom"
+                    align="start"
+                    className="max-w-xs px-2.5 py-1.5 text-left text-pretty"
+                  >
+                    <div className="break-words text-xs leading-relaxed">
+                      <span className="font-medium">
+                        #{orderNo} {draft.filename}：
+                      </span>
+                      {draft.comment}
                     </div>
-                    {item.quote && (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <p
-                              onClick={() => handleJumpDraft(item)}
-                              className="line-clamp-1 cursor-pointer border-l-2 border-[var(--nw-primary-border)] pl-2 text-xs text-muted-foreground"
-                            />
-                          }
-                        >
-                          {item.quote}
-                        </TooltipTrigger>
-                        <TooltipContent
-                          data-annotation-ui="true"
-                          side="bottom"
-                          align="start"
-                          className="max-w-md px-3 py-2 text-left text-pretty"
-                        >
-                          <div className="max-h-60 overflow-y-auto break-words whitespace-pre-wrap leading-relaxed">
-                            {item.quote}
-                          </div>
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
-                    {isEditing ? (
-                      <div className="flex items-center gap-1.5">
-                        <Input
-                          value={editingText}
-                          onChange={(e) => setEditingText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && editingText.trim()) {
-                              updateDraft(scope, item.id, editingText);
-                              setEditingId(null);
-                            } else if (e.key === 'Escape') {
-                              setEditingId(null);
-                            }
-                          }}
-                          className="h-7 text-xs"
-                        />
-                        <Button
-                          type="button"
-                          size="icon-xs"
-                          aria-label="保存批注"
-                          onClick={() => {
-                            if (editingText.trim()) {
-                              updateDraft(scope, item.id, editingText);
-                              setEditingId(null);
-                            }
-                          }}
-                        >
-                          <Check className="size-3.5" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label="取消编辑"
-                          onClick={() => setEditingId(null)}
-                        >
-                          <X className="size-3.5" />
-                        </Button>
-                      </div>
-                    ) : (
-                      <p className="text-xs break-words whitespace-pre-wrap text-foreground">
-                        {item.comment}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
+                  </TooltipContent>
+                </Tooltip>
+              );
+            })}
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            loading={sending}
+            onClick={() => void handleSendAllDrafts()}
+            className="h-6 shrink-0 gap-1 rounded-full px-2.5 text-xs"
+          >
+            {!sending && <Send className="size-3" />}
+            发送对话
+          </Button>
+        </div>
+      )}
+
+      {renderedPins.map((pin) => {
+        const isActive = activePinId === pin.id;
+        return (
+          <button
+            key={pin.id}
+            type="button"
+            data-annotation-ui="true"
+            aria-label={`查看第 ${pin.orderNo} 处批注`}
+            style={{ top: pin.top, left: pin.left }}
+            onClick={() => {
+              setEditor(null);
+              setPill(null);
+              setEditingId(null);
+              setActivePinId((prev) => (prev === pin.id ? null : pin.id));
+            }}
+            className={cn(
+              'absolute z-[4] inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-[11px] font-semibold tabular-nums ring-2 shadow-[var(--nw-floating-shadow)] transition-transform hover:scale-110',
+              isActive
+                ? 'scale-110 bg-[var(--nw-type-accent)] text-primary-foreground ring-[var(--nw-primary-border)]'
+                : 'bg-primary text-primary-foreground ring-background',
+            )}
+          >
+            {pin.orderNo}
+          </button>
+        );
+      })}
+
+      {activeEntry && activePopoverPos && !editor && (
+        <div
+          data-annotation-ui="true"
+          style={{ top: activePopoverPos.top, left: activePopoverPos.left, width: POPOVER_WIDTH }}
+          className="absolute z-[5] flex max-w-[calc(100%-24px)] flex-col gap-2.5 rounded-xl border border-[var(--nw-primary-border)] bg-popover p-3 shadow-[var(--nw-floating-shadow)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground tabular-nums">
+                {activeEntry.orderNo}
+              </span>
+              <span className="shrink-0 text-xs font-medium text-foreground">
+                批注 #{activeEntry.orderNo}
+              </span>
+              {activeLocatorLabel && (
+                <Badge
+                  variant="outline"
+                  className="truncate rounded-sm border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
+                >
+                  {activeLocatorLabel}
+                </Badge>
+              )}
             </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="编辑批注"
+                onClick={() => {
+                  setEditingId(activeEntry.draft.id);
+                  setEditingText(activeEntry.draft.comment);
+                }}
+              >
+                <Pencil className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="删除批注"
+                className="text-muted-foreground hover:text-destructive"
+                onClick={() => {
+                  removeCachedAnnotationRange(activeEntry.draft.id);
+                  removeDraft(scope, activeEntry.draft.id);
+                  setEditingId(null);
+                  setActivePinId(null);
+                }}
+              >
+                <Trash2 className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="关闭批注详情"
+                onClick={() => {
+                  setEditingId(null);
+                  setActivePinId(null);
+                }}
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          {activeEntry.draft.quote && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <p className="line-clamp-3 rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground" />
+                }
+              >
+                {activeEntry.draft.quote}
+              </TooltipTrigger>
+              <TooltipContent
+                data-annotation-ui="true"
+                side="top"
+                align="start"
+                className="max-w-md px-3 py-2 text-left text-pretty"
+              >
+                <div className="max-h-60 overflow-y-auto break-words whitespace-pre-wrap leading-relaxed">
+                  {activeEntry.draft.quote}
+                </div>
+              </TooltipContent>
+            </Tooltip>
+          )}
+
+          {editingId === activeEntry.draft.id ? (
+            <div className="flex flex-col gap-2">
+              <Textarea
+                ref={editTextareaRef}
+                value={editingText}
+                onChange={(e) => setEditingText(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && editingText.trim()) {
+                    e.preventDefault();
+                    updateDraft(scope, activeEntry.draft.id, editingText);
+                    setEditingId(null);
+                  } else if (e.key === 'Escape') {
+                    setEditingId(null);
+                  }
+                }}
+                rows={3}
+                className="min-h-16 resize-none text-xs leading-relaxed"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setEditingId(null)}
+                  className="rounded-full px-3 text-xs"
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={!editingText.trim()}
+                  onClick={() => {
+                    if (editingText.trim()) {
+                      updateDraft(scope, activeEntry.draft.id, editingText);
+                      setEditingId(null);
+                    }
+                  }}
+                  className="rounded-full px-3 text-xs"
+                >
+                  保存
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
+              {activeEntry.draft.comment}
+            </p>
           )}
         </div>
       )}
@@ -636,6 +1030,9 @@ export function ArtifactAnnotationOverlay({
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
+              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[11px] font-semibold text-[var(--nw-type-accent)] tabular-nums">
+                {drafts.length + 1}
+              </span>
               <span className="shrink-0 text-xs font-medium text-foreground">添加批注</span>
               {editorLocatorLabel && (
                 <Badge
@@ -724,7 +1121,7 @@ export function ArtifactAnnotationOverlay({
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
-                handleAddToQueue();
+                handleStageDraft();
               } else if (e.key === 'Escape') {
                 setEditor(null);
               }
@@ -746,20 +1143,20 @@ export function ArtifactAnnotationOverlay({
               variant="outline"
               size="xs"
               disabled={sending || !comment.trim()}
-              onClick={handleAddToQueue}
+              onClick={handleStageDraft}
               className="rounded-full px-3 text-xs"
             >
-              加入待发清单
+              暂存
             </Button>
             <Button
               type="button"
               size="xs"
               loading={sending}
               disabled={!comment.trim()}
-              onClick={() => void handleSendImmediately()}
+              onClick={() => void handleSendToConversation()}
               className="rounded-full px-3 text-xs"
             >
-              立即发送
+              发送对话
             </Button>
           </div>
         </div>

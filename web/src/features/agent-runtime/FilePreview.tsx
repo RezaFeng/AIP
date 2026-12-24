@@ -112,7 +112,7 @@ export function FilePreview({ file, annotationScope, onDownload }: Props) {
           <div
             className={cn(
               'h-full overflow-y-auto bg-background py-6 pr-18 pl-6',
-              drafts.length > 0 && 'pt-18',
+              drafts.length > 0 && 'pt-14',
             )}
           >
             <Markdown content={source.data.text} streaming={false} />

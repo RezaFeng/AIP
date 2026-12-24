@@ -1,5 +1,9 @@
 import type { FileViewerHandle } from '@file-viewer/react';
-import type { ArtifactAnnotationKind, ArtifactAnnotationLocator } from '@/api/chat';
+import type {
+  ArtifactAnnotationIn,
+  ArtifactAnnotationKind,
+  ArtifactAnnotationLocator,
+} from '@/api/chat';
 import type { AnnotationJumpTarget } from './annotationDraftStore';
 
 export type PreviewFormat = 'markdown' | 'pdf' | 'docx' | 'pptx' | 'spreadsheet' | 'text';
@@ -23,6 +27,7 @@ export interface CapturedSelection {
   prefix: string;
   suffix: string;
   rect: DOMRect;
+  range: Range | null;
 }
 
 /** 收集容器内全部 open ShadowRoot（@file-viewer 默认开启 shadow 样式隔离）。 */
@@ -337,6 +342,19 @@ function elementIndexInList(el: HTMLElement, list: Element[]): number | null {
   return idx >= 0 ? idx + 1 : null;
 }
 
+function buildSameRootRange(sel: ResolvedSelectionRange): Range | null {
+  try {
+    if (sel.startContainer.getRootNode() !== sel.endContainer.getRootNode()) return null;
+    const ownerDoc = sel.startContainer.ownerDocument ?? document;
+    const range = ownerDoc.createRange();
+    range.setStart(sel.startContainer, sel.startOffset);
+    range.setEnd(sel.endContainer, sel.endOffset);
+    return range;
+  } catch {
+    return null;
+  }
+}
+
 /** 从当前预览区选区提取 5 格式精确定位批注（兼容 light DOM 与 open ShadowRoot）。 */
 export function captureAnnotationFromSelection(
   stage: HTMLElement,
@@ -351,6 +369,7 @@ export function captureAnnotationFromSelection(
 
   const quote = sel.text.slice(0, MAX_QUOTE_LEN);
   if (!quote) return null;
+  const capturedRange = buildSameRootRange(sel);
 
   let locator: ArtifactAnnotationLocator = {};
   let contextContainer: Node =
@@ -442,6 +461,7 @@ export function captureAnnotationFromSelection(
       prefix: prefixProbe,
       suffix: suffixProbe,
       rect: sel.rect ?? stage.getBoundingClientRect(),
+      range: capturedRange,
     };
   } else if (format === 'text') {
     const lines = detectCodeLineRange(sel);
@@ -469,6 +489,7 @@ export function captureAnnotationFromSelection(
     prefix,
     suffix,
     rect: sel.rect ?? stage.getBoundingClientRect(),
+    range: capturedRange,
   };
 }
 
@@ -683,4 +704,403 @@ export async function jumpViewerToAnnotation(
     const targetSection = sections[locator.page - 1];
     if (targetSection) highlightTransientElement(targetSection);
   }
+}
+
+export interface ResolvedAnnotationAnchor {
+  range: Range | null;
+  pinRect: DOMRect | null;
+  clientRects: DOMRect[];
+}
+
+const liveRangeCache = new Map<string, Range>();
+
+export function cacheLiveAnnotationRange(id: string, range: Range | null | undefined): void {
+  if (!id) return;
+  if (range) {
+    liveRangeCache.set(id, range.cloneRange());
+  } else {
+    liveRangeCache.delete(id);
+  }
+}
+
+export function removeCachedAnnotationRange(id: string): void {
+  liveRangeCache.delete(id);
+}
+
+function validClientRects(range: Range): DOMRect[] {
+  try {
+    return Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+  } catch {
+    return [];
+  }
+}
+
+function collectTextNodesByRoot(container: Node): Map<Node, Text[]> {
+  const byRoot = new Map<Node, Text[]>();
+  const visited = new Set<Node>();
+  const queue: Node[] = [container];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+
+    if (current instanceof Element) {
+      if (current.getAttribute('data-annotation-ui') === 'true') continue;
+      if (current.shadowRoot) {
+        queue.push(current.shadowRoot);
+      }
+    }
+
+    const ownerDoc = current.ownerDocument ?? document;
+    const walker = ownerDoc.createTreeWalker(current, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      const parentEl = node.parentElement;
+      if (
+        node.nodeType === Node.TEXT_NODE &&
+        (node.textContent?.length ?? 0) > 0 &&
+        (!parentEl || !closestAcrossShadow(parentEl, '[data-annotation-ui="true"]'))
+      ) {
+        const root = node.getRootNode();
+        let list = byRoot.get(root);
+        if (!list) {
+          list = [];
+          byRoot.set(root, list);
+        }
+        list.push(node as Text);
+      }
+      node = walker.nextNode();
+    }
+
+    if (current instanceof Element || current instanceof ShadowRoot) {
+      for (const el of current.querySelectorAll('*')) {
+        if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+          queue.push(el.shadowRoot);
+        }
+      }
+    }
+  }
+  return byRoot;
+}
+
+function findRangeInTextNodes(
+  nodes: Text[],
+  quote: string,
+  prefix?: string,
+  suffix?: string,
+): Range | null {
+  const normQuote = normalizeInline(quote).trim();
+  if (!normQuote || nodes.length === 0) return null;
+
+  const rawOffsets: { node: Text; offset: number }[] = [];
+  let normChars = '';
+  let prevWasSpace = true;
+
+  for (const node of nodes) {
+    const data = node.data;
+    for (let i = 0; i < data.length; i += 1) {
+      const ch = data[i];
+      if (/\s/.test(ch)) {
+        if (!prevWasSpace) {
+          normChars += ' ';
+          rawOffsets.push({ node, offset: i });
+          prevWasSpace = true;
+        }
+      } else {
+        normChars += ch;
+        rawOffsets.push({ node, offset: i });
+        prevWasSpace = false;
+      }
+    }
+  }
+
+  const hits: number[] = [];
+  let cursor = 0;
+  while (cursor <= normChars.length - normQuote.length) {
+    const idx = normChars.indexOf(normQuote, cursor);
+    if (idx < 0) break;
+    hits.push(idx);
+    cursor = idx + 1;
+    if (hits.length >= 24) break;
+  }
+  if (hits.length === 0) return null;
+
+  const normPrefix = normalizeInline(prefix ?? '').trim().slice(-24);
+  const normSuffix = normalizeInline(suffix ?? '').trim().slice(0, 24);
+  let bestIdx = hits[0];
+  if (hits.length > 1 && (normPrefix || normSuffix)) {
+    let bestScore = -1;
+    for (const idx of hits) {
+      let score = 0;
+      if (normPrefix) {
+        const before = normChars.slice(Math.max(0, idx - normPrefix.length - 4), idx);
+        if (before.endsWith(normPrefix)) score += 3;
+        else if (before.includes(normPrefix.slice(-10))) score += 1;
+      }
+      if (normSuffix) {
+        const after = normChars.slice(
+          idx + normQuote.length,
+          idx + normQuote.length + normSuffix.length + 4,
+        );
+        if (after.startsWith(normSuffix)) score += 3;
+        else if (after.includes(normSuffix.slice(0, 10))) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+  }
+
+  const startPos = rawOffsets[bestIdx];
+  const endPos = rawOffsets[bestIdx + normQuote.length - 1];
+  if (!startPos || !endPos) return null;
+
+  try {
+    const ownerDoc = startPos.node.ownerDocument ?? document;
+    const range = ownerDoc.createRange();
+    range.setStart(startPos.node, startPos.offset);
+    range.setEnd(endPos.node, Math.min(endPos.node.data.length, endPos.offset + 1));
+    return range;
+  } catch {
+    return null;
+  }
+}
+
+function candidateContainersForItem(
+  stage: HTMLElement,
+  format: PreviewFormat,
+  locator: ArtifactAnnotationLocator,
+): HTMLElement[] {
+  if (format === 'pdf' && locator.page) {
+    const pageEl = queryAllAcrossShadow<HTMLElement>(
+      stage,
+      `.pdfViewer .page[data-page-number="${locator.page}"]`,
+    )[0];
+    return pageEl ? [pageEl] : [];
+  }
+  if (format === 'docx') {
+    const list: HTMLElement[] = [];
+    if (locator.page) {
+      const sections = queryAllAcrossShadow<HTMLElement>(
+        stage,
+        '.docx-wrapper section, section.docx, .docx > section',
+      );
+      const target = sections[locator.page - 1];
+      if (target) list.push(target);
+    }
+    const wrapper = queryAllAcrossShadow<HTMLElement>(stage, '.docx-wrapper, .docx')[0];
+    if (wrapper && !list.includes(wrapper)) list.push(wrapper);
+    if (!list.includes(stage)) list.push(stage);
+    return list;
+  }
+  if (format === 'pptx') {
+    const list: HTMLElement[] = [];
+    if (locator.slide) {
+      const byAttr = queryAllAcrossShadow<HTMLElement>(
+        stage,
+        `[data-slide-number="${locator.slide}"], [data-slide-index="${locator.slide - 1}"]`,
+      )[0];
+      if (byAttr) list.push(byAttr);
+      else {
+        const slots = queryAllAcrossShadow<HTMLElement>(
+          stage,
+          '.flyfish-pptx-slide-slot, [data-slide-index], .slide',
+        );
+        const slot = slots[locator.slide - 1];
+        if (slot) list.push(slot);
+      }
+    }
+    if (!list.includes(stage)) list.push(stage);
+    return list;
+  }
+  if (format === 'markdown') {
+    const mdRoot = stage.querySelector<HTMLElement>('.nw-markdown');
+    return mdRoot ? [mdRoot] : [stage];
+  }
+  const codeRoot = queryAllAcrossShadow<HTMLElement>(stage, 'pre, code')[0];
+  return codeRoot ? [codeRoot, stage] : [stage];
+}
+
+/** 将已暂存批注重新锚定到当前预览 DOM/ShadowRoot，返回高亮 Range 与悬浮圆点锚点矩形。 */
+export function resolveAnnotationAnchor(
+  stage: HTMLElement,
+  format: PreviewFormat,
+  viewer: FileViewerHandle | null,
+  item: Pick<ArtifactAnnotationIn, 'kind' | 'locator' | 'quote' | 'prefix' | 'suffix'> & {
+    id?: string;
+  },
+): ResolvedAnnotationAnchor | null {
+  if (item.kind === 'spreadsheet_range') {
+    const { sheetId, sheetName } = getCurrentSpreadsheetSheet(viewer, stage);
+    const matchById =
+      typeof item.locator.sheet_id === 'number' ? item.locator.sheet_id === sheetId : true;
+    const matchByName =
+      item.locator.sheet_name && sheetName ? item.locator.sheet_name === sheetName : matchById;
+    if (!matchByName) return null;
+    return { range: null, pinRect: null, clientRects: [] };
+  }
+
+  if (item.kind === 'page') {
+    const pageNum = item.locator.page ?? 1;
+    const pageEl = queryAllAcrossShadow<HTMLElement>(
+      stage,
+      `.pdfViewer .page[data-page-number="${pageNum}"]`,
+    )[0];
+    if (!pageEl) return null;
+    const r = pageEl.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return { range: null, pinRect: new DOMRect(r.right - 28, r.top + 22, 1, 1), clientRects: [] };
+  }
+
+  if (item.kind === 'slide') {
+    const slideNum = item.locator.slide ?? 1;
+    const byAttr = queryAllAcrossShadow<HTMLElement>(
+      stage,
+      `[data-slide-number="${slideNum}"], [data-slide-index="${slideNum - 1}"]`,
+    )[0];
+    const target =
+      byAttr ??
+      queryAllAcrossShadow<HTMLElement>(
+        stage,
+        '.flyfish-pptx-slide-slot, [data-slide-index], .slide',
+      )[slideNum - 1];
+    if (!target) return null;
+    const r = target.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return { range: null, pinRect: new DOMRect(r.right - 28, r.top + 22, 1, 1), clientRects: [] };
+  }
+
+  if (item.id) {
+    const cached = liveRangeCache.get(item.id);
+    if (cached && cached.startContainer.isConnected && cached.endContainer.isConnected) {
+      const rects = validClientRects(cached);
+      if (rects.length > 0) {
+        return { range: cached, pinRect: rects[rects.length - 1], clientRects: rects };
+      }
+    }
+  }
+
+  const quote = item.quote?.trim() ?? '';
+  if (!quote) return null;
+
+  const containers = candidateContainersForItem(stage, format, item.locator);
+  for (const container of containers) {
+    const byRoot = collectTextNodesByRoot(container);
+    for (const nodes of byRoot.values()) {
+      const range = findRangeInTextNodes(nodes, quote, item.prefix, item.suffix);
+      if (!range) continue;
+      const rects = validClientRects(range);
+      if (rects.length === 0) continue;
+      if (item.id) liveRangeCache.set(item.id, range);
+      return { range, pinRect: rects[rects.length - 1], clientRects: rects };
+    }
+  }
+  return null;
+}
+
+interface CssHighlightLike {
+  add?: (range: AbstractRange) => void;
+}
+
+interface CssHighlightRegistryLike {
+  set: (name: string, highlight: CssHighlightLike) => void;
+  delete: (name: string) => boolean;
+}
+
+const styledShadowRoots = new WeakSet<ShadowRoot>();
+let sharedShadowHighlightSheet: CSSStyleSheet | null = null;
+
+function ensureShadowHighlightStyles(stage: HTMLElement): void {
+  const shadowRoots = collectOpenShadowRoots(stage);
+  if (shadowRoots.length === 0) return;
+
+  if (!sharedShadowHighlightSheet && typeof CSSStyleSheet !== 'undefined') {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(
+        '::highlight(nw-annotation-staged) { background-color: var(--nw-annotation-highlight, rgba(245, 158, 11, 0.24)); }\n' +
+          '::highlight(nw-annotation-active) { background-color: var(--nw-annotation-highlight-active, rgba(34, 100, 229, 0.24)); }',
+      );
+      sharedShadowHighlightSheet = sheet;
+    } catch {
+      sharedShadowHighlightSheet = null;
+    }
+  }
+
+  for (const sr of shadowRoots) {
+    if (styledShadowRoots.has(sr)) continue;
+    styledShadowRoots.add(sr);
+    if (sharedShadowHighlightSheet && 'adoptedStyleSheets' in sr) {
+      try {
+        sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sharedShadowHighlightSheet];
+        continue;
+      } catch {
+        // 回退至行内 <style> 节点
+      }
+    }
+    const style = document.createElement('style');
+    style.setAttribute('data-nw-annotation-highlight', 'true');
+    style.textContent =
+      '::highlight(nw-annotation-staged) { background-color: var(--nw-annotation-highlight, rgba(245, 158, 11, 0.24)); }\n' +
+      '::highlight(nw-annotation-active) { background-color: var(--nw-annotation-highlight-active, rgba(34, 100, 229, 0.24)); }';
+    sr.appendChild(style);
+  }
+}
+
+function getCssHighlightRuntime(): {
+  registry: CssHighlightRegistryLike;
+  HighlightCtor: new (...ranges: AbstractRange[]) => CssHighlightLike;
+} | null {
+  if (typeof CSS === 'undefined') return null;
+  const registry = (CSS as unknown as { highlights?: CssHighlightRegistryLike }).highlights;
+  const HighlightCtor = (
+    globalThis as unknown as {
+      Highlight?: new (...ranges: AbstractRange[]) => CssHighlightLike;
+    }
+  ).Highlight;
+  if (!registry || !HighlightCtor) return null;
+  return { registry, HighlightCtor };
+}
+
+/** 同步正文中的已暂存与当前激活批注背景高亮（基于 CSS Custom Highlight API，零 DOM 侵入）。 */
+export function syncAnnotationHighlights(
+  stage: HTMLElement,
+  stagedRanges: Range[],
+  activeRanges: Range[],
+): boolean {
+  const runtime = getCssHighlightRuntime();
+  if (!runtime) return false;
+
+  ensureShadowHighlightStyles(stage);
+  const { registry, HighlightCtor } = runtime;
+
+  const validStaged = stagedRanges.filter(
+    (r) => r.startContainer.isConnected && r.endContainer.isConnected,
+  );
+  const validActive = activeRanges.filter(
+    (r) => r.startContainer.isConnected && r.endContainer.isConnected,
+  );
+
+  if (validStaged.length > 0) {
+    registry.set('nw-annotation-staged', new HighlightCtor(...validStaged));
+  } else {
+    registry.delete('nw-annotation-staged');
+  }
+
+  if (validActive.length > 0) {
+    registry.set('nw-annotation-active', new HighlightCtor(...validActive));
+  } else {
+    registry.delete('nw-annotation-active');
+  }
+
+  return true;
+}
+
+export function clearAnnotationHighlights(): void {
+  const runtime = getCssHighlightRuntime();
+  if (!runtime) return;
+  runtime.registry.delete('nw-annotation-staged');
+  runtime.registry.delete('nw-annotation-active');
 }

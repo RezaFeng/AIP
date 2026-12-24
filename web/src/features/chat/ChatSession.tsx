@@ -21,6 +21,7 @@ import { Button } from '@/components/ui/button';
 import {
   buildAnnotationFallbackSummary,
   chatAnnotationScope,
+  dispatchAnnotationsForScope,
   toAnnotationPayload,
   useAnnotationDraftStore,
   useRegisterAnnotationSender,
@@ -748,6 +749,11 @@ function ChatConversation({
     [cache, effectiveSession, refreshProjectFiles, send, submittedThinkingMode],
   );
 
+  const sendDisabled =
+    Boolean(effectiveSession?.archived) ||
+    Boolean(routeSessionId && !effectiveSession) ||
+    liveSubmitting;
+
   const runtimeOptions = useMemo(
     () => ({
       sessionId: effectiveSessionId,
@@ -755,10 +761,7 @@ function ChatConversation({
       hiddenRunIds: hiddenQueuedRunIds,
       isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,
       running: effectiveSessionId ? false : running,
-      sendDisabled:
-        Boolean(effectiveSession?.archived) ||
-        Boolean(routeSessionId && !effectiveSession) ||
-        liveSubmitting,
+      sendDisabled,
       modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
       employees,
       skills,
@@ -780,12 +783,11 @@ function ChatConversation({
       handleNewMessage,
       hiddenQueuedRunIds,
       history,
-      liveSubmitting,
       mentionedAgentIds,
       resend,
-      routeSessionId,
       running,
       selectedSkillIds,
+      sendDisabled,
       skills,
       submittedThinkingMode,
       turns.isPending,
@@ -974,21 +976,31 @@ function ChatConversation({
           turnAnchor="bottom"
           autoFocus={isNewChat}
           allowEmptySend={draftAnnotations.length > 0}
+          onEmptySend={
+            draftAnnotations.length > 0 && !sendDisabled
+              ? () =>
+                  dispatchAnnotationsForScope(annotationScope, draftAnnotations, {
+                    clearDrafts: true,
+                  }).then(() => undefined)
+              : undefined
+          }
           cancelAction={
             effectiveSessionId && running ? { onCancel: () => void cancel() } : undefined
           }
           placeholder={
             effectiveSession?.archived
               ? '当前对话已归档，请取消归档后再发送消息'
-              : isNewChat
-                ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
-                : canContinueWhileDelegating
-                  ? 'AI员工正在执行，可直接发送消息继续对话…'
-                  : running
-                    ? queuedDockItems.length > 0
-                      ? '继续输入将追加到排队列表，或点击上方「立即发送」插话引导…'
-                      : '当前回答生成中，输入新问题可自动排队等待执行…'
-                    : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
+              : draftAnnotations.length > 0
+                ? `已暂存 ${draftAnnotations.length} 处批注，按 Enter 可直接发送，也可补充修订说明…`
+                : isNewChat
+                  ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
+                  : canContinueWhileDelegating
+                    ? 'AI员工正在执行，可直接发送消息继续对话…'
+                    : running
+                      ? queuedDockItems.length > 0
+                        ? '继续输入将追加到排队列表，或点击上方「立即发送」插话引导…'
+                        : '当前回答生成中，输入新问题可自动排队等待执行…'
+                      : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}
           viewportRef={viewportRef}

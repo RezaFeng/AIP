@@ -23,6 +23,7 @@ export interface AnnotationJumpRequest {
   artifactId: string;
   filename: string;
   scope?: string;
+  openDraftId?: string;
   target: AnnotationJumpTarget;
 }
 

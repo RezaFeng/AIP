@@ -48,6 +48,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
+  dispatchAnnotationsForScope,
   getScopeDraftAnnotations,
   spaceAnnotationScope,
   toAnnotationPayload,
@@ -1807,10 +1808,20 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           turnAnchor="bottom"
           autoFocus={false}
           allowEmptySend={draftAnnotations.length > 0}
+          onEmptySend={
+            draftAnnotations.length > 0 && !space.archived
+              ? () =>
+                  dispatchAnnotationsForScope(annotationScope, draftAnnotations, {
+                    clearDrafts: true,
+                  }).then(() => undefined)
+              : undefined
+          }
           placeholder={
             space.archived
               ? '当前协作群已归档，请取消归档后再发送消息'
-              : '发送消息，@群助手 或同事/AI员工，# 引用群文件，/ 使用技能'
+              : draftAnnotations.length > 0
+                ? `已暂存 ${draftAnnotations.length} 处批注，按 Enter 可直接发送（可 @AI员工 或补充修订说明）…`
+                : '发送消息，@群助手 或同事/AI员工，# 引用群文件，/ 使用技能'
           }
           components={SPACE_THREAD_COMPONENTS}
           viewportRef={viewportRef}

@@ -29,6 +29,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
+  dispatchAnnotationsForScope,
   getScopeDraftAnnotations,
   subagentAnnotationScope,
   toAnnotationPayload,
@@ -730,9 +731,11 @@ export function SubagentTab({
     ? '当前对话已归档，取消归档后可继续沟通'
     : canSteer
       ? '运行中可随时补充上下文或调整要求，Enter 发送…'
-      : blockedByMain
-        ? '共享工作区需等待主控本轮完成，发送后将自动排队…'
-        : `继续向「${title}」补充上下文或提问，Enter 发送…`;
+      : draftAnnotations.length > 0
+        ? `已暂存 ${draftAnnotations.length} 处批注，按 Enter 可直接发送给「${title}」，也可补充说明…`
+        : blockedByMain
+          ? '共享工作区需等待主控本轮完成，发送后将自动排队…'
+          : `继续向「${title}」补充上下文或提问，Enter 发送…`;
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
@@ -811,6 +814,14 @@ export function SubagentTab({
                 turnAnchor="bottom"
                 autoFocus={false}
                 allowEmptySend={draftAnnotations.length > 0}
+                onEmptySend={
+                  draftAnnotations.length > 0 && !sessionArchived && !submitting && !canSteer
+                    ? () =>
+                        dispatchAnnotationsForScope(annotationScope, draftAnnotations, {
+                          clearDrafts: true,
+                        }).then(() => undefined)
+                    : undefined
+                }
                 placeholder={placeholder}
                 cancelAction={cancelAction}
                 components={SUBAGENT_THREAD_COMPONENTS}
