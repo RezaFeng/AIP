@@ -1,6 +1,6 @@
 # 0004 协作空间与多话题编排
 
-**状态**　已采纳。需求源自 `RezaFeng/AIP#30`。当前行为见 [协作空间](../spaces.md)，接口字段见 API v2 OpenAPI。
+**状态**　已采纳。需求源自 `RezaFeng/Loom#30`。当前行为见 [协作空间](../spaces.md)，接口字段见 API v2 OpenAPI。
 
 ## 背景
 

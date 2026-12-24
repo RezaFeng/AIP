@@ -123,7 +123,7 @@ uv run pytest -q -m "not e2e and not slow"
 
 ## 参与贡献
 
-欢迎通过 [Issues](https://github.com/RezaFeng/AIP/issues) 反馈问题或提交 Pull Request。提交前请阅读 [贡献指南](CONTRIBUTING.md)，报告问题时记得脱敏密钥和私有数据。
+欢迎通过 [Issues](https://github.com/RezaFeng/Loom/issues) 反馈问题或提交 Pull Request。提交前请阅读 [贡献指南](CONTRIBUTING.md)，报告问题时记得脱敏密钥和私有数据。
 
 ## 许可证
 

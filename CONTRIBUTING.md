@@ -4,7 +4,7 @@ Loom 是前后端统一单仓 AI Agent 平台（FastAPI API + 独立 Worker + `w
 
 ## 提问题与建议
 
-通过 [Issues](https://github.com/RezaFeng/AIP/issues) 提交问题或需求，尽量附上：
+通过 [Issues](https://github.com/RezaFeng/Loom/issues) 提交问题或需求，尽量附上：
 
 - 代码提交号、操作系统、Python / Node / Docker 版本和部署方式。
 - 最小复现步骤、预期行为和实际结果。
