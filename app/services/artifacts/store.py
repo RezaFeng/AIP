@@ -850,11 +850,11 @@ async def list_session_files_overview(db: AsyncSession, session_id: str, owner_i
 async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
     if not run_ids:
         return {}
-    cols = (_A.run_id, _A.id, _A.filename, _A.media_type, _A.byte_size, _A.visibility)
+    cols = (_A.run_id, _A.id, _A.filename, _A.media_type, _A.byte_size, _A.visibility, _A.source_path)
     stmt = select(*cols).where(_A.run_id.in_(run_ids), _A.source == _O.GENERATED, _A.state == _S.READY, _A.is_deleted == 0).order_by(_A.create_time, _A.id)
     by_run: dict[str, list[dict[str, Any]]] = {}
     for r in (await db.execute(stmt)).all():
-        by_run.setdefault(r.run_id, []).append(_deliverable_dict(r)) if r.run_id is not None else None
+        by_run.setdefault(r.run_id, []).append(_deliverable_dict(r, include_source_path=True)) if r.run_id is not None else None
     return by_run
 
 

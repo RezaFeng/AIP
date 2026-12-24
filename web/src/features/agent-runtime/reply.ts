@@ -93,8 +93,57 @@ export interface SubagentReply {
   artifacts: FileRef[];
   taskList?: TaskListSnapshot;
   startedAt?: number;
+  elapsedAnchor?: ElapsedAnchor;
   elapsedMs?: number;
   cursor?: number;
+}
+
+/** 基于浏览器单调时钟（performance.now）的相对耗时锚点，避免客户端墙钟偏差与频繁对时。 */
+export interface ElapsedAnchor {
+  baseElapsedMs: number;
+  anchorMonoMs: number;
+}
+
+export function createElapsedAnchor(
+  baseElapsedMs: number,
+  anchorMonoMs = performance.now(),
+): ElapsedAnchor {
+  return { baseElapsedMs: Math.max(0, baseElapsedMs), anchorMonoMs };
+}
+
+export function readElapsedMs(
+  anchor: ElapsedAnchor | undefined,
+  nowMonoMs = performance.now(),
+): number | undefined {
+  if (!anchor) return undefined;
+  return Math.max(
+    0,
+    Math.round(anchor.baseElapsedMs + Math.max(0, nowMonoMs - anchor.anchorMonoMs)),
+  );
+}
+
+export function anchorFromRunSummary(run: RunSummary): ElapsedAnchor | undefined {
+  if (run.elapsed_ms != null) return createElapsedAnchor(run.elapsed_ms);
+  const originMs = parseIsoMs(run.started_at) ?? parseIsoMs(run.created_at);
+  const serverNowMs = parseIsoMs(run.server_now);
+  if (originMs !== undefined && serverNowMs !== undefined) {
+    return createElapsedAnchor(Math.max(0, serverNowMs - originMs));
+  }
+  return undefined;
+}
+
+export function deriveStepAnchor(
+  runAnchor: ElapsedAnchor | undefined,
+  runStartedAt: number | undefined,
+  stepStartedAt: number | undefined,
+): ElapsedAnchor | undefined {
+  if (!runAnchor) return undefined;
+  if (runStartedAt === undefined || stepStartedAt === undefined) return runAnchor;
+  const delta = Math.max(0, stepStartedAt - runStartedAt);
+  return {
+    baseElapsedMs: Math.max(0, runAnchor.baseElapsedMs - delta),
+    anchorMonoMs: runAnchor.anchorMonoMs,
+  };
 }
 
 /** 一轮对话中 AI 回复的展示数据，来自 V2 会话消息历史或实时事件。 */
@@ -112,8 +161,10 @@ export interface Reply {
   approval?: Approval;
   subagents: SubagentReply[];
   taskList?: TaskListSnapshot;
-  /** 整轮耗时（毫秒），来自历史；运行中由界面从 startedAt 起计时。 */
+  /** 整轮耗时（毫秒），来自历史；运行中由界面基于 elapsedAnchor + 单调时钟计时。 */
   elapsedMs?: number;
+  /** 基于服务端相对耗时与 performance.now() 的单调时钟锚点。 */
+  elapsedAnchor?: ElapsedAnchor;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
   startedAt?: number;
   /** 累计消耗 token，运行中随 agent.run-state 更新。 */
@@ -630,8 +681,9 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
     failureCode: run.failure_code ?? reply.failureCode,
     taskList: run.task_list ?? reply.taskList,
     approval: keepApproval ? reply.approval : undefined,
-    startedAt: reply.startedAt ?? parseIsoMs(run.started_at) ?? parseIsoMs(run.created_at),
+    startedAt: parseIsoMs(run.started_at) ?? reply.startedAt ?? parseIsoMs(run.created_at),
     finishedAt: run.finished_at ?? reply.finishedAt,
+    elapsedAnchor: anchorFromRunSummary(run) ?? reply.elapsedAnchor,
     elapsedMs:
       run.elapsed_ms ??
       elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
@@ -648,6 +700,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   const existing = reply.subagents.find((s) => s.id === run.id);
   const nextInterruptKind = resolveRunInterruptKind(run);
   const resolvedStartedAt = parseIsoMs(run.started_at ?? run.created_at) ?? existing?.startedAt;
+  const resolvedElapsedAnchor = anchorFromRunSummary(run) ?? existing?.elapsedAnchor;
   const resolvedElapsedMs =
     run.elapsed_ms ??
     elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
@@ -664,6 +717,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         name: run.display_name || existing.name,
         taskList: run.task_list ?? existing.taskList,
         startedAt: resolvedStartedAt,
+        elapsedAnchor: resolvedElapsedAnchor,
         elapsedMs: resolvedElapsedMs,
       }
     : {
@@ -685,6 +739,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         artifacts: [],
         taskList: run.task_list ?? undefined,
         startedAt: resolvedStartedAt,
+        elapsedAnchor: resolvedElapsedAnchor,
         elapsedMs: resolvedElapsedMs,
       };
   return {
@@ -731,6 +786,7 @@ export function applySubagentFrame(reply: Reply, childRunId: string, frame: RunF
     subagents: [],
     taskList: existing.taskList,
     startedAt: existing.startedAt,
+    elapsedAnchor: existing.elapsedAnchor,
     elapsedMs: existing.elapsedMs,
     cursor: existing.cursor ?? 0,
   };
@@ -757,6 +813,7 @@ export function applySubagentFrame(reply: Reply, childRunId: string, frame: RunF
     reasoning,
     calls,
     startedAt: nextSub.startedAt ?? existing.startedAt,
+    elapsedAnchor: nextSub.elapsedAnchor ?? existing.elapsedAnchor,
     elapsedMs: nextSub.elapsedMs ?? existing.elapsedMs,
     cursor: nextSub.cursor,
   };
@@ -831,6 +888,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         interruptKind: null,
         approval: undefined,
         startedAt: next.startedAt ?? event.timestamp,
+        elapsedAnchor: next.elapsedAnchor ?? createElapsedAnchor(0),
       };
     case EventType.REASONING_MESSAGE_START:
       if (next.steps.some((s) => s.id === event.messageId)) return next;
@@ -902,7 +960,6 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         };
       }
       const cancelled = outcome?.type === 'cancelled';
-      const endTs = event.timestamp ?? Date.now();
       return {
         ...next,
         steps: settleRunningCalls(
@@ -915,11 +972,13 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         approval: undefined,
         elapsedMs:
           next.elapsedMs ??
-          (next.startedAt !== undefined ? Math.max(0, endTs - next.startedAt) : undefined),
+          readElapsedMs(next.elapsedAnchor) ??
+          (next.startedAt !== undefined && event.timestamp !== undefined
+            ? Math.max(0, event.timestamp - next.startedAt)
+            : undefined),
       };
     }
     case EventType.RUN_ERROR: {
-      const endTs = event.timestamp ?? Date.now();
       return {
         ...next,
         steps: settleRunningCalls(next.steps, 'failed', event.timestamp),
@@ -931,7 +990,10 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         approval: undefined,
         elapsedMs:
           next.elapsedMs ??
-          (next.startedAt !== undefined ? Math.max(0, endTs - next.startedAt) : undefined),
+          readElapsedMs(next.elapsedAnchor) ??
+          (next.startedAt !== undefined && event.timestamp !== undefined
+            ? Math.max(0, event.timestamp - next.startedAt)
+            : undefined),
       };
     }
     default:

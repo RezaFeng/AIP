@@ -17,7 +17,14 @@ import { formatDuration } from '@/utils/format';
 import { CallStep, StepIcon } from './CallStep';
 import { useChatActions } from './chatContext';
 import { callKindLabels, runStateLabels } from './labels';
-import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
+import {
+  answerOf,
+  deriveStepAnchor,
+  processSteps,
+  type Reply,
+  type Step,
+  type SubagentReply,
+} from './reply';
 import { useRunReplay } from './runObserver';
 import {
   isHumanInterrupt,
@@ -259,7 +266,7 @@ export const RunProcess = memo(function RunProcess({
       key: 'elapsed',
       node: (
         <span className="inline-flex items-center gap-1.5 text-muted-foreground tabular-nums">
-          <LiveElapsed startedAt={reply.startedAt} />
+          <LiveElapsed anchor={reply.elapsedAnchor} />
           <LoadingDots />
         </span>
       ),
@@ -450,7 +457,13 @@ export const RunProcess = memo(function RunProcess({
                               ) : active ? (
                                 <span className="inline-flex items-center gap-1.5">
                                   <span>思考中</span>
-                                  <LiveElapsed startedAt={step.startedAt ?? reply.startedAt} />
+                                  <LiveElapsed
+                                    anchor={deriveStepAnchor(
+                                      reply.elapsedAnchor,
+                                      reply.startedAt,
+                                      step.startedAt,
+                                    )}
+                                  />
                                 </span>
                               ) : (
                                 '思考过程'
@@ -554,6 +567,7 @@ function areRunProcessPropsEqual(
     a.executionPhase !== b.executionPhase ||
     a.interruptKind !== b.interruptKind ||
     a.startedAt !== b.startedAt ||
+    a.elapsedAnchor !== b.elapsedAnchor ||
     a.elapsedMs !== b.elapsedMs ||
     a.subagents !== b.subagents ||
     a.taskList !== b.taskList ||
@@ -624,10 +638,17 @@ const SubagentCard = memo(function SubagentCard({
               {subagent.calls.length} 次调用
             </span>
           )}
-          {subagent.elapsedMs !== undefined && (
+          {subagent.elapsedMs !== undefined ? (
             <span className="shrink-0 whitespace-nowrap text-[var(--nw-text-tertiary)] tabular-nums">
               {formatDuration(subagent.elapsedMs)}
             </span>
+          ) : (
+            running &&
+            !terminalStates.has(subagent.state) && (
+              <span className="shrink-0 whitespace-nowrap text-[var(--nw-text-tertiary)] tabular-nums">
+                <LiveElapsed anchor={subagent.elapsedAnchor} />
+              </span>
+            )
           )}
           {subagent.executionMode === 'background' && !terminalStates.has(subagent.state) && (
             <Badge variant="secondary" className="shrink-0 font-normal">

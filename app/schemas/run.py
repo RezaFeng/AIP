@@ -12,6 +12,7 @@ from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunExecutionPhase, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalScope
 from app.core.http import SHANGHAI_TZ, UtcDatetime
+from app.models.base import shanghai_now
 from app.schemas.task_list import TaskListSnapshotOut
 
 
@@ -91,6 +92,11 @@ class RunOut(BaseModel):
     )
     finished_at: UtcDatetime | None = Field(default=None, description="运行进入终态的时间（UTC）；运行中为空", examples=["2026-12-16T12:01:25Z", None])
     elapsed_ms: int | None = Field(default=None, ge=0, description="运行进入终态后的总耗时（毫秒）；进行中为空", examples=[84000, None])
+    server_now: UtcDatetime | None = Field(
+        default=None,
+        description="服务端序列化该运行快照时的当前时间（UTC），供前端基于单调时钟锚定已耗时",
+        examples=["2026-12-16T12:00:15Z"],
+    )
 
     @classmethod
     def from_run(
@@ -113,6 +119,7 @@ class RunOut(BaseModel):
             "started_at",
             "finished_at",
             "elapsed_ms",
+            "server_now",
             "reported_input_tokens",
             "reported_cached_input_tokens",
             "reported_output_tokens",
@@ -136,6 +143,7 @@ class RunOut(BaseModel):
         payload["started_at"] = started_at
         payload["finished_at"] = finished_at
         payload["elapsed_ms"] = compute_run_elapsed_ms(create_time=create_time, started_at=started_at, finished_at=finished_at)
+        payload["server_now"] = shanghai_now()
         return cls.model_validate(payload)
 
 

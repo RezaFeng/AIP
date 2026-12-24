@@ -83,6 +83,8 @@ def test_lifecycle_records_first_started_at_and_preserves_across_resume() -> Non
             assert queued_out.started_at is None
             assert queued_out.finished_at is None
             assert queued_out.elapsed_ms is None
+            assert queued_out.server_now is not None
+            assert queued_out.server_now.tzinfo is not None
 
             # 首次进入 running 写入 started_at
             claimed = await claim_run(db_session, run.id, lease_seconds=60)
@@ -92,6 +94,8 @@ def test_lifecycle_records_first_started_at_and_preserves_across_resume() -> Non
             assert running_out.started_at == first_started_at
             assert running_out.finished_at is None
             assert running_out.elapsed_ms is None
+            assert running_out.server_now is not None
+            assert running_out.server_now.tzinfo is not None
 
             # 模拟中断后恢复：再次进入 running 不应覆盖首次 started_at
             interrupted = await transition_run_state(
@@ -129,6 +133,8 @@ def test_lifecycle_records_first_started_at_and_preserves_across_resume() -> Non
             done_out = RunOut.from_run(completed, event_seq=5)
             assert done_out.started_at == first_started_at
             assert done_out.finished_at == completed.finished_at
+            assert done_out.server_now is not None
+            assert done_out.server_now.tzinfo is not None
             assert done_out.elapsed_ms == compute_run_elapsed_ms(
                 create_time=completed.create_time,
                 started_at=completed.started_at,

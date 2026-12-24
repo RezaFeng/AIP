@@ -1,7 +1,9 @@
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react';
 import { createElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
+import type { Agent } from '@/api/agents';
 import type { FileRef, ThinkingMode } from '@/api/chat';
+import type { SkillSummary } from '@/api/extensions';
 import {
   createSessionAttachmentAdapter,
   extractAppendPayload,
@@ -11,6 +13,7 @@ import {
   convertChatEntry,
   type ChatEntry,
 } from '@/features/agent-runtime/chatEntryAdapter';
+import { parseMentionReferences } from '@/features/agent-runtime/MentionInput';
 import type { Turn } from '@/features/agent-runtime/reply';
 import type { ChatInput } from '@/features/agent-runtime/submit';
 import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
@@ -38,6 +41,8 @@ interface Options {
   running: boolean;
   sendDisabled?: boolean;
   modelId: number | null;
+  employees?: Agent[];
+  skills?: SkillSummary[];
   mentionedAgentIds: number[];
   skillIds: number[];
   thinkingMode?: ThinkingMode | null;
@@ -67,6 +72,8 @@ export function useSessionRuntime({
   running,
   sendDisabled = false,
   modelId,
+  employees = [],
+  skills = [],
   mentionedAgentIds,
   skillIds,
   thinkingMode = null,
@@ -84,17 +91,21 @@ export function useSessionRuntime({
   const liveReply = useSessionReply(sessionId);
 
   const modelIdRef = useRef(modelId);
+  const employeesRef = useRef(employees);
+  const skillsRef = useRef(skills);
   const mentionedRef = useRef(mentionedAgentIds);
   const skillIdsRef = useRef(skillIds);
   const thinkingModeRef = useRef(thinkingMode);
   const onNewRef = useRef(onNew);
   useEffect(() => {
     modelIdRef.current = modelId;
+    employeesRef.current = employees;
+    skillsRef.current = skills;
     mentionedRef.current = mentionedAgentIds;
     skillIdsRef.current = skillIds;
     thinkingModeRef.current = thinkingMode;
     onNewRef.current = onNew;
-  }, [modelId, mentionedAgentIds, skillIds, thinkingMode, onNew]);
+  }, [modelId, employees, skills, mentionedAgentIds, skillIds, thinkingMode, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache, hiddenRunIds),
@@ -116,9 +127,22 @@ export function useSessionRuntime({
         skillIdsRef.current,
         thinkingModeRef.current,
       );
+      const parsed = parseMentionReferences(input.text, {
+        employees: employeesRef.current,
+        skills: skillsRef.current,
+      });
+      const mergedAgentIds = [
+        ...new Set([...(input.mentionedAgentIds ?? []), ...parsed.mentionedIds]),
+      ].slice(0, 8);
+      const mergedSkillIds = [...new Set([...(input.skillIds ?? []), ...parsed.skillIds])];
+      const normalizedInput: ChatInput = {
+        ...input,
+        mentionedAgentIds: mergedAgentIds,
+        skillIds: mergedSkillIds,
+      };
       attachments.reset();
       try {
-        await onNewRef.current(input, optimisticFiles);
+        await onNewRef.current(normalizedInput, optimisticFiles);
       } catch (error) {
         toast.error((error as Error).message);
         throw error;

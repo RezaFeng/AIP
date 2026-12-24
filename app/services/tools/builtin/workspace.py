@@ -789,7 +789,7 @@ def present_files_tool(context: _tb.ToolContext, *, shared_capability: _sw.Sandb
             elif item is not None:
                 if not reused and sha:
                     ready[(rel, sha)] = item
-                published.append({**item, "workspace_path": ws_path})
+                published.append({**item, "workspace_path": ws_path, **({"already_published": True} if reused else {})})
         if not published and failed:
             raise ModelRetry("交付文件发布失败：" + "；".join(f"{it['path']}: {it['reason']}" for it in failed))
         return json.dumps({"published": published, "failed": failed}, ensure_ascii=False)
@@ -832,6 +832,12 @@ class _WorkspaceFileSystemToolset(FileSystemToolset[Any]):
             )
             tools["edit_file"] = replace(edit, tool_def=definition)
         return tools
+
+    async def _list_files(self, scope: Any, ctx: RunContext[Any] | None, path: str = ".", *, glob: str | None = None) -> str:
+        # 走工作区列举接口而非沙箱 shell ripgrep，避免仅列举 /workspace 目录时触发 hydrate=True
+        # 及跨 Agent 技能挂载差异引发的整容器快照重建。
+        pattern = "**" if glob is None else glob if "/" in glob else f"**/{glob}"
+        return await self._find_files(scope, ctx, pattern, path=path, files_only=True)
 
     async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]) -> Any:
         if name == "edit_file":

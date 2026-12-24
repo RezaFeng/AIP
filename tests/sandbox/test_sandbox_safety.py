@@ -405,6 +405,47 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
 
 
 @pytest.mark.anyio
+async def test_workspace_list_files_uses_list_dir_without_shell_ripgrep(tmp_path: Path) -> None:
+    """_WorkspaceFileSystemToolset._list_files 必须走 list_dir，避免触发 workspace.run(rg) 的 hydrate=True 重建。"""
+    from collections.abc import Mapping
+    from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, WorkspaceCommand
+    from pydantic_ai_harness.file_system import FileSystem
+    from app.services.tools.builtin.workspace import _WorkspaceFileSystemToolset
+
+    out_dir = tmp_path / "workspace" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "report.xlsx").write_bytes(b"ok")
+
+    class _NoRunLocalWorkspace(LocalWorkspaceBackend):
+        def __init__(self, root_dir: Path) -> None:
+            super().__init__(root_dir)
+            self.run_calls = 0
+
+        async def run(
+            self,
+            command: WorkspaceCommand,
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            del command, shell, env, timeout
+            self.run_calls += 1
+            raise AssertionError("list_files 不应调用 workspace.run(rg)")
+
+    ws = _NoRunLocalWorkspace(tmp_path)
+    fs = FileSystem(root_dir=str(tmp_path), tools=("list_files",))
+    ts = fs._file_system_toolset()
+    ts.__class__ = _WorkspaceFileSystemToolset
+    scope = await ts._scope(ws)
+    out_all = await ts._list_files(scope, None, str(out_dir), glob=None)
+    out_glob = await ts._list_files(scope, None, str(out_dir), glob="*.xlsx")
+    assert "report.xlsx" in out_all
+    assert "report.xlsx" in out_glob
+    assert ws.run_calls == 0
+
+
+@pytest.mark.anyio
 async def test_readonly_scope_resolution_persistence_and_lease_busy(tmp_path: Path) -> None:
     """readonly 运行解析为独立临时 :ro: 作用域，不持久化，且不被父运行活跃状态阻塞清理。"""
     async with v2_test_env(

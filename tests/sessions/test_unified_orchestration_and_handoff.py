@@ -275,6 +275,58 @@ async def test_personal_direct_single_mention_and_vision_guard(tmp_path: Path) -
         assistant_msgs = [m for m in msgs_resp.json()["items"] if m["role"] == "assistant"]
         assert any(m["agent_id"] == sp1_id and m["agent_name"] == "文本法务专员" for m in assistant_msgs)
 
+        # 5. 仅在 input_text 中包含 @专职名（mentioned_agent_ids=[]）：同样跳过 Leader 直达专职且幂等重试不冲突
+        async with env.sessions.begin() as db:
+            for rid in (plain_resp.json()["id"], multi_resp.json()["id"]):
+                r = await claim_run(db, rid)
+                assert r.lease_token is not None
+                await complete_run(db, rid, attempt_from_run(r), final_text="ok")
+
+        text_idem = str(uuid4())
+        text_direct_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**headers, "Idempotency-Key": text_idem},
+            json={"input_text": "@文本法务专员 请再审查补充协议", "mentioned_agent_ids": []},
+        )
+        assert text_direct_resp.status_code == 201
+        text_direct_id = text_direct_resp.json()["id"]
+        text_retry_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**headers, "Idempotency-Key": text_idem},
+            json={"input_text": "@文本法务专员 请再审查补充协议", "mentioned_agent_ids": []},
+        )
+        assert text_retry_resp.status_code == 201
+        assert text_retry_resp.json()["id"] == text_direct_id
+        async with env.sessions() as db:
+            text_direct_run = await db.get(AgentRun, text_direct_id)
+            assert text_direct_run is not None
+            assert text_direct_run.agent_id == sp1_id
+            assert list(text_direct_run.mentioned_agent_ids or ()) == []
+
+        text_multi_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "@文本法务专员 @财务分析专员 联合复核", "mentioned_agent_ids": []},
+        )
+        assert text_multi_resp.status_code == 201
+        async with env.sessions() as db:
+            text_multi_run = await db.get(AgentRun, text_multi_resp.json()["id"])
+            assert text_multi_run is not None
+            assert text_multi_run.agent_id == leader_id
+            assert list(text_multi_run.mentioned_agent_ids or ()) == [sp1_id, sp2_id]
+
+        email_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "请抄送 user@文本法务专员.com", "mentioned_agent_ids": []},
+        )
+        assert email_resp.status_code == 201
+        async with env.sessions() as db:
+            email_run = await db.get(AgentRun, email_resp.json()["id"])
+            assert email_run is not None
+            assert email_run.agent_id == leader_id
+            assert list(email_run.mentioned_agent_ids or ()) == []
+
 
 @pytest.mark.anyio
 async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> None:

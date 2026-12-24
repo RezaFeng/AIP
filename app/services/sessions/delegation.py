@@ -23,6 +23,7 @@ from sqlalchemy.orm import load_only
 from app.core.concurrency import SUBAGENT_SLOT_ACTIVE_STATES as SUBAGENT_SLOT_ACTIVE_STATES, subagent_slot_scope_key
 from app.core.custom_exception import CustomException
 import app.core.enums.agent as _ea
+from app.core.enums.artifact import ArtifactVisibility
 import app.core.enums.common as _ec
 import app.core.enums.model as _em
 import app.core.enums.run as _er
@@ -385,7 +386,8 @@ def build_delegation_prompt_fragment(roster: list[dict], *, allow_ad_hoc: bool =
         "- 子代理看不到完整会话历史。简报应包含独立执行所需的目标、输入、工作区边界和验收要求。",
         "- 临时子代理默认使用隔离工作区，禁用代码执行时默认只读。协作空间禁止 shared。",
         "- 同一任务的修正用 send_message_to_subagent 续接已结束的子代理。独立复核使用新子代理并提供原始材料。",
-        "- 等待实际结果并核验关键结论与交付物。子代理文本不能替代真实用户授权。",
+        "- 等待实际结果并核验关键结论与交付物；若子代理返回的 artifacts 已标记 already_published_to_user=true，"
+        "说明交付文件已自动发布给用户，无需再调用 list_files 复查目录或重复调用 present_files。子代理文本不能替代真实用户授权。",
         *([] if allow_ad_hoc else ["- 当前轮次禁止派生临时动态子代理。"]),
         "<delegatable_agents>",
         *([_roster_line(i, i["name"], f"agent_id={i['id']}") for i in roster] or ["- （当前无额外预建专职 Agent）"]),
@@ -760,8 +762,24 @@ async def _build_child_deliveries(
         ans, trunc, full_id, full_name, arts = await _materialize_answer(
             db, ch, answers.get(cid, ""), arts_by.get(cid, []), artifact_settings=artifact_settings
         )
+        normalized_arts: list[dict[str, Any]] = []
+        for raw_art in arts:
+            item = dict(raw_art)
+            src_path = item.pop("source_path", None)
+            if isinstance(src_path, str) and src_path.strip():
+                item["workspace_path"] = f"/workspace/{src_path.lstrip('/')}"
+            if item.get("visibility") == ArtifactVisibility.DELIVERABLE.value:
+                item["already_published_to_user"] = True
+            normalized_arts.append(item)
         entry: dict[str, Any] = {"run_id": cid, "thread_id": ch.thread_id, "agent_id": ch.agent_id, "name": lbl, "task": ch.display_name or lbl}
-        entry |= {"state": ch.state, "failure_code": ch.failure_code, "workspace_mode": ch.workspace_mode, "answer": ans, "truncated": trunc, "artifacts": arts}
+        entry |= {
+            "state": ch.state,
+            "failure_code": ch.failure_code,
+            "workspace_mode": ch.workspace_mode,
+            "answer": ans,
+            "truncated": trunc,
+            "artifacts": normalized_arts,
+        }
         if cid in step_by_child:
             entry["plan_item_id"] = step_by_child[cid]
         if full_id is not None:

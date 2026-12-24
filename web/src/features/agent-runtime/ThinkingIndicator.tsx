@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
-import { serverTimeToLocalMs } from '@/api/client';
 import { LoadingDots } from '@/components/LoadingDots';
 import { splitDuration } from '@/utils/format';
+import type { ElapsedAnchor } from './reply';
 
-/** 实时递增耗时展示：纯文本 tabular-nums 按秒刷新，避免数字弹簧动画在低配与云桌面环境空转 CPU。 */
-export function LiveElapsed({ startedAt }: { startedAt: number | undefined }) {
-  const totalSeconds = useElapsedSeconds(startedAt, true);
+/** 实时递增耗时展示：纯文本 tabular-nums 按秒基于单调时钟锚点刷新，免疫客户端时钟偏差。 */
+export function LiveElapsed({ anchor }: { anchor?: ElapsedAnchor }) {
+  const totalSeconds = useElapsedSeconds(anchor, true);
   const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
   let label: string;
   if (days > 0) {
@@ -20,26 +20,27 @@ export function LiveElapsed({ startedAt }: { startedAt: number | undefined }) {
   return <span className="tabular-nums">{label}</span>;
 }
 
-function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
-  const [mountedAt] = useState(() => Date.now());
-  const [now, setNow] = useState(mountedAt);
-  const start = startedAt !== undefined ? serverTimeToLocalMs(startedAt) : mountedAt;
+function useElapsedSeconds(anchor: ElapsedAnchor | undefined, running: boolean) {
+  const [mountedMono] = useState(() => performance.now());
+  const [nowMono, setNowMono] = useState(mountedMono);
   useEffect(() => {
     if (!running) return;
-    const tick = () => setNow(Date.now());
-    const timer = setInterval(tick, 1000);
+    const timer = setInterval(() => setNowMono(performance.now()), 1000);
     return () => clearInterval(timer);
   }, [running]);
-  return Math.max(0, Math.floor((now - start) / 1000));
+  const elapsedMs = anchor
+    ? Math.max(0, anchor.baseElapsedMs + Math.max(0, nowMono - anchor.anchorMonoMs))
+    : Math.max(0, nowMono - mountedMono);
+  return Math.floor(elapsedMs / 1000);
 }
 
-/** 等待首个事件时的占位（携带 startedAt 时同步实时计时）。 */
-export function ThinkingIndicator({ startedAt }: { startedAt?: number }) {
+/** 等待首个事件时的占位（携带 anchor 时同步单调时钟计时）。 */
+export function ThinkingIndicator({ anchor }: { anchor?: ElapsedAnchor }) {
   return (
     <span className="inline-flex items-center gap-2 text-sm" role="status">
       <span className="text-sm font-medium text-muted-foreground">正在思考</span>
       <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
-        <LiveElapsed startedAt={startedAt} />
+        <LiveElapsed anchor={anchor} />
         <LoadingDots />
       </span>
     </span>

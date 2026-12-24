@@ -241,6 +241,10 @@ class MemoryWireRequestEnricher:
                 "\n".join(parts)
                 for msg in reversed(messages)
                 if isinstance(msg, ModelRequest)
+                and not (
+                    isinstance(msg.metadata, Mapping)
+                    and (msg.metadata.get("has_untrusted_data") or msg.metadata.get("is_wire_context") or msg.metadata.get("is_inbox_event"))
+                )
                 and (
                     parts := [
                         *(p.content for p in msg.parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)),

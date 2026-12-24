@@ -12,7 +12,7 @@ import {
   type SessionRewindResult,
   type ThinkingMode,
 } from '@/api/chat';
-import { ApiError, localTimeToServerMs } from '@/api/client';
+import { ApiError } from '@/api/client';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -25,6 +25,7 @@ import type { QueuedDockItem } from '@/features/agent-runtime/QueuedMessagesDock
 import {
   answerOf,
   canRewindTurn,
+  createElapsedAnchor,
   emptyReply,
   fileRefOf,
   processSteps,
@@ -550,7 +551,7 @@ function ChatConversation({
         .map((e) => ({ id: e.id, name: e.name }));
       const directAgent =
         mentioned.length === 1 ? { agentId: mentioned[0].id, agentName: mentioned[0].name } : {};
-      const submittedAt = localTimeToServerMs(Date.now());
+      const elapsedAnchor = createElapsedAnchor(0);
       const optimisticTurn: Turn = {
         runId: draftRunId,
         question: {
@@ -560,7 +561,7 @@ function ChatConversation({
           mentionedAgents: mentioned,
           createTime: new Date().toISOString(),
         },
-        reply: { ...emptyReply(draftRunId), ...directAgent, startedAt: submittedAt },
+        reply: { ...emptyReply(draftRunId), ...directAgent, elapsedAnchor },
       };
 
       setPendingDraft({ session: null, title, turn: optimisticTurn });
@@ -572,7 +573,7 @@ function ChatConversation({
         });
         void trackRun(
           created.id,
-          { ...emptyReply(stream.runId), ...directAgent, startedAt: submittedAt },
+          { ...emptyReply(stream.runId), ...directAgent, elapsedAnchor },
           stream,
           {
             onFinish: () =>
@@ -711,6 +712,8 @@ function ChatConversation({
         Boolean(routeSessionId && !effectiveSession) ||
         liveSubmitting,
       modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
+      employees,
+      skills,
       mentionedAgentIds,
       skillIds: selectedSkillIds,
       thinkingMode: submittedThinkingMode,
@@ -725,6 +728,7 @@ function ChatConversation({
       draftSelectedModel,
       effectiveSession,
       effectiveSessionId,
+      employees,
       handleNewMessage,
       hiddenQueuedRunIds,
       history,
@@ -734,6 +738,7 @@ function ChatConversation({
       routeSessionId,
       running,
       selectedSkillIds,
+      skills,
       submittedThinkingMode,
       turns.isPending,
     ],

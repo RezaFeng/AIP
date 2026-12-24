@@ -11831,6 +11831,12 @@ export interface components {
              * @example null
              */
             elapsed_ms?: number | null;
+            /**
+             * Server Now
+             * @description 服务端序列化该运行快照时的当前时间（UTC），供前端基于单调时钟锚定已耗时
+             * @example 2026-12-16T12:00:15Z
+             */
+            server_now?: string | null;
         };
         /** RunQueuedUpdateIn */
         RunQueuedUpdateIn: {

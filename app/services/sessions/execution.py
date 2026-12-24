@@ -2,6 +2,7 @@
 """会话轮次提交与执行入口：幂等校验、@ 专职校验、附件预检与乐观 CAS 建 Run。"""
 
 from collections.abc import Mapping
+import re
 from typing import Any
 
 from sqlalchemy import select, update
@@ -49,12 +50,46 @@ def _conflict(detail: str, data: dict[str, Any] | None = None) -> CustomExceptio
     return CustomException(status_code=409, custom_code=10005, detail=detail, data=data)
 
 
+async def _resolve_text_mentioned_agent_ids(
+    db: AsyncSession,
+    input_text: str,
+    *,
+    owner_id: int,
+    lead_agent_id: int | None,
+) -> list[int]:
+    if not input_text or "@" not in input_text:
+        return []
+    page = await _ag.list_owned_agents(db, owner_id, 1, 200, enabled=True, scope="usable")
+    candidates = [
+        item for item in page.items if item.enabled and not item.is_system_default and (lead_agent_id is None or item.id != lead_agent_id) and item.name.strip()
+    ]
+    if not candidates:
+        return []
+    # 最长名称优先，避免短前缀智能体名抢占长名匹配
+    candidates.sort(key=lambda a: (-len(a.name), a.id))
+    by_name: dict[str, int] = {}
+    for item in candidates:
+        by_name.setdefault(item.name, int(item.id))
+    pattern = re.compile(r"(?:^|(?<![a-zA-Z0-9._-]))@(" + "|".join(re.escape(name) for name in by_name) + r")")
+    resolved: list[int] = []
+    for match in pattern.finditer(input_text):
+        aid = by_name[match.group(1)]
+        if aid not in resolved:
+            resolved.append(aid)
+            if len(resolved) >= 8:
+                break
+    return resolved
+
+
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
     incoming_intent = body.canonical_task_intent()
 
     async def _is_equivalent(run: AgentRun) -> bool:
         msg, refs = await load_run_user_message_and_attachments(db, run.id)
-        is_direct = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
+        expected_mentions = list(body.mentioned_agent_ids)
+        if not expected_mentions and "@" in body.input_text:
+            expected_mentions = await _resolve_text_mentioned_agent_ids(db, body.input_text, owner_id=owner_id, lead_agent_id=None)
+        is_direct = len(expected_mentions) == 1 and run.agent_id == expected_mentions[0] and not run.mentioned_agent_ids
         seq1 = await db.scalar(select(AgentRunEvent.details).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == 1, AgentRunEvent.is_deleted == 0))
         has_intent = isinstance(seq1, Mapping) and "submitted_task_intent" in seq1
         intent_ok = (
@@ -67,7 +102,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
             and msg.content == body.input_text
             and run.require_mcp_approval == body.require_mcp_approval
             and (body.thinking_mode is None or run.agent_thinking_mode == body.thinking_mode.value)
-            and (is_direct or [int(x) for x in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
+            and (is_direct or [int(x) for x in (run.mentioned_agent_ids or ())] == expected_mentions)
             and intent_ok
             and [r.artifact_id for r in refs] == body.artifact_ids
             and {r.artifact_id for r in refs if r.included_in_context} == set(body.context_artifact_ids)
@@ -205,16 +240,21 @@ async def create_session_run(
         raise _svc.session_model_conflict(SessionModelReason.SELECTION, "会话模型已变化，请刷新后重试", version=session.version)
     model = await _svc.validate_session_model(db, agent, model_id, run_settings=active_run)
 
-    is_direct = bool(agent.is_system_default) and len(body.mentioned_agent_ids) == 1
-    run_agent, run_model, run_ws, run_mentions = agent, model, AgentWorkspaceMode.SHARED.value, list(body.mentioned_agent_ids)
+    effective_mentions = (
+        list(body.mentioned_agent_ids)
+        if body.mentioned_agent_ids
+        else (await _resolve_text_mentioned_agent_ids(db, body.input_text, owner_id=owner_id, lead_agent_id=agent.id) if agent.is_system_default else [])
+    )
+    is_direct = bool(agent.is_system_default) and len(effective_mentions) == 1
+    run_agent, run_model, run_ws, run_mentions = agent, model, AgentWorkspaceMode.SHARED.value, list(effective_mentions)
     if is_direct:
         tm_ovr = body.thinking_mode.value if body.thinking_mode is not None else None
         run_agent, run_model, run_ws = await _resolve_direct_mentioned_specialist(
-            db, body.mentioned_agent_ids[0], owner_id=owner_id, lead_agent_id=agent.id, fallback_model=model, thinking_mode_override=tm_ovr
+            db, effective_mentions[0], owner_id=owner_id, lead_agent_id=agent.id, fallback_model=model, thinking_mode_override=tm_ovr
         )
         run_mentions = []
     else:
-        await _validate_mentioned_agents(db, body.mentioned_agent_ids, owner_id=owner_id, lead_agent_id=agent.id, session_model=model)
+        await _validate_mentioned_agents(db, effective_mentions, owner_id=owner_id, lead_agent_id=agent.id, session_model=model)
 
     supports_vision = ModelCapability.VISION in effective_capabilities(run_model)
     try:

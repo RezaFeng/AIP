@@ -762,3 +762,47 @@ async def test_delegate_to_specialist_without_default_model_inherits_parent_mode
         assert done.state == RunState.COMPLETED
         children2 = (await client.get(f"/api/v2/runs/{run2_id}/children", headers=headers)).json()
         assert children2 == []
+
+
+@pytest.mark.anyio
+async def test_child_deliveries_mark_already_published_and_prompt_contract(tmp_path: Path) -> None:
+    """子代理已发布 deliverable 在回传时标记 already_published_to_user 与 workspace_path，且委派提示明确免复查。"""
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
+    from app.models.artifact import Artifact
+    from app.services.sessions.delegation import _build_child_deliveries, build_delegation_prompt_fragment
+
+    prompt_frag = build_delegation_prompt_fragment([{"id": 1, "name": "研判专员", "description": "分析", "delegation_card": {}}])
+    assert "already_published_to_user=true" in prompt_frag
+    assert "list_files" in prompt_frag
+    assert "present_files" in prompt_frag
+
+    async with v2_test_env(tmp_path, db_name="delegation-art-contract.db", seed_default_model=True, seed_default_agent=True) as env:
+        async with env.sessions.begin() as db:
+            child = AgentRun(id="child-art-1", owner_id=1, thread_id="t-child-1", state=RunState.COMPLETED, workspace_mode="shared")
+            db.add(child)
+            db.add(
+                Artifact(
+                    id="art-child-1",
+                    owner_id=1,
+                    run_id=child.id,
+                    source=ArtifactOrigin.GENERATED.value,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    state=ArtifactState.READY.value,
+                    filename="report.xlsx",
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    byte_size=2048,
+                    sha256="b" * 64,
+                    storage_key="generated/report.xlsx",
+                    source_path="output/report.xlsx",
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            await db.flush()
+            deliveries = await _build_child_deliveries(db, [child.id], {child.id: child})
+        assert len(deliveries) == 1
+        arts = deliveries[0]["artifacts"]
+        assert len(arts) == 1
+        assert arts[0]["already_published_to_user"] is True
+        assert arts[0]["workspace_path"] == "/workspace/output/report.xlsx"
+        assert "source_path" not in arts[0]

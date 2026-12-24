@@ -17,6 +17,7 @@ import {
   isSystemWaitInterruptEvent,
   isTerminalFrame,
   parseIsoMs,
+  readElapsedMs,
   type Reply,
 } from './reply';
 import { isHumanInterrupt, isSystemWaitInterrupt } from './subagentStatus';
@@ -111,18 +112,18 @@ export function createRafBatcher<T>(
 export function mergeRunMeta(reply: Reply, run: RunSummary, fallbackStartedAt?: number): Reply {
   const next = applyRunState(reply, run);
   const createdMs = parseIsoMs(run.created_at);
-  const startedAt = next.startedAt ?? parseIsoMs(run.started_at) ?? createdMs ?? fallbackStartedAt;
+  const startedAt = parseIsoMs(run.started_at) ?? next.startedAt ?? createdMs ?? fallbackStartedAt;
   const finishedMs = terminalStates.has(run.state)
     ? (parseIsoMs(run.finished_at) ?? parseIsoMs(run.updated_at))
     : undefined;
   const originMs = startedAt ?? createdMs;
   const elapsedMs =
-    next.elapsedMs ??
     run.elapsed_ms ??
     (originMs !== undefined && finishedMs !== undefined && finishedMs >= originMs
       ? finishedMs - originMs
-      : undefined);
-  return { ...next, startedAt, elapsedMs };
+      : undefined) ??
+    next.elapsedMs;
+  return { ...next, startedAt, elapsedAnchor: next.elapsedAnchor, elapsedMs };
 }
 
 /** 拉取服务端权威运行状态，按需补齐挂起的人工中断与子代理状态。 */
@@ -177,9 +178,13 @@ export function foldRunEvent(
       next = { ...next, startedAt: fallbackStartedAt };
     }
     const terminal = isTerminalFrame(event.frame);
-    if (terminal && next.elapsedMs === undefined && next.startedAt !== undefined) {
-      const endTs = event.frame.event.timestamp ?? Date.now();
-      next = { ...next, elapsedMs: Math.max(0, endTs - next.startedAt) };
+    if (terminal && next.elapsedMs === undefined) {
+      const fallbackElapsed =
+        readElapsedMs(next.elapsedAnchor) ??
+        (event.frame.event.timestamp !== undefined && next.startedAt !== undefined
+          ? Math.max(0, event.frame.event.timestamp - next.startedAt)
+          : undefined);
+      if (fallbackElapsed !== undefined) next = { ...next, elapsedMs: fallbackElapsed };
     }
     const nonSystemInterrupt =
       event.frame.event.type === EventType.RUN_FINISHED &&
@@ -195,8 +200,9 @@ export function foldRunEvent(
   if (event.kind === 'run-state') {
     let next = mergeRunMeta(reply, event.run, fallbackStartedAt);
     const terminal = terminalStates.has(event.run.state);
-    if (terminal && next.elapsedMs === undefined && next.startedAt !== undefined) {
-      next = { ...next, elapsedMs: Math.max(0, Date.now() - next.startedAt) };
+    if (terminal && next.elapsedMs === undefined) {
+      const fallbackElapsed = readElapsedMs(next.elapsedAnchor);
+      if (fallbackElapsed !== undefined) next = { ...next, elapsedMs: fallbackElapsed };
     }
     const nonSystemInterrupt =
       event.run.state === 'interrupted' &&

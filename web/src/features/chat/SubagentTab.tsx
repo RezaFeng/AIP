@@ -21,7 +21,6 @@ import {
   type SubagentThreadTurn,
   type TaskListSnapshot,
 } from '@/api/chat';
-import { localTimeToServerMs } from '@/api/client';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
 import { Alert, AlertTitle } from '@/components/ui/alert';
@@ -53,6 +52,7 @@ import {
 import {
   answerOf,
   approvalFromInterrupt,
+  createElapsedAnchor,
   emptyReply,
   fileRefOf,
   replyFromTurnFrames,
@@ -139,6 +139,7 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
       subagents: [],
       taskList: sub.taskList,
       startedAt: sub.startedAt,
+      elapsedAnchor: sub.elapsedAnchor,
       elapsedMs: sub.elapsedMs,
       cursor: sub.cursor ?? 0,
     };
@@ -162,6 +163,7 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
     subagents: [],
     taskList: sub.taskList,
     startedAt: sub.startedAt,
+    elapsedAnchor: sub.elapsedAnchor,
     elapsedMs: sub.elapsedMs,
     cursor: sub.cursor ?? 0,
   };
@@ -491,9 +493,7 @@ export function SubagentTab({
           },
           reply: {
             ...emptyReply(optimisticTurn.runId),
-            startedAt: Number.isFinite(Date.parse(optimisticTurn.createdAt))
-              ? localTimeToServerMs(Date.parse(optimisticTurn.createdAt))
-              : undefined,
+            elapsedAnchor: createElapsedAnchor(0),
           },
         },
       ];

@@ -180,7 +180,7 @@ export const AssistantTurnMessage = memo(function AssistantTurnMessage() {
           {({ part }) => {
             if (part.type === 'text') {
               if (part.status?.type === 'running' && part.text === '') {
-                return <ThinkingIndicator startedAt={reply?.startedAt} />;
+                return <ThinkingIndicator anchor={reply?.elapsedAnchor} />;
               }
               return <ChatMarkdownText />;
             }

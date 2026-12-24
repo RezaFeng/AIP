@@ -9,8 +9,8 @@ import {
   type MentionedAgent,
   type RunState,
 } from '@/api/chat';
-import { ApiError, localTimeToServerMs } from '@/api/client';
-import { emptyReply } from '@/features/agent-runtime/reply';
+import { ApiError } from '@/api/client';
+import { createElapsedAnchor, emptyReply } from '@/features/agent-runtime/reply';
 import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import {
   resolveInterrupt,
@@ -116,7 +116,7 @@ export function useLiveRun(
           return;
         }
 
-        const submittedAt = localTimeToServerMs(Date.now());
+        const elapsedAnchor = createElapsedAnchor(0);
         let stream;
         try {
           stream = await submitMessage(sessionId, input, {
@@ -136,12 +136,11 @@ export function useLiveRun(
           content: input.text,
           attachments,
           mentionedAgents,
-          startedAt: submittedAt,
           ...directAgent,
         });
         void trackRun(
           sessionId,
-          { ...emptyReply(stream.runId), ...directAgent, startedAt: submittedAt },
+          { ...emptyReply(stream.runId), ...directAgent, elapsedAnchor },
           stream,
           {
             onFinish: finish,
