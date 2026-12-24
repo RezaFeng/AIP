@@ -1,4 +1,4 @@
-import { ifMatch, request, type Page } from './client';
+import { ifMatch, request, requestAllPages, type Page } from './client';
 import type { Model } from './models';
 import type { components } from './schema.generated';
 
@@ -20,12 +20,24 @@ export type AvailableModel = Model;
 
 export const agentApi = {
   listMine: () =>
-    request<Page<Agent>>('/agents?scope=mine&page=1&page_size=100').then((p) => p.items),
+    requestAllPages(
+      (page, pageSize) =>
+        request<Page<Agent>>(`/agents?scope=mine&page=${page}&page_size=${pageSize}`),
+      { getKey: (a) => a.id },
+    ),
   listPublic: () =>
-    request<Page<Agent>>('/agents?scope=public&page=1&page_size=100').then((p) => p.items),
+    requestAllPages(
+      (page, pageSize) =>
+        request<Page<Agent>>(`/agents?scope=public&page=${page}&page_size=${pageSize}`),
+      { getKey: (a) => a.id },
+    ),
   listUsable: () =>
-    request<Page<Agent>>('/agents?scope=usable&enabled=true&page=1&page_size=100').then(
-      (p) => p.items,
+    requestAllPages(
+      (page, pageSize) =>
+        request<Page<Agent>>(
+          `/agents?scope=usable&enabled=true&page=${page}&page_size=${pageSize}`,
+        ),
+      { getKey: (a) => a.id },
     ),
   get: (id: number) => request<Agent>(`/agents/${id}`),
   create: (draft: AgentCreateInput) => request<Agent>('/agents', { method: 'POST', json: draft }),

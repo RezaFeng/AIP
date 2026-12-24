@@ -149,7 +149,7 @@ def _skill_out(
     st, owner_scope = gov.AssetPublishStatus, gov.AssetOwnerScope.PLATFORM if s.tenant_id is None else gov.AssetOwnerScope.TENANT
     status = st.PENDING_APPROVAL if pending is not None else st.DRAFT if pub_ver is None else st.PUBLISHED_WITH_DRAFT if has_unpub else st.PUBLISHED
     desc = ver.description if (readonly and ver is not None and ver.description) else s.description
-    out: dict[str, Any] = {"id": s.id, "owner_id": s.owner_id, "name": s.name, "description": desc, "category": s.category}
+    out: dict[str, Any] = {"id": s.id, "owner_id": s.owner_id, "name": s.name, "display_name": s.display_name, "description": desc, "category": s.category}
     out |= {"visibility": scope[0], "share_scope": scope[1], "enabled": s.enabled, "owner_scope": owner_scope.value, "publish_status": status.value}
     out |= {"published_version": pub_ver, "has_unpublished_changes": has_unpub, "pending_ticket_id": pending, "can_edit": can_edit}
     out |= {"can_publish": can_edit or can_grant, "can_grant": can_grant, "current_version": ver.version if ver is not None else s.current_version}
@@ -257,6 +257,7 @@ async def import_skill_zip(
     owner_id: int,
     raw_zip: bytes,
     *,
+    display_name: str | None = None,
     category: str | None = None,
     scope: _Scope = gov.AssetOwnerScope.TENANT,
     enabled: bool = True,
@@ -268,7 +269,10 @@ async def import_skill_zip(
     if await db.scalar(select(Skill.id).where(dup, Skill.owner_id == owner_id, Skill.name == fm.name, Skill.is_deleted == 0).limit(1)):
         raise _err(409, "已存在同名 Skill，如需更新请上传新版本", code=10005)
     cat = category.strip() if isinstance(category, str) and category.strip() else None
-    skill = Skill(tenant_id=None if is_platform else tid, owner_id=owner_id, name=fm.name, description=fm.description, category=cat, enabled=enabled)
+    disp = (display_name.strip()[:128] if isinstance(display_name, str) and display_name.strip() else None) or fm.display_name
+    skill = Skill(
+        tenant_id=None if is_platform else tid, owner_id=owner_id, name=fm.name, display_name=disp, description=fm.description, category=cat, enabled=enabled
+    )
     skill.current_version, skill.published_version, skill.status, skill.is_deleted = 1, None, 1, 0
     ver = await _stage_and_commit(db, owner_id, tid, skill, 1, parsed, settings=artifact_settings, is_new=True)
     return skill, ver, parsed.warnings
@@ -279,6 +283,7 @@ async def import_skill_zip_batch(
     owner_id: int,
     files: Sequence[UploadFile],
     *,
+    display_name: str | None = None,
     category: str | None = None,
     scope: _Scope = gov.AssetOwnerScope.TENANT,
     enabled: bool = True,
@@ -295,7 +300,15 @@ async def import_skill_zip_batch(
             clean, raw_zip, closed = (upload.filename or "").strip() or f"skill-{idx}.zip", await _read_upload(upload), idx
             try:
                 skill, ver, warnings = await import_skill_zip(
-                    db, owner_id, raw_zip, category=category, scope=scope, enabled=enabled, artifact_settings=artifact_settings, actor=actor
+                    db,
+                    owner_id,
+                    raw_zip,
+                    display_name=display_name,
+                    category=category,
+                    scope=scope,
+                    enabled=enabled,
+                    artifact_settings=artifact_settings,
+                    actor=actor,
                 )
                 items.append(_skill_out(skill, ver, readonly=False, warnings=warnings, actor=actor))
             except CustomException as exc:
@@ -399,6 +412,8 @@ async def update_skill_metadata(
     db: AsyncSession, skill_id: int, owner_id: int, body: SkillUpdateIn, *, expected_version: int | None = None, actor: _Actor = None
 ) -> dict[str, Any]:
     skill = await _get_owned(db, skill_id, owner_id, lock=True, expected_version=expected_version, actor=actor)
+    if "display_name" in body.model_fields_set:
+        skill.display_name = body.display_name
     if "category" in body.model_fields_set:
         skill.category = body.category
     if "enabled" in body.model_fields_set and body.enabled is None:
@@ -499,7 +514,13 @@ async def list_visible_skills_page(
     actor: _Actor = None,
 ) -> dict[str, Any]:
     ctx = await resolve_skill_principal_ctx(db, actor_id, actor=actor)
-    cols = (Skill.name.label("name"), Skill.description.label("skill_description"), Skill.category.label("category"), Skill.enabled.label("enabled"))
+    cols = (
+        Skill.name.label("name"),
+        Skill.display_name.label("display_name"),
+        Skill.description.label("skill_description"),
+        Skill.category.label("category"),
+        Skill.enabled.label("enabled"),
+    )
     base_stmt, non_owner = _skill_eff_select(db, ctx, owner_ids=(actor_id,), cols=cols)
     base = base_stmt.where(Skill.is_deleted == 0, Skill.current_version >= 1, or_(Skill.owner_id == actor_id, non_owner)).subquery()
     eff_row, conds = aliased(SkillVersion), [base.c.eff_ver.is_not(None), *([base.c.category == category.strip()] if category and category.strip() else [])]
@@ -508,7 +529,12 @@ async def list_visible_skills_page(
     if visibility is not None:
         conds.append(grant_svc.public_visibility_filter(gov.ResourceType.SKILL, base.c.id, is_public=(str(visibility) == Visibility.PUBLIC.value)))
     if tokens := list(dict.fromkeys(tok for tok in _QUERY_SPLIT_RE.split((query or "").strip().lower()) if tok))[:8]:
-        qcols = (func.coalesce(base.c.name, ""), func.coalesce(eff_row.description, base.c.skill_description, ""), func.coalesce(base.c.category, ""))
+        qcols = (
+            func.coalesce(base.c.name, ""),
+            func.coalesce(base.c.display_name, ""),
+            func.coalesce(eff_row.description, base.c.skill_description, ""),
+            func.coalesce(base.c.category, ""),
+        )
         conds.append(or_(*[or_(*[func.lower(col).contains(tok, autoescape=True) for col in qcols]) for tok in tokens]))
     joined = base.outerjoin(eff_row, and_(eff_row.skill_id == base.c.id, eff_row.version == base.c.eff_ver))
     total, offset = int(await db.scalar(select(func.count(base.c.id)).select_from(joined).where(*conds)) or 0), max(0, (page - 1) * page_size)

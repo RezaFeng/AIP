@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
 import type { AgentConnection, AvailableModel, ThinkingMode } from '@/api/agents';
-import type { ApprovalMode } from '@/api/extensions';
+import { skillDisplayName, type ApprovalMode } from '@/api/extensions';
 import type { AssetOwnerScope } from '@/api/governance';
 import { FieldLabel } from '@/components/FieldLabel';
 import {
@@ -303,10 +303,15 @@ export function SkillSelectField({
   searchPlaceholder = '搜索技能名称或描述…',
 }: SkillSelectFieldProps) {
   const { mySkills, sharedSkills } = selectable;
+  const mapSkillOption = (s: Selectable['mySkills'][number]) => {
+    const customId = s.display_name?.trim() && s.display_name.trim() !== s.name ? s.name : '';
+    const desc = [customId, s.description].filter(Boolean).join(' · ');
+    return { value: s.id, label: skillDisplayName(s), description: desc };
+  };
   const skillGroups = byOwner(
     '我的技能',
-    mySkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
-    sharedSkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
+    mySkills.map(mapSkillOption),
+    sharedSkills.map(mapSkillOption),
   );
   if (extraOptions && extraOptions.length > 0) {
     skillGroups.push({ label: '其他已挂载技能', options: extraOptions });

@@ -13,6 +13,7 @@ import {
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { agentApi } from '@/api/agents';
+import { skillDisplayName } from '@/api/extensions';
 import {
   spaceApi,
   type Space,
@@ -106,6 +107,7 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
     return {
       id,
       name: found?.name || `技能 #${id}`,
+      display_name: found?.display_name ?? null,
       description: found?.description || '',
     };
   });
@@ -365,21 +367,34 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
             <CollapsibleContent>
               {boundSkills.length > 0 ? (
                 <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto rounded-xl border border-border bg-[var(--nw-surface-muted)] p-2">
-                  {boundSkills.map((skill) => (
-                    <div
-                      key={skill.id}
-                      className="flex flex-col gap-0.5 rounded-lg bg-card px-3 py-2"
-                    >
-                      <span className="truncate text-xs font-medium text-foreground">
-                        {skill.name}
-                      </span>
-                      {skill.description && (
-                        <span className="truncate text-[11px] text-muted-foreground">
-                          {skill.description}
-                        </span>
-                      )}
-                    </div>
-                  ))}
+                  {boundSkills.map((skill) => {
+                    const label = skillDisplayName(skill);
+                    const hasCustom =
+                      Boolean(skill.display_name?.trim()) &&
+                      skill.display_name?.trim() !== skill.name;
+                    return (
+                      <div
+                        key={skill.id}
+                        className="flex flex-col gap-0.5 rounded-lg bg-card px-3 py-2"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                            {label}
+                          </span>
+                          {hasCustom && (
+                            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                              {skill.name}
+                            </span>
+                          )}
+                        </div>
+                        {skill.description && (
+                          <span className="truncate text-[11px] text-muted-foreground">
+                            {skill.description}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="rounded-xl border border-border bg-[var(--nw-surface-muted)] px-3 py-2.5 text-xs text-muted-foreground">

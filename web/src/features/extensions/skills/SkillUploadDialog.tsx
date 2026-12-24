@@ -4,6 +4,7 @@ import { useRef, useState, type DragEvent } from 'react';
 import { toast } from 'sonner';
 import {
   SKILL_MAX_IMPORT_FILES,
+  skillDisplayName,
   type SkillBatchImportResult,
   type SkillSummary,
 } from '@/api/extensions';
@@ -174,7 +175,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
       return;
     }
     void confirmDialog({
-      title: `为技能“${skill.name}”上传新版本？`,
+      title: `为技能“${skillDisplayName(skill)}”上传新版本？`,
       description:
         '上传后将生成新版本：您本人关联的 AI员工会自动跟随最新有效版本；如已共享给他人，可在「发布与共享」中发布更新同步生效。',
       confirmText: '确认上传',
@@ -189,7 +190,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{skill ? `上传新版本 · ${skill.name}` : '导入技能'}</DialogTitle>
+        <DialogTitle>{skill ? `上传新版本 · ${skillDisplayName(skill)}` : '导入技能'}</DialogTitle>
         <DialogDescription className="sr-only">
           {isVersionUpload
             ? '选择包含 SKILL.md 的 ZIP 压缩包上传新版本'

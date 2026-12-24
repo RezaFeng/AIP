@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { agentApi } from '@/api/agents';
 import { sessionApi } from '@/api/chat';
-import { connectionApi, skillApi, type McpConnection } from '@/api/extensions';
+import { connectionApi, mcpToolDisplayName, skillApi, type McpConnection } from '@/api/extensions';
 import { builtinCallLabel } from '@/utils/toolLabels';
 
 /** 跨对话、协作群、项目与拓展模块共用的目录查询键。 */
@@ -98,15 +98,21 @@ export function createCallLabelResolver(
     {
       name: string;
       prefix: string;
-      tools: { remoteName: string; sanitized: string; isHashed: boolean }[];
+      tools: { remoteName: string; displayLabel: string; sanitized: string; isHashed: boolean }[];
     }
   >();
 
   for (const conn of connections) {
     const prefix = `mcp_${conn.id}_`;
-    const indexedTools: { remoteName: string; sanitized: string; isHashed: boolean }[] = [];
+    const indexedTools: {
+      remoteName: string;
+      displayLabel: string;
+      sanitized: string;
+      isHashed: boolean;
+    }[] = [];
     for (const tool of conn.tools ?? []) {
-      const label = `${conn.name} · ${tool.remote_name}`;
+      const displayLabel = mcpToolDisplayName(tool);
+      const label = `${conn.name} · ${displayLabel}`;
       const sanitized = sanitizeRemoteToolName(tool.remote_name);
       const candidate = `${prefix}${sanitized}`;
       const isHashed = sanitized !== tool.remote_name || candidate.length > 64;
@@ -118,7 +124,7 @@ export function createCallLabelResolver(
       if (!isHashed || !exactMcpNames.has(candidate)) {
         exactMcpNames.set(candidate, label);
       }
-      indexedTools.push({ remoteName: tool.remote_name, sanitized, isHashed });
+      indexedTools.push({ remoteName: tool.remote_name, displayLabel, sanitized, isHashed });
     }
     connIndex.set(conn.id, { name: conn.name, prefix, tools: indexedTools });
   }
@@ -145,13 +151,13 @@ export function createCallLabelResolver(
           (tool) => tool.isHashed && tool.sanitized.slice(0, maxBody) === body,
         );
         if (hashedCandidate) {
-          return `${conn.name} · ${hashedCandidate.remoteName}`;
+          return `${conn.name} · ${hashedCandidate.displayLabel}`;
         }
         const fallbackCandidate = conn.tools.find(
           (tool) => tool.sanitized.slice(0, maxBody) === body,
         );
         if (fallbackCandidate) {
-          return `${conn.name} · ${fallbackCandidate.remoteName}`;
+          return `${conn.name} · ${fallbackCandidate.displayLabel}`;
         }
       }
 

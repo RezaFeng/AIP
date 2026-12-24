@@ -63,6 +63,9 @@ class McpConnectionTool(CustomBaseModel):
     tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享 MCP 连接工具")
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属 MCP 连接 ID")
     remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
+    display_name: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="MCP 工具用户自定义显示名称（可含中英文）；空值时回退远端标题或 remote_name"
+    )
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="工具功能描述")
     input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="工具入参 JSON Schema")
     input_schema_hash: Mapped[str] = mapped_column(

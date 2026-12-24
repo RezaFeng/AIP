@@ -63,6 +63,7 @@ async def import_skill_route(
     response: Response,
     db: _Db,
     files: list[UploadFile] = File(description=f"1 至 {sr.MAX_IMPORT_FILES} 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）"),
+    display_name: str | None = Form(default=None, max_length=128, description="可选自定义显示名称（单包导入时优先于 SKILL.md）"),
     category: str | None = Form(default=None, max_length=64, description="可选分组名称"),
     scope: AssetOwnerScope = Form(default=AssetOwnerScope.TENANT, description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）"),
     enabled: str | None = Form(default=None, description="发布后是否立即启用（true/false，默认 true）"),
@@ -75,7 +76,15 @@ async def import_skill_route(
             await upload.close()
         raise
     data = await sr.import_skill_zip_batch(
-        db, actor.user_id, files, category=category, scope=scope, enabled=enabled_flag, artifact_settings=get_config().to_artifact_settings(), actor=actor
+        db,
+        actor.user_id,
+        files,
+        display_name=display_name,
+        category=category,
+        scope=scope,
+        enabled=enabled_flag,
+        artifact_settings=get_config().to_artifact_settings(),
+        actor=actor,
     )
     out = SkillBatchImportOut.model_validate(data)
     response.status_code = 201 if out.items else 200

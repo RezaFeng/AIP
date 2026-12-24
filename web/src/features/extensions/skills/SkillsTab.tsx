@@ -1,7 +1,7 @@
 import { ChevronDown, MessageSquarePlus, Plus, Upload } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { SkillSummary } from '@/api/extensions';
+import { skillDisplayName, type SkillSummary } from '@/api/extensions';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import {
@@ -30,7 +30,7 @@ function toPublishableSkill(skill: SkillSummary): PublishableAsset {
   return {
     resourceType: 'skill',
     id: skill.id,
-    name: skill.name,
+    name: skillDisplayName(skill),
     version: skill.version,
     ownerScope: skill.owner_scope,
     publishStatus: skill.publish_status,
@@ -67,7 +67,7 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
   const visible = skills.filter(
     (s) =>
       (scope === 'mine') === (s.readonly === undefined ? s.owner_id === me?.id : !s.readonly) &&
-      matchesKeyword(keyword, s.name, s.description),
+      matchesKeyword(keyword, s.display_name ?? '', s.name, s.description),
   );
 
   return (

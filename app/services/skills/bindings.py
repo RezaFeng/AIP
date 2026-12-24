@@ -266,7 +266,9 @@ async def list_authorized_agent_skill_summaries(
     out: dict[int, list[str]] = {}
     for aid, s in rows:
         if eff_map.get(s.id) is not None and len(bucket := out.setdefault(aid, [])) < limit_per_agent:
-            bucket.append(f"{s.name}: {(s.description or '')[:100]}")
+            disp = (s.display_name or "").strip()
+            label = f"{disp} ({s.name})" if disp and disp != s.name else s.name
+            bucket.append(f"{label}: {(s.description or '')[:100]}")
     return out
 
 

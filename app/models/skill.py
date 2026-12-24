@@ -35,6 +35,7 @@ class Skill(CustomBaseModel):
     tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享 Skill")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="创建用户 ID")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="Skill 唯一名称")
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="Skill 用户自定义显示名称（可含中英文）；空值时回退 name")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, comment="Skill 简介")
     category: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="分组名称")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")

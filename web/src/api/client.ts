@@ -280,3 +280,42 @@ function send(path: string, { json, headers, ...init }: RequestOptions, token: s
     headers: merged,
   });
 }
+
+/** 自动翻页拉齐目录接口的全部条目（单页最多 100 条，带页数上限保护与可选按 key 去重）。 */
+export async function requestAllPages<T>(
+  fetchPage: (page: number, pageSize: number) => Promise<Page<T>>,
+  options: {
+    pageSize?: number;
+    maxPages?: number;
+    getKey?: (item: T) => string | number;
+  } = {},
+): Promise<T[]> {
+  const pageSize = options.pageSize ?? 100;
+  const maxPages = options.maxPages ?? 20;
+  const first = await fetchPage(1, pageSize);
+  const raw: T[] = [...first.items];
+  const totalPages = Math.min(maxPages, Math.ceil((first.total || raw.length) / pageSize));
+  if (totalPages > 1 && first.items.length >= pageSize) {
+    const pages: number[] = [];
+    for (let p = 2; p <= totalPages; p += 1) pages.push(p);
+    const CONCURRENCY = 4;
+    for (let i = 0; i < pages.length; i += CONCURRENCY) {
+      const chunk = pages.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(chunk.map((p) => fetchPage(p, pageSize)));
+      for (const pageData of results) {
+        raw.push(...pageData.items);
+      }
+    }
+  }
+  if (!options.getKey) return raw;
+  const seen = new Set<string | number>();
+  const unique: T[] = [];
+  for (const item of raw) {
+    const key = options.getKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item);
+    }
+  }
+  return unique;
+}

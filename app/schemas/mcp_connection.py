@@ -111,10 +111,31 @@ class McpConnectionSyncIn(BaseModel):
     dry_run: bool = Field(default=False, strict=True, description="是否仅探测远端工具清单而不写入目录", examples=[False])
 
 
+class McpConnectionToolUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(
+        default=None,
+        max_length=128,
+        description="工具自定义显示名称（支持中英文；传空字符串清除并回退远端标题或 remote_name）",
+        examples=["检索内部文档"],
+    )
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def normalize_display_name(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
 class McpConnectionToolOut(BaseModel):
     id: int | None = Field(default=None, description="已同步工具记录 ID（dry_run 探测时为空）", examples=[1, None])
     connection_id: int | None = Field(default=None, description="所属连接 ID", examples=[1, None])
     remote_name: str = Field(description="远端 MCP 工具名称", examples=["search_docs"])
+    display_name: str | None = Field(default=None, description="工具自定义显示名称；空值时回退远端标题或 remote_name", examples=["检索内部文档"])
     description: str = Field(default="", description="工具说明", examples=["检索内部文档"])
     input_schema: dict[str, Any] = Field(default_factory=dict, description="入参 JSON Schema", examples=[{"type": "object"}])
     output_schema: dict[str, Any] | None = Field(default=None, description="可选出参 JSON Schema", examples=[None])

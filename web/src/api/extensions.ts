@@ -1,4 +1,4 @@
-import { ifMatch, request, type Page } from './client';
+import { ifMatch, request, requestAllPages, type Page } from './client';
 import type { AssetOwnerScope } from './governance';
 import type { components } from './schema.generated';
 
@@ -26,9 +26,15 @@ export interface SkillBatchImportResult {
 
 /** 技能轻量更新设置（不生成新包版本；可见范围与共享改由统一治理发布接口管理）。 */
 export interface SkillSettings {
+  display_name?: string | null;
   enabled: boolean;
   category?: string | null;
   current_version?: number;
+}
+
+/** Skill 对外展示名称：优先自定义 display_name，留空时回退规范标识 name。 */
+export function skillDisplayName(skill: Pick<SkillSummary, 'name' | 'display_name'>): string {
+  return skill.display_name?.trim() || skill.name;
 }
 
 export type ToolEffect = 'read' | 'write';
@@ -54,6 +60,20 @@ export interface Callability {
 
 export type McpConnection = components['schemas']['McpConnectionOut'];
 export type McpConnectionTool = components['schemas']['McpConnectionToolOut'];
+export type McpConnectionToolUpdateInput = components['schemas']['McpConnectionToolUpdateIn'];
+
+/** MCP 工具对外展示名称：优先自定义 display_name，其次远端 annotations.title，最后回退 remote_name。 */
+export function mcpToolDisplayName(
+  tool: Pick<McpConnectionTool, 'remote_name' | 'display_name' | 'annotations'>,
+): string {
+  const custom = tool.display_name?.trim();
+  if (custom) return custom;
+  const remoteTitle =
+    tool.annotations && typeof tool.annotations.title === 'string'
+      ? tool.annotations.title.trim()
+      : '';
+  return remoteTitle || tool.remote_name;
+}
 export type McpConnectionCreateInput = components['schemas']['McpConnectionCreateIn'];
 export type McpConnectionUpdateInput = components['schemas']['McpConnectionUpdateIn'];
 export type McpSyncResult = components['schemas']['McpSyncResultOut'];
@@ -65,7 +85,11 @@ export type McpUserBindingUnbind = components['schemas']['McpUserBindingUnbindOu
 
 /** 技能统一使用 v2 不可变包仓库接口：导入即发布 v1，修改元数据直接局部更新。 */
 export const skillApi = {
-  list: () => request<Page<SkillSummary>>('/skills?page=1&page_size=100').then((p) => p.items),
+  list: () =>
+    requestAllPages(
+      (page, pageSize) => request<Page<SkillSummary>>(`/skills?page=${page}&page_size=${pageSize}`),
+      { getKey: (s) => s.id },
+    ),
   import: (
     files: File[],
     options: { scope?: AssetOwnerScope; enabled?: boolean; category?: string } = {},
@@ -100,9 +124,13 @@ export const skillApi = {
 /** 远端 MCP 连接管理（v2 内嵌工具目录，支持一键同步、If-Match 并发保护与调用者个人绑定）。 */
 export const connectionApi = {
   list: (scope: McpConnectionScope = 'all') =>
-    request<Page<McpConnection>>(
-      `/mcp-connections?scope=${scope}&include_tools=true&page=1&page_size=100`,
-    ).then((p) => p.items),
+    requestAllPages(
+      (page, pageSize) =>
+        request<Page<McpConnection>>(
+          `/mcp-connections?scope=${scope}&include_tools=true&page=${page}&page_size=${pageSize}`,
+        ),
+      { getKey: (c) => c.id },
+    ),
   get: (id: number) => request<McpConnection>(`/mcp-connections/${id}`),
   create: (input: McpConnectionCreateInput) =>
     request<McpConnection>('/mcp-connections', { method: 'POST', json: input }),
@@ -121,6 +149,11 @@ export const connectionApi = {
     request<McpSyncResult>(`/mcp-connections/${id}/sync`, {
       method: 'POST',
       json: { dry_run: dryRun },
+    }),
+  updateTool: (connectionId: number, toolId: number, payload: McpConnectionToolUpdateInput) =>
+    request<McpConnectionTool>(`/mcp-connections/${connectionId}/tools/${toolId}/update`, {
+      method: 'POST',
+      json: payload,
     }),
   getBindingStatus: (connectionId: number) =>
     request<McpUserBindingStatus>(`/mcp-connections/${connectionId}/binding`),

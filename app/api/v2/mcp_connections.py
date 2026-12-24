@@ -15,6 +15,8 @@ from app.schemas.mcp_connection import (
     McpConnectionOut,
     McpConnectionPageOut,
     McpConnectionSyncIn,
+    McpConnectionToolOut,
+    McpConnectionToolUpdateIn,
     McpConnectionUpdateIn,
     McpSyncResultOut,
     McpUserBindingStartIn,
@@ -98,6 +100,12 @@ async def sync_mcp_connection_route(connection_id: int, actor: _Actor, db: _Db, 
     )
     await drain_run_notifications(db)
     return McpSyncResultOut.model_validate(raw)
+
+
+@router.post("/{connection_id}/tools/{tool_id}/update", response_model=McpConnectionToolOut, summary="更新已同步 MCP 工具的显示名称")
+async def update_mcp_connection_tool_route(connection_id: int, tool_id: int, body: McpConnectionToolUpdateIn, actor: _Actor, db: _Db) -> McpConnectionToolOut:
+    raw = await mc.update_owned_connection_tool(db, connection_id, tool_id, actor.user_id, body, actor=actor)
+    return McpConnectionToolOut.model_validate(raw)
 
 
 @router.get("/{connection_id}/binding", response_model=McpUserBindingStatusOut, summary="查询当前用户在 MCP 连接上的个人绑定状态")

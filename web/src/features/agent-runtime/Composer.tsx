@@ -13,10 +13,10 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import { memo, useCallback, useRef, type ChangeEvent } from 'react';
+import { memo, useCallback, useRef, useState, type ChangeEvent, type UIEvent } from 'react';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
-import type { SkillSummary } from '@/api/extensions';
+import { skillDisplayName, type SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import { Button } from '@/components/ui/button';
 import {
@@ -32,7 +32,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
-import { toggleInlineToken, type MentionSpaceAssistant } from './MentionInput';
+import {
+  toggleInlineSkillToken,
+  toggleInlineToken,
+  type MentionSpaceAssistant,
+} from './MentionInput';
 import { filterUploadFiles, useUploadLimits } from './uploadLimits';
 
 /** 共用的输入框附件选择 hook，供主对话与子智能体标签页复用。 */
@@ -65,6 +69,26 @@ export function useComposerFilePicker() {
     openPicker: useCallback(() => pickerRef.current?.click(), []),
     inputProps: { ref: pickerRef, type: 'file' as const, multiple: true, hidden: true, onChange },
   };
+}
+
+const MENU_BATCH_SIZE = 30;
+
+function useScrollBatch(total: number) {
+  const [limit, setLimit] = useState(MENU_BATCH_SIZE);
+  const clamped = Math.min(total, limit);
+  const hasMore = clamped < total;
+  const reset = useCallback(() => setLimit(MENU_BATCH_SIZE), []);
+  const handleScroll = useCallback(
+    (event: UIEvent<HTMLDivElement>) => {
+      if (!hasMore) return;
+      const el = event.currentTarget;
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+        setLimit((prev) => Math.min(total, prev + MENU_BATCH_SIZE));
+      }
+    },
+    [hasMore, total],
+  );
+  return { limit: clamped, hasMore, reset, handleScroll };
 }
 
 /** 输入框左侧通用操作区：+ 菜单、@ AI员工 选择器与基于 CSS 容器查询的工作区按钮。 */
@@ -122,7 +146,7 @@ export function ComposerStartControls({
   const toggleSkill = useCallback(
     (skill: SkillSummary) => {
       const active = selectedSkillIds.includes(skill.id);
-      const next = toggleInlineToken(aui.composer().getState().text, `/${skill.name}`, !active);
+      const next = toggleInlineSkillToken(aui.composer().getState().text, skill, !active);
       aui.composer().setText(next);
     },
     [aui, selectedSkillIds],
@@ -331,8 +355,14 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
   onToggleEmployee: (employee: Agent) => void;
 }) {
   const count = mentionedAgentIds.length + (mentionSpaceAssistant ? 1 : 0);
+  const employeeBatch = useScrollBatch(employees.length);
+  const visibleEmployees = employees.slice(0, employeeBatch.limit);
   return (
-    <DropdownMenu>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open) employeeBatch.reset();
+      }}
+    >
       <DropdownMenuTrigger
         render={
           <Button
@@ -355,17 +385,23 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
       <DropdownMenuContent
         side="top"
         align="start"
+        onScroll={employeeBatch.handleScroll}
         className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
       >
         <AgentMenuItems
           spaceAssistant={spaceAssistant}
           mentionSpaceAssistant={mentionSpaceAssistant}
           onToggleSpaceAssistant={onToggleSpaceAssistant}
-          employees={employees}
+          employees={visibleEmployees}
           mentionedAgentIds={mentionedAgentIds}
           onToggleEmployee={onToggleEmployee}
           showBuiltinBadge
         />
+        {employeeBatch.hasMore && (
+          <DropdownMenuItem disabled className="justify-center text-xs text-muted-foreground">
+            已显示 {visibleEmployees.length} / {employees.length}，向下滚动加载更多
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -406,10 +442,21 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
 }) {
   const confirmTools = useUiStore((s) => s.confirmTools);
   const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
+  const employeeBatch = useScrollBatch(employees.length);
+  const skillBatch = useScrollBatch(skills.length);
+  const visibleEmployees = employees.slice(0, employeeBatch.limit);
+  const visibleSkills = skills.slice(0, skillBatch.limit);
   const pending = () => toast.info('暂未开放');
 
   return (
-    <DropdownMenu>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open) {
+          employeeBatch.reset();
+          skillBatch.reset();
+        }
+      }}
+    >
       <DropdownMenuTrigger
         render={
           <Button
@@ -455,40 +502,71 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
           <SlidersHorizontal className="size-4" />
           模式
         </DropdownMenuItem>
-        <DropdownMenuSub>
+        <DropdownMenuSub
+          onOpenChange={(open) => {
+            if (!open) employeeBatch.reset();
+          }}
+        >
           <DropdownMenuSubTrigger>
             <Bot className="size-4" />
             AI员工
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent
+            onScroll={employeeBatch.handleScroll}
+            className="max-h-64 w-48 max-w-[calc(100vw-1rem)]"
+          >
             <AgentMenuItems
               spaceAssistant={spaceAssistant}
               mentionSpaceAssistant={mentionSpaceAssistant}
               onToggleSpaceAssistant={onToggleSpaceAssistant}
-              employees={employees}
+              employees={visibleEmployees}
               mentionedAgentIds={mentionedAgentIds}
               onToggleEmployee={onToggleEmployee}
             />
+            {employeeBatch.hasMore && (
+              <DropdownMenuItem disabled className="justify-center text-xs text-muted-foreground">
+                已显示 {visibleEmployees.length} / {employees.length}，向下滚动
+              </DropdownMenuItem>
+            )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
-        <DropdownMenuSub>
+        <DropdownMenuSub
+          onOpenChange={(open) => {
+            if (!open) skillBatch.reset();
+          }}
+        >
           <DropdownMenuSubTrigger>
             <BookOpen className="size-4" />
             技能{selectedSkillIds.length > 0 ? `（${selectedSkillIds.length}）` : ''}
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-56 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent
+            onScroll={skillBatch.handleScroll}
+            className="max-h-64 w-56 max-w-[calc(100vw-1rem)]"
+          >
             {skills.length === 0 ? (
               <DropdownMenuItem disabled>暂无可用技能</DropdownMenuItem>
             ) : (
-              skills.map((skill) => (
-                <DropdownMenuCheckboxItem
-                  key={skill.id}
-                  checked={selectedSkillIds.includes(skill.id)}
-                  onCheckedChange={() => onToggleSkill(skill)}
-                >
-                  <span className="truncate">{skill.name}</span>
-                </DropdownMenuCheckboxItem>
-              ))
+              <>
+                {visibleSkills.map((skill) => (
+                  <DropdownMenuCheckboxItem
+                    key={skill.id}
+                    checked={selectedSkillIds.includes(skill.id)}
+                    onCheckedChange={() => onToggleSkill(skill)}
+                  >
+                    <span className="truncate" title={skill.name}>
+                      {skillDisplayName(skill)}
+                    </span>
+                  </DropdownMenuCheckboxItem>
+                ))}
+                {skillBatch.hasMore && (
+                  <DropdownMenuItem
+                    disabled
+                    className="justify-center text-xs text-muted-foreground"
+                  >
+                    已显示 {visibleSkills.length} / {skills.length}，向下滚动
+                  </DropdownMenuItem>
+                )}
+              </>
             )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>

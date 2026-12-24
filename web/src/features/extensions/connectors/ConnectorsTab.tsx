@@ -1,7 +1,12 @@
 import { Ellipsis, Plug } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { connectionApi, type McpConnection, type McpConnectionScope } from '@/api/extensions';
+import {
+  connectionApi,
+  mcpToolDisplayName,
+  type McpConnection,
+  type McpConnectionScope,
+} from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { PageFilters } from '@/components/PageShell';
@@ -92,7 +97,10 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
 
   const activeConnection =
     overlay && overlay.type !== 'add' ? connectors.find((c) => c.id === overlay.id) : undefined;
-  const visible = connectors.filter((c) => matchesKeyword(keyword, c.name, c.url ?? ''));
+  const visible = connectors.filter((c) => {
+    const toolTerms = (c.tools ?? []).flatMap((t) => [t.display_name ?? '', t.remote_name]);
+    return matchesKeyword(keyword, c.name, c.url ?? '', ...toolTerms);
+  });
 
   return (
     <>
@@ -253,7 +261,7 @@ function BindingTag({ connection }: { connection: McpConnection }) {
 function formatToolsSummary(tools: McpConnection['tools'], emptyLabel: string): string {
   const list = tools ?? [];
   if (list.length === 0) return emptyLabel;
-  const names = list.map((t) => t.remote_name?.trim()).filter((n): n is string => Boolean(n));
+  const names = list.map((t) => mcpToolDisplayName(t).trim()).filter(Boolean);
   return names.length > 0 ? `${list.length} 项工具 · ${names.join('、')}` : `${list.length} 项工具`;
 }
 

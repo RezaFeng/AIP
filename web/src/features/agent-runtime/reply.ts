@@ -137,12 +137,17 @@ export function deriveStepAnchor(
   runStartedAt: number | undefined,
   stepStartedAt: number | undefined,
 ): ElapsedAnchor | undefined {
-  if (!runAnchor) return undefined;
-  if (runStartedAt === undefined || stepStartedAt === undefined) return runAnchor;
+  if (!runAnchor || runStartedAt === undefined || stepStartedAt === undefined) return undefined;
   const delta = Math.max(0, stepStartedAt - runStartedAt);
+  if (runAnchor.baseElapsedMs >= delta) {
+    return {
+      baseElapsedMs: runAnchor.baseElapsedMs - delta,
+      anchorMonoMs: runAnchor.anchorMonoMs,
+    };
+  }
   return {
-    baseElapsedMs: Math.max(0, runAnchor.baseElapsedMs - delta),
-    anchorMonoMs: runAnchor.anchorMonoMs,
+    baseElapsedMs: 0,
+    anchorMonoMs: runAnchor.anchorMonoMs + (delta - runAnchor.baseElapsedMs),
   };
 }
 

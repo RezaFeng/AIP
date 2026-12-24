@@ -1,8 +1,10 @@
+import { zodResolver } from '@hookform/resolvers/zod';
 import { AlertTriangle, Share2 } from 'lucide-react';
 import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
-import type { SkillSettings, SkillSummary } from '@/api/extensions';
-import { FieldLabel, PendingLabel } from '@/components/FieldLabel';
+import { z } from 'zod';
+import { skillDisplayName, type SkillSettings, type SkillSummary } from '@/api/extensions';
+import { FieldLabel } from '@/components/FieldLabel';
 import { InfoPanel } from '@/components/InfoPanel';
 import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Alert, AlertTitle } from '@/components/ui/alert';
@@ -50,6 +52,13 @@ export function SkillDrawer({ open, skill, sessionKey, onOpenChange, onPublish }
 
 const FORM_ID = 'skill-settings-form';
 
+const skillSettingsSchema = z.object({
+  display_name: z.string().max(128, '显示名称最多 128 个字符'),
+  enabled: z.boolean(),
+});
+
+type SkillFormValues = z.infer<typeof skillSettingsSchema>;
+
 function SkillDrawerBody({
   skill,
   onClose,
@@ -62,12 +71,16 @@ function SkillDrawerBody({
   const refresh = useRefreshSkills();
   const { run, pending } = useAction(refresh);
   const canPublish = Boolean((skill.can_publish || skill.can_grant) && onPublish);
-  const form = useForm<SkillSettings>({
-    defaultValues: { enabled: skill.enabled },
+  const form = useForm<SkillFormValues>({
+    resolver: zodResolver(skillSettingsSchema),
+    defaultValues: { display_name: skill.display_name ?? '', enabled: skill.enabled },
   });
 
-  const save = async (values: SkillSettings) => {
+  const save = async (values: SkillFormValues) => {
     const changes: Partial<SkillSettings> = {};
+    const nextDisplayName = values.display_name.trim() || null;
+    const currentDisplayName = skill.display_name?.trim() || null;
+    if (nextDisplayName !== currentDisplayName) changes.display_name = nextDisplayName;
     if (values.enabled !== skill.enabled) changes.enabled = values.enabled;
     if (!Object.keys(changes).length) {
       toast.info('没有需要保存的修改');
@@ -80,7 +93,7 @@ function SkillDrawerBody({
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-wrap items-center gap-2">
-          <SheetTitle>{skill.name}</SheetTitle>
+          <SheetTitle>{skillDisplayName(skill)}</SheetTitle>
           <OwnerScopeBadge scope={skill.owner_scope} />
           <PublishStatusBadge status={skill.publish_status} version={skill.published_version} />
         </div>
@@ -114,10 +127,23 @@ function SkillDrawerBody({
 
         <form id={FORM_ID} onSubmit={form.handleSubmit(save)} className="flex flex-col gap-4">
           <div className="flex flex-col gap-2">
-            <Label htmlFor="skill-display-name">
-              <PendingLabel label="显示名称" />
-            </Label>
-            <Input id="skill-display-name" value={skill.name} disabled />
+            <FieldLabel
+              htmlFor="skill-display-name"
+              label="显示名称"
+              hint="支持中英文自定义，留空时回退技能标识，保存后立即生效。"
+            />
+            <Input
+              id="skill-display-name"
+              placeholder={skill.name}
+              maxLength={128}
+              disabled={pending || !skill.can_edit}
+              {...form.register('display_name')}
+            />
+            {form.formState.errors.display_name && (
+              <p className="text-xs text-destructive">
+                {form.formState.errors.display_name.message}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-col gap-2">

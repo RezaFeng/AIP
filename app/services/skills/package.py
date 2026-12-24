@@ -58,6 +58,7 @@ class SkillFrontmatter:
     allowed_tools: tuple[str, ...]
     extra_metadata: dict[str, Any]
     body: str
+    display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +116,10 @@ def _parse_frontmatter(markdown: str) -> SkillFrontmatter:
         allowed = [x.strip() for x in raw_allowed]
     else:
         raise ValueError("SKILL.md allowed-tools 必须是字符串或非空字符串列表")
+    raw_display = meta.get("display_name") or meta.get("display-name") or meta.get("title")
+    display_name = raw_display.strip()[:128] if isinstance(raw_display, str) and raw_display.strip() else None
     extra = {str(k): _json_safe(v) for k, v in meta.items() if k not in {"name", "description", "allowed-tools"}}
-    return SkillFrontmatter(name, desc.strip(), tuple(dict.fromkeys(allowed)), extra, markdown[match.end() :].lstrip("\r\n"))
+    return SkillFrontmatter(name, desc.strip(), tuple(dict.fromkeys(allowed)), extra, markdown[match.end() :].lstrip("\r\n"), display_name=display_name)
 
 
 def pack_package_zip(files: Mapping[str, str | bytes], *, root_prefix: str = "") -> bytes:

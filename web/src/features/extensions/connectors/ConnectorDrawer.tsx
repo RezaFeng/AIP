@@ -1,9 +1,14 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { AlertTriangle, RefreshCw, Share2 } from 'lucide-react';
+import { AlertTriangle, Check, Pencil, RefreshCw, Share2, X } from 'lucide-react';
 import { useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
-import { connectionApi, type McpConnection, type McpConnectionTool } from '@/api/extensions';
+import {
+  connectionApi,
+  mcpToolDisplayName,
+  type McpConnection,
+  type McpConnectionTool,
+} from '@/api/extensions';
 import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { PaginationBar } from '@/components/PaginationBar';
@@ -11,6 +16,7 @@ import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/componen
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import {
   Sheet,
   SheetContent,
@@ -242,7 +248,13 @@ function ConnectorDrawerBody({
           ) : (
             <ul className="divide-y divide-border rounded-lg border border-border bg-card">
               {pageItems.map((tool) => (
-                <ToolRow key={tool.id ?? tool.remote_name} tool={tool} />
+                <ToolRow
+                  key={tool.id ?? tool.remote_name}
+                  connectionId={connection.id}
+                  tool={tool}
+                  canEdit={canEdit}
+                  onSaved={refresh}
+                />
               ))}
             </ul>
           )}
@@ -335,23 +347,133 @@ function ConnectorBasicForm({
   );
 }
 
-function ToolRow({ tool }: { tool: McpConnectionTool }) {
+function ToolRow({
+  connectionId,
+  tool,
+  canEdit,
+  onSaved,
+}: {
+  connectionId: number;
+  tool: McpConnectionTool;
+  canEdit: boolean;
+  onSaved: () => Promise<unknown>;
+}) {
   const callability = callabilityOf(tool);
+  const label = mcpToolDisplayName(tool);
+  const showRemoteId = label !== tool.remote_name;
+  const fallbackLabel =
+    tool.annotations && typeof tool.annotations.title === 'string' && tool.annotations.title.trim()
+      ? tool.annotations.title.trim()
+      : tool.remote_name;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(tool.display_name ?? '');
+  const [saving, setSaving] = useState(false);
+
+  const startEdit = () => {
+    setDraft(tool.display_name ?? '');
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    setDraft(tool.display_name ?? '');
+    setEditing(false);
+  };
+
+  const saveEdit = async () => {
+    if (tool.id == null) return;
+    const nextValue = draft.trim() || null;
+    const currentValue = tool.display_name?.trim() || null;
+    if (nextValue === currentValue) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await connectionApi.updateTool(connectionId, tool.id, { display_name: nextValue });
+      toast.success('工具显示名称已保存');
+      setEditing(false);
+      await onSaved();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <li className={cn('px-4 py-3', tool.enabled === false && 'opacity-55')}>
-      <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-foreground">
-        <span>{tool.remote_name}</span>
-        <EffectTag effect={toolEffectOf(tool)} />
-        {tool.enabled !== false && callability && <CallabilityTag callability={callability} />}
-        {tool.enabled === false && (
-          <Badge
-            variant="outline"
-            className="border-border bg-muted font-normal text-muted-foreground"
+      {editing ? (
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveEdit();
+          }}
+        >
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder={fallbackLabel}
+            maxLength={128}
+            disabled={saving}
+            autoFocus
+            aria-label="工具显示名称"
+            className="h-8 min-w-0 flex-1 text-xs"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelEdit();
+              }
+            }}
+          />
+          <Button type="submit" size="icon-xs" loading={saving} aria-label="保存工具显示名称">
+            {!saving && <Check className="size-3.5" />}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            disabled={saving}
+            onClick={cancelEdit}
+            aria-label="取消编辑"
           >
-            已停用
-          </Badge>
-        )}
-      </div>
+            <X className="size-3.5" />
+          </Button>
+        </form>
+      ) : (
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+            <span className={cn(!showRemoteId && 'font-mono')}>{label}</span>
+            {showRemoteId && (
+              <span className="font-mono text-[11px] font-normal text-muted-foreground">
+                {tool.remote_name}
+              </span>
+            )}
+            <EffectTag effect={toolEffectOf(tool)} />
+            {tool.enabled !== false && callability && <CallabilityTag callability={callability} />}
+            {tool.enabled === false && (
+              <Badge
+                variant="outline"
+                className="border-border bg-muted font-normal text-muted-foreground"
+              >
+                已停用
+              </Badge>
+            )}
+          </div>
+          {canEdit && tool.id != null && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={startEdit}
+              aria-label="编辑工具显示名称"
+            >
+              <Pencil className="size-3.5" />
+            </Button>
+          )}
+        </div>
+      )}
       {tool.description && (
         <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{tool.description}</p>
       )}

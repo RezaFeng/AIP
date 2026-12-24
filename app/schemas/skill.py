@@ -14,9 +14,21 @@ from app.core.http import UtcDatetime
 class SkillUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    display_name: str | None = Field(
+        default=None, max_length=128, description="Skill 自定义显示名称（支持中英文；传空字符串清除并回退 name）", examples=["合同风险审查"]
+    )
     category: str | None = Field(default=None, max_length=64, description="Skill 分组名称（传空字符串可清除）", examples=["合同审查"])
     enabled: bool | None = Field(default=None, strict=True, description="是否启用该 Skill", examples=[True])
     current_version: int | None = Field(default=None, ge=1, description="切换或回滚到的已发布不可变版本号", examples=[1])
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def normalize_display_name(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
 
     @field_validator("category")
     @classmethod
@@ -54,6 +66,7 @@ class SkillOut(BaseModel):
     id: int = Field(description="Skill ID", examples=[1])
     owner_id: int = Field(description="所有者用户 ID", examples=[1])
     name: str = Field(description="Skill 唯一名称", examples=["contract-review"])
+    display_name: str | None = Field(default=None, description="Skill 自定义显示名称；空值时回退 name", examples=["合同风险审查"])
     description: str = Field(description="Skill 简介", examples=["企业合同条款风险核查技能"])
     category: str | None = Field(default=None, description="分组名称", examples=["法务"])
     visibility: Visibility = Field(description="可见性范围", examples=["private"])

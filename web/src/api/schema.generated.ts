@@ -3231,6 +3231,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/mcp-connections/{connection_id}/tools/{tool_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新已同步 MCP 工具的显示名称 */
+        post: operations["update_mcp_connection_tool_route_api_v2_mcp_connections__connection_id__tools__tool_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/mcp-connections/{connection_id}/binding": {
         parameters: {
             query?: never;
@@ -6376,6 +6393,11 @@ export interface components {
              */
             files: string[];
             /**
+             * Display Name
+             * @description 可选自定义显示名称（单包导入时优先于 SKILL.md）
+             */
+            display_name?: string | null;
+            /**
              * Category
              * @description 可选分组名称
              */
@@ -7550,6 +7572,12 @@ export interface components {
              */
             remote_name: string;
             /**
+             * Display Name
+             * @description 工具自定义显示名称；空值时回退远端标题或 remote_name
+             * @example 检索内部文档
+             */
+            display_name?: string | null;
+            /**
              * Description
              * @description 工具说明
              * @default
@@ -7610,6 +7638,15 @@ export interface components {
             callability?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** McpConnectionToolUpdateIn */
+        McpConnectionToolUpdateIn: {
+            /**
+             * Display Name
+             * @description 工具自定义显示名称（支持中英文；传空字符串清除并回退远端标题或 remote_name）
+             * @example 检索内部文档
+             */
+            display_name?: string | null;
         };
         /**
          * McpConnectionUpdateIn
@@ -12901,6 +12938,12 @@ export interface components {
              */
             name: string;
             /**
+             * Display Name
+             * @description Skill 自定义显示名称；空值时回退 name
+             * @example 合同风险审查
+             */
+            display_name?: string | null;
+            /**
              * Description
              * @description Skill 简介
              * @example 企业合同条款风险核查技能
@@ -13058,6 +13101,12 @@ export interface components {
         };
         /** SkillUpdateIn */
         SkillUpdateIn: {
+            /**
+             * Display Name
+             * @description Skill 自定义显示名称（支持中英文；传空字符串清除并回退 name）
+             * @example 合同风险审查
+             */
+            display_name?: string | null;
             /**
              * Category
              * @description Skill 分组名称（传空字符串可清除）
@@ -25250,6 +25299,49 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["McpSyncResultOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_mcp_connection_tool_route_api_v2_mcp_connections__connection_id__tools__tool_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: number;
+                tool_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpConnectionToolUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectionToolOut"];
                 };
             };
             /** @description Not found */

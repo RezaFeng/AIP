@@ -431,3 +431,73 @@ async def test_skill_batch_import_nested_and_partial_success(tmp_path: Path, mon
         too_many = [("files", (f"s-{i}.zip", z_alpha, "application/zip")) for i in range(MAX_IMPORT_FILES + 1)]
         resp_limit = await client.post("/api/v2/skills", headers=headers, files=too_many)
         assert resp_limit.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_skill_display_name_import_update_clear_and_search(tmp_path: Path) -> None:
+    """验证 Skill 自定义显示名称：支持 frontmatter/表单导入、即时更新（中文/英文）、搜索命中与空值清除回退。"""
+    fm_zip = pack_package_zip(
+        {
+            "SKILL.md": "---\nname: fm-skill\ndisplay_name: 合同审查助手\ndescription: 检查合同风险\n---\n\n# 合同审查\n",
+        },
+        root_prefix="fm-skill/",
+    )
+    override_zip = pack_package_zip(
+        {
+            "SKILL.md": "---\nname: override-skill\ndisplay_name: 默认标题\ndescription: 表单覆盖测试\n---\n\n# 覆盖\n",
+        },
+        root_prefix="override-skill/",
+    )
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="skills-display-name.db",
+        users=(TestUserSpec(id=1, username="skill-dn-owner", role=UserRole.USER),),
+    ) as env:
+        client = env.client
+        headers = env.auth("skill-dn-owner")
+
+        r1 = await client.post(
+            "/api/v2/skills",
+            headers=headers,
+            files=[("files", ("fm-skill.zip", fm_zip, "application/zip"))],
+        )
+        assert r1.status_code == 201, r1.text
+        item1 = r1.json()["items"][0]
+        assert item1["name"] == "fm-skill"
+        assert item1["display_name"] == "合同审查助手"
+
+        r2 = await client.post(
+            "/api/v2/skills",
+            headers=headers,
+            data={"display_name": "表单覆盖中文名"},
+            files=[("files", ("override-skill.zip", override_zip, "application/zip"))],
+        )
+        assert r2.status_code == 201, r2.text
+        item2 = r2.json()["items"][0]
+        assert item2["display_name"] == "表单覆盖中文名"
+
+        # 更新 display_name 即时生效（无需发布流程）
+        detail = await client.get(f"/api/v2/skills/{item1['id']}", headers=headers)
+        assert detail.status_code == 200
+        upd = await client.post(
+            f"/api/v2/skills/{item1['id']}/update",
+            headers={**headers, "If-Match": detail.headers["etag"]},
+            json={"display_name": "新版中文 Skill"},
+        )
+        assert upd.status_code == 200, upd.text
+        assert upd.json()["display_name"] == "新版中文 Skill"
+
+        # 列表搜索 q 命中 display_name
+        search = await client.get("/api/v2/skills", headers=headers, params={"q": "新版中文"})
+        assert search.status_code == 200
+        assert [x["id"] for x in search.json()["items"]] == [item1["id"]]
+
+        # 传入空白字符串清除 display_name，回退 None
+        cleared = await client.post(
+            f"/api/v2/skills/{item1['id']}/update",
+            headers={**headers, "If-Match": upd.headers["etag"]},
+            json={"display_name": "   "},
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["display_name"] is None

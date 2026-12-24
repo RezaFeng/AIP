@@ -142,6 +142,18 @@ async def _load_conns_and_grants(
     return by_id, gpair, await P.load_active_user_cred_pairs(db, uids, uactors)
 
 
+def _mcp_tool_label(tool: Any) -> str:
+    custom = (getattr(tool, "display_name", None) or "").strip()
+    if custom:
+        return custom
+    anns = getattr(tool, "annotations", None)
+    if isinstance(anns, dict):
+        title = anns.get("title")
+        if isinstance(title, str) and title.strip():
+            return title.strip()
+    return str(tool.remote_name)
+
+
 async def list_authorized_agent_mcp_summaries(
     db: AsyncSession,
     agent_ids: Sequence[int],
@@ -175,7 +187,9 @@ async def list_authorized_agent_mcp_summaries(
             if d.get("allow_credentials"):
                 if len(bucket) >= limit_per_agent:
                     break
-                if (s := f"{conn.name}/{t.remote_name}: {(t.description or '')[:80]}" if t.description else f"{conn.name}/{t.remote_name}") not in bucket:
+                disp = (t.display_name or "").strip()
+                tlabel = f"{conn.name}/{t.remote_name}({disp})" if disp and disp != t.remote_name else f"{conn.name}/{t.remote_name}"
+                if (s := f"{tlabel}: {(t.description or '')[:80]}" if t.description else tlabel) not in bucket:
                     bucket.append(s)
     return out
 
@@ -320,7 +334,11 @@ async def snapshot_run_mcp_tools(
             pkw: dict[str, Any] = dict(effect=t.effect, actor_id=c_act, binding_approval_mode=am, grant_access_tier=gt)
             pol = P.mcp_approval_policy(conn, **pkw, scope_access_tier=access_tier, require_all=req_all, settings=settings)
             snap = _RMT(
-                run_id=run_id, connection_id=conn.id, connection_tool_id=t.id, remote_name=t.remote_name, display_name=f"{conn.name} · {t.remote_name}"[:128]
+                run_id=run_id,
+                connection_id=conn.id,
+                connection_tool_id=t.id,
+                remote_name=t.remote_name,
+                display_name=f"{conn.name} · {_mcp_tool_label(t)}"[:128],
             )
             snap.description, snap.input_schema_hash = (t.description or t.remote_name), _catalog_schema_hash(t)
             snap.output_schema, snap.annotations = t.output_schema, dict(t.annotations or {})

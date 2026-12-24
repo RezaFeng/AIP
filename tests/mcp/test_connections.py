@@ -433,3 +433,120 @@ async def test_mcp_tool_source_reuses_verified_snapshot_without_db_reopen() -> N
         assert headers == {"authorization": "Bearer preverified-token"}
         result = await inner.process_tool_call(None, _fake_call, "ping", {})
         assert result == "pong:ping:0"
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_display_name_update_sync_preserve_and_snapshot(tmp_path: Path) -> None:
+    """验证 MCP 工具自定义显示名称：权限校验、重同步保留、运行快照优先级与空值清除。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="mcp-tool-display-name.db",
+        users=(
+            TestUserSpec(id=1, username="mcp-dn-owner", role=UserRole.USER),
+            TestUserSpec(id=2, username="mcp-dn-guest", role=UserRole.USER),
+        ),
+    ) as env:
+        client = env.client
+        h1 = env.auth("mcp-dn-owner")
+        h2 = env.auth("mcp-dn-guest")
+
+        created = await client.post(
+            "/api/v2/mcp-connections",
+            headers=h1,
+            json={
+                "name": "企业知识库",
+                "url": "https://mcp.dn.example/mcp",
+                "auth_type": "none",
+                "enabled": True,
+            },
+        )
+        assert created.status_code == 201, created.text
+        cid = created.json()["id"]
+
+        discovered = [
+            {"name": "search_docs", "description": "搜索文档", "input_schema": {"type": "object"}, "read_only": True},
+            {
+                "name": "fetch_page",
+                "description": "获取页面",
+                "input_schema": {"type": "object"},
+                "read_only": True,
+                "annotations": {"title": "远端页面读取"},
+            },
+        ]
+        with patch("app.services.mcp.connections.discover_mcp_tools", new=AsyncMock(return_value=discovered)):
+            synced = await client.post(f"/api/v2/mcp-connections/{cid}/sync", headers=h1, json={"dry_run": False})
+        assert synced.status_code == 200, synced.text
+        tools_by_name = {t["remote_name"]: t for t in synced.json()["tools"]}
+        t1_id = tools_by_name["search_docs"]["id"]
+        t2_id = tools_by_name["fetch_page"]["id"]
+        assert tools_by_name["search_docs"]["display_name"] is None
+
+        # 非所有者不可修改
+        forbidden = await client.post(
+            f"/api/v2/mcp-connections/{cid}/tools/{t1_id}/update",
+            headers=h2,
+            json={"display_name": "越权修改"},
+        )
+        assert forbidden.status_code == 404
+
+        # 所有者设置中文显示名称
+        upd = await client.post(
+            f"/api/v2/mcp-connections/{cid}/tools/{t1_id}/update",
+            headers=h1,
+            json={"display_name": "检索内部文档"},
+        )
+        assert upd.status_code == 200, upd.text
+        assert upd.json()["display_name"] == "检索内部文档"
+
+        # 远端重同步更新描述时，必须保留用户自定义 display_name
+        refreshed_tools = [
+            {"name": "search_docs", "description": "搜索文档 v2", "input_schema": {"type": "object"}, "read_only": True},
+            {
+                "name": "fetch_page",
+                "description": "获取页面",
+                "input_schema": {"type": "object"},
+                "read_only": True,
+                "annotations": {"title": "远端页面读取"},
+            },
+        ]
+        with patch("app.services.mcp.connections.discover_mcp_tools", new=AsyncMock(return_value=refreshed_tools)):
+            resync = await client.post(f"/api/v2/mcp-connections/{cid}/sync", headers=h1, json={"dry_run": False})
+        assert resync.status_code == 200, resync.text
+        resynced_map = {t["remote_name"]: t for t in resync.json()["tools"]}
+        assert resynced_map["search_docs"]["display_name"] == "检索内部文档"
+        assert resynced_map["search_docs"]["description"] == "搜索文档 v2"
+        assert resynced_map["fetch_page"]["display_name"] is None
+
+        # snapshot_run_mcp_tools 显示名优先级：自定义 > annotations.title > remote_name
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            agent = AgentConfig(tenant_id=1, owner_id=1, name="dn-agent", enabled=True, status=1, is_deleted=0)
+            db.add(agent)
+            await db.flush()
+            db.add(AgentMcpConnection(tenant_id=1, agent_id=agent.id, connection_id=cid, selection_mode="all", allowed_tool_names=[], status=1, is_deleted=0))
+            run = AgentRun(
+                id="run-dn-1",
+                tenant_id=1,
+                owner_id=1,
+                thread_id="t-dn-1",
+                model_id=1,
+                state=RunState.RUNNING,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(run)
+            await db.flush()
+            snaps = await snapshot_run_mcp_tools(db, run.id, agent.id, 1)
+            snap_map = {s.remote_name: s.display_name for s in snaps}
+            assert snap_map["search_docs"] == "企业知识库 · 检索内部文档"
+            assert snap_map["fetch_page"] == "企业知识库 · 远端页面读取"
+
+        # 清除自定义 display_name
+        cleared = await client.post(
+            f"/api/v2/mcp-connections/{cid}/tools/{t1_id}/update",
+            headers=h1,
+            json={"display_name": ""},
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["display_name"] is None
+        assert t2_id != t1_id

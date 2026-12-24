@@ -1,6 +1,6 @@
 import { ShieldAlert } from 'lucide-react';
 import { useMemo } from 'react';
-import type { ApprovalMode, McpConnectionTool } from '@/api/extensions';
+import { mcpToolDisplayName, type ApprovalMode, type McpConnectionTool } from '@/api/extensions';
 import type { GranteeType } from '@/api/governance';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -256,10 +256,16 @@ function ToolCardGroup({
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {tools.map((tool) => {
           const checked = selectedSet.has(tool.remote_name);
+          const label = mcpToolDisplayName(tool);
+          const showRemoteId = label !== tool.remote_name;
           return (
             <label
               key={tool.remote_name}
-              title={tool.description || tool.remote_name}
+              title={
+                showRemoteId
+                  ? `${label} (${tool.remote_name})${tool.description ? `\n${tool.description}` : ''}`
+                  : tool.description || tool.remote_name
+              }
               className={cn(
                 'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 transition-colors',
                 checked
@@ -271,8 +277,17 @@ function ToolCardGroup({
                 checked={checked}
                 onCheckedChange={(value) => onToggleTool(tool.remote_name, value === true)}
               />
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
-                {tool.remote_name}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span
+                  className={cn('truncate text-xs text-foreground', !showRemoteId && 'font-mono')}
+                >
+                  {label}
+                </span>
+                {showRemoteId && (
+                  <span className="truncate font-mono text-[11px] text-muted-foreground">
+                    {tool.remote_name}
+                  </span>
+                )}
               </span>
               {isWrite && (
                 <Badge

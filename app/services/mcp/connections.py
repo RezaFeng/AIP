@@ -20,7 +20,7 @@ from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.mcp import McpConnection as _MC, McpConnectionTool as _MCT, McpUserCredential as _MUC
-from app.schemas.mcp_connection import McpUserBindingStartIn, McpUserSecretUpdateIn
+from app.schemas.mcp_connection import McpConnectionToolUpdateIn, McpUserBindingStartIn, McpUserSecretUpdateIn
 from app.services.auth.approvals import list_approval_tickets
 import app.services.auth.grants as G
 from app.services.auth.identity import audit
@@ -47,7 +47,7 @@ def _tid(actor: RequestActorContext | None, item: _MC | None = None) -> int:
     return actor.tenant_id if actor is not None else ((item.tenant_id if item is not None else None) or require_current_tenant_id())
 
 
-_TOOL_FIELDS = ("id", "connection_id", "remote_name", "description", "input_schema", "output_schema", "effect", "enabled")
+_TOOL_FIELDS = ("id", "connection_id", "remote_name", "display_name", "description", "input_schema", "output_schema", "effect", "enabled")
 
 
 def serialize_connection_tool(item: _MCT) -> dict[str, Any]:
@@ -380,7 +380,7 @@ async def sync_owned_connection(
         raise _err(409, "MCP 发现失败，请检查地址、鉴权与网络连通性") from exc
     if dry_run:
         preview = [
-            dict(id=None, connection_id=connection_id, remote_name=rn, description=desc, input_schema=inp, output_schema=outp)
+            dict(id=None, connection_id=connection_id, remote_name=rn, display_name=None, description=desc, input_schema=inp, output_schema=outp)
             | dict(annotations=dict(r.get("annotations") or {}), effect=eff, enabled=True, synced_at=None, callability=None)
             for r in discovered
             for rn, desc, eff, _, inp, outp in [_parse_discovered_tool(r)]
@@ -424,6 +424,28 @@ async def sync_owned_connection(
         await db.commit()
     active = [serialize_connection_tool(r) for r in sorted(by_name.values(), key=lambda x: x.remote_name) if r.enabled]
     return {"connection_id": locked.id, "dry_run": False, "total": len(active), "added": added, "updated": updated, "disabled": len(disabled), "tools": active}
+
+
+async def update_owned_connection_tool(
+    db: AsyncSession,
+    connection_id: int,
+    tool_id: int,
+    actor_id: int,
+    body: McpConnectionToolUpdateIn,
+    *,
+    actor: RequestActorContext | None = None,
+) -> dict[str, Any]:
+    conn = await owned_connection(db, connection_id, actor_id, actor=actor)
+    with _plat_scope(conn.tenant_id is None, "update_platform_mcp_connection_tool"):
+        tool = await db.scalar(select(_MCT).where(_MCT.id == tool_id, _MCT.connection_id == conn.id, _MCT.is_deleted == 0).with_for_update())
+        if tool is None:
+            raise _err(404, "MCP 工具不存在", code=10002)
+        if "display_name" in body.model_fields_set:
+            tool.display_name = body.display_name
+        audit(db, "mcp_connection_tool.updated", actor_id=actor_id, target_id=tool.id, tenant_id=_tid(actor, conn))
+        await db.commit()
+        await db.refresh(tool)
+    return serialize_connection_tool(tool)
 
 
 async def _load_visible_connection_entry(

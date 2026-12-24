@@ -5,6 +5,7 @@ import { FormProvider, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import {
   connectionApi,
+  mcpToolDisplayName,
   type McpConnection,
   type McpConnectionTool,
   type McpSyncResult,
@@ -184,10 +185,17 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
 }
 
 function DiscoveredToolRow({ tool }: { tool: McpConnectionTool }) {
+  const label = mcpToolDisplayName(tool);
+  const showRemoteId = label !== tool.remote_name;
   return (
     <li className="px-4 py-3">
-      <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium text-foreground">
-        <span>{tool.remote_name}</span>
+      <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
+        <span className={showRemoteId ? undefined : 'font-mono'}>{label}</span>
+        {showRemoteId && (
+          <span className="font-mono text-[11px] font-normal text-muted-foreground">
+            {tool.remote_name}
+          </span>
+        )}
         <EffectTag effect={toolEffectOf(tool)} />
       </div>
       {tool.description && (

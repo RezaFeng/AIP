@@ -1,5 +1,5 @@
 import { Ellipsis, Sparkles } from 'lucide-react';
-import { skillApi, type SkillSummary } from '@/api/extensions';
+import { skillApi, skillDisplayName, type SkillSummary } from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { Button } from '@/components/ui/button';
@@ -32,9 +32,12 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion, onPublish }
   const { run } = useAction(refresh);
   const canPublish = Boolean((skill.can_publish || skill.can_grant) && onPublish);
 
+  const label = skillDisplayName(skill);
+  const customId =
+    skill.display_name?.trim() && skill.display_name.trim() !== skill.name ? skill.name : null;
   const remove = () =>
     confirmDialog({
-      title: `删除技能“${skill.name}”？`,
+      title: `删除技能“${label}”？`,
       description: '删除后无法恢复，正在使用该技能的 AI员工将无法运行。',
       confirmText: '删除',
       destructive: true,
@@ -44,7 +47,7 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion, onPublish }
   return (
     <ResourceCard
       icon={<Sparkles className="size-[18px]" />}
-      title={skill.name}
+      title={label}
       onOpen={onEdit}
       extra={
         <DropdownMenu>
@@ -65,7 +68,9 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion, onPublish }
         </DropdownMenu>
       }
       description={description(skill)}
-      meta={`${owner} · v${skill.current_version} · ${skill.enabled ? '已启用' : '已停用'}`}
+      meta={[owner, customId, `v${skill.current_version}`, skill.enabled ? '已启用' : '已停用']
+        .filter(Boolean)
+        .join(' · ')}
       tag={
         <div className="flex items-center gap-1.5">
           {skill.owner_scope === 'platform' && <OwnerScopeBadge scope={skill.owner_scope} />}
@@ -85,10 +90,13 @@ export function SharedSkillCard({
   onPublish?: () => void;
 }) {
   const canGrant = Boolean((skill.can_publish || skill.can_grant) && onPublish);
+  const label = skillDisplayName(skill);
+  const customId =
+    skill.display_name?.trim() && skill.display_name.trim() !== skill.name ? skill.name : null;
   return (
     <ResourceCard
       icon={<Sparkles className="size-[18px]" />}
-      title={skill.name}
+      title={label}
       extra={
         canGrant ? (
           <Button type="button" variant="outline" size="xs" onClick={onPublish}>
@@ -98,9 +106,12 @@ export function SharedSkillCard({
       }
       description={description(skill)}
       meta={[
+        customId,
         `v${skill.published_version ?? skill.current_version}`,
         shareScopeLabel(skill.share_scope),
-      ].join(' · ')}
+      ]
+        .filter(Boolean)
+        .join(' · ')}
       tag={<OwnerScopeBadge scope={skill.owner_scope} />}
     />
   );
