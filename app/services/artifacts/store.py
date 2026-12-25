@@ -875,8 +875,11 @@ async def promote_pending_run_artifacts(
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
 ) -> None:
+    p_conds = (_A.run_id == run.id, _A.source == _O.GENERATED, _A.state == _S.PENDING, _A.is_deleted == 0)
+    if await db.scalar(select(_A.id).where(*p_conds).limit(1)) is None:
+        return
     await _lock_owner_quota(db, run.owner_id)
-    p_q = select(_A).where(_A.run_id == run.id, _A.source == _O.GENERATED, _A.state == _S.PENDING, _A.is_deleted == 0)
+    p_q = select(_A).where(*p_conds)
     if not (pending := list((await db.scalars(p_q.order_by(_A.create_time, _A.id).with_for_update().execution_options(populate_existing=True))).all())):
         return
     active, now = _cfg(artifact_settings), shanghai_now(naive=True)

@@ -12,6 +12,7 @@ import signal
 import sys
 from loguru import logger
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
+from app.core.schema_cache import install_function_schema_cache
 from app.core.settings import AppSettings
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
@@ -150,6 +151,7 @@ def _build_maintenance_tasks(*, settings: AppSettings, sandbox_manager: SandboxS
 
 
 async def _serve(*, once: bool, idle_seconds: float, heartbeat_seconds: float | None) -> None:
+    install_function_schema_cache()
     config = get_config()
     app_settings = config.to_app_settings()
     memory_deps = _register_worker_plugins(app_settings)

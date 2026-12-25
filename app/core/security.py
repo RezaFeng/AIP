@@ -342,7 +342,14 @@ async def build_actor_context(db: AsyncSession, user: Admin, tenant_id: int, ses
     )
 
 
-async def _verify_bearer_session(request: Request, credentials: HTTPAuthorizationCredentials | None, db: AsyncSession) -> tuple[Admin, int, str, int, int]:
+async def _verify_bearer_session(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    db: AsyncSession,
+    *,
+    verify_membership: bool = False,
+) -> tuple[Admin, int, str, int, int]:
+    """单次 SQL 校验 JWT、用户、浏览器会话，并在轻量鉴权路径顺带校验活动租户与成员状态。"""
     if credentials is None:
         raise unauthorized()
     try:
@@ -358,7 +365,40 @@ async def _verify_bearer_session(request: Request, credentials: HTTPAuthorizatio
     except (jwt.InvalidTokenError, ValueError, TypeError, KeyError):
         raise unauthorized() from None
     with system_cross_tenant_scope("auth_verify"):
-        user, auth_session = await db.get(Admin, user_id), await db.get(AuthSession, session_id)
+        if verify_membership:
+            tenant_subq = (
+                select(Tenant.id).where(Tenant.id == AuthSession.active_tenant_id, Tenant.is_deleted == 0, Tenant.status == 1).limit(1).scalar_subquery()
+            )
+            member_subq = (
+                select(TenantMember.id)
+                .where(
+                    TenantMember.tenant_id == AuthSession.active_tenant_id,
+                    TenantMember.user_id == Admin.id,
+                    TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                    TenantMember.is_deleted == 0,
+                )
+                .limit(1)
+                .scalar_subquery()
+            )
+            row = (
+                await db.execute(
+                    select(Admin, AuthSession, tenant_subq, member_subq)
+                    .join(AuthSession, AuthSession.admin_id == Admin.id)
+                    .where(Admin.id == user_id, AuthSession.id == session_id)
+                    .limit(1)
+                )
+            ).first()
+            user, auth_session, tenant_ok, member_ok = (row[0], row[1], row[2], row[3]) if row is not None else (None, None, None, None)
+        else:
+            row = (
+                await db.execute(
+                    select(Admin, AuthSession)
+                    .join(AuthSession, AuthSession.admin_id == Admin.id)
+                    .where(Admin.id == user_id, AuthSession.id == session_id)
+                    .limit(1)
+                )
+            ).first()
+            user, auth_session, tenant_ok, member_ok = (row[0], row[1], None, None) if row is not None else (None, None, None, None)
         if (
             user is None
             or user.status != 1
@@ -378,27 +418,12 @@ async def _verify_bearer_session(request: Request, credentials: HTTPAuthorizatio
             raise CustomException(status_code=400, error_code="INVALID_TENANT_HEADER", detail="X-Tenant-Id 请求头格式无效")
         if int(header_tid_raw.strip()) != active_tid:
             raise CustomException(status_code=409, error_code="ACTIVE_TENANT_CHANGED", detail="请求头中的租户与当前会话活动租户不一致")
+    if verify_membership:
+        if tenant_ok is None:
+            raise CustomException(status_code=403, error_code="TENANT_INACTIVE", detail="目标租户不存在或已停用")
+        if member_ok is None:
+            raise CustomException(status_code=403, error_code="TENANT_MEMBER_INACTIVE", detail="当前账号在该租户中未激活或已被停用")
     return user, active_tid, session_id, int(payload["ver"]), int(payload["exp"])
-
-
-async def _verify_active_tenant_membership(db: AsyncSession, *, tenant_id: int, user_id: int) -> None:
-    """轻量校验租户与成员有效状态（单次标量子查询，免去普通会话/运行接口加载全量组织树与 RBAC 角色绑定）。"""
-    member_subq = (
-        select(TenantMember.id)
-        .where(
-            TenantMember.tenant_id == tenant_id,
-            TenantMember.user_id == user_id,
-            TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
-            TenantMember.is_deleted == 0,
-        )
-        .limit(1)
-        .scalar_subquery()
-    )
-    row = (await db.execute(select(Tenant.id, member_subq).where(Tenant.id == tenant_id, Tenant.is_deleted == 0, Tenant.status == 1).limit(1))).first()
-    if row is None:
-        raise CustomException(status_code=403, error_code="TENANT_INACTIVE", detail="目标租户不存在或已停用")
-    if row[1] is None:
-        raise CustomException(status_code=403, error_code="TENANT_MEMBER_INACTIVE", detail="当前账号在该租户中未激活或已被停用")
 
 
 async def get_current_actor(
@@ -418,9 +443,8 @@ async def get_current_actor(
 async def get_current_user(
     request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db_session)
 ) -> AsyncGenerator[Admin, None]:
-    user, active_tid, session_id, token_ver, token_exp = await _verify_bearer_session(request, credentials, db)
+    user, active_tid, session_id, token_ver, token_exp = await _verify_bearer_session(request, credentials, db, verify_membership=True)
     with tenant_scope(active_tid):
-        await _verify_active_tenant_membership(db, tenant_id=active_tid, user_id=user.id)
         request.state.auth_session_id = session_id
         request.state.auth_token_version = token_ver
         request.state.auth_token_expires_at = token_exp

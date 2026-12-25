@@ -334,6 +334,7 @@ async def aggregate_runs_artifacts(
     include_children: bool = False,
     ready_only: bool = True,
     deliverable_only_for_main: bool = False,
+    preloaded_children: Sequence[AgentRun] | None = None,
 ) -> dict[str, list[AggregatedRunArtifact]]:
     if not run_ids:
         return {}
@@ -346,8 +347,12 @@ async def aggregate_runs_artifacts(
     main_items = list((await db.scalars(select(_A).where(*m_conds).order_by(_A.create_time, _A.id))).all())
     child_runs, child_items = {}, []
     if include_children:
-        c_q = select(_R).where(_R.parent_run_id.in_(run_ids), _R.owner_id == artifact_owner_id, _R.is_deleted == 0).order_by(_R.create_time, _R.id)
-        if child_runs := {c.id: c for c in (await db.scalars(c_q)).all()}:
+        if preloaded_children is not None:
+            child_runs = {c.id: c for c in preloaded_children if c.owner_id == artifact_owner_id and c.is_deleted == 0}
+        else:
+            c_q = select(_R).where(_R.parent_run_id.in_(run_ids), _R.owner_id == artifact_owner_id, _R.is_deleted == 0).order_by(_R.create_time, _R.id)
+            child_runs = {c.id: c for c in (await db.scalars(c_q)).all()}
+        if child_runs:
             cc = (_A.run_id.in_(child_runs), _A.owner_id == artifact_owner_id, _A.source == _O.GENERATED)
             cc = (*cc, _A.visibility == _V.DELIVERABLE, *ready_artifact_conds(now))
             child_items = list((await db.scalars(select(_A).where(*cc).order_by(_A.create_time, _A.id))).all())
@@ -373,12 +378,23 @@ async def aggregate_runs_artifacts(
 
 
 async def load_message_artifacts(
-    db: AsyncSession, owner_id: int, assistant_messages: list[AgentRunMessage], *, include_turn_children: bool = False
+    db: AsyncSession,
+    owner_id: int,
+    assistant_messages: list[AgentRunMessage],
+    *,
+    include_turn_children: bool = False,
+    preloaded_children: Sequence[AgentRun] | None = None,
 ) -> dict[int, list[dict[str, Any]]]:
     if not (msg_by_run := {m.run_id: m.id for m in assistant_messages if m.role == MessageRole.ASSISTANT}):
         return {}
     agg = await aggregate_runs_artifacts(
-        db, run_ids=list(msg_by_run), artifact_owner_id=owner_id, viewer_id=owner_id, include_children=include_turn_children, ready_only=False
+        db,
+        run_ids=list(msg_by_run),
+        artifact_owner_id=owner_id,
+        viewer_id=owner_id,
+        include_children=include_turn_children,
+        ready_only=False,
+        preloaded_children=preloaded_children,
     )
 
     def _row(e: AggregatedRunArtifact) -> dict[str, Any]:

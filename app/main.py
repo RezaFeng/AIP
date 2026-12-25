@@ -17,6 +17,7 @@ from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
+from app.core.schema_cache import install_function_schema_cache
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
 from app.db.session import AsyncSessionLocal, engine
@@ -34,7 +35,8 @@ async def _shutdown_telemetry_runtime() -> None:
 
 
 async def _configure_telemetry_runtime() -> None:
-    """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测（未配置端点时零开销关闭）。"""
+    """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测与静态工具 Schema 缓存。"""
+    install_function_schema_cache()
     configure_telemetry(project_config.to_telemetry_settings())
 
 

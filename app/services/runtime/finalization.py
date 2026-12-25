@@ -41,7 +41,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction
 import app.services.artifacts.store as artifact_store
-from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.identity import resolve_run_execution_principal
 from app.services.harness.decisions import LoopOutcome, ModelOutputLimitExceeded, ensure_liveness_state
 from app.services.harness.state import HarnessState, ModelExecutionTimeout, ModelProviderTimeout
 from app.services.providers.availability import record_model_availability
@@ -465,11 +465,11 @@ async def _finalize_run_inner(ctx: RunExecutionContext, outcome: LoopOutcome) ->
     live, blocked_all, final_run, signals = ensure_liveness_state(outcome.state), False, None, PostCommitSignals()
     async with ctx.sessions.begin() as db:
         cur = await db.scalar(select(AgentRun).where(AgentRun.id == ctx.run_id).execution_options(populate_existing=True))
-        facts = await resolve_run_policy_facts(db, cur, settings=ctx.settings, skip_agent_access=True) if cur is not None else None
+        principal_check = await resolve_run_execution_principal(db, cur, live=True) if cur is not None else None
         if cur is not None and cur.state == RunState.CANCEL_REQUESTED:
             final_run = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
             await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
-        elif cur is None or facts is None or not facts.principal_active:
+        elif cur is None or principal_check is None or not principal_check.active:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_run = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
             await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)

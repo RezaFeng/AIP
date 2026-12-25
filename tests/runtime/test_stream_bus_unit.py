@@ -434,3 +434,31 @@ def test_build_ag_ui_draft_omits_duplicate_content_for_tool_call_args() -> None:
 
     reasoning_draft = build_ag_ui_draft({"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": "hmm"})
     assert reasoning_draft.content == "hmm"
+
+
+def test_function_schema_cache_reuses_validator_and_isolates_bound_instances() -> None:
+    """静态工具 FunctionSchema 缓存应复用编译好的 validator/json_schema，同时严格绑定各自实例方法。"""
+    from pydantic_ai import _function_schema
+    from pydantic_ai.tools import GenerateToolJsonSchema
+
+    from app.core.schema_cache import install_function_schema_cache
+
+    install_function_schema_cache()
+
+    class _DummyToolset:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def echo(self, text: str, repeat: int = 1) -> str:
+            """回显指定文本。"""
+            return f"{self.label}:{text * repeat}"
+
+    a, b = _DummyToolset("A"), _DummyToolset("B")
+    sa = _function_schema.function_schema(a.echo, GenerateToolJsonSchema)
+    sb = _function_schema.function_schema(b.echo, GenerateToolJsonSchema)
+
+    assert sa.validator is sb.validator
+    assert sa.json_schema == sb.json_schema
+    assert sa.function is not sb.function
+    assert sa.function("hi", 2) == "A:hihi"
+    assert sb.function("hi", 2) == "B:hihi"

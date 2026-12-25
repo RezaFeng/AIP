@@ -235,8 +235,7 @@ async def _build_session_message_items(db: AsyncSession, session_id: str, owner_
     rids = list({m.run_id for m in messages})
     user_msg_ids = [m.id for m in messages if m.role == MessageRole.USER]
     atts = await load_message_attachments(db, owner_id, user_msg_ids) if user_msg_ids else {}
-    arts = await load_message_artifacts(db, owner_id, list(messages), include_turn_children=True)
-    # 一次性拉取本页主运行（含模型/供应商名）与全部子运行，避免重复查询 AgentRun/Event/Config。
+    # 一次性拉取本页主运行（含模型/供应商名）与全部子运行，避免重复查询 AgentRun/Event/Config/Artifact。
     stmt = (
         select(AgentRun, ModelCatalog.display_name, ProviderConnection.name.label("provider_name"))
         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
@@ -251,6 +250,7 @@ async def _build_session_message_items(db: AsyncSession, session_id: str, owner_
         labels[run_obj.id] = (run_obj, model_name, prov_name)
     child_stmt = select(AgentRun).where(AgentRun.parent_run_id.in_(rids), AgentRun.is_deleted == 0).order_by(AgentRun.create_time, AgentRun.id)
     children = await _all(db, child_stmt)
+    arts = await load_message_artifacts(db, owner_id, list(messages), include_turn_children=True, preloaded_children=children)
     all_runs = [*main_runs, *children]
     pres = await load_run_presentation(db, owner_id, [r.id for r in all_runs], preloaded_runs=all_runs)
     ho_ids = sorted({str(r.handoff_from_run_id) for r in main_runs if r.handoff_from_run_id})

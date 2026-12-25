@@ -7,8 +7,8 @@ from loguru import logger
 from sqlalchemy import event, inspect, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
-from sqlalchemy.sql import visitors
-from sqlalchemy.sql.schema import Table
+from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.schema import Column, Table
 from sqlalchemy.sql.selectable import Alias, Join, Select
 
 import app.models  # noqa: F401 - 注册所有业务模型以核对运行时表结构。
@@ -64,12 +64,33 @@ def _collect_scoped_targets(
             entry = table_map.get(mapper.local_table.name)
             if entry is not None and entry[1] in ("strict", "dual"):
                 scoped[mapper.local_table.name] = entry
-    if execute_state.statement is not None:
-        for elem in visitors.iterate(execute_state.statement):  # ty: ignore[invalid-argument-type]
+    if (stmt := execute_state.statement) is not None:
+        # 迭代式跳过 Table 列展开与 Column/BindParameter 叶子，避免 visitors.iterate 每次遍历数十上百个无表子节点
+        stack: list[Any] = [stmt]
+        seen_ids: set[int] = set()
+        while stack:
+            elem = stack.pop()
+            eid = id(elem)
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
             if isinstance(elem, Table):
                 entry = table_map.get(elem.name)
                 if entry is not None and entry[1] in ("strict", "dual"):
                     scoped[elem.name] = entry
+                continue
+            if isinstance(elem, Column):
+                tbl = elem.table
+                if isinstance(tbl, Table):
+                    entry = table_map.get(tbl.name)
+                    if entry is not None and entry[1] in ("strict", "dual"):
+                        scoped[tbl.name] = entry
+                continue
+            if isinstance(elem, BindParameter):
+                continue
+            get_children = getattr(elem, "get_children", None)
+            if get_children is not None:
+                stack.extend(get_children())
     return scoped
 
 
@@ -131,17 +152,19 @@ def _sync_pg_rls_on_connection(connection: Any, *, force: bool = False) -> None:
 def _enforce_tenant_scope_on_execute(execute_state: ORMExecuteState) -> None:
     if not execute_state.is_select:
         execute_state.session.info.pop(_SESSION_READ_CACHE_KEY, None)
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
+        if execute_state.session.in_transaction():
+            _sync_pg_rls_on_connection(execute_state.session.connection())
+        return
     table_map = _get_table_scope_map()
     scoped_targets = _collect_scoped_targets(execute_state, table_map)
     if not scoped_targets:
         return
     if execute_state.session.in_transaction():
         _sync_pg_rls_on_connection(execute_state.session.connection())
-    scope = get_tenant_scope()
     if scope.mode == TenantScopeMode.UNSET:
         raise TenantScopeRequiredError("数据库查询缺少租户作用域上下文")
-    if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
-        return
     tid = scope.tenant_id
     if tid is None:
         raise TenantScopeRequiredError("租户作用域缺少有效 tenant_id")

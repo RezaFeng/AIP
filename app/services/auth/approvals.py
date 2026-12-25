@@ -689,14 +689,15 @@ def is_automation_auto_approved(run: AgentRun | None, *, run_settings: _Settings
 
 async def allowed_session_tools(db: AsyncSession, run: AgentRun, *, run_settings: _Settings = None) -> dict[str, dict]:
     s, M = run_settings or RunRuntimeSettings(), SessionApprovalMode
-    cands = await _candidates(db, run, s)
     if is_automation_auto_approved(run, run_settings=s):
-        return cands
+        return await _candidates(db, run, s)
     pol = ((await _load_policy(db, run)) or (None, None, None, 0))[2] or {}
     mode = pol.get("mode")
     if mode not in (M.ALLOW_TOOLS, M.ALLOW_ALL) or (mode == M.ALLOW_ALL and (run.space_id is not None or not s.session_allow_all)):
         return {}
-    saved = [i for i in (pol.get("tools") or ()) if _is_v2_grant(i)]
+    if not (saved := [i for i in (pol.get("tools") or ()) if _is_v2_grant(i)]):
+        return {}
+    cands = await _candidates(db, run, s)
     return {name: tok for name, tok in cands.items() if any(_grant_matches(i, tok) for i in saved)}
 
 
