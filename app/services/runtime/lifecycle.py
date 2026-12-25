@@ -358,6 +358,7 @@ async def create_run(
         [
             run,
             AgentRunEvent(
+                **({"tenant_id": int(run.tenant_id)} if run.tenant_id is not None else {}),
                 run_id=run.id,
                 sequence=1,
                 protocol_version=1,
@@ -705,7 +706,14 @@ async def enqueue_run_steering(
             }
             db.add(
                 AgentRunEvent(
-                    run_id=run.id, sequence=seq, protocol_version=1, event_type=RunEventType.USER_STEERING, state=run.state, content=cleaned, details=details
+                    tenant_id=int(run.tenant_id),
+                    run_id=run.id,
+                    sequence=seq,
+                    protocol_version=1,
+                    event_type=RunEventType.USER_STEERING,
+                    state=run.state,
+                    content=cleaned,
+                    details=details,
                 )
             )
             await db.flush()

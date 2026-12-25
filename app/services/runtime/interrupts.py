@@ -607,6 +607,7 @@ def register_builtin_interrupt_handlers() -> None:
     async def _rec(db: AsyncSession, run: AgentRun, details: dict[str, Any]) -> None:
         db.add(
             AgentRunEvent(
+                tenant_id=int(run.tenant_id),
                 run_id=run.id,
                 sequence=await allocate_event_sequences(db, run.id, 1),
                 protocol_version=1,

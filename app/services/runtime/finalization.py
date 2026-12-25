@@ -161,6 +161,7 @@ async def complete_run(
     seq = await allocate_event_sequences(db, completed.id, 1)
     db.add(
         AgentRunEvent(
+            tenant_id=int(completed.tenant_id),
             run_id=completed.id,
             sequence=seq,
             protocol_version=1,

@@ -157,7 +157,7 @@ services:
 
   api:
     <<: *server
-    command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
+    command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "${LOOM_API_WORKERS:-2}", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
     volumes:
       - skill-cache:/var/cache/loom-sandbox
     # 每容器独立临时目录（非 root 10001:10001 可写，大小有界），避免多副本共享 /tmp 互相覆盖

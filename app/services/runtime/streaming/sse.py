@@ -2,6 +2,7 @@
 """SSE 实时事件流与断线追赶。"""
 
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import time
@@ -12,12 +13,12 @@ from fastapi import Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
 from app.core.security import is_active_tenant_member, utc_now
-from app.core.tenant import TenantScopeMode, get_tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import RunOut
@@ -396,19 +397,37 @@ async def build_run_stream(
         max(0.05, float(pg_poll_interval_seconds)),
     )
 
-    async def _checked_run(*, auth: bool) -> AgentRun | None:
+    bind = getattr(db, "bind", None)
+    stream_sessions = async_sessionmaker(bind, expire_on_commit=False, class_=AsyncSession) if isinstance(bind, AsyncEngine) else None
+
+    @asynccontextmanager
+    async def _poll_session():
+        if stream_sessions is not None:
+            with tenant_scope(expected_tid):
+                async with stream_sessions() as poll_db:
+                    yield poll_db
+            return
         await db.rollback()
+        try:
+            yield db
+        finally:
+            await db.rollback()
+
+    async def _checked_run(poll_db: AsyncSession, *, auth: bool) -> AgentRun | None:
         if auth and not await verify_auth_session(
-            db, owner_id=owner_id, session_id=session_id, token_version=token_ver, token_expires_at=token_exp, expected_tenant_id=expected_tid
+            poll_db, owner_id=owner_id, session_id=session_id, token_version=token_ver, token_expires_at=token_exp, expected_tenant_id=expected_tid
         ):
             return None
         try:
-            current, _ = await get_accessible_run(db, run_id, owner_id)
+            current, _ = await get_accessible_run(poll_db, run_id, owner_id)
         except RunNotFoundError:
             return None
-        return current if (not auth or await can_read_run(db, current, owner_id)) else None
+        return current if (not auth or await can_read_run(poll_db, current, owner_id)) else None
 
     async def event_stream():
+        # 进入流推送后立即归还请求级数据库连接，后续仅在 need_pg / auth_due 时按需短事务借用连接池。
+        if stream_sessions is not None:
+            await db.rollback()
         encoder = EventEncoder()
         state = ReplayState(parent=ReplaySourceCursor(run_id=run_id, cursor=after, seen_resource_seq=init_res_seq, execution_mode=run_exec_mode))
         live_p, live_c, sub_children = [], {}, set()
@@ -419,72 +438,76 @@ async def build_run_stream(
             async with LiveStreamSubscription(subscribe_keys=(main_key,)) as sub:
                 while not await request.is_disconnected() and time.time() < token_exp:
                     auth_due = last_auth is None or (time.monotonic() - last_auth) >= SSE_AUTH_RECHECK_SECONDS
-                    if auth_due or need_pg:
-                        if (checked := await _checked_run(auth=auth_due)) is None:
-                            break
-                        cur_run = checked
-                        cur_state, cur_mode = checked.state, checked.execution_mode
-                        if auth_due:
-                            last_auth = time.monotonic()
                     p_live, live_p = tuple(live_p), []
                     c_live = {cid: tuple(b) for cid, b in live_c.items()}
                     live_c.clear()
                     revoked, c_snaps, bb_snap, bb_rev = set(), [], None, None
-                    if need_pg:
-                        children = [c for c in (await list_child_runs(db, run_id) if multiplex else []) if c.id not in state.completed_child_ids]
-                        all_ids = [run_id, *(c.id for c in children)]
-                        seqs, ag_counts = await get_event_seqs(db, all_ids), await max_ag_ui_seqs_batch(db, all_ids)
-                        intr_meta = await _pending_interrupt_meta(
-                            db, [i for i, r in [(run_id, cur_run), *((c.id, c) for c in children)] if r.state == RunState.INTERRUPTED]
-                        )
-                        p_snap, any_act = await _build_source_snapshot(
-                            db,
-                            cur_run,
-                            state.parent,
-                            is_child=False,
-                            seqs=seqs,
-                            ag_counts=ag_counts,
-                            intr_meta=intr_meta,
-                            live_frames=p_live,
-                            max_frames=max_catchup_batch,
-                        )
-                        space_cache: dict[str, bool | None] = {}
-                        for child in children:
-                            if child.space_id is not None:
-                                if child.space_id not in space_cache:
-                                    dec = await evaluate_run_access(db, child, owner_id)
-                                    space_cache[child.space_id] = dec.can_read if dec is not None else None
-                                readable = space_cache[child.space_id] if space_cache[child.space_id] is not None else (child.owner_id == owner_id)
-                            else:
-                                readable = await can_access_run_agent(db, child.agent_id, owner_id)
-                            if not readable:
-                                revoked.add(child.id)
-                                continue
-                            if child.id not in sub_children and child.state not in TERMINAL_STATES:
-                                await sub.add_stream(run_stream_key(child.id), last_id=None)
-                                sub_children.add(child.id)
-                            cs, c_act = await _build_source_snapshot(
-                                db,
-                                child,
-                                state.children.get(child.id),
-                                is_child=True,
-                                seqs=seqs,
-                                ag_counts=ag_counts,
-                                intr_meta=intr_meta,
-                                live_frames=c_live.pop(child.id, ()),
-                                max_frames=max_catchup_batch,
-                            )
-                            c_snaps.append(cs)
-                            any_act = any_act or c_act
-                        if cur_run.parent_run_id is None and (bb_provs := iter_run_blackboard_providers()):
-                            bb_rev = await get_blackboard_revision(session_id=cur_run.session_id, project_id=cur_run.project_id)
-                            if state.last_blackboard_revision is None or any_act or p_live or bb_rev != state.last_blackboard_revision:
-                                for prov in bb_provs:
-                                    if isinstance(s := await prov(db, cur_run, owner_id), dict):
-                                        bb_snap = s
-                                        break
-                        last_pg = time.monotonic()
-                    else:
+                    new_child_streams: list[str] = []
+                    if auth_due or need_pg:
+                        async with _poll_session() as poll_db:
+                            if (checked := await _checked_run(poll_db, auth=auth_due)) is None:
+                                break
+                            cur_run = checked
+                            cur_state, cur_mode = checked.state, checked.execution_mode
+                            if auth_due:
+                                last_auth = time.monotonic()
+                            if need_pg:
+                                children = [c for c in (await list_child_runs(poll_db, run_id) if multiplex else []) if c.id not in state.completed_child_ids]
+                                all_ids = [run_id, *(c.id for c in children)]
+                                seqs, ag_counts = await get_event_seqs(poll_db, all_ids), await max_ag_ui_seqs_batch(poll_db, all_ids)
+                                intr_meta = await _pending_interrupt_meta(
+                                    poll_db, [i for i, r in [(run_id, cur_run), *((c.id, c) for c in children)] if r.state == RunState.INTERRUPTED]
+                                )
+                                p_snap, any_act = await _build_source_snapshot(
+                                    poll_db,
+                                    cur_run,
+                                    state.parent,
+                                    is_child=False,
+                                    seqs=seqs,
+                                    ag_counts=ag_counts,
+                                    intr_meta=intr_meta,
+                                    live_frames=p_live,
+                                    max_frames=max_catchup_batch,
+                                )
+                                space_cache: dict[str, bool | None] = {}
+                                for child in children:
+                                    if child.space_id is not None:
+                                        if child.space_id not in space_cache:
+                                            dec = await evaluate_run_access(poll_db, child, owner_id)
+                                            space_cache[child.space_id] = dec.can_read if dec is not None else None
+                                        readable = space_cache[child.space_id] if space_cache[child.space_id] is not None else (child.owner_id == owner_id)
+                                    else:
+                                        readable = await can_access_run_agent(poll_db, child.agent_id, owner_id)
+                                    if not readable:
+                                        revoked.add(child.id)
+                                        continue
+                                    if child.id not in sub_children and child.state not in TERMINAL_STATES:
+                                        new_child_streams.append(child.id)
+                                    cs, c_act = await _build_source_snapshot(
+                                        poll_db,
+                                        child,
+                                        state.children.get(child.id),
+                                        is_child=True,
+                                        seqs=seqs,
+                                        ag_counts=ag_counts,
+                                        intr_meta=intr_meta,
+                                        live_frames=c_live.pop(child.id, ()),
+                                        max_frames=max_catchup_batch,
+                                    )
+                                    c_snaps.append(cs)
+                                    any_act = any_act or c_act
+                                if cur_run.parent_run_id is None and (bb_provs := iter_run_blackboard_providers()):
+                                    bb_rev = await get_blackboard_revision(session_id=cur_run.session_id, project_id=cur_run.project_id)
+                                    if state.last_blackboard_revision is None or any_act or p_live or bb_rev != state.last_blackboard_revision:
+                                        for prov in bb_provs:
+                                            if isinstance(s := await prov(poll_db, cur_run, owner_id), dict):
+                                                bb_snap = s
+                                                break
+                                last_pg = time.monotonic()
+                        for cid in new_child_streams:
+                            await sub.add_stream(run_stream_key(cid), last_id=None)
+                            sub_children.add(cid)
+                    if not need_pg:
                         p_snap = ReplaySourceSnapshot(
                             run_id=run_id,
                             is_child=False,
@@ -531,7 +554,6 @@ async def build_run_stream(
                         yield ": heartbeat\n\n"
                     if now - last_act >= 60:
                         break
-                    await db.rollback()
                     if need_pg:
                         continue
                     items = await sub.read(
@@ -548,6 +570,7 @@ async def build_run_stream(
                             cid = sk.removeprefix("loom:run_stream:")
                             live_c.setdefault(cid, []).append(payload) if (payload.get("kind") == "ag_ui" and cid in state.children) else (need_pg := True)
         finally:
-            await db.rollback()
+            if stream_sessions is None:
+                await db.rollback()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

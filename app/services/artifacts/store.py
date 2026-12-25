@@ -650,7 +650,13 @@ async def _persist_generated(
             _req(upd.rowcount == 1, "运行或结果发布竞争，交付物尚未发布")
             pub_seq = await get_run_event_sink().allocate_event_sequences(tx_db, run_id, 1)
             ev = dict(
-                run_id=run_id, sequence=pub_seq, protocol_version=1, event_type=RunEventType.ARTIFACT_PUBLISHED, state=_RS.RUNNING, artifact_id=artifact.id
+                tenant_id=int(run.tenant_id),
+                run_id=run_id,
+                sequence=pub_seq,
+                protocol_version=1,
+                event_type=RunEventType.ARTIFACT_PUBLISHED,
+                state=_RS.RUNNING,
+                artifact_id=artifact.id,
             )
             tx_db.add(AgentRunEvent(**ev))
         return artifact, None, purged, pub_seq
@@ -935,6 +941,7 @@ async def promote_pending_run_artifacts(
         for offset, art in enumerate(to_promote):
             art.state, art.expires_at = _S.READY, expires_at
             ek = dict(
+                tenant_id=int(run.tenant_id),
                 run_id=run.id,
                 sequence=start_seq + offset,
                 protocol_version=1,

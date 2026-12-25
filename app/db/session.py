@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 from loguru import logger
@@ -72,8 +73,35 @@ def _collect_scoped_targets(
     return scoped
 
 
-def _make_criterion(tid: int, scope_kind: str):
-    return (lambda c: c.tenant_id == tid) if scope_kind == "strict" else (lambda c: or_(c.tenant_id == tid, c.tenant_id.is_(None)))
+_SESSION_READ_CACHE_KEY = "_loom_session_read_cache"
+
+
+def session_read_cache(db: AsyncSession) -> dict[Any, Any]:
+    """返回绑定到当前事务生命周期的会话级只读复用字典（flush/commit/rollback 时自动失效）。"""
+    info = getattr(db, "info", None)
+    if not isinstance(info, dict):
+        return {}
+    cache = info.get(_SESSION_READ_CACHE_KEY)
+    if not isinstance(cache, dict):
+        cache = {}
+        info[_SESSION_READ_CACHE_KEY] = cache
+    return cache
+
+
+def _clear_session_read_cache(session: Session, *_args: Any) -> None:
+    session.info.pop(_SESSION_READ_CACHE_KEY, None)
+
+
+event.listen(Session, "after_flush", _clear_session_read_cache)
+event.listen(Session, "after_commit", _clear_session_read_cache)
+event.listen(Session, "after_rollback", _clear_session_read_cache)
+event.listen(Session, "after_soft_rollback", _clear_session_read_cache)
+
+
+@lru_cache(maxsize=512)
+def _loader_criteria_option(cls: type[Any], tid: int, scope_kind: str) -> Any:
+    criterion = (lambda c: c.tenant_id == tid) if scope_kind == "strict" else (lambda c: or_(c.tenant_id == tid, c.tenant_id.is_(None)))
+    return with_loader_criteria(cls, criterion, include_aliases=True, track_closure_variables=True)
 
 
 def _desired_pg_rls_guc() -> tuple[str, str]:
@@ -101,12 +129,14 @@ def _sync_pg_rls_on_connection(connection: Any, *, force: bool = False) -> None:
 
 @event.listens_for(Session, "do_orm_execute")
 def _enforce_tenant_scope_on_execute(execute_state: ORMExecuteState) -> None:
-    if execute_state.session.in_transaction():
-        _sync_pg_rls_on_connection(execute_state.session.connection())
+    if not execute_state.is_select:
+        execute_state.session.info.pop(_SESSION_READ_CACHE_KEY, None)
     table_map = _get_table_scope_map()
     scoped_targets = _collect_scoped_targets(execute_state, table_map)
     if not scoped_targets:
         return
+    if execute_state.session.in_transaction():
+        _sync_pg_rls_on_connection(execute_state.session.connection())
     scope = get_tenant_scope()
     if scope.mode == TenantScopeMode.UNSET:
         raise TenantScopeRequiredError("数据库查询缺少租户作用域上下文")
@@ -124,7 +154,7 @@ def _enforce_tenant_scope_on_execute(execute_state: ORMExecuteState) -> None:
                 if cls in seen:
                     continue
                 seen.add(cls)
-                opts.append(with_loader_criteria(cls, _make_criterion(tid, scope_kind), include_aliases=True, track_closure_variables=True))
+                opts.append(_loader_criteria_option(cls, tid, scope_kind))
             if opts:
                 execute_state.statement = execute_state.statement.options(*opts)
         elif isinstance(execute_state.statement, Select):

@@ -21,6 +21,7 @@ from app.core.enums.governance import BuiltinRoleCode, GrantAccessLevel, Grantee
 from app.core.enums.tool import ToolApprovalMode
 from app.core.security import RequestActorContext, parse_org_path_ids
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.db.session import session_read_cache
 from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.governance import ResourceGrant, Role, RoleBinding
@@ -112,8 +113,15 @@ async def resolve_principal_context(
     db: AsyncSession, *, tenant_id: int, user_id: int, is_platform_admin: bool = False, space_id: str | None = None, live: bool = False
 ) -> GrantPrincipalContext:
     tid, uid = int(tenant_id), int(user_id)
+    cache = session_read_cache(db)
+    cache_key = ("principal_ctx", tid, uid, bool(is_platform_admin), bool(live))
+    if (cached := cache.get(cache_key)) is not None:
+        direct_c, anc_c, rids_c = cached
+        return GrantPrincipalContext(tid, uid, is_platform_admin, direct_c, anc_c, rids_c, space_id)
     m = await db.scalar(_live(select(_TM).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0), live))
     if m is not None and (m.member_status != TenantMemberStatus.ACTIVE.value or (live and m.status != 1)):
+        empty: frozenset[int] = frozenset()
+        cache[cache_key] = (empty, empty, empty)
         return GrantPrincipalContext(tenant_id=tid, user_id=uid, is_platform_admin=is_platform_admin, space_id=space_id)
     q_aff = (
         select(OrgUnit.id, OrgUnit.path)
@@ -135,7 +143,9 @@ async def resolve_principal_context(
         .where(_RB.tenant_id == tid, _RB.is_deleted == 0, Role.is_deleted == 0, or_(Role.tenant_id == tid, Role.tenant_id.is_(None)), or_(*sfilters))
     )
     rids = frozenset(int(r) for r in (await db.scalars(_live(q_r, live))).all())
-    return GrantPrincipalContext(tid, uid, is_platform_admin, frozenset(direct), frozenset(anc), rids, space_id)
+    direct_f, anc_f = frozenset(direct), frozenset(anc)
+    cache[cache_key] = (direct_f, anc_f, rids)
+    return GrantPrincipalContext(tid, uid, is_platform_admin, direct_f, anc_f, rids, space_id)
 
 
 def build_platform_principal_tuples(tenant_id: int) -> list[tuple[str, str]]:

@@ -357,7 +357,14 @@ async def transition_run_state(
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
-            run_id=run.id, sequence=seq, protocol_version=1, event_type=RunEventType.STATE, state=state, failure_code=failure_code, details=event_details
+            tenant_id=int(run.tenant_id),
+            run_id=run.id,
+            sequence=seq,
+            protocol_version=1,
+            event_type=RunEventType.STATE,
+            state=state,
+            failure_code=failure_code,
+            details=event_details,
         )
     )
     await db.flush()
@@ -882,6 +889,7 @@ async def append_running_events(
     start_seq = await allocate_event_sequences(db, attempt.run_id, len(items))
     events = [
         AgentRunEvent(
+            tenant_id=int(attempt.tenant_id),
             run_id=attempt.run_id,
             sequence=start_seq + i,
             protocol_version=1,
@@ -945,6 +953,7 @@ async def append_system_ag_ui_events(db: AsyncSession, run: AgentRun, events: Se
     start_seq, base_ag = await allocate_event_sequences(db, run.id, len(events)), await max_ag_ui_seq(db, run.id)
     rows = [
         AgentRunEvent(
+            tenant_id=int(run.tenant_id),
             run_id=run.id,
             sequence=start_seq + i,
             protocol_version=1,

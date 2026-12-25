@@ -343,10 +343,19 @@ class McpToolSource:
         context.cache["mcp_resolved_tools"] = items
         return items
 
+    async def _load_ucreds(
+        self, db: AsyncSession, run: AgentRun, items: Sequence[ResolvedRunMcpTool], context: TB.ToolSourceContext
+    ) -> dict[tuple[int, int], _MUC]:
+        if (cached := context.cache.get("mcp_user_credentials")) is not None:
+            return cached
+        ucreds = await _load_ucreds_for_conns(db, run, (i.connection for i in items))
+        context.cache["mcp_user_credentials"] = ucreds
+        return ucreds
+
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: TB.ToolSourceContext) -> Sequence[TB.ToolSpec]:
         if not (items := await self._load_items(db, run, context)):
             return ()
-        ucreds = await _load_ucreds_for_conns(db, run, (i.connection for i in items))
+        ucreds = await self._load_ucreds(db, run, items, context)
         pf = context.policy_facts or A.ToolPolicyFacts(
             principal=build_execution_principal_from_run(run),
             scope_access_tier=context.access_tier,
@@ -409,11 +418,11 @@ class McpToolSource:
         grouped: dict[int, tuple[_MC, list[ResolvedRunMcpTool]]] = {}
         for i in items:
             grouped.setdefault(i.row.connection_id, (i.connection, []))[1].append(i)
-        ucreds = await _load_ucreds_for_conns(db, run, (c for c, _ in grouped.values()), secret_only=True)
+        ucreds = await self._load_ucreds(db, run, items, context)
         vis = ModelCapability.VISION in effective_capabilities(context.model)
 
         def _ts(cid: int, c: _MC, ci: list[ResolvedRunMcpTool]) -> AbstractToolset[Any]:
-            had = (int(cid), int(P.effective_mcp_actor_for_connection(run, c))) in ucreds
+            had = P.connection_user_binding_mode(c) == _BM.USER_SECRET.value and (int(cid), int(P.effective_mcp_actor_for_connection(run, c))) in ucreds
             return self._build_connection_toolset(
                 run=run, connection=c, conn_items=ci, context=context, supports_vision=vis, defer_loading=defer_loading, initial_had_user_secret=had
             )

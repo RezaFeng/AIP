@@ -321,8 +321,9 @@ async def _run_or_sse(run: AgentRun, request: Request, actor: Admin, db: AsyncSe
         await notify_run_event(run.id, seq)
         await drain_run_notifications(db)
     if "text/event-stream" in (request.headers.get("accept") or "").lower():
-        resp = await build_run_stream(run.id, request, actor, db, after=0, include_children=include_children)
-        resp.headers["X-Agent-Run-ID"], resp.headers["X-Agent-After"] = run.id, "0"
+        run_id = run.id
+        resp = await build_run_stream(run_id, request, actor, db, after=0, include_children=include_children)
+        resp.headers["X-Agent-Run-ID"], resp.headers["X-Agent-After"] = run_id, "0"
         return resp
     return RunOut.from_run(run, seq)
 

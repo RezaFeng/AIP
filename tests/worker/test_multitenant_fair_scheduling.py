@@ -8,14 +8,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane, qos_lane_for_run
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
-from app.models.run import RunInterrupt
-from app.services.runtime.attempts import claim_run
+from app.models.run import AgentRunEvent, RunInterrupt
+from app.services.runtime.attempts import append_running_event, attempt_from_run, claim_run
 from app.services.runtime.lifecycle import create_run
 from app.services.worker.admission import (
     DatabaseRunQueue,
@@ -238,5 +239,22 @@ async def test_unified_cross_tier_tenant_owner_load_and_concurrency_caps(tmp_pat
         assert c_p1.id in picked_cap_ids
         assert c_p2_resume.id in picked_cap_ids
         assert c_p2_queued.id not in picked_cap_ids, "同容器已达 max_parallel_subagents 上限时不得超额认领跨层 QUEUED 子代理"
+
+        # 回归校验：system_cross_tenant_scope 认领非默认租户（tenant_id=5）运行后，所有 AgentRunEvent 均须归属 tenant_id=5，
+        # 否则在 PG16+RLS 下 sequence=2 不可见并引发唯一约束冲突。
+        claimed_p1 = next(c.run for c in picked_cap if c.run.id == c_p1.id)
+        with tenant_scope(5):
+            async with sessions3.begin() as db:
+                ev3 = await append_running_event(db, claimed_p1.id, attempt_from_run(claimed_p1), "RUN_STARTED")
+                assert ev3.sequence == 3
+                assert int(ev3.tenant_id) == 5
+                rows = (
+                    await db.execute(
+                        select(AgentRunEvent.sequence, AgentRunEvent.tenant_id)
+                        .where(AgentRunEvent.run_id == claimed_p1.id)
+                        .order_by(AgentRunEvent.sequence.asc())
+                    )
+                ).all()
+                assert [(int(seq), int(tid)) for seq, tid in rows] == [(1, 5), (2, 5), (3, 5)]
     finally:
         await engine3.dispose()

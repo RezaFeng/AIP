@@ -14,6 +14,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.governance import BuiltinRoleCode, OrgSyncMode, OrgUnitKind, PermissionCode, RoleSubjectType, TenantKind, TenantMemberStatus
 from app.core.security import RequestActorContext, utc_now
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.db.session import session_read_cache
 from app.models.auth import Admin, AuthSession
 from app.models.base import shanghai_now
 from app.models.governance import Role, RoleBinding
@@ -219,8 +220,15 @@ async def get_tenant(db: AsyncSession, tenant_id: int) -> TenantOut:
 
 
 async def get_live_tenant_row(db: AsyncSession, tenant_id: int) -> Tenant | None:
+    tid = int(tenant_id)
+    cache = session_read_cache(db)
+    cache_key = ("live_tenant", tid)
+    if cache_key in cache:
+        return cache[cache_key]
     with system_cross_tenant_scope("live_tenant_policy_lookup"):
-        return await db.scalar(select(Tenant).where(Tenant.id == int(tenant_id)).execution_options(populate_existing=True))
+        row = await db.scalar(select(Tenant).where(Tenant.id == tid).execution_options(populate_existing=True))
+    cache[cache_key] = row
+    return row
 
 
 async def has_any_tenant_member_record(db: AsyncSession) -> bool:

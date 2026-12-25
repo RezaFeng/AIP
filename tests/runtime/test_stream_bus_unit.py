@@ -254,3 +254,105 @@ async def test_stream_bus_delivers_ordered_frames_via_redis() -> None:
         assert key not in hub._subs
     finally:
         await bus_module.close_stream_hub()
+
+
+@pytest.mark.anyio
+async def test_stream_bus_degrades_gracefully_on_redis_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """高并发下 Redis 控制通知与实时流读取超时必须优雅降级，不抛未捕获异常打断 API 或 SSE。"""
+
+    class _TimeoutPipeline:
+        async def __aenter__(self) -> "_TimeoutPipeline":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def xadd(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def expire(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def set(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def incr(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def publish(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        async def execute(self) -> list[object]:
+            raise TimeoutError("simulated redis pipeline timeout")
+
+    class _TimeoutRedis:
+        def pipeline(self, *, transaction: bool = False) -> _TimeoutPipeline:
+            del transaction
+            return _TimeoutPipeline()
+
+        async def xadd(self, *_args: object, **_kwargs: object) -> str:
+            raise TimeoutError("simulated xadd timeout")
+
+        async def xrevrange(self, *_args: object, **_kwargs: object) -> list[object]:
+            raise TimeoutError("simulated xrevrange timeout")
+
+        async def xrange(self, *_args: object, **_kwargs: object) -> list[object]:
+            raise TimeoutError("simulated xrange timeout")
+
+        async def xread(self, *_args: object, **_kwargs: object) -> list[object]:
+            raise TimeoutError("simulated xread timeout")
+
+        async def get(self, *_args: object, **_kwargs: object) -> None:
+            raise TimeoutError("simulated get timeout")
+
+    timeout_redis = _TimeoutRedis()
+
+    async def _fake_pool() -> _TimeoutRedis:
+        return timeout_redis
+
+    monkeypatch.setattr(bus_module, "get_redis_pool", _fake_pool)
+
+    await bus_module.notify_worker_wakeup("session_run_created")
+    await bus_module.notify_run_cancel("run-timeout")
+    assert await bus_module.publish_stream_entry(bus_module.run_stream_key("run-timeout"), {"kind": "ag_ui", "sequence": 1, "event": {}}) == ""
+    assert await bus_module.current_stream_tail(bus_module.run_stream_key("run-timeout")) == "0-0"
+    assert await bus_module.buffered_tail_seq("run-timeout") == 0
+    assert await bus_module.read_buffered_frames_after("run-timeout", after=0) == []
+    assert await bus_module.get_blackboard_revision("session:s1") == 0
+    assert await bus_module.bump_blackboard_revision("session:s1") == 0
+
+    sub = bus_module.LiveStreamSubscription({bus_module.run_stream_key("run-timeout"): "0-0"})
+    sub._redis = timeout_redis
+    assert await sub._xread_once() == []
+
+
+@pytest.mark.anyio
+async def test_session_read_cache_clears_on_flush_commit_and_rollback() -> None:
+    """会话级只读复用字典在同一事务内复用，在写语句/commit/rollback 后自动失效以保证强一致。"""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.db.session import session_read_cache
+
+    eng = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(eng, expire_on_commit=False)
+    try:
+        async with sessions() as db:
+            await db.execute(text("CREATE TABLE tmp_cache_test (id INTEGER PRIMARY KEY)"))
+            await db.commit()
+
+            session_read_cache(db)["k"] = "v1"
+            assert session_read_cache(db)["k"] == "v1"
+            await db.execute(text("INSERT INTO tmp_cache_test (id) VALUES (1)"))
+            assert "k" not in session_read_cache(db)
+
+            session_read_cache(db)["k"] = "v2"
+            await db.commit()
+            assert "k" not in session_read_cache(db)
+
+            await db.execute(text("SELECT 1"))
+            session_read_cache(db)["k"] = "v3"
+            await db.rollback()
+            assert "k" not in session_read_cache(db)
+    finally:
+        await eng.dispose()
