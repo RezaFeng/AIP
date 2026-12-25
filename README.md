@@ -54,7 +54,7 @@ cp .env.example .env
 docker compose --env-file .env -f docker/docker-compose.yml up -d
 ```
 
-容器启动前，`docker/preflight.py` 会检查 `.env`：生产或预发布环境需要设置 `ENV=production`（或 `staging`）、`DEBUG=False`、至少 32 字符的 `SECRET_KEY`、合法 Fernet `CREDENTIAL_ENCRYPTION_KEY`，并替换示例 S3 凭据 `rustfsadmin`。首次启动会自动创建配置的 S3 桶。
+容器启动前，`docker/preflight.py` 会检查 `.env`：生产或预发布环境需要设置 `ENV=production`（或 `staging`）、`DEBUG=False`、至少 32 字符的 `SECRET_KEY`、合法 Fernet `CREDENTIAL_ENCRYPTION_KEY`，并替换示例 S3 凭据 `rustfsadmin`。首次启动会自动创建配置的 S3 桶；`migrate` 为一次性迁移任务，跑完 `alembic upgrade head` 后显示 `Exited (0)` 属于正常现象。
 
 等服务就绪后，创建首位管理员：
 
@@ -64,16 +64,33 @@ docker compose --env-file .env -f docker/docker-compose.yml exec api python -m a
 
 默认统一入口为 `http://127.0.0.1:5180`（Nginx 托管 `web/` 构建产物，并同源反代 `/api/` 与 `/loom/`）。后端 API 暴露在 `http://127.0.0.1:18080`（健康检查 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 后可离线访问 `/docs`）；Arize Phoenix 追踪看板默认随栈启动在 `http://127.0.0.1:6006`；配套的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）和 `127.0.0.1:9001`（控制台）。
 
-### 2. 按需启用独立代码沙箱
+### 2. 启用独立代码沙箱与日常重启
 
 ```bash
 # 代码与 Shell 沙箱（先构建沙箱镜像）
 docker build -f docker/Dockerfile.code-sandbox -t loom-code-sandbox:1 .
-docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
+# 推荐在 .env 中配置 COMPOSE_PROFILES=sandbox（配合 SANDBOX_BACKEND=opensandbox），后续所有命令均自动包含沙箱，无需每次传 --profile sandbox
+docker compose --env-file .env -f docker/docker-compose.yml up -d
 
-# 本地全栈源码热挂载调试（后端重启生效，前端 web 支持 Vite HMR）
+# 本地全栈源码热挂载调试（后端源码只读挂载，前端 web 支持 Vite HMR）
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 ```
+
+日常重启与更新注意区分场景（`up -d` 只会启动未运行或配置变更的容器，不会重启已在运行的 `api` / `worker`）：
+
+```bash
+# 1. 修改后端源码（app/ 等）：直接重启 api 与 worker 即可，无需 down
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+
+# 2. 新增数据库迁移（migrations/）：先跑 migrate 再重启后端
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d migrate && \
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+
+# 3. 依赖锁文件变更（pyproject.toml / uv.lock / web/package.json / web/pnpm-lock.yaml）：重建基础镜像并拉起
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d --build
+```
+
+前端在热挂载模式下改 `web/src` 会由 Vite HMR 自动热更新，一般无需重启容器；如修改了 `.env` 或编排配置，直接执行 `up -d`（或加 `--force-recreate` 强制重建全部服务），并用 `ps` 确认服务均为 `healthy`。
 
 ### 3. 本地开发与检查
 
@@ -118,7 +135,7 @@ uv run pytest -q -m "not e2e and not slow"
 ## 使用边界
 
 - 自行部署后端不代表模型离线运行；请求会按你配置的供应商发送并可能产生费用。
-- 容器部署若要执行 Python 或 Shell，需使用 `--profile sandbox` 启动独立沙箱服务。`api` 和 `worker` 容器不挂载宿主 `docker.sock`。
+- 容器部署若要执行 Python 或 Shell，需在 `.env` 中设置 `COMPOSE_PROFILES=sandbox`（或启动时传 `--profile sandbox`）启用独立沙箱服务。`api` 和 `worker` 容器不挂载宿主 `docker.sock`。
 - 正式上线前请确认模型连通性、数据库与对象存储备份策略以及密钥配置，详见 [部署手册](docs/deployment-guide.md)。
 
 ## 参与贡献

@@ -46,7 +46,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 uv run ty check app docker sandbox migrations tests
 uv run pytest -q tests/test_architecture_imports.py
 docker compose --env-file .env.example -f docker/docker-compose.yml config --quiet
-docker compose --env-file .env.example -f docker/docker-compose.yml --profile sandbox --profile observability config --quiet
+docker compose --env-file .env.example -f docker/docker-compose.yml --profile sandbox config --quiet
 docker compose --env-file .env.example -f docker/docker-compose.yml -f docker/docker-compose.local.yml config --quiet
 
 # 2. fast-tests（全离线，无需启动外部 Redis 或 S3）

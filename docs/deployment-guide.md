@@ -89,7 +89,7 @@ curl -s http://127.0.0.1:18080/health/ready
 
 ## 4. 按需启用可选组件
 
-### 启用独立代码沙箱（`--profile sandbox`）
+### 启用独立代码沙箱（`COMPOSE_PROFILES=sandbox`）
 
 先构建沙箱镜像，再复制 `docker/opensandbox.toml.example` 到仓库外并修改 `api_key`：
 
@@ -97,9 +97,10 @@ curl -s http://127.0.0.1:18080/health/ready
 docker build -f docker/Dockerfile.code-sandbox -t loom-code-sandbox:1 .
 ```
 
-在 `.env` 里补充：
+在 `.env` 里补充（推荐直接配置 `COMPOSE_PROFILES=sandbox`，后续 `up -d` / `restart` / `ps` / `down` 都会自动包含 `sandbox`，无需每次手敲 `--profile sandbox`）：
 
 ```dotenv
+COMPOSE_PROFILES=sandbox
 CODE_SANDBOX_ENABLED=True
 SANDBOX_BACKEND=opensandbox
 SANDBOX_SERVICE_URL=http://sandbox:8090
@@ -110,10 +111,10 @@ OPENSANDBOX_CONFIG=/absolute/path/to/opensandbox.toml
 # LOOM_DOCKER_GID=999
 ```
 
-启动：
+启动（如未在 `.env` 中设置 `COMPOSE_PROFILES=sandbox`，也可按次传入 `--profile sandbox`）：
 
 ```bash
-docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
+docker compose --env-file .env -f docker/docker-compose.yml up -d
 ```
 
 Compose 会创建独立网络 `loom-sandbox`（默认 `enable_icc=false`）。如需完全禁止沙箱出网，设置 `SANDBOX_NETWORK_DENY_DEFAULT=True` 并把 `opensandbox.toml` 的 `[docker].network_mode` 改回 `"bridge"`。业务容器 `api` 与 `worker` 始终不挂 `docker.sock`，详见 [沙箱与工作区](sandbox-and-workspace.md)。
@@ -122,13 +123,17 @@ Compose 会创建独立网络 `loom-sandbox`（默认 `enable_icc=false`）。�
 
 Compose 默认启动 `phoenix`（监听 `http://127.0.0.1:6006`）并自动为 `api` 与 `worker` 注入 `OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces`，无需额外传 `--profile observability`；如需对接外部 OTLP 后端，在 `.env` 显式覆盖 `OTEL_EXPORTER_OTLP_ENDPOINT` 即可。
 
-### 启用沙箱或本地热挂载
+### 本地源码热挂载与日常重启
 
-前端 `web` 在热挂载模式下以 Vite HMR 实时生效，后端代码变更只需重启 `api` / `worker`：
+前端 `web` 在热挂载模式下以 Vite HMR 实时生效；后端源码通过只读 bind mount 挂入容器，仅执行 `up -d` 不会重启已在运行的 `api` / `worker`，改完后端代码请直接 `restart api worker`（`.env` 已设 `COMPOSE_PROFILES=sandbox` 时会自动带上沙箱）：
 
 ```bash
-docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
+# 拉起全栈热挂载栈
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+# 修改后端源码后快速重启
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+# 新增数据库迁移后先跑 migrate 再重启后端（migrate 跑完显示 Exited (0) 为正常现象）
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d migrate && \
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
 ```
 
@@ -170,5 +175,5 @@ docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-com
 | `rustfs` 不健康或读写报错 | 检查 `http://127.0.0.1:9000/health/ready`，确认初始化卷后没随意改动 S3 密钥。 |
 | `redis` 报错密码非法 | 核对 `REDIS_PWD` 只包含字母、数字、下划线或短横线。 |
 | `/health/ready` 返回 `503` | 看 `worker` 日志确认心跳正常且数据库、Redis、S3 可达。 |
-| 沙箱不可用 | 确认带了 `--profile sandbox`、已构建 `loom-code-sandbox:1`、密钥与 `opensandbox.toml` 一致，且 `LOOM_DOCKER_GID` 有权限访问 `docker.sock`。 |
-| Phoenix 没数据 | 确认带了 `--profile observability` 且 `.env` 已配 `OTEL_EXPORTER_OTLP_ENDPOINT` 并重启了 `api`、`worker`。 |
+| 沙箱不可用 | 确认 `.env` 已设 `COMPOSE_PROFILES=sandbox`（或启动带了 `--profile sandbox`）、已构建 `loom-code-sandbox:1`、密钥与 `opensandbox.toml` 一致，且 `LOOM_DOCKER_GID` 有权限访问 `docker.sock`。 |
+| Phoenix 没数据 | 确认 `phoenix` 容器处于 `healthy`，且 `.env` 未将 `OTEL_EXPORTER_OTLP_ENDPOINT` 覆盖为空或不可达地址，修改 `.env` 后需重新 `up -d` 使 `api`、`worker` 生效。 |

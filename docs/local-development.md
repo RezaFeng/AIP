@@ -69,12 +69,21 @@ pnpm --dir web dev
 
 ## 4. 混合容器调试
 
-如果想在容器里调试全栈源码热挂载，叠加 `docker/docker-compose.local.yml`：
+如果想在容器里调试全栈源码热挂载，叠加 `docker/docker-compose.local.yml`（若需启用 OpenSandbox 沙箱，推荐在 `.env` 中配置 `COMPOSE_PROFILES=sandbox`，后续所有命令均自动包含 `sandbox`，无需重复传 `--profile sandbox`）：
 
 ```bash
+# 拉起全栈（migrate 执行完自动 Exited (0) 属正常现象）
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
-# 后端代码变更后直接重启即可（无需重建镜像）
+
+# 后端代码变更后直接重启即可（up -d 不会重启运行中的容器，也无需 down 或重建镜像）
 docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+
+# 新增数据库迁移后，先运行 migrate 再重启后端
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d migrate && \
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+
+# 查看各容器健康状态
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml ps
 ```
 
 - **后端（`api` / `worker` / `migrate`）**：基于 `loom-server-base:local`（`docker/Dockerfile` 的 `runtime-base` 阶段），只读挂载 `app/`、`migrations/`、`sandbox/`、`docker/`、`alembic.ini`。

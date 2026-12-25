@@ -17,7 +17,7 @@ flowchart TD
 ```
 
 - **默认自动选择**：配置 `SANDBOX_BACKEND=auto` 时优先连 OpenSandbox，连不上或本地开发时回退到 Linux `bubblewrap`。
-- **网络隔离**：Docker Compose `--profile sandbox` 创建独立的 `loom-sandbox` 网络（`enable_icc=false`），沙箱之间以及沙箱到内部后端服务都不能直连。需要完全断网时设置 `SANDBOX_NETWORK_DENY_DEFAULT=True`。
+- **网络隔离**：Docker Compose 启用 `sandbox` profile（在 `.env` 中设 `COMPOSE_PROFILES=sandbox` 或传 `--profile sandbox`）时会创建独立的 `loom-sandbox` 网络（`enable_icc=false`），沙箱之间以及沙箱到内部后端服务都不能直连。需要完全断网时设置 `SANDBOX_NETWORK_DENY_DEFAULT=True`。
 - **无状态 Python**：每次 `execute_python` 都起独立进程，不残留上一次的全局变量；跨调用要留东西统一写进 `/workspace/`。
 
 ## 挂载目录与资源档位

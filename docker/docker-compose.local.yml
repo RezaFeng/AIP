@@ -1,5 +1,7 @@
 # 本地开发覆盖文件：后端仅构建 runtime-base 依赖层并只读挂载源码，前端仅构建 deps 依赖层并以 Vite HMR 热挂载源码。
-# 用法：docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+# 若在 .env 配置了 COMPOSE_PROFILES=sandbox，以下命令均自动包含 sandbox，无需重复传 --profile sandbox。
+# 启动：docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+# 重启后端（改 app/ 等代码后）：docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
 
 x-local-server: &local-server
   image: ${LOOM_SERVER_BASE_IMAGE:-loom-server-base:local}

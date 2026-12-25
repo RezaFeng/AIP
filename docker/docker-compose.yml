@@ -3,10 +3,10 @@ name: ${COMPOSE_PROJECT_NAME:-loom}
 # 标准 Docker Compose 部署（配合仓库根目录 .env 直接启动）：
 #   cp .env.example .env
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d
-# 可选 Profile：
+# 可选 Profile（推荐在 .env 中配置 COMPOSE_PROFILES=sandbox，后续所有命令自动生效，无需重复传参）：
 #   --profile sandbox        启动独立 OpenSandbox 容器沙箱服务
 # （Arize Phoenix OTLP 追踪看板已设为默认必选服务，监听 127.0.0.1:6006）
-# 本地热挂载覆盖：
+# 本地热挂载覆盖（改后端源码后执行 restart api worker，前端 Vite HMR 自动生效）：
 #   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 
 x-logging: &logging
