@@ -22,18 +22,20 @@ def _run_alembic(db_path: Path, *args: str) -> None:
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     """验证 Loom 单一基线 001_initial.py 在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
     version_files = sorted(p.name for p in (REPO_ROOT / "migrations" / "versions").glob("*.py"))
-    assert version_files == [
+    expected_files = [
         "001_initial.py",
         "002_skill_and_mcp_tool_display_name.py",
         "003_message_artifact_annotations.py",
-    ], f"迁移文件应为 ['001_initial.py', '002_skill_and_mcp_tool_display_name.py', '003_message_artifact_annotations.py']，实际: {version_files}"
+        "004_drop_unused_run_event_call_index.py",
+    ]
+    assert version_files == expected_files, f"迁移文件应为 {expected_files}，实际: {version_files}"
 
     alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["003"], f"迁移链应为单一 head ['003']，实际: {heads}"
+    assert heads == ["004"], f"迁移链应为单一 head ['004']，实际: {heads}"
     revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
-    assert revisions == ["001", "002", "003"], f"迁移链应为 ['001', '002', '003']，实际: {revisions}"
+    assert revisions == ["001", "002", "003", "004"], f"迁移链应为 ['001', '002', '003', '004']，实际: {revisions}"
 
     db_path = tmp_path / "loom_schema.db"
     _run_alembic(db_path, "upgrade", "head")
@@ -118,6 +120,8 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         } <= run_cols
         run_idxs = {idx["name"] for idx in inspector.get_indexes("loom_agent_run")}
         assert {"ix_loom_agent_run_worker_id", "ix_loom_agent_run_state_worker_id"} <= run_idxs
+        event_idxs = {idx["name"] for idx in inspector.get_indexes("loom_agent_run_event")}
+        assert "ix_run_event_run_call_type_seq" not in event_idxs
 
         session_cols = {col["name"] for col in inspector.get_columns("loom_agent_session")}
         assert {"cancel_epoch", "cancelled_at"} <= session_cols

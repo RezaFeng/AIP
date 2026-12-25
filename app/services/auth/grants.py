@@ -115,7 +115,9 @@ async def resolve_principal_context(
     tid, uid = int(tenant_id), int(user_id)
     cache = session_read_cache(db)
     cache_key = ("principal_ctx", tid, uid, bool(is_platform_admin), bool(live))
-    if (cached := cache.get(cache_key)) is not None:
+    if (cached := cache.get(cache_key)) is None and not live:
+        cached = cache.get(("principal_ctx", tid, uid, bool(is_platform_admin), True))
+    if cached is not None:
         direct_c, anc_c, rids_c = cached
         return GrantPrincipalContext(tid, uid, is_platform_admin, direct_c, anc_c, rids_c, space_id)
     m = await db.scalar(_live(select(_TM).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0), live))

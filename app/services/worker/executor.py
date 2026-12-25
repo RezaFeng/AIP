@@ -77,7 +77,15 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
             raise RunConflictError("模型不可用" if (pm is None or pm.status != 1 or pm.is_deleted != 0) else "供应商连接不可用")
     model, prov, chain = chosen
     out_tok = min(run.agent_max_output_tokens or output_cap, output_cap) if output_cap is not None else run.agent_max_output_tokens
-    targets = await resolve_model_targets(db, model.id, chain, principal_ctx=ctx)
+    targets = await resolve_model_targets(
+        db,
+        model.id,
+        chain,
+        principal_ctx=ctx,
+        preloaded_models=models,
+        preloaded_providers=provs,
+        preloaded_authorized_ids={int(model.id)} if not chain else None,
+    )
     slug, emp, org = await get_tenant_caller_identity(db, tenant_id=run.tenant_id, user_id=user.id)
     req_ctx = RequestContext(
         user_id=user.id,

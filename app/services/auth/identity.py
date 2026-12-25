@@ -36,6 +36,7 @@ from app.core.security import (
     validate_password,
 )
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.db.session import session_read_cache
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.run import AgentRun
 from app.models.tenant import Tenant, TenantMember
@@ -464,10 +465,17 @@ class PrincipalVerificationResult:
 
 
 async def _live_member_active(db: AsyncSession, tid: int, uid: int) -> bool:
+    cache = session_read_cache(db)
+    cache_key = ("live_member_active", tid, uid)
+    if (cached := cache.get(cache_key)) is not None:
+        return bool(cached)
     m = await db.scalar(select(_TM).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0).execution_options(populate_existing=True))
     if m is not None:
-        return m.status == 1 and m.member_status == TenantMemberStatus.ACTIVE.value
-    return (await db.scalar(select(_TM.id).where(_TM.tenant_id == tid).limit(1).execution_options(populate_existing=True))) is None
+        ok = m.status == 1 and m.member_status == TenantMemberStatus.ACTIVE.value
+    else:
+        ok = (await db.scalar(select(_TM.id).where(_TM.tenant_id == tid).limit(1).execution_options(populate_existing=True))) is None
+    cache[cache_key] = ok
+    return ok
 
 
 async def resolve_run_execution_principal(
@@ -485,8 +493,14 @@ async def resolve_run_execution_principal(
     else:
         reason = "space_delegator_inactive" if run.space_id is not None and run.credential_actor_id is not None else "principal_inactive"
     if live:
-        with system_cross_tenant_scope("live_principal_status_check"):
-            eu = await db.scalar(select(Admin).where(Admin.id == int(p.effective_principal_id)).execution_options(populate_existing=True))
+        cache = session_read_cache(db)
+        admin_key = ("live_admin", int(p.effective_principal_id))
+        if admin_key in cache:
+            eu = cache[admin_key]
+        else:
+            with system_cross_tenant_scope("live_principal_status_check"):
+                eu = await db.scalar(select(Admin).where(Admin.id == int(p.effective_principal_id)).execution_options(populate_existing=True))
+            cache[admin_key] = eu
     else:
         eu = await db.get(Admin, p.effective_principal_id)
     if eu is None or eu.is_deleted != 0 or eu.status != 1:

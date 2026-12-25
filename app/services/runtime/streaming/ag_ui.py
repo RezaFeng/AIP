@@ -180,6 +180,7 @@ class AGUIEventBridge:
         self._pending_live: dict[str, Any] | None = None
         self._pending_pg: dict[str, Any] | None = None
         self._pending_chars, self._last_flush, self._prev_seq, self._closed = 0, time.monotonic(), 0, False
+        self._first_delta_flushed: set[tuple[str, Any]] = set()
         self.last_text_message_id: str | None = None
         self._step_text_chunks: list[str] = []
         self._otel_ctx: otel_context.Context | None = None
@@ -299,7 +300,16 @@ class AGUIEventBridge:
                 if self._pending_live is not None:
                     await self._flush_live()
                 self._pending_live, self._pending_chars, self._last_flush = dict(payload), len(delta), time.monotonic()
-            if self._pending_chars >= self._flush_max_chars or (time.monotonic() - self._last_flush) >= self._flush_interval:
+            flush_key = (str(ev_type), payload.get(key_field))
+            is_first_visible = (
+                bool(delta)
+                and ev_type in (EventType.TEXT_MESSAGE_CONTENT.value, EventType.REASONING_MESSAGE_CONTENT.value)
+                and flush_key not in self._first_delta_flushed
+            )
+            if is_first_visible:
+                self._first_delta_flushed.add(flush_key)
+                await self._flush_live()
+            elif self._pending_chars >= self._flush_max_chars or (time.monotonic() - self._last_flush) >= self._flush_interval:
                 await self._flush_live()
             return
         if self._pending_live is not None:

@@ -115,15 +115,37 @@ async def resolve_model_targets(
     actor_id: int | None = None,
     actor: RequestActorContext | None = None,
     principal_ctx: GrantPrincipalContext | None = None,
+    preloaded_models: Mapping[int, _MC] | None = None,
+    preloaded_providers: Mapping[int, _PC] | None = None,
+    preloaded_authorized_ids: set[int] | None = None,
 ) -> list[ModelTarget]:
     if not (ordered := list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))):
         return []
-    c1 = (_MC.id.in_(ordered), _MC.is_deleted == 0, _MC.status == 1, _MC.published_version.is_not(None))
-    conds = (*c1, _MC.model_kind == _MK.CHAT, _PC.is_deleted == 0, _PC.status == 1)
-    if not (rows := (await db.execute(select(_MC, _PC).join(_PC, _PC.id == _MC.provider_id).where(*conds))).all()):
+    if preloaded_models is not None and preloaded_providers is not None:
+        rows: list[tuple[_MC, _PC]] = [
+            (m, p)
+            for mid in ordered
+            if (m := preloaded_models.get(mid)) is not None
+            and m.is_deleted == 0
+            and m.status == 1
+            and m.published_version is not None
+            and m.model_kind == _MK.CHAT
+            and m.provider_id is not None
+            and (p := preloaded_providers.get(m.provider_id)) is not None
+            and p.is_deleted == 0
+            and p.status == 1
+        ]
+    else:
+        c1 = (_MC.id.in_(ordered), _MC.is_deleted == 0, _MC.status == 1, _MC.published_version.is_not(None))
+        conds = (*c1, _MC.model_kind == _MK.CHAT, _PC.is_deleted == 0, _PC.status == 1)
+        rows = [(m, p) for m, p in (await db.execute(select(_MC, _PC).join(_PC, _PC.id == _MC.provider_id).where(*conds))).all()]
+    if not rows:
         return []
     tid, ctx = await A.resolve_grant_principal_context(db, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx)
-    auth_ids = await A.filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
+    if preloaded_authorized_ids is not None and all(int(m.id) in preloaded_authorized_ids for m, _p in rows):
+        auth_ids: set[int] | None = preloaded_authorized_ids
+    else:
+        auth_ids = await A.filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
     tc = await get_tenant_max_model_concurrency(db, tid) if tid is not None else None
     by_id = {
         int(m.id): (t._replace(tenant_max_concurrency=tc) if tc is not None else t)

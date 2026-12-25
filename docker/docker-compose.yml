@@ -182,6 +182,8 @@ services:
 
   worker:
     <<: *server
+    deploy:
+      replicas: ${LOOM_WORKER_REPLICAS:-1}
     command: [ python, -m, app.worker ]
     environment:
       POSTGRESQL_HOSTNAME: ${LOOM_DOCKER_DB_HOST:-db}

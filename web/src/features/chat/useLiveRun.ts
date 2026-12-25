@@ -47,48 +47,74 @@ export function useLiveRun(
 ) {
   const cache = useChatCache();
   const onAfterFinishRef = useRef(onAfterFinish);
+  const hadResourceRef = useRef(false);
+  const hadSubagentRef = useRef(false);
+  const hadBlackboardRef = useRef(false);
   useEffect(() => {
     onAfterFinishRef.current = onAfterFinish;
   }, [onAfterFinish]);
 
-  const finish = useCallback(
-    () =>
-      sessionId
-        ? Promise.all([
-            cache.refreshSession(sessionId),
-            cache.refreshConversations(),
-            onAfterFinishRef.current?.(),
-          ])
-        : Promise.resolve(),
-    [cache, sessionId],
-  );
+  const resetDirty = useCallback(() => {
+    hadResourceRef.current = false;
+    hadSubagentRef.current = false;
+    hadBlackboardRef.current = false;
+  }, []);
+
+  const finish = useCallback(() => {
+    if (!sessionId) return Promise.resolve();
+    const files = hadResourceRef.current;
+    const subagents = hadSubagentRef.current;
+    const blackboard = hadBlackboardRef.current || subagents;
+    resetDirty();
+    return Promise.all([
+      cache.refreshTurnEnd(sessionId, { files, subagents, blackboard }),
+      cache.refreshConversations(),
+      onAfterFinishRef.current?.(),
+    ]);
+  }, [cache, sessionId, resetDirty]);
+
+  const finishFull = useCallback(() => {
+    if (!sessionId) return Promise.resolve();
+    resetDirty();
+    return Promise.all([
+      cache.refreshSession(sessionId),
+      cache.refreshConversations(),
+      onAfterFinishRef.current?.(),
+    ]);
+  }, [cache, sessionId, resetDirty]);
 
   const onResource = useCallback(() => {
     if (!sessionId) return;
+    hadResourceRef.current = true;
     void cache.refreshFiles(sessionId);
     onAfterFinishRef.current?.();
   }, [cache, sessionId]);
 
   const onSubagentChange = useCallback(() => {
-    if (sessionId) void cache.refreshSubagents(sessionId);
+    if (!sessionId) return;
+    hadSubagentRef.current = true;
+    void cache.refreshSubagents(sessionId);
   }, [cache, sessionId]);
 
   const onBlackboard = useCallback(
     (snapshot: BlackboardSnapshot) => {
-      if (sessionId) cache.putBlackboard(sessionId, snapshot);
+      if (!sessionId) return;
+      hadBlackboardRef.current = true;
+      cache.putBlackboard(sessionId, snapshot);
     },
     [cache, sessionId],
   );
 
   useEffect(() => {
     if (!sessionId || !activeRunId || isTrackingRun(sessionId, activeRunId)) return;
+    resetDirty();
     observeSessionRun(sessionId, activeRunId, {
       onFinish: finish,
       onResource,
       onSubagentChange,
       onBlackboard,
     });
-  }, [activeRunId, sessionId, finish, onResource, onSubagentChange, onBlackboard]);
+  }, [activeRunId, sessionId, resetDirty, finish, onResource, onSubagentChange, onBlackboard]);
 
   const send = useCallback(
     (
@@ -145,6 +171,7 @@ export function useLiveRun(
           mentionedAgents,
           ...directAgent,
         });
+        resetDirty();
         void trackRun(
           sessionId,
           { ...emptyReply(stream.runId), ...directAgent, elapsedAnchor },
@@ -159,7 +186,7 @@ export function useLiveRun(
         void cache.refreshConversations();
       });
     },
-    [sessionId, cache, finish, onResource, onSubagentChange, onBlackboard],
+    [sessionId, cache, resetDirty, finish, onResource, onSubagentChange, onBlackboard],
   );
 
   const decide = useCallback(
@@ -178,7 +205,7 @@ export function useLiveRun(
       } catch (error) {
         const latest = await runApi.get(current.runId).catch(() => null);
         if (latest && terminalStates.has(latest.state)) {
-          await finish();
+          await finishFull();
           dropRun(sessionId);
           toast.info(TERMINAL_TOASTS[latest.state] ?? '本轮已结束');
           return;
@@ -196,7 +223,7 @@ export function useLiveRun(
         toast.error(error instanceof Error ? error.message : '审批提交失败，请重试');
       }
     },
-    [sessionId, finish, onResource, onSubagentChange, onBlackboard],
+    [sessionId, finish, finishFull, onResource, onSubagentChange, onBlackboard],
   );
 
   const cancel = useCallback(async () => {
@@ -206,19 +233,19 @@ export function useLiveRun(
     try {
       const result = await sessionApi.cancel(sessionId);
       if (result.active_cancelling_count === 0) {
-        await finish();
+        await finishFull();
         dropRun(sessionId);
       }
     } catch (error) {
       const latest = await runApi.get(current.runId).catch(() => null);
       if (latest && terminalStates.has(latest.state)) {
-        await finish();
+        await finishFull();
         dropRun(sessionId);
         return;
       }
       toast.error(error instanceof Error ? error.message : '停止运行失败');
     }
-  }, [sessionId, finish]);
+  }, [sessionId, finishFull]);
 
   return { send, decide, cancel };
 }

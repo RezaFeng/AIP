@@ -935,10 +935,13 @@ async def append_running_event(
 
 def build_ag_ui_draft(event: Mapping[str, Any], *, ag_ui_seq: int | None = None) -> RunningEventDraft:
     ev = dict(event)
+    ev_type = str(ev.get("type") or "")
     cid, name, code = ev.get("toolCallId"), ev.get("toolCallName"), ev.get("code")
+    # TOOL_CALL_ARGS 的增量仅存于 details 供 AG-UI 回放，避免在 content 列双写冗余大文本
+    content = ev.get("delta") if ev_type != EventType.TOOL_CALL_ARGS.value and isinstance(ev.get("delta"), str) else None
     return RunningEventDraft(
-        str(ev.get("type") or ""),
-        ev.get("delta") if isinstance(ev.get("delta"), str) else None,
+        ev_type,
+        content,
         cid[:36] if isinstance(cid, str) and cid else None,
         name[:128] if isinstance(name, str) and name else None,
         code[:32] if isinstance(code, str) and code else None,

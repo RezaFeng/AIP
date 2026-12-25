@@ -146,8 +146,8 @@ class _BaseConfigCore(BaseSettings):
     REDIS_PWD: str = ""
     REDIS_DB: int = 0
     DECODE_RESPONSES: bool = True
-    DB_POOL_SIZE: int = Field(default=10, ge=1, le=200)
-    DB_MAX_OVERFLOW: int = Field(default=20, ge=0, le=200)
+    DB_POOL_SIZE: int = Field(default=8, ge=1, le=200)
+    DB_MAX_OVERFLOW: int = Field(default=12, ge=0, le=200)
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key,x-webhook-secret,x-webhook-signature"
     WORKER_LOG_FILE: str = ".logs/worker.log"
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0)

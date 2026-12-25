@@ -145,7 +145,7 @@ def _build_maintenance_tasks(*, settings: AppSettings, sandbox_manager: SandboxS
         MaintenanceTask("sandboxes_hibernate", "cluster", reconcile_s, 90.0, _maintain_sandboxes),
         MaintenanceTask("cluster_gc", "cluster", 3600.0, 300.0, _maintain_cluster_gc),
         MaintenanceTask("local_tool_directories", "local", reconcile_s, 60.0, _maintain_local_dirs),
-        MaintenanceTask("provider_pool_version_sync", "local", 15.0, 15.0, _maintain_provider_pool_versions),
+        MaintenanceTask("provider_pool_version_sync", "local", 60.0, 30.0, _maintain_provider_pool_versions),
     ]
 
 

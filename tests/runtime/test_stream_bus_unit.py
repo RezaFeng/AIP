@@ -356,3 +356,81 @@ async def test_session_read_cache_clears_on_flush_commit_and_rollback() -> None:
             assert "k" not in session_read_cache(db)
     finally:
         await eng.dispose()
+
+
+@pytest.mark.anyio
+async def test_ag_ui_bridge_flushes_first_visible_delta_immediately_and_coalesces_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首个文本/思考 delta 应零等待立即推送，后续同消息小块继续按窗口聚合，避免首字人为延迟 150ms。"""
+    from typing import Any, cast
+
+    from ag_ui.core import EventType
+
+    from app.core.execution import AttemptRef
+    from app.services.runtime.streaming import ag_ui as ag_ui_mod
+
+    published: list[tuple[int, dict]] = []
+    persisted: list[list[Any]] = []
+
+    async def _fake_publish(run_id: str, seq: int, prev_seq: int, payload: dict) -> None:
+        del run_id, prev_seq
+        published.append((seq, dict(payload)))
+
+    monkeypatch.setattr(ag_ui_mod, "publish_ag_ui_frame", _fake_publish)
+
+    bridge = ag_ui_mod.AGUIEventBridge(
+        sessions=cast(Any, None),
+        run_id="run-ttft",
+        thread_id="thread-1",
+        protocol_run_id="proto-1",
+        attempt=AttemptRef(tenant_id=1, run_id="run-ttft", worker_id="w1", epoch=1, token="tok"),
+        flush_interval_ms=5000,
+        flush_max_chars=1024,
+    )
+
+    async def _fake_persist(drafts: Any, *, allow_cancel_requested: bool = False) -> bool:
+        del allow_cancel_requested
+        persisted.append(list(drafts))
+        return True
+
+    monkeypatch.setattr(bridge, "_persist_drafts", _fake_persist)
+
+    await bridge._handle_event({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "你"})
+    assert len(published) == 1
+    assert published[0][1]["delta"] == "你"
+    assert bridge._pending_live is None
+    assert len(persisted) == 0
+
+    # 后续同消息短增量应进入聚合缓冲，不立即推送
+    await bridge._handle_event({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "好"})
+    await bridge._handle_event({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "！"})
+    assert len(published) == 1
+    assert bridge._pending_live is not None
+    assert bridge._pending_live["delta"] == "好！"
+    assert bridge._pending_pg is not None
+    assert bridge._pending_pg["delta"] == "你好！"
+
+    # 新的推理消息首字同样立即推送，并把上一段聚合文本单次落库
+    await bridge._handle_event({"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": "思"})
+    assert len(published) == 3  # 先刷新上一个缓冲 "好！"，再立即刷新 "思"
+    assert published[1][1]["delta"] == "好！"
+    assert published[2][1]["delta"] == "思"
+    assert len(persisted) == 1
+    assert persisted[0][0].content == "你好！"
+
+
+def test_build_ag_ui_draft_omits_duplicate_content_for_tool_call_args() -> None:
+    """TOOL_CALL_ARGS 的 delta 仅存于 details，不在 content 列双写；文本与思考增量仍保留 content。"""
+    from ag_ui.core import EventType
+
+    from app.services.runtime.attempts import build_ag_ui_draft
+
+    tool_draft = build_ag_ui_draft({"type": EventType.TOOL_CALL_ARGS.value, "toolCallId": "call-1", "delta": '{"a": 1}'})
+    assert tool_draft.content is None
+    assert tool_draft.details is not None
+    assert tool_draft.details["delta"] == '{"a": 1}'
+
+    text_draft = build_ag_ui_draft({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "hi"})
+    assert text_draft.content == "hi"
+
+    reasoning_draft = build_ag_ui_draft({"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": "hmm"})
+    assert reasoning_draft.content == "hmm"

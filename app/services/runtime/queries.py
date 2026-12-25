@@ -51,10 +51,20 @@ async def _load_pending_interrupts_map(db: AsyncSession, run_ids: Sequence[str])
     return pending
 
 
-async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[str]) -> dict[str, dict[str, Any]]:
-    if not run_ids:
+async def load_run_presentation(
+    db: AsyncSession,
+    actor_id: int,
+    run_ids: list[str],
+    *,
+    preloaded_runs: Sequence[AgentRun] | None = None,
+) -> dict[str, dict[str, Any]]:
+    if not run_ids and not preloaded_runs:
         return {}
-    runs = await _filter_readable_runs(db, list((await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids), AgentRun.is_deleted == 0))).all()), actor_id)
+    if preloaded_runs is not None:
+        raw_runs = [r for r in preloaded_runs if r.is_deleted == 0]
+    else:
+        raw_runs = list((await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids), AgentRun.is_deleted == 0))).all())
+    runs = await _filter_readable_runs(db, raw_runs, actor_id)
     if not runs:
         return {}
     parts: dict[str, list[str]] = {r.id: [] for r in runs}

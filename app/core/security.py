@@ -342,9 +342,7 @@ async def build_actor_context(db: AsyncSession, user: Admin, tenant_id: int, ses
     )
 
 
-async def get_current_actor(
-    request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db_session)
-) -> AsyncGenerator[RequestActorContext, None]:
+async def _verify_bearer_session(request: Request, credentials: HTTPAuthorizationCredentials | None, db: AsyncSession) -> tuple[Admin, int, str, int, int]:
     if credentials is None:
         raise unauthorized()
     try:
@@ -380,18 +378,54 @@ async def get_current_actor(
             raise CustomException(status_code=400, error_code="INVALID_TENANT_HEADER", detail="X-Tenant-Id 请求头格式无效")
         if int(header_tid_raw.strip()) != active_tid:
             raise CustomException(status_code=409, error_code="ACTIVE_TENANT_CHANGED", detail="请求头中的租户与当前会话活动租户不一致")
+    return user, active_tid, session_id, int(payload["ver"]), int(payload["exp"])
+
+
+async def _verify_active_tenant_membership(db: AsyncSession, *, tenant_id: int, user_id: int) -> None:
+    """轻量校验租户与成员有效状态（单次标量子查询，免去普通会话/运行接口加载全量组织树与 RBAC 角色绑定）。"""
+    member_subq = (
+        select(TenantMember.id)
+        .where(
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.user_id == user_id,
+            TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+            TenantMember.is_deleted == 0,
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+    row = (await db.execute(select(Tenant.id, member_subq).where(Tenant.id == tenant_id, Tenant.is_deleted == 0, Tenant.status == 1).limit(1))).first()
+    if row is None:
+        raise CustomException(status_code=403, error_code="TENANT_INACTIVE", detail="目标租户不存在或已停用")
+    if row[1] is None:
+        raise CustomException(status_code=403, error_code="TENANT_MEMBER_INACTIVE", detail="当前账号在该租户中未激活或已被停用")
+
+
+async def get_current_actor(
+    request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db_session)
+) -> AsyncGenerator[RequestActorContext, None]:
+    user, active_tid, session_id, token_ver, token_exp = await _verify_bearer_session(request, credentials, db)
     with tenant_scope(active_tid):
         actor = await build_actor_context(db, user, active_tid, session_id)
         request.state.auth_session_id = session_id
-        request.state.auth_token_version = payload["ver"]
-        request.state.auth_token_expires_at = payload["exp"]
+        request.state.auth_token_version = token_ver
+        request.state.auth_token_expires_at = token_exp
         request.state.tenant_id = active_tid
         request.state.actor = actor
         yield actor
 
 
-async def get_current_user(actor: RequestActorContext = Depends(get_current_actor)) -> Admin:
-    return actor.user
+async def get_current_user(
+    request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db_session)
+) -> AsyncGenerator[Admin, None]:
+    user, active_tid, session_id, token_ver, token_exp = await _verify_bearer_session(request, credentials, db)
+    with tenant_scope(active_tid):
+        await _verify_active_tenant_membership(db, tenant_id=active_tid, user_id=user.id)
+        request.state.auth_session_id = session_id
+        request.state.auth_token_version = token_ver
+        request.state.auth_token_expires_at = token_exp
+        request.state.tenant_id = active_tid
+        yield user
 
 
 async def require_admin_user(user: Admin = Depends(get_current_user)) -> Admin:

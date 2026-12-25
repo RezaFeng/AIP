@@ -533,25 +533,37 @@ async def set_member_org_affiliations(db: AsyncSession, *, tenant_id: int, user_
 
 
 async def get_tenant_caller_identity(db: AsyncSession, *, tenant_id: int, user_id: int) -> tuple[str, str, str]:
-    t = await db.scalar(select(Tenant).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
-    m = await db.scalar(select(_TM).where(_TM.tenant_id == tenant_id, _TM.user_id == user_id, _TM.is_deleted == 0))
-    code = await db.scalar(
+    tid, uid = int(tenant_id), int(user_id)
+    cache = session_read_cache(db)
+    cache_key = ("tenant_caller_identity", tid, uid)
+    if (cached := cache.get(cache_key)) is not None:
+        return cached
+    t = await get_live_tenant_row(db, tid)
+    slug = (t.slug or "") if (t is not None and t.is_deleted == 0) else ""
+    emp_subq = select(_TM.employee_no).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0).limit(1).scalar_subquery()
+    org_subq = (
         select(_OU.code)
         .join(_MA, _MA.org_unit_id == _OU.id)
-        .where(_MA.tenant_id == tenant_id, _MA.user_id == user_id, _MA.is_primary.is_(True), _MA.is_deleted == 0, _OU.is_deleted == 0)
+        .where(_MA.tenant_id == tid, _MA.user_id == uid, _MA.is_primary.is_(True), _MA.is_deleted == 0, _OU.is_deleted == 0)
         .limit(1)
+        .scalar_subquery()
     )
-    return (t.slug or "") if t else "", (m.employee_no or "") if m else "", str(code) if code else ""
+    row = (await db.execute(select(emp_subq, org_subq))).first()
+    res = (slug, str(row[0] or "") if row else "", str(row[1] or "") if row else "")
+    cache[cache_key] = res
+    return res
 
 
 async def get_tenant_max_model_concurrency(db: AsyncSession, tenant_id: int) -> int | None:
-    p = await db.scalar(select(Tenant.quota_policy).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    t = await get_live_tenant_row(db, tenant_id)
+    p = t.quota_policy if (t is not None and t.is_deleted == 0) else None
     raw = p.get("max_model_concurrency") if isinstance(p, dict) else None
     return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
 
 
 async def get_tenant_trusted_4a_passthrough_hosts(db: AsyncSession, tenant_id: int) -> list[str]:
-    p = await db.scalar(select(Tenant.governance_policy).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    t = await get_live_tenant_row(db, tenant_id)
+    p = t.governance_policy if (t is not None and t.is_deleted == 0) else None
     raw = p.get("trusted_4a_passthrough_hosts") if isinstance(p, dict) else None
     return [str(i).strip().lower() for i in raw if isinstance(i, str) and i.strip()] if isinstance(raw, list) else []
 

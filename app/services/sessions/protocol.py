@@ -101,16 +101,26 @@ def _dedupe_artifacts(arts: Any) -> list[dict]:
     return merged
 
 
-async def _load_subagents_by_parent(db: AsyncSession, owner_id: int, parent_run_ids: list[str]) -> dict[str, list[dict]]:
+async def _load_subagents_by_parent(
+    db: AsyncSession,
+    owner_id: int,
+    parent_run_ids: list[str],
+    *,
+    children: list[AgentRun] | None = None,
+    pres_map: dict[str, dict[str, Any]] | None = None,
+    ag_names: dict[int, str] | None = None,
+) -> dict[str, list[dict]]:
     if not parent_run_ids:
         return {}
-    stmt = select(AgentRun).where(AgentRun.parent_run_id.in_(parent_run_ids), AgentRun.is_deleted == 0).order_by(AgentRun.create_time, AgentRun.id)
-    if not (children := await _all(db, stmt)):
+    if children is None:
+        stmt = select(AgentRun).where(AgentRun.parent_run_id.in_(parent_run_ids), AgentRun.is_deleted == 0).order_by(AgentRun.create_time, AgentRun.id)
+        children = await _all(db, stmt)
+    if not children:
         return {}
     cids = [c.id for c in children]
-    ag_names = await _bb.load_agent_names_map(db, [c.agent_id for c in children])
+    resolved_ag_names = ag_names if ag_names is not None else await _bb.load_agent_names_map(db, [c.agent_id for c in children])
     ans_map, arts_map = await _load_assistant_maps(db, owner_id, cids)
-    pres_map = await load_run_presentation(db, owner_id, cids)
+    resolved_pres = pres_map if pres_map is not None else await load_run_presentation(db, owner_id, cids, preloaded_runs=children)
     pend_map = await _bb.load_pending_interrupt_pairs(db, children)
     groups: dict[tuple[str, str], list[AgentRun]] = {}
     for c in children:
@@ -121,15 +131,15 @@ async def _load_subagents_by_parent(db: AsyncSession, owner_id: int, parent_run_
         first, latest = grp[0], grp[-1]
         pend = pend_map.get(latest.id)
         d: dict[str, Any] = {"id": latest.id, "thread_id": tid, "agent_id": latest.agent_id, "display_name": latest.display_name or first.display_name}
-        d["agent_name"] = ag_names.get(latest.agent_id) if latest.agent_id is not None else (latest.display_name or "临时子代理")
+        d["agent_name"] = resolved_ag_names.get(latest.agent_id) if latest.agent_id is not None else (latest.display_name or "临时子代理")
         d.update(workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value))
         d.update(trigger_source=RunTriggerSource(latest.trigger_source or RunTriggerSource.DELEGATION.value))
         d.update(execution_mode=RunExecutionMode(latest.execution_mode or RunExecutionMode.SYNC.value))
         d.update(state=RunState(latest.state), failure_code=latest.failure_code, interrupt_kind=InterruptKind(pend[1]) if pend else None)
         d.update(answer=next((ans_map[i.id] for i in reversed(grp) if ans_map.get(i.id)), ""))
-        d.update(partial_content=pres_map.get(latest.id, {}).get("partial_content", ""))
+        d.update(partial_content=resolved_pres.get(latest.id, {}).get("partial_content", ""))
         d["reasoning_content"] = next(
-            (pres_map.get(i.id, {}).get("reasoning_content", "") for i in reversed(grp) if pres_map.get(i.id, {}).get("reasoning_content")), ""
+            (resolved_pres.get(i.id, {}).get("reasoning_content", "") for i in reversed(grp) if resolved_pres.get(i.id, {}).get("reasoning_content")), ""
         )
         d["artifacts"] = _dedupe_artifacts(a for i in grp for a in arts_map.get(i.id, ()))
         d.update(create_time=first.create_time, started_at=latest.started_at, finished_at=latest.finished_at, elapsed_ms=_elapsed(latest))
@@ -223,22 +233,35 @@ async def _build_session_message_items(db: AsyncSession, session_id: str, owner_
     if not messages:
         return []
     rids = list({m.run_id for m in messages})
-    atts = await load_message_attachments(db, owner_id, [m.id for m in messages])
+    user_msg_ids = [m.id for m in messages if m.role == MessageRole.USER]
+    atts = await load_message_attachments(db, owner_id, user_msg_ids) if user_msg_ids else {}
     arts = await load_message_artifacts(db, owner_id, list(messages), include_turn_children=True)
-    pres = await load_run_presentation(db, owner_id, rids)
-    subs = await _load_subagents_by_parent(db, owner_id, rids)
-    cols = (AgentRun.id, AgentRun.agent_id, AgentRun.trigger_source, AgentRun.handoff_from_run_id, AgentRun.handoff_reason, AgentRun.model_id)
-    cols += (AgentRun.task_list, AgentRun.mentioned_agent_ids, AgentRun.create_time, AgentRun.started_at, AgentRun.finished_at)
-    stmt = select(*cols, ModelCatalog.display_name, ProviderConnection.name.label("provider_name"))
-    stmt = stmt.outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id).outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-    labels = {row.id: row for row in (await db.execute(stmt.where(AgentRun.id.in_(rids)))).all()}
-    ho_ids = sorted({str(r.handoff_from_run_id) for r in labels.values() if r.handoff_from_run_id})
+    # 一次性拉取本页主运行（含模型/供应商名）与全部子运行，避免重复查询 AgentRun/Event/Config。
+    stmt = (
+        select(AgentRun, ModelCatalog.display_name, ProviderConnection.name.label("provider_name"))
+        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+        .where(AgentRun.id.in_(rids))
+    )
+    run_rows = (await db.execute(stmt)).all()
+    main_runs: list[AgentRun] = []
+    labels: dict[str, tuple[AgentRun, str | None, str | None]] = {}
+    for run_obj, model_name, prov_name in run_rows:
+        main_runs.append(run_obj)
+        labels[run_obj.id] = (run_obj, model_name, prov_name)
+    child_stmt = select(AgentRun).where(AgentRun.parent_run_id.in_(rids), AgentRun.is_deleted == 0).order_by(AgentRun.create_time, AgentRun.id)
+    children = await _all(db, child_stmt)
+    all_runs = [*main_runs, *children]
+    pres = await load_run_presentation(db, owner_id, [r.id for r in all_runs], preloaded_runs=all_runs)
+    ho_ids = sorted({str(r.handoff_from_run_id) for r in main_runs if r.handoff_from_run_id})
     ho_ag = {r.id: r.agent_id for r in (await db.execute(select(AgentRun.id, AgentRun.agent_id).where(AgentRun.id.in_(ho_ids)))).all()} if ho_ids else {}
-    mentioned = (int(m) for r in labels.values() for m in (r.mentioned_agent_ids or ()) if isinstance(m, int) and m > 0)
-    ag_names = await _bb.load_agent_names_map(db, [*(r.agent_id for r in labels.values()), *ho_ag.values(), *mentioned])
+    mentioned = (int(m) for r in main_runs for m in (r.mentioned_agent_ids or ()) if isinstance(m, int) and m > 0)
+    ag_names = await _bb.load_agent_names_map(db, [*(r.agent_id for r in all_runs), *ho_ag.values(), *mentioned])
+    subs = await _load_subagents_by_parent(db, owner_id, rids, children=children, pres_map=pres, ag_names=ag_names) if children else {}
     items: list[_as.SessionMessageOut] = []
     for m in messages:
-        lbl, pm = labels.get(m.run_id), pres.get(m.run_id, {})
+        pair, pm = labels.get(m.run_id), pres.get(m.run_id, {})
+        lbl, model_name, prov_name = pair if pair is not None else (None, None, None)
         trig = lbl.trigger_source if (lbl and lbl.trigger_source) else None
         ho_aid = ho_ag.get(lbl.handoff_from_run_id) if (lbl and lbl.handoff_from_run_id) else None
         m_ids = lbl.mentioned_agent_ids if (m.role == MessageRole.USER and lbl and lbl.mentioned_agent_ids) else ()
@@ -249,7 +272,7 @@ async def _build_session_message_items(db: AsyncSession, session_id: str, owner_
         d.update(agent_id=lbl.agent_id if lbl else None, agent_name=ag_names.get(lbl.agent_id) if (lbl and lbl.agent_id is not None) else None)
         d.update(handoff_from_run_id=lbl.handoff_from_run_id if lbl else None, handoff_from_agent_name=ag_names.get(ho_aid) if ho_aid is not None else None)
         d.update(handoff_reason=lbl.handoff_reason if lbl else None, model_id=lbl.model_id if lbl else None)
-        d.update(model_name=lbl.display_name if lbl else None, provider_name=lbl.provider_name if lbl else None, task_list=lbl.task_list if lbl else None)
+        d.update(model_name=model_name, provider_name=prov_name, task_list=lbl.task_list if lbl else None)
         d.update(
             attachments=atts.get(m.id, []),
             annotations=list(m.annotations or ()) if m.role == MessageRole.USER else [],
