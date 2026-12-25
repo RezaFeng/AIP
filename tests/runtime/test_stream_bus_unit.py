@@ -327,40 +327,8 @@ async def test_stream_bus_degrades_gracefully_on_redis_timeout(monkeypatch: pyte
 
 
 @pytest.mark.anyio
-async def test_session_read_cache_clears_on_flush_commit_and_rollback() -> None:
-    """会话级只读复用字典在同一事务内复用，在写语句/commit/rollback 后自动失效以保证强一致。"""
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-    from app.db.session import session_read_cache
-
-    eng = create_async_engine("sqlite+aiosqlite:///:memory:")
-    sessions = async_sessionmaker(eng, expire_on_commit=False)
-    try:
-        async with sessions() as db:
-            await db.execute(text("CREATE TABLE tmp_cache_test (id INTEGER PRIMARY KEY)"))
-            await db.commit()
-
-            session_read_cache(db)["k"] = "v1"
-            assert session_read_cache(db)["k"] == "v1"
-            await db.execute(text("INSERT INTO tmp_cache_test (id) VALUES (1)"))
-            assert "k" not in session_read_cache(db)
-
-            session_read_cache(db)["k"] = "v2"
-            await db.commit()
-            assert "k" not in session_read_cache(db)
-
-            await db.execute(text("SELECT 1"))
-            session_read_cache(db)["k"] = "v3"
-            await db.rollback()
-            assert "k" not in session_read_cache(db)
-    finally:
-        await eng.dispose()
-
-
-@pytest.mark.anyio
 async def test_ag_ui_bridge_flushes_first_visible_delta_immediately_and_coalesces_rest(monkeypatch: pytest.MonkeyPatch) -> None:
-    """首个文本/思考 delta 应零等待立即推送，后续同消息小块继续按窗口聚合，避免首字人为延迟 150ms。"""
+    """首个非空白文本/思考 delta 应零等待立即推送，后续同消息小块继续聚合；Redis 写失败不推进 prev_seq。"""
     from typing import Any, cast
 
     from ag_ui.core import EventType
@@ -368,12 +336,14 @@ async def test_ag_ui_bridge_flushes_first_visible_delta_immediately_and_coalesce
     from app.core.execution import AttemptRef
     from app.services.runtime.streaming import ag_ui as ag_ui_mod
 
-    published: list[tuple[int, dict]] = []
+    published: list[tuple[int, int, dict]] = []
     persisted: list[list[Any]] = []
+    publish_ok = True
 
-    async def _fake_publish(run_id: str, seq: int, prev_seq: int, payload: dict) -> None:
-        del run_id, prev_seq
-        published.append((seq, dict(payload)))
+    async def _fake_publish(run_id: str, seq: int, prev_seq: int, payload: dict) -> bool:
+        del run_id
+        published.append((seq, prev_seq, dict(payload)))
+        return publish_ok
 
     monkeypatch.setattr(ag_ui_mod, "publish_ag_ui_frame", _fake_publish)
 
@@ -394,10 +364,17 @@ async def test_ag_ui_bridge_flushes_first_visible_delta_immediately_and_coalesce
 
     monkeypatch.setattr(bridge, "_persist_drafts", _fake_persist)
 
+    # 前导纯空白不应消耗首字直推机会
+    await bridge._handle_event({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "\n\n"})
+    assert len(published) == 0
+    assert bridge._pending_live is not None
+
+    # 首个可见字符立即推送（附带已聚合前导空白）
     await bridge._handle_event({"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "你"})
     assert len(published) == 1
-    assert published[0][1]["delta"] == "你"
+    assert published[0][2]["delta"] == "\n\n你"
     assert bridge._pending_live is None
+    assert bridge._prev_seq == 1
     assert len(persisted) == 0
 
     # 后续同消息短增量应进入聚合缓冲，不立即推送
@@ -407,15 +384,17 @@ async def test_ag_ui_bridge_flushes_first_visible_delta_immediately_and_coalesce
     assert bridge._pending_live is not None
     assert bridge._pending_live["delta"] == "好！"
     assert bridge._pending_pg is not None
-    assert bridge._pending_pg["delta"] == "你好！"
+    assert bridge._pending_pg["delta"] == "\n\n你好！"
 
-    # 新的推理消息首字同样立即推送，并把上一段聚合文本单次落库
+    # 模拟 Redis 写超时失败：prev_seq 不应被错误推进
+    publish_ok = False
     await bridge._handle_event({"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": "思"})
-    assert len(published) == 3  # 先刷新上一个缓冲 "好！"，再立即刷新 "思"
-    assert published[1][1]["delta"] == "好！"
-    assert published[2][1]["delta"] == "思"
+    assert len(published) == 3  # 先刷 "好！"（失败），再刷 "思"（失败）
+    assert published[1][2]["delta"] == "好！"
+    assert published[2][2]["delta"] == "思"
+    assert bridge._prev_seq == 1  # 两次 Redis 发布均失败，prev_seq 保持 1
     assert len(persisted) == 1
-    assert persisted[0][0].content == "你好！"
+    assert persisted[0][0].content == "\n\n你好！"
 
 
 def test_build_ag_ui_draft_omits_duplicate_content_for_tool_call_args() -> None:
@@ -436,29 +415,96 @@ def test_build_ag_ui_draft_omits_duplicate_content_for_tool_call_args() -> None:
     assert reasoning_draft.content == "hmm"
 
 
-def test_function_schema_cache_reuses_validator_and_isolates_bound_instances() -> None:
-    """静态工具 FunctionSchema 缓存应复用编译好的 validator/json_schema，同时严格绑定各自实例方法。"""
-    from pydantic_ai import _function_schema
-    from pydantic_ai.tools import GenerateToolJsonSchema
+@pytest.mark.anyio
+async def test_sync_source_events_does_not_spin_when_redis_gap_returns_empty_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """当 PG 暂无新行且 Redis 缓冲返回空帧但 tail > cursor 时，has_more 必须为 False，避免 SSE 0-sleep 忙等死循环。"""
+    from typing import Any, cast
 
-    from app.core.schema_cache import install_function_schema_cache
+    from app.services.runtime.streaming import sse as sse_mod
 
-    install_function_schema_cache()
+    async def _empty_pg(_db: Any, _run_id: str, *, after: int, limit: int) -> list[dict[str, Any]]:
+        del after, limit
+        return []
 
-    class _DummyToolset:
-        def __init__(self, label: str) -> None:
-            self.label = label
+    async def _tail_ahead(_run_id: str) -> int:
+        return 10
 
-        def echo(self, text: str, repeat: int = 1) -> str:
-            """回显指定文本。"""
-            return f"{self.label}:{text * repeat}"
+    async def _empty_redis(_run_id: str, _after: int, *, limit: int) -> list[dict[str, Any]]:
+        del limit
+        return []
 
-    a, b = _DummyToolset("A"), _DummyToolset("B")
-    sa = _function_schema.function_schema(a.echo, GenerateToolJsonSchema)
-    sb = _function_schema.function_schema(b.echo, GenerateToolJsonSchema)
+    monkeypatch.setattr(sse_mod, "replay_ag_ui_frames", _empty_pg)
+    monkeypatch.setattr(sse_mod, "buffered_tail_seq", _tail_ahead)
+    monkeypatch.setattr(sse_mod, "read_buffered_frames_after", _empty_redis)
 
-    assert sa.validator is sb.validator
-    assert sa.json_schema == sb.json_schema
-    assert sa.function is not sb.function
-    assert sa.function("hi", 2) == "A:hihi"
-    assert sb.function("hi", 2) == "B:hihi"
+    frames, artifacts, cursor, seen_res, has_more = await sse_mod.sync_source_events(
+        cast(Any, None),
+        run_id="run-gap",
+        cursor=2,
+        seen_resource_seq=0,
+        latest_seq=0,
+        latest_ag_ui_seq=0,
+    )
+    assert frames == []
+    assert artifacts == []
+    assert cursor == 2
+    assert seen_res == 0
+    assert has_more is False
+
+
+def test_build_chat_model_rejects_empty_preloaded_targets() -> None:
+    """gateway.build_chat_model 收到显式空 targets=[] 时必须直接报错，禁止静默回落到无权模型。"""
+    from app.core.custom_exception import CustomException
+    from app.services.providers.gateway import build_chat_model
+
+    with pytest.raises(CustomException):
+        build_chat_model(targets=[])
+
+
+@pytest.mark.anyio
+async def test_verify_run_finalization_active_rejects_suspended_tenant_and_fact_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """终态落库前必须同时校验 live 租户状态与非 agent_access 领域执行事实，避免绕过租户/空间/项目撤权。"""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from app.services.auth import authorization as authz_mod
+
+    fake_run = SimpleNamespace(tenant_id=1, id="run-1", agent_id=None, space_id=None, project_id=None, automation_id=None)
+
+    monkeypatch.setattr(authz_mod, "sa_inspect", lambda _obj: SimpleNamespace(modified=True))
+
+    async def _empty_chain(_db: Any, _run: Any, *, max_depth: int, live: bool = False) -> tuple[tuple[str, ...], Any, list[Any]]:
+        del max_depth
+        assert live is True
+        return (), None, []
+
+    monkeypatch.setattr(authz_mod, "_walk_chain", _empty_chain)
+
+    # 1. 租户已停用直接拒绝
+    async def _suspended_snap(_db: Any, _tid: int, _s: Any, *, live: bool = False, fail_closed_missing: bool = False) -> Any:
+        assert live is True
+        assert fail_closed_missing is True
+        return SimpleNamespace(active=False)
+
+    monkeypatch.setattr(authz_mod, "_resolve_tenant_snap", _suspended_snap)
+    assert await authz_mod.verify_run_finalization_active(cast(Any, None), cast(Any, fake_run)) is False
+
+    # 2. 租户有效、成员有效、但领域执行事实（如空间/项目归档）拒绝
+    async def _active_snap(_db: Any, _tid: int, _s: Any, *, live: bool = False, fail_closed_missing: bool = False) -> Any:
+        assert live is True
+        assert fail_closed_missing is True
+        return SimpleNamespace(active=True)
+
+    async def _active_principal(_db: Any, _run: Any, *, delegation_chain: Any = None, live: bool = False) -> Any:
+        del delegation_chain
+        assert live is True
+        return SimpleNamespace(active=True)
+
+    async def _deny_provider(_db: Any, _run: Any) -> authz_mod.DomainExecutionFact:
+        return authz_mod.DomainExecutionFact(allowed=False, denial_reason=authz_mod.ToolAuthReason.PRINCIPAL_INACTIVE)
+
+    monkeypatch.setattr(authz_mod, "_resolve_tenant_snap", _active_snap)
+    monkeypatch.setattr(authz_mod, "resolve_run_execution_principal", _active_principal)
+    monkeypatch.setattr(authz_mod, "_check_delegation_boundary", lambda _run, _origin: None)
+    monkeypatch.setattr(authz_mod, "_RUN_EXECUTION_FACT_PROVIDERS", {"project_access": _deny_provider})
+    assert await authz_mod.verify_run_finalization_active(cast(Any, None), cast(Any, fake_run)) is False

@@ -87,7 +87,8 @@ _BOUNDS: dict[str, dict[str, Any]] = {
     "WORKER_DRAIN_SECONDS": {"ge": 1, "le": 600},
     "WORKER_HEARTBEAT_SECONDS": {"gt": 0.0, "le": 60.0},
     "WORKER_STALE_SECONDS": {"ge": 15, "le": 600},
-    "WORKER_MAINTENANCE_LEASE_SECONDS": {"ge": 10, "le": 300},
+    "WORKER_MAINTENANCE_LEASE_SECONDS": {"gt": 30, "le": 300},
+    "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS": {"ge": 1, "le": 60},
     "RUNTIME_RECURSION_LIMIT": {"ge": 1},
     "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS": {"gt": 0},
     "AGENT_MAX_MODEL_TIMEOUT_SECONDS": {"gt": 0},
@@ -206,8 +207,6 @@ def _validate_runtime_defaults(self: Any) -> Any:
             raise ValueError(f"AGENT_DEFAULT_{name} 不能超过 {maximum}")
     if not (self.WORKER_HEARTBEAT_SECONDS * 3 <= self.WORKER_STALE_SECONDS):
         raise ValueError("必须满足 WORKER_HEARTBEAT_SECONDS * 3 <= WORKER_STALE_SECONDS")
-    if self.WORKER_MAINTENANCE_LEASE_SECONDS <= 30:
-        raise ValueError("WORKER_MAINTENANCE_LEASE_SECONDS 必须严格大于 30 秒以避免双 Leader 重叠执行")
     return self
 
 

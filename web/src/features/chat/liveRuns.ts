@@ -3,7 +3,6 @@ import type { RunStream } from '@/api/chat';
 import { emptyReply, type Reply } from '@/features/agent-runtime/reply';
 import {
   getObservation,
-  isObserving,
   observeRun,
   replyOfBinding,
   stopRun,
@@ -38,10 +37,6 @@ export const liveRunOf = (sessionId: string): Reply | undefined => {
   const b = useRunObservations.getState().bindings[sessionBindingKey(sessionId)];
   return b ? getObservation(b.runId)?.reply : undefined;
 };
-
-export const isTrackingRun = (sessionId: string, runId: string) =>
-  useRunObservations.getState().bindings[sessionBindingKey(sessionId)]?.runId === runId &&
-  isObserving(runId);
 
 export const useRunning = (sessionId?: string) => {
   const bound = useRunObservations((s) =>

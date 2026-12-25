@@ -9,7 +9,7 @@ from hmac import compare_digest
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -36,7 +36,7 @@ from app.core.security import (
     validate_password,
 )
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
-from app.db.session import session_read_cache
+from app.db.session import tx_advisory_lock
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.run import AgentRun
 from app.models.tenant import Tenant, TenantMember
@@ -360,8 +360,7 @@ async def _create_and_enroll(
 
 
 async def bootstrap_first_admin(db: AsyncSession, body: SetupAdminIn) -> UserOut:
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": _BOOTSTRAP_LOCK})
+    await tx_advisory_lock(db, _BOOTSTRAP_LOCK)
     if await _admin_cnt(db) > 0:
         raise _err(409, "ADMIN_ALREADY_INITIALIZED", "系统已完成管理员初始化，请直接登录或联系管理员创建账号")
     return await _create_and_enroll(db, body, role=UserRole.ADMIN, actor_id=None, action="user.bootstrap_admin", scope_reason="auth_bootstrap_admin")
@@ -465,17 +464,10 @@ class PrincipalVerificationResult:
 
 
 async def _live_member_active(db: AsyncSession, tid: int, uid: int) -> bool:
-    cache = session_read_cache(db)
-    cache_key = ("live_member_active", tid, uid)
-    if (cached := cache.get(cache_key)) is not None:
-        return bool(cached)
     m = await db.scalar(select(_TM).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0).execution_options(populate_existing=True))
     if m is not None:
-        ok = m.status == 1 and m.member_status == TenantMemberStatus.ACTIVE.value
-    else:
-        ok = (await db.scalar(select(_TM.id).where(_TM.tenant_id == tid).limit(1).execution_options(populate_existing=True))) is None
-    cache[cache_key] = ok
-    return ok
+        return m.status == 1 and m.member_status == TenantMemberStatus.ACTIVE.value
+    return (await db.scalar(select(_TM.id).where(_TM.tenant_id == tid).limit(1).execution_options(populate_existing=True))) is None
 
 
 async def resolve_run_execution_principal(
@@ -493,14 +485,8 @@ async def resolve_run_execution_principal(
     else:
         reason = "space_delegator_inactive" if run.space_id is not None and run.credential_actor_id is not None else "principal_inactive"
     if live:
-        cache = session_read_cache(db)
-        admin_key = ("live_admin", int(p.effective_principal_id))
-        if admin_key in cache:
-            eu = cache[admin_key]
-        else:
-            with system_cross_tenant_scope("live_principal_status_check"):
-                eu = await db.scalar(select(Admin).where(Admin.id == int(p.effective_principal_id)).execution_options(populate_existing=True))
-            cache[admin_key] = eu
+        with system_cross_tenant_scope("live_principal_status_check"):
+            eu = await db.scalar(select(Admin).where(Admin.id == int(p.effective_principal_id)).execution_options(populate_existing=True))
     else:
         eu = await db.get(Admin, p.effective_principal_id)
     if eu is None or eu.is_deleted != 0 or eu.status != 1:

@@ -585,6 +585,12 @@ function ChatConversation({
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
+        if (input.files.length > 0) {
+          void cache.refreshFiles(created.id);
+        }
+        if (draftProjectId) {
+          void projectCache.refreshAll();
+        }
         useAnnotationDraftStore
           .getState()
           .migrateScope(chatAnnotationScope(null), chatAnnotationScope(created.id));

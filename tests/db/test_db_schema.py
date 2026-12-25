@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库基线迁移与模型结构一致性测试：验证单一基线 001_initial.py 升级降级往返、53 张 loom_* 表与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证迁移链（001..004）升级降级往返、53 张 loom_* 表与零漂移。"""
 
 from pathlib import Path
 import sqlite3
@@ -20,7 +20,7 @@ def _run_alembic(db_path: Path, *args: str) -> None:
 
 
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
-    """验证 Loom 单一基线 001_initial.py 在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
+    """验证 Loom 迁移链（001..004）在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
     version_files = sorted(p.name for p in (REPO_ROOT / "migrations" / "versions").glob("*.py"))
     expected_files = [
         "001_initial.py",

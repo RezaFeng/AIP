@@ -40,8 +40,17 @@ export interface RunObservation {
   group?: string;
 }
 
+export interface RunFinishInfo {
+  drained: boolean;
+  failed: boolean;
+  state: Reply['state'];
+  hadResource: boolean;
+  hadSubagent: boolean;
+  hadBlackboard: boolean;
+}
+
 export interface RunCallbacks {
-  onFinish?: () => Promise<unknown>;
+  onFinish?: (info: RunFinishInfo) => Promise<unknown>;
   onStateChange?: () => void;
   onResource?: () => void;
   onSubagentChange?: () => void;
@@ -97,8 +106,14 @@ export const useRunObservations = create<StoreState>(() => ({
   bindings: {},
 }));
 
+interface RunActivity {
+  hadResource: boolean;
+  hadSubagent: boolean;
+  hadBlackboard: boolean;
+}
+
 const controllers = new Map<string, ControllerRecord>();
-const listeners = new Map<string, Set<RunCallbacks>>();
+const listeners = new Map<string, Map<string | symbol, RunCallbacks>>();
 const settledOrder: string[] = [];
 
 function boundRunIds(bindings: Record<string, BindingRecord>): Set<string> {
@@ -165,17 +180,18 @@ export function replyOfBinding(state: StoreState, key: string): Reply | undefine
   return b ? state.entries[b.runId]?.reply : undefined;
 }
 
-export function subscribeRun(runId: string, callbacks: RunCallbacks): () => void {
-  let set = listeners.get(runId);
-  if (!set) {
-    set = new Set();
-    listeners.set(runId, set);
+export function subscribeRun(runId: string, callbacks: RunCallbacks, key?: string): () => void {
+  let map = listeners.get(runId);
+  if (!map) {
+    map = new Map();
+    listeners.set(runId, map);
   }
-  set.add(callbacks);
+  const slot: string | symbol = key ?? Symbol();
+  map.set(slot, callbacks);
   return () => {
     const cur = listeners.get(runId);
-    if (!cur) return;
-    cur.delete(callbacks);
+    if (!cur || cur.get(slot) !== callbacks) return;
+    cur.delete(slot);
     if (cur.size === 0) listeners.delete(runId);
   };
 }
@@ -184,21 +200,21 @@ function invokeListeners(
   runId: string,
   method: 'onStateChange' | 'onResource' | 'onSubagentChange',
 ) {
-  const set = listeners.get(runId);
-  if (!set) return;
-  for (const cb of [...set]) cb[method]?.();
+  const map = listeners.get(runId);
+  if (!map) return;
+  for (const cb of [...map.values()]) cb[method]?.();
 }
 
 function invokeBlackboard(runId: string, snapshot: BlackboardSnapshot) {
-  const set = listeners.get(runId);
-  if (!set) return;
-  for (const cb of [...set]) cb.onBlackboard?.(snapshot);
+  const map = listeners.get(runId);
+  if (!map) return;
+  for (const cb of [...map.values()]) cb.onBlackboard?.(snapshot);
 }
 
-async function invokeFinish(runId: string) {
-  const set = listeners.get(runId);
-  if (!set || set.size === 0) return;
-  await Promise.allSettled([...set].map((cb) => cb.onFinish?.()));
+async function invokeFinish(runId: string, info: RunFinishInfo) {
+  const map = listeners.get(runId);
+  if (!map || map.size === 0) return;
+  await Promise.allSettled([...map.values()].map((cb) => cb.onFinish?.(info)));
 }
 
 function setBinding(key: string, runId: string, scope?: string) {
@@ -231,6 +247,7 @@ export function stopRun(runId: string, options?: { keepEntry?: boolean }) {
     controllers.delete(runId);
     rec.abort.abort();
   }
+  listeners.delete(runId);
   if (options?.keepEntry === false) {
     putEntry(runId);
     batcher.flush();
@@ -241,6 +258,7 @@ export function stopGroup(group: string) {
   for (const [runId, rec] of [...controllers]) {
     if (rec.group !== group) continue;
     controllers.delete(runId);
+    listeners.delete(runId);
     rec.abort.abort();
   }
 }
@@ -258,6 +276,7 @@ function enforceCaps(opts: ObserveOptions): boolean {
       const rec = controllers.get(oldestBgId);
       if (rec) {
         controllers.delete(oldestBgId);
+        listeners.delete(oldestBgId);
         rec.abort.abort();
       }
     }
@@ -275,6 +294,7 @@ function enforceCaps(opts: ObserveOptions): boolean {
       const rec = oldestId ? controllers.get(oldestId) : undefined;
       if (oldestId && rec) {
         controllers.delete(oldestId);
+        listeners.delete(oldestId);
         rec.abort.abort();
         if (rec.bindKey) unbind(rec.bindKey);
       }
@@ -295,6 +315,7 @@ async function consumeStream(
   outerAbort: AbortController,
   drainAbort: AbortController,
   opts: ObserveOptions,
+  activity: RunActivity,
   group?: string,
   idleTimeoutMs?: number,
 ): Promise<{ reply: Reply; terminal: boolean; terminalRun?: RunSummary }> {
@@ -344,14 +365,18 @@ async function consumeStream(
       }
 
       if (event.kind === 'blackboard') {
+        activity.hadBlackboard = true;
         invokeBlackboard(runId, event.blackboard);
         continue;
       }
       if (event.kind === 'resource') {
+        activity.hadResource = true;
         invokeListeners(runId, 'onResource');
         continue;
       }
       if (event.kind === 'subagent-resource') {
+        activity.hadResource = true;
+        activity.hadSubagent = true;
         invokeListeners(runId, 'onResource');
         invokeListeners(runId, 'onSubagentChange');
         continue;
@@ -405,6 +430,7 @@ async function consumeStream(
         }
         if (folded.terminalRun) terminalRun = folded.terminalRun;
       } else if (event.kind === 'subagent-state') {
+        activity.hadSubagent = true;
         putEntry(runId, {
           runId,
           reply,
@@ -414,16 +440,22 @@ async function consumeStream(
           group,
         });
         invokeListeners(runId, 'onSubagentChange');
-        if (terminalStates.has(event.run.state)) invokeListeners(runId, 'onResource');
-      } else if (event.kind === 'subagent-frame' && folded.changed) {
-        putEntry(runId, {
-          runId,
-          reply,
-          phase: 'live',
-          drained: false,
-          failed: false,
-          group,
-        });
+        if (terminalStates.has(event.run.state)) {
+          activity.hadResource = true;
+          invokeListeners(runId, 'onResource');
+        }
+      } else if (event.kind === 'subagent-frame') {
+        activity.hadSubagent = true;
+        if (folded.changed) {
+          putEntry(runId, {
+            runId,
+            reply,
+            phase: 'live',
+            drained: false,
+            failed: false,
+            group,
+          });
+        }
       }
 
       if (folded.terminal) {
@@ -463,6 +495,17 @@ async function runLoop(
   let reply = initialReply;
   let startedFromZero = startedFromZeroInit;
   let consecutiveErrors = 0;
+  const activity: RunActivity = {
+    hadResource: false,
+    hadSubagent: false,
+    hadBlackboard: false,
+  };
+
+  const markFullActivity = () => {
+    activity.hadResource = true;
+    activity.hadSubagent = true;
+    activity.hadBlackboard = true;
+  };
 
   const settle = async (finalReply: Reply, drained: boolean, failed: boolean) => {
     if (controllers.get(runId)?.abort !== abort) return;
@@ -476,7 +519,12 @@ async function runLoop(
     });
     batcher.flush();
     releaseController(runId, abort);
-    await invokeFinish(runId);
+    await invokeFinish(runId, {
+      drained,
+      failed,
+      state: finalReply.state,
+      ...activity,
+    });
     if (
       opts.bind?.unbindOnSettle &&
       useRunObservations.getState().bindings[opts.bind.key]?.runId === runId
@@ -484,6 +532,7 @@ async function runLoop(
       unbind(opts.bind.key);
     }
     if (!controllers.has(runId)) {
+      listeners.delete(runId);
       putEntry(runId, {
         runId,
         reply: finalReply,
@@ -519,6 +568,7 @@ async function runLoop(
           abort,
           drainAbort,
           opts,
+          activity,
           group,
         );
         reply = res.reply;
@@ -538,11 +588,16 @@ async function runLoop(
         cleanup();
       }
       if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;
+      // 初始流中断后进入重连路径，期间可能遗漏非持久化的 resource/blackboard 通知
+      markFullActivity();
       if (streamError) {
         await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
         if (abort.signal.aborted || controllers.get(runId)?.abort !== abort) return;
       }
     }
+  } else {
+    // 非 initialStream（页面刷新/断线重连/审批续观）：可能在接入前已产出文件、子成员或黑板更新
+    markFullActivity();
   }
 
   while (!abort.signal.aborted && controllers.get(runId)?.abort === abort) {
@@ -576,6 +631,7 @@ async function runLoop(
               abort,
               drainAbort,
               opts,
+              activity,
               group,
               REPLAY_IDLE_TIMEOUT_MS,
             );
@@ -604,6 +660,7 @@ async function runLoop(
           abort,
           drainAbort,
           opts,
+          activity,
           group,
         );
       } finally {
@@ -646,15 +703,14 @@ async function runLoop(
 
 export function observeRun(runId: string, options: ObserveOptions = {}): () => void {
   if (!runId) return () => undefined;
-  const unsub = options.callbacks ? subscribeRun(runId, options.callbacks) : () => undefined;
-  if (options.bind) {
-    setBinding(options.bind.key, runId, options.bind.scope);
-  }
 
   const active = controllers.get(runId);
   if (active && !options.initialStream) {
+    if (options.bind) setBinding(options.bind.key, runId, options.bind.scope);
     if (options.priority) active.priority = true;
-    return unsub;
+    return options.callbacks
+      ? subscribeRun(runId, options.callbacks, options.bind?.key)
+      : () => undefined;
   }
   if (active && options.initialStream) {
     controllers.delete(runId);
@@ -663,11 +719,18 @@ export function observeRun(runId: string, options: ObserveOptions = {}): () => v
 
   const existing = getObservation(runId);
   if (existing?.phase === 'settled' && (!options.replay || existing.drained || existing.failed)) {
-    return unsub;
+    return () => undefined;
   }
 
   if (!enforceCaps(options)) {
-    return unsub;
+    return () => undefined;
+  }
+
+  const unsub = options.callbacks
+    ? subscribeRun(runId, options.callbacks, options.bind?.key)
+    : () => undefined;
+  if (options.bind) {
+    setBinding(options.bind.key, runId, options.bind.scope);
   }
 
   const abort = new AbortController();

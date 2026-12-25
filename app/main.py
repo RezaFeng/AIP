@@ -17,10 +17,9 @@ from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
-from app.core.schema_cache import install_function_schema_cache
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
-from app.db.session import AsyncSessionLocal, engine
+from app.db.session import AsyncSessionLocal, engine, tx_advisory_lock
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
@@ -35,16 +34,16 @@ async def _shutdown_telemetry_runtime() -> None:
 
 
 async def _configure_telemetry_runtime() -> None:
-    """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测与静态工具 Schema 缓存。"""
-    install_function_schema_cache()
+    """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测（未配置端点时零开销关闭）。"""
     configure_telemetry(project_config.to_telemetry_settings())
 
 
 async def _bootstrap_tenant_foundation() -> None:
-    """启动时幂等初始化默认租户与系统内置角色定义。"""
+    """启动时幂等初始化默认租户与系统内置角色定义（多进程并发启动通过 PG 咨询锁串行化）。"""
     try:
         with system_cross_tenant_scope("startup_bootstrap"):
             async with AsyncSessionLocal() as db:
+                await tx_advisory_lock(db, "loom:bootstrap:tenant_foundation")
                 await ensure_default_tenant(db)
                 await ensure_builtin_roles(db)
                 await db.commit()

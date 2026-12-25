@@ -117,7 +117,6 @@ async def resolve_model_targets(
     principal_ctx: GrantPrincipalContext | None = None,
     preloaded_models: Mapping[int, _MC] | None = None,
     preloaded_providers: Mapping[int, _PC] | None = None,
-    preloaded_authorized_ids: set[int] | None = None,
 ) -> list[ModelTarget]:
     if not (ordered := list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))):
         return []
@@ -142,10 +141,7 @@ async def resolve_model_targets(
     if not rows:
         return []
     tid, ctx = await A.resolve_grant_principal_context(db, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx)
-    if preloaded_authorized_ids is not None and all(int(m.id) in preloaded_authorized_ids for m, _p in rows):
-        auth_ids: set[int] | None = preloaded_authorized_ids
-    else:
-        auth_ids = await A.filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
+    auth_ids = await A.filter_authorized_model_ids(db, ctx, [m for m, _p in rows]) if ctx is not None else None
     tc = await get_tenant_max_model_concurrency(db, tid) if tid is not None else None
     by_id = {
         int(m.id): (t._replace(tenant_max_concurrency=tc) if tc is not None else t)
@@ -673,7 +669,10 @@ def build_chat_model(
     qos_lane: QoSLane | None = None,
 ) -> Model:
     ok = bool(model and provider and model.provider_id == provider.id and model.status == provider.status == 1 and model.is_deleted == provider.is_deleted == 0)
-    res = tuple(targets) if targets else ((build_model_target(model, provider),) if ok and model and provider else None)
+    if targets is not None:
+        res = tuple(targets) if targets else None
+    else:
+        res = (build_model_target(model, provider),) if ok and model and provider else None
     if res is None:
         raise CustomException(status_code=409, custom_code=10005, detail="模型或推理通道不可用")
     tm, mt = (float(temperature) if temperature is not None else None), (None if max_output_tokens is ... else max_output_tokens)

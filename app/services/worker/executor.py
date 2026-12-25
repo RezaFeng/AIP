@@ -7,7 +7,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import qos_lane_for_run
-from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCallRole
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
@@ -16,18 +15,14 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
-from app.services.auth.grants import GrantPrincipalContext, has_resource_grant, resolve_principal_context
+from app.services.auth.grants import resolve_principal_context
 from app.services.auth.tenants import get_tenant_caller_identity, get_tenant_max_model_concurrency
-from app.services.providers.availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility, filter_authorized_model_ids
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
 from app.services.runtime.execution import ModelResolver, execute_text_run
 from app.services.runtime.lifecycle import RunConflictError
 from app.services.tools.bindings import ToolResolver
 from app.services.worker.admission import BatchLeaseManager, ClaimedRun, claim_next_run, make_single_run_cancel_watcher
-
-
-async def _auth(db: AsyncSession, m: ModelCatalog, ctx: GrantPrincipalContext) -> bool:
-    return True if (m.tenant_id is not None or ctx.is_platform_admin) else await has_resource_grant(db, ctx, ResourceType.MODEL, m.id)
 
 
 async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> Model:
@@ -36,7 +31,7 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
         raise RunConflictError("用户或模型不可用")
     if not await can_execute_run_agent(db, run):
         raise RunConflictError("智能体授权已撤销")
-    ctx = await resolve_principal_context(db, tenant_id=run.tenant_id, user_id=run.owner_id, space_id=run.space_id)
+    ctx = await resolve_principal_context(db, tenant_id=run.tenant_id, user_id=run.owner_id, is_platform_admin=user.is_platform_admin, space_id=run.space_id)
     raw = await db.get(AgentConfig, run.agent_id) if run.agent_id is not None else None
     agent = project_agent_for_consumer(raw, is_owner=False) if (raw and raw.owner_id != run.owner_id and is_agent_published(raw)) else raw
     fb = [int(mid) for mid in (agent.fallback_model_ids or ()) if isinstance(mid, int) and mid > 0] if agent else []
@@ -44,9 +39,10 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
     models = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(ids)))).all()} if ids else {}
     pids = list({m.provider_id for m in models.values() if m.provider_id is not None})
     provs = {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(pids)))).all()} if pids else {}
+    auth_ids = await filter_authorized_model_ids(db, ctx, list(models.values())) if models else set()
     pm = models.get(run.model_id)
     pp = provs.get(pm.provider_id) if pm is not None else None
-    p_auth = pm is not None and await _auth(db, pm, ctx)
+    p_auth = pm is not None and int(pm.id) in auth_ids
     p_ok = p_auth and pm and pp and pm.status == 1 and pm.is_deleted == 0 and pp.status == 1 and pp.is_deleted == 0 and pm.availability_failure is None
     chosen: tuple[ModelCatalog, ProviderConnection, list[int]] | None = None
     if (
@@ -62,7 +58,7 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
             if (
                 cm
                 and cp
-                and await _auth(db, cm, ctx)
+                and int(cm.id) in auth_ids
                 and check_model_eligibility(cm, cp, max_output_tokens=run.agent_max_output_tokens, thinking_mode=run.agent_thinking_mode, requires_tools=False)
                 is None
             ):
@@ -84,8 +80,9 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
         principal_ctx=ctx,
         preloaded_models=models,
         preloaded_providers=provs,
-        preloaded_authorized_ids={int(model.id)} if not chain else None,
     )
+    if not targets:
+        raise RunConflictError("模型或推理通道不可用")
     slug, emp, org = await get_tenant_caller_identity(db, tenant_id=run.tenant_id, user_id=user.id)
     req_ctx = RequestContext(
         user_id=user.id,
@@ -101,6 +98,9 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
         qos_lane=qos_lane_for_run(run),
         call_role=ModelCallRole.SUBAGENT.value if run.parent_run_id is not None else ModelCallRole.PRIMARY.value,
     )
+    tenant_mc = (
+        targets[0].tenant_max_concurrency if targets[0].tenant_max_concurrency is not None else await get_tenant_max_model_concurrency(db, run.tenant_id)
+    )
     return build_chat_model(
         model,
         prov,
@@ -110,7 +110,7 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
         thinking_mode=run.agent_thinking_mode,
         session_id=run.session_id,
         request_context=req_ctx,
-        tenant_max_concurrency=await get_tenant_max_model_concurrency(db, run.tenant_id),
+        tenant_max_concurrency=tenant_mc,
     )
 
 

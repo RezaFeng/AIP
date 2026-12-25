@@ -160,36 +160,32 @@ export const useSubagentDetail = (
 
 export function useChatCache() {
   const client = useQueryClient();
-  return useMemo(
-    () => ({
+  return useMemo(() => {
+    const refreshTurnEnd = (
+      id: string,
+      opts?: { files?: boolean; subagents?: boolean; blackboard?: boolean },
+    ) => {
+      const tasks = [
+        client.invalidateQueries({ queryKey: chatKeys.session(id) }),
+        client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
+      ];
+      if (opts?.blackboard) {
+        tasks.push(client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }));
+      }
+      if (opts?.files) {
+        tasks.push(client.invalidateQueries({ queryKey: chatKeys.files(id) }));
+      }
+      if (opts?.subagents) {
+        tasks.push(client.invalidateQueries({ queryKey: chatKeys.subagents(id) }));
+      }
+      return Promise.all(tasks);
+    };
+
+    return {
       refreshConversations: () => client.invalidateQueries({ queryKey: chatKeys.allConversations }),
       refreshSession: (id: string) =>
-        Promise.all([
-          client.invalidateQueries({ queryKey: chatKeys.session(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.files(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
-        ]),
-      refreshTurnEnd: (
-        id: string,
-        opts?: { files?: boolean; subagents?: boolean; blackboard?: boolean },
-      ) => {
-        const tasks = [
-          client.invalidateQueries({ queryKey: chatKeys.session(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
-        ];
-        if (opts?.blackboard) {
-          tasks.push(client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }));
-        }
-        if (opts?.files) {
-          tasks.push(client.invalidateQueries({ queryKey: chatKeys.files(id) }));
-        }
-        if (opts?.subagents) {
-          tasks.push(client.invalidateQueries({ queryKey: chatKeys.subagents(id) }));
-        }
-        return Promise.all(tasks);
-      },
+        refreshTurnEnd(id, { files: true, subagents: true, blackboard: true }),
+      refreshTurnEnd,
       refreshBlackboard: (id: string) =>
         client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }),
       putBlackboard: (id: string, snapshot: BlackboardSnapshot) => {
@@ -301,7 +297,6 @@ export function useChatCache() {
         if (sessVer === undefined) return msgVer;
         return Math.max(msgVer, sessVer);
       },
-    }),
-    [client],
-  );
+    };
+  }, [client]);
 }

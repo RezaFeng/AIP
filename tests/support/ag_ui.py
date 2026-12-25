@@ -114,6 +114,7 @@ async def environment(tmp_path: Path):
             db.add(
                 ProviderConnection(
                     id=1,
+                    tenant_id=tenant.id,
                     name="ag-ui",
                     name_key="ag-ui",
                     kind="openai_chat",
@@ -126,6 +127,7 @@ async def environment(tmp_path: Path):
             db.add(
                 ModelCatalog(
                     id=1,
+                    tenant_id=tenant.id,
                     provider_id=1,
                     external_id="test",
                     display_name="测试模型",
@@ -138,8 +140,8 @@ async def environment(tmp_path: Path):
                     is_deleted=0,
                 )
             )
-            db.add(AgentConfig(id=1, owner_id=1, name="协议助手", default_model_id=1, system_prompt=""))
-            db.add(AgentSession(id="session", owner_id=1, agent_id=1, thread_id="checkpoint-thread", title="协议会话"))
+            db.add(AgentConfig(id=1, tenant_id=tenant.id, owner_id=1, name="协议助手", default_model_id=1, system_prompt=""))
+            db.add(AgentSession(id="session", tenant_id=tenant.id, owner_id=1, agent_id=1, thread_id="checkpoint-thread", title="协议会话"))
 
     async def database():
         """将应用的数据库依赖替换为本测试独立会话。"""

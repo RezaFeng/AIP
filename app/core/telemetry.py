@@ -78,10 +78,10 @@ def configure_telemetry(settings: TelemetrySettings) -> bool:
     provider = TracerProvider(
         resource=Resource.create({"service.name": service_name, "openinference.project.name": service_name}), id_generator=RunIdGenerator()
     )
-    export_timeout_ms = max(1000, min(int(settings.timeout_seconds * 1000), 5000))
+    export_timeout_ms = max(1000, int(settings.timeout_seconds) * 1000)
     provider.add_span_processor(
         BatchSpanProcessor(
-            OTLPSpanExporter(endpoint=endpoint, headers=parse_otlp_headers(settings.otlp_headers) or None, timeout=min(settings.timeout_seconds, 5)),
+            OTLPSpanExporter(endpoint=endpoint, headers=parse_otlp_headers(settings.otlp_headers) or None, timeout=settings.timeout_seconds),
             max_queue_size=1024,
             max_export_batch_size=128,
             schedule_delay_millis=5000,

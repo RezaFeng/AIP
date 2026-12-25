@@ -13,7 +13,7 @@ from fastapi import Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
@@ -293,7 +293,8 @@ async def sync_source_events(
             for item in await read_buffered_frames_after(run_id, cursor, limit=budget - len(frames)):
                 cursor = int(item["sequence"])
                 frames.append({"sequence": cursor, "event": item["event"]})
-    has_more, artifacts = max(latest_ag_ui_seq, await buffered_tail_seq(run_id)) > cursor, []
+    has_more = bool(frames) and len(frames) >= budget and max(latest_ag_ui_seq, await buffered_tail_seq(run_id)) > cursor
+    artifacts: list[str] = []
     if latest_seq > seen_resource_seq:
         for row in await replay_published_artifact_events(db, run_id, after=seen_resource_seq):
             seen_resource_seq = row.sequence
@@ -388,7 +389,7 @@ async def build_run_stream(
     if after > cur_ag:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     init_res_seq = 0 if after == 0 else await get_event_seq(db, run_id)
-    run_state, run_exec_mode = run.state, run.execution_mode
+    run_exec_mode = run.execution_mode
     session_id, token_ver, token_exp = request.state.auth_session_id, request.state.auth_token_version, request.state.auth_token_expires_at
     expected_tid, owner_id, multiplex, poll_s = (
         getattr(request.state, "tenant_id", None) or run.tenant_id,
@@ -398,13 +399,16 @@ async def build_run_stream(
     )
 
     bind = getattr(db, "bind", None)
-    stream_sessions = async_sessionmaker(bind, expire_on_commit=False, class_=AsyncSession) if isinstance(bind, AsyncEngine) else None
+    pool_engine = bind if isinstance(bind, AsyncEngine) else None
+    if pool_engine is not None:
+        # 进入流推送前立即归还请求级数据库连接，避免响应头阶段或慢消费期间占用连接池。
+        await db.rollback()
 
     @asynccontextmanager
     async def _poll_session():
-        if stream_sessions is not None:
+        if pool_engine is not None:
             with tenant_scope(expected_tid):
-                async with stream_sessions() as poll_db:
+                async with AsyncSession(pool_engine, expire_on_commit=False) as poll_db:
                     yield poll_db
             return
         await db.rollback()
@@ -425,15 +429,12 @@ async def build_run_stream(
         return current if (not auth or await can_read_run(poll_db, current, owner_id)) else None
 
     async def event_stream():
-        # 进入流推送后立即归还请求级数据库连接，后续仅在 need_pg / auth_due 时按需短事务借用连接池。
-        if stream_sessions is not None:
-            await db.rollback()
         encoder = EventEncoder()
         state = ReplayState(parent=ReplaySourceCursor(run_id=run_id, cursor=after, seen_resource_seq=init_res_seq, execution_mode=run_exec_mode))
         live_p, live_c, sub_children = [], {}, set()
         last_act = last_hb = last_pg = time.monotonic()
         last_auth, need_pg, cur_run, main_key = None, True, run, run_stream_key(run_id)
-        cur_state, cur_mode = run_state, run_exec_mode
+        cur_state, cur_mode = RunState.RUNNING, run_exec_mode
         try:
             async with LiveStreamSubscription(subscribe_keys=(main_key,)) as sub:
                 while not await request.is_disconnected() and time.time() < token_exp:
@@ -505,7 +506,8 @@ async def build_run_stream(
                                                 break
                                 last_pg = time.monotonic()
                         for cid in new_child_streams:
-                            await sub.add_stream(run_stream_key(cid), last_id=None)
+                            # 使用 last_id="0-0" 避免快照到订阅窗口期漏掉新推入帧，重复序号由 _advance_single_source 幂等去重
+                            await sub.add_stream(run_stream_key(cid), last_id="0-0")
                             sub_children.add(cid)
                     if not need_pg:
                         p_snap = ReplaySourceSnapshot(
@@ -570,7 +572,7 @@ async def build_run_stream(
                             cid = sk.removeprefix("loom:run_stream:")
                             live_c.setdefault(cid, []).append(payload) if (payload.get("kind") == "ag_ui" and cid in state.children) else (need_pg := True)
         finally:
-            if stream_sessions is None:
+            if pool_engine is None:
                 await db.rollback()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

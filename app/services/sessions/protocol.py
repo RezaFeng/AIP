@@ -198,7 +198,7 @@ async def load_subagent_thread_detail(db: AsyncSession, session: AgentSession, t
     u_by_run, a_by_run = {m.run_id: m for m in u_msgs}, {m.run_id: m for m in a_msgs}
     atts_by_msg = await load_message_attachments(db, owner_id, [m.id for m in u_msgs])
     arts_by_msg = await load_message_artifacts(db, owner_id, a_msgs)
-    pres_map = await load_run_presentation(db, owner_id, rids)
+    pres_map = await load_run_presentation(db, owner_id, rids, preloaded_runs=runs)
     seqs = await get_event_seqs(db, rids)
     pend_map = await _bb.load_pending_interrupt_pairs(db, runs)
     frames_map = await load_ag_ui_frames_by_runs(db, rids)

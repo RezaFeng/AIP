@@ -12,6 +12,7 @@ import {
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { createElapsedAnchor, emptyReply } from '@/features/agent-runtime/reply';
+import type { RunFinishInfo } from '@/features/agent-runtime/runObserver';
 import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import {
   resolveInterrupt,
@@ -20,14 +21,7 @@ import {
   type ApprovalDecision,
   type ChatInput,
 } from '@/features/agent-runtime/submit';
-import {
-  dropRun,
-  isTrackingRun,
-  liveRunOf,
-  observeSessionRun,
-  submitting,
-  trackRun,
-} from './liveRuns';
+import { dropRun, liveRunOf, observeSessionRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
 
 const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
@@ -47,74 +41,68 @@ export function useLiveRun(
 ) {
   const cache = useChatCache();
   const onAfterFinishRef = useRef(onAfterFinish);
-  const hadResourceRef = useRef(false);
-  const hadSubagentRef = useRef(false);
-  const hadBlackboardRef = useRef(false);
   useEffect(() => {
     onAfterFinishRef.current = onAfterFinish;
   }, [onAfterFinish]);
 
-  const resetDirty = useCallback(() => {
-    hadResourceRef.current = false;
-    hadSubagentRef.current = false;
-    hadBlackboardRef.current = false;
-  }, []);
-
-  const finish = useCallback(() => {
+  const refreshFull = useCallback(() => {
     if (!sessionId) return Promise.resolve();
-    const files = hadResourceRef.current;
-    const subagents = hadSubagentRef.current;
-    const blackboard = hadBlackboardRef.current || subagents;
-    resetDirty();
-    return Promise.all([
-      cache.refreshTurnEnd(sessionId, { files, subagents, blackboard }),
-      cache.refreshConversations(),
-      onAfterFinishRef.current?.(),
-    ]);
-  }, [cache, sessionId, resetDirty]);
-
-  const finishFull = useCallback(() => {
-    if (!sessionId) return Promise.resolve();
-    resetDirty();
     return Promise.all([
       cache.refreshSession(sessionId),
       cache.refreshConversations(),
       onAfterFinishRef.current?.(),
     ]);
-  }, [cache, sessionId, resetDirty]);
+  }, [cache, sessionId]);
+
+  const finish = useCallback(
+    (info: RunFinishInfo) => {
+      if (!sessionId) return Promise.resolve();
+      const needsFull =
+        !info.drained || info.failed || info.state === 'cancelled' || info.state === 'timed_out';
+      if (needsFull) {
+        return refreshFull();
+      }
+      return Promise.all([
+        cache.refreshTurnEnd(sessionId, {
+          files: info.hadResource,
+          subagents: info.hadSubagent,
+          blackboard: info.hadBlackboard || info.hadSubagent,
+        }),
+        cache.refreshConversations(),
+        info.hadResource ? onAfterFinishRef.current?.() : undefined,
+      ]);
+    },
+    [cache, sessionId, refreshFull],
+  );
 
   const onResource = useCallback(() => {
     if (!sessionId) return;
-    hadResourceRef.current = true;
     void cache.refreshFiles(sessionId);
     onAfterFinishRef.current?.();
   }, [cache, sessionId]);
 
   const onSubagentChange = useCallback(() => {
     if (!sessionId) return;
-    hadSubagentRef.current = true;
     void cache.refreshSubagents(sessionId);
   }, [cache, sessionId]);
 
   const onBlackboard = useCallback(
     (snapshot: BlackboardSnapshot) => {
       if (!sessionId) return;
-      hadBlackboardRef.current = true;
       cache.putBlackboard(sessionId, snapshot);
     },
     [cache, sessionId],
   );
 
   useEffect(() => {
-    if (!sessionId || !activeRunId || isTrackingRun(sessionId, activeRunId)) return;
-    resetDirty();
+    if (!sessionId || !activeRunId) return;
     observeSessionRun(sessionId, activeRunId, {
       onFinish: finish,
       onResource,
       onSubagentChange,
       onBlackboard,
     });
-  }, [activeRunId, sessionId, resetDirty, finish, onResource, onSubagentChange, onBlackboard]);
+  }, [activeRunId, sessionId, finish, onResource, onSubagentChange, onBlackboard]);
 
   const send = useCallback(
     (
@@ -171,7 +159,10 @@ export function useLiveRun(
           mentionedAgents,
           ...directAgent,
         });
-        resetDirty();
+        if (input.files.length > 0) {
+          void cache.refreshFiles(sessionId);
+          void onAfterFinishRef.current?.();
+        }
         void trackRun(
           sessionId,
           { ...emptyReply(stream.runId), ...directAgent, elapsedAnchor },
@@ -186,7 +177,7 @@ export function useLiveRun(
         void cache.refreshConversations();
       });
     },
-    [sessionId, cache, resetDirty, finish, onResource, onSubagentChange, onBlackboard],
+    [sessionId, cache, finish, onResource, onSubagentChange, onBlackboard],
   );
 
   const decide = useCallback(
@@ -205,7 +196,7 @@ export function useLiveRun(
       } catch (error) {
         const latest = await runApi.get(current.runId).catch(() => null);
         if (latest && terminalStates.has(latest.state)) {
-          await finishFull();
+          await refreshFull();
           dropRun(sessionId);
           toast.info(TERMINAL_TOASTS[latest.state] ?? '本轮已结束');
           return;
@@ -223,7 +214,7 @@ export function useLiveRun(
         toast.error(error instanceof Error ? error.message : '审批提交失败，请重试');
       }
     },
-    [sessionId, finish, finishFull, onResource, onSubagentChange, onBlackboard],
+    [sessionId, finish, refreshFull, onResource, onSubagentChange, onBlackboard],
   );
 
   const cancel = useCallback(async () => {
@@ -233,19 +224,19 @@ export function useLiveRun(
     try {
       const result = await sessionApi.cancel(sessionId);
       if (result.active_cancelling_count === 0) {
-        await finishFull();
+        await refreshFull();
         dropRun(sessionId);
       }
     } catch (error) {
       const latest = await runApi.get(current.runId).catch(() => null);
       if (latest && terminalStates.has(latest.state)) {
-        await finishFull();
+        await refreshFull();
         dropRun(sessionId);
         return;
       }
       toast.error(error instanceof Error ? error.message : '停止运行失败');
     }
-  }, [sessionId, finishFull]);
+  }, [sessionId, refreshFull]);
 
   return { send, decide, cancel };
 }

@@ -271,9 +271,10 @@ class AGUIEventBridge:
             return
         self._pending_live, self._pending_chars, self._last_flush = None, 0, time.monotonic()
         prev_seq = self._prev_seq
-        self._prev_seq = prev_seq + 1
-        self._live_frames += 1
-        await publish_ag_ui_frame(self._run_id, self._prev_seq, prev_seq, ev)
+        next_seq = prev_seq + 1
+        if await publish_ag_ui_frame(self._run_id, next_seq, prev_seq, ev):
+            self._prev_seq = next_seq
+            self._live_frames += 1
 
     async def _handle_event(self, payload: dict[str, Any]) -> None:
         self._events_total += 1
@@ -302,7 +303,7 @@ class AGUIEventBridge:
                 self._pending_live, self._pending_chars, self._last_flush = dict(payload), len(delta), time.monotonic()
             flush_key = (str(ev_type), payload.get(key_field))
             is_first_visible = (
-                bool(delta)
+                bool(delta.strip())
                 and ev_type in (EventType.TEXT_MESSAGE_CONTENT.value, EventType.REASONING_MESSAGE_CONTENT.value)
                 and flush_key not in self._first_delta_flushed
             )

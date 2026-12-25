@@ -75,9 +75,9 @@ export function trackSubagentRun(
     bind: { key: threadBindingKey(threadId), scope: sessionId, unbindOnSettle: true },
     callbacks: {
       ...callbacks,
-      onFinish: async () => {
+      onFinish: async (info) => {
         try {
-          await callbacks.onFinish?.();
+          await callbacks.onFinish?.(info);
         } finally {
           clearOptimistic(threadId, stream.runId);
         }

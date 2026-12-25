@@ -375,6 +375,32 @@ async def _load_agent_grants(
         return (layered[aid], None) if layered.get(aid) else ([], "共享智能体访问授权已撤销或已过期，拒绝发布交付物")
 
 
+async def verify_run_finalization_active(db: AsyncSession, run: AgentRun, *, settings: AppSettings | None = None) -> bool:
+    """终态提交前的轻量实时活跃校验：完整核验租户存活、执行主体、委派边界与非 agent_access 业务域事实，免去工具/能力集构建。"""
+    s = settings or AppSettings()
+    eff_run = (
+        (await db.scalar(select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)) or run)
+        if not sa_inspect(run).modified
+        else run
+    )
+    chain, imm_origin, _ancs = await _walk_chain(db, eff_run, max_depth=max(8, int(s.run.max_delegation_depth) + 2), live=True)
+    tid = int(eff_run.tenant_id)
+    snap = await _resolve_tenant_snap(db, tid, s, live=True, fail_closed_missing=True)
+    if not snap.active:
+        return False
+    pcheck = await resolve_run_execution_principal(db, eff_run, delegation_chain=chain, live=True)
+    if not pcheck.active:
+        return False
+    if _check_delegation_boundary(eff_run, imm_origin) is not None:
+        return False
+    for name, prov in _RUN_EXECUTION_FACT_PROVIDERS.items():
+        if name == "agent_access":
+            continue
+        if (fact := await prov(db, eff_run)) is not None and not fact.allowed:
+            return False
+    return True
+
+
 async def _resolve_facts(
     db: AsyncSession, run: AgentRun, s: AppSettings | None = None, skip_agent: bool = False, live: bool = False, verify_shared: bool = False
 ) -> ToolPolicyFacts:

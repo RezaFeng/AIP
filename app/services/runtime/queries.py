@@ -61,7 +61,8 @@ async def load_run_presentation(
     if not run_ids and not preloaded_runs:
         return {}
     if preloaded_runs is not None:
-        raw_runs = [r for r in preloaded_runs if r.is_deleted == 0]
+        run_id_set = set(run_ids) if run_ids else None
+        raw_runs = [r for r in preloaded_runs if r.is_deleted == 0 and (run_id_set is None or r.id in run_id_set)]
     else:
         raw_runs = list((await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids), AgentRun.is_deleted == 0))).all())
     runs = await _filter_readable_runs(db, raw_runs, actor_id)

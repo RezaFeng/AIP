@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
@@ -113,10 +114,17 @@ def _clear_session_read_cache(session: Session, *_args: Any) -> None:
     session.info.pop(_SESSION_READ_CACHE_KEY, None)
 
 
+def _reset_pg_rls_on_soft_rollback(session: Session, *_args: Any) -> None:
+    session.info.pop(_SESSION_READ_CACHE_KEY, None)
+    if session.in_transaction():
+        with suppress(Exception):
+            session.connection().info.pop("_rls_synced_scope", None)
+
+
 event.listen(Session, "after_flush", _clear_session_read_cache)
 event.listen(Session, "after_commit", _clear_session_read_cache)
 event.listen(Session, "after_rollback", _clear_session_read_cache)
-event.listen(Session, "after_soft_rollback", _clear_session_read_cache)
+event.listen(Session, "after_soft_rollback", _reset_pg_rls_on_soft_rollback)
 
 
 @lru_cache(maxsize=512)
@@ -152,17 +160,15 @@ def _sync_pg_rls_on_connection(connection: Any, *, force: bool = False) -> None:
 def _enforce_tenant_scope_on_execute(execute_state: ORMExecuteState) -> None:
     if not execute_state.is_select:
         execute_state.session.info.pop(_SESSION_READ_CACHE_KEY, None)
+    if execute_state.session.in_transaction():
+        _sync_pg_rls_on_connection(execute_state.session.connection())
     scope = get_tenant_scope()
     if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
-        if execute_state.session.in_transaction():
-            _sync_pg_rls_on_connection(execute_state.session.connection())
         return
     table_map = _get_table_scope_map()
     scoped_targets = _collect_scoped_targets(execute_state, table_map)
     if not scoped_targets:
         return
-    if execute_state.session.in_transaction():
-        _sync_pg_rls_on_connection(execute_state.session.connection())
     if scope.mode == TenantScopeMode.UNSET:
         raise TenantScopeRequiredError("数据库查询缺少租户作用域上下文")
     tid = scope.tenant_id
@@ -203,6 +209,10 @@ def _enforce_tenant_scope_on_flush(session: Session, _flush_context: Any, _insta
         _sync_pg_rls_on_connection(session.connection())
     scope = get_tenant_scope()
     if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
+        for obj in session.new:
+            if str(getattr(type(obj), "__tenant_scope__", "strict")) == "strict" and hasattr(type(obj), "__table__"):
+                if getattr(obj, "tenant_id", None) is None:
+                    raise TenantScopeRequiredError(f"跨租户作用域写入 {type(obj).__name__} 必须显式指定 tenant_id")
         return
 
     def _require_tid(action: str) -> int:

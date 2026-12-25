@@ -282,6 +282,8 @@ async def test_executor_resolve_stored_model_injects_qos_lane_and_tenant_id(tmp_
                 status=1,
                 is_deleted=0,
             )
+            from app.models.governance import ResourceGrant
+
             model = ModelCatalog(
                 id=21,
                 tenant_id=tenant.id,
@@ -289,10 +291,24 @@ async def test_executor_resolve_stored_model_injects_qos_lane_and_tenant_id(tmp_
                 external_id="gpt-test",
                 display_name="GPT Test",
                 creator_id=1,
+                published_version=1,
                 status=1,
                 is_deleted=0,
             )
-            db.add_all([provider, model])
+            grant = ResourceGrant(
+                tenant_id=tenant.id,
+                resource_type="model",
+                resource_id=21,
+                grantee_type="tenant",
+                grantee_id=str(tenant.id),
+                access_level="use",
+                policy_payload={},
+                granted_by_user_id=1,
+                version=1,
+                status=1,
+                is_deleted=0,
+            )
+            db.add_all([provider, model, grant])
             await db.flush()
 
             p0_run = await create_run(db, 1, model_id=21, input_text="hi")

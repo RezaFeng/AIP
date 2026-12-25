@@ -19,7 +19,7 @@ from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.db.redis_client import get_redis_pool
 
 _REDIS_STREAM_MAXLEN, _REDIS_STREAM_ACTIVE_TTL, _REDIS_STREAM_TERMINAL_TTL = 4096, 3600, 300
-_REDIS_IO_TIMEOUT, _REDIS_TRANSIENT_ERRORS = 1.0, (RedisError, RuntimeError, TimeoutError, OSError)
+_REDIS_IO_TIMEOUT, _REDIS_TRANSIENT_ERRORS = 1.0, (RedisError, TimeoutError, OSError)
 _STREAM_NOTIFY_CHANNEL, _HUB_FALLBACK_POLL_SECONDS = "loom:stream:notify", 2.0
 WORKER_WAKEUP_STREAM_KEY, WORKER_CONTROL_STREAM_KEY = "loom:worker:wakeup", "loom:worker:control"
 _WAKEUP_STREAM_MAXLEN, _CONTROL_STREAM_MAXLEN, _CONTROL_BACKFILL_MS, _CONTROL_BACKFILL_COUNT = 128, 256, 60_000, 64
@@ -73,11 +73,30 @@ def _decode_entry(fields: dict) -> dict | None:
         return None
 
 
-async def _xadd_control(stream_key: str, fields: dict[Any, Any], *, maxlen: int) -> None:
+async def _try_redis_pool() -> Any | None:
     try:
-        await asyncio.wait_for((await get_redis_pool()).xadd(stream_key, fields, maxlen=maxlen, approximate=True), timeout=_REDIS_IO_TIMEOUT)
+        return await get_redis_pool()
+    except (*_REDIS_TRANSIENT_ERRORS, RuntimeError):
+        return None
+
+
+async def _redis_op(op_desc: str, target: str, default: Any, fn: Callable[[Any], Awaitable[Any]]) -> Any:
+    if (redis := await _try_redis_pool()) is None:
+        return default
+    try:
+        return await fn(redis)
     except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 控制通知写入降级 stream={} err={}", stream_key, type(exc).__name__)
+        logger.warning("{}降级 target={} err={}", op_desc, target, type(exc).__name__)
+        return default
+
+
+async def _xadd_control(stream_key: str, fields: dict[Any, Any], *, maxlen: int) -> None:
+    await _redis_op(
+        "Redis 控制通知写入",
+        stream_key,
+        None,
+        lambda r: asyncio.wait_for(r.xadd(stream_key, fields, maxlen=maxlen, approximate=True), timeout=_REDIS_IO_TIMEOUT),
+    )
 
 
 async def notify_worker_wakeup(reason: str = "run_ready") -> None:
@@ -279,8 +298,9 @@ class WorkerWakeupSubscription:
 async def bump_blackboard_revision(scope_key: str) -> int:
     if not (cleaned := (scope_key or "").strip()):
         return 0
-    try:
-        redis, key = await get_redis_pool(), f"loom:blackboard:rev:{cleaned}"
+    key = f"loom:blackboard:rev:{cleaned}"
+
+    async def _run(redis: Any) -> int:
         if callable(pipe_fn := getattr(redis, "pipeline", None)):
             async with pipe_fn(transaction=False) as pipe:
                 pipe.incr(key)
@@ -289,20 +309,25 @@ async def bump_blackboard_revision(scope_key: str) -> int:
         val = await asyncio.wait_for(redis.incr(key), timeout=_REDIS_IO_TIMEOUT)
         await asyncio.wait_for(redis.expire(key, _BLACKBOARD_REV_TTL_SECONDS), timeout=_REDIS_IO_TIMEOUT)
         return int(val or 0)
-    except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 黑板修订号递增降级 key={} err={}", cleaned, type(exc).__name__)
-        return 0
+
+    return int(await _redis_op("Redis 黑板修订号递增", cleaned, 0, _run))
 
 
 async def get_blackboard_revision(scope_key: str) -> int:
     if not (cleaned := (scope_key or "").strip()):
         return 0
-    try:
-        raw = await asyncio.wait_for((await get_redis_pool()).get(f"loom:blackboard:rev:{cleaned}"), timeout=_REDIS_IO_TIMEOUT)
-        return int(_decode_str(raw)) if raw is not None else 0
-    except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 黑板修订号读取降级 key={} err={}", cleaned, type(exc).__name__)
-        return 0
+    key = f"loom:blackboard:rev:{cleaned}"
+
+    async def _run(redis: Any) -> int:
+        raw = await asyncio.wait_for(redis.get(key), timeout=_REDIS_IO_TIMEOUT)
+        if raw is None:
+            return 0
+        try:
+            return int(_decode_str(raw))
+        except (ValueError, TypeError):
+            return 0
+
+    return int(await _redis_op("Redis 黑板修订号读取", cleaned, 0, _run))
 
 
 async def bump_blackboard_scopes(*, session_id: str | None = None, project_id: str | None = None) -> int:
@@ -415,13 +440,14 @@ def register_stream_bus_lifecycle() -> None:
 
 
 async def publish_stream_entry(stream_key: str, entry: dict, *, terminal: bool = False, tail_seq_key: str | None = None) -> str:
-    try:
-        redis, ttl = await get_redis_pool(), _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
-        fields: dict[Any, Any] = {"data": json.dumps(entry, ensure_ascii=False)}
-        if isinstance(kind := entry.get("kind"), str) and kind:
-            fields["kind"] = kind
-        if isinstance(seq := entry.get("sequence"), int) and not isinstance(seq, bool):
-            fields["seq"] = str(seq)
+    ttl = _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
+    fields: dict[Any, Any] = {"data": json.dumps(entry, ensure_ascii=False)}
+    if isinstance(kind := entry.get("kind"), str) and kind:
+        fields["kind"] = kind
+    if isinstance(seq := entry.get("sequence"), int) and not isinstance(seq, bool):
+        fields["seq"] = str(seq)
+
+    async def _run(redis: Any) -> str:
         async with redis.pipeline(transaction=False) as pipe:
             pipe.xadd(stream_key, fields, maxlen=_REDIS_STREAM_MAXLEN, approximate=True)
             pipe.expire(stream_key, ttl)
@@ -429,18 +455,16 @@ async def publish_stream_entry(stream_key: str, entry: dict, *, terminal: bool =
                 pipe.set(tail_seq_key, str(seq), ex=ttl)
             pipe.publish(_STREAM_NOTIFY_CHANNEL, stream_key)
             return _decode_str((await asyncio.wait_for(pipe.execute(), timeout=_REDIS_IO_TIMEOUT))[0])
-    except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 实时流写入降级 stream={} err={}", stream_key, type(exc).__name__)
-        return ""
+
+    return str(await _redis_op("Redis 实时流写入", stream_key, "", _run))
 
 
 async def current_stream_tail(stream_key: str) -> str:
-    try:
-        tail = await asyncio.wait_for((await get_redis_pool()).xrevrange(stream_key, "+", "-", count=1), timeout=_REDIS_IO_TIMEOUT)
+    async def _run(redis: Any) -> str:
+        tail = await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=1), timeout=_REDIS_IO_TIMEOUT)
         return _decode_str(tail[0][0]) if tail else "0-0"
-    except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 流游标查询降级 stream={} err={}", stream_key, type(exc).__name__)
-        return "0-0"
+
+    return str(await _redis_op("Redis 流游标查询", stream_key, "0-0", _run))
 
 
 async def _redis_tail_seq_fast(redis: Any, run_id: str, stream_key: str) -> int:
@@ -460,10 +484,7 @@ async def _redis_tail_seq_fast(redis: Any, run_id: str, stream_key: str) -> int:
 
 
 async def buffered_tail_seq(run_id: str) -> int:
-    try:
-        return await _redis_tail_seq_fast(await get_redis_pool(), run_id, run_stream_key(run_id))
-    except _REDIS_TRANSIENT_ERRORS:
-        return 0
+    return int(await _redis_op("Redis 尾序号查询", run_id, 0, lambda r: _redis_tail_seq_fast(r, run_id, run_stream_key(run_id))))
 
 
 def _decode_needed_ag_ui_entries(raw_entries: Sequence[Any], *, after: int) -> tuple[dict[int, dict[str, Any]], int | None]:
@@ -494,8 +515,8 @@ async def read_buffered_frames_after(run_id: str, after: int = 0, *, limit: int 
     if after < 0 or limit < 1:
         raise ValueError("无效的流缓冲游标或数量")
     stream_key = run_stream_key(run_id)
-    try:
-        redis = await get_redis_pool()
+
+    async def _run(redis: Any) -> list[dict[str, Any]]:
         if (tail_seq := await _redis_tail_seq_fast(redis, run_id, stream_key)) > 0 and tail_seq <= after:
             return []
         if after == 0:
@@ -514,17 +535,18 @@ async def read_buffered_frames_after(run_id: str, after: int = 0, *, limit: int 
         raw_all = list((await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN), timeout=_REDIS_IO_TIMEOUT)) or ())
         parsed_all, _ = _decode_needed_ag_ui_entries(raw_all, after=after)
         return _extract_contiguous_buffered_frames(parsed_all, after=after, limit=limit)
-    except _REDIS_TRANSIENT_ERRORS as exc:
-        logger.warning("Redis 流缓冲读取降级 run_id={} after={} err={}", run_id, after, type(exc).__name__)
-        return []
+
+    return list(await _redis_op("Redis 流缓冲读取", f"{run_id}:{after}", [], _run))
 
 
-async def publish_ag_ui_frame(run_id: str, sequence: int, prev_seq: int, event: dict, *, terminal: bool = False) -> None:
-    await publish_stream_entry(
-        run_stream_key(run_id),
-        {"kind": "ag_ui", "sequence": int(sequence), "prev_seq": int(prev_seq), "event": event, "terminal": bool(terminal)},
-        terminal=terminal,
-        tail_seq_key=run_tail_seq_key(run_id),
+async def publish_ag_ui_frame(run_id: str, sequence: int, prev_seq: int, event: dict, *, terminal: bool = False) -> bool:
+    return bool(
+        await publish_stream_entry(
+            run_stream_key(run_id),
+            {"kind": "ag_ui", "sequence": int(sequence), "prev_seq": int(prev_seq), "event": event, "terminal": bool(terminal)},
+            terminal=terminal,
+            tail_seq_key=run_tail_seq_key(run_id),
+        )
     )
 
 
@@ -541,7 +563,9 @@ class LiveStreamSubscription:
         self._waiter = asyncio.Event()
 
     async def __aenter__(self) -> "LiveStreamSubscription":
-        self._redis, loop = await get_redis_pool(), asyncio.get_running_loop()
+        self._redis, loop = await _try_redis_pool(), asyncio.get_running_loop()
+        if self._redis is None:
+            return self
         hub = _STREAM_HUBS.get(loop)
         if hub is None or hub._closed:
             hub = _STREAM_HUBS[loop] = _RedisStreamHub(loop)
@@ -572,7 +596,7 @@ class LiveStreamSubscription:
             self._hub.unregister(stream_key, self._waiter)
 
     async def _xread_once(self) -> list[tuple[str, dict]]:
-        if not self._streams:
+        if not self._streams or self._redis is None:
             return []
         try:
             raw_batches = (await asyncio.wait_for(self._redis.xread(dict(self._streams), count=64), timeout=_REDIS_IO_TIMEOUT)) or ()

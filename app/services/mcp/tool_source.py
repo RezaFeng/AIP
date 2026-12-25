@@ -103,12 +103,8 @@ async def _load_active_user_credentials(db: AsyncSession, pairs: set[tuple[int, 
     return {(int(r.connection_id), int(r.user_id)): r for r in (await db.scalars(q)).all() if (int(r.connection_id), int(r.user_id)) in pairs}
 
 
-async def _load_ucreds_for_conns(db: AsyncSession, run: AgentRun, conns: Iterable[_MC], *, secret_only: bool = False) -> dict[tuple[int, int], _MUC]:
-    pairs = {
-        (int(c.id), int(P.effective_mcp_actor_for_connection(run, c)))
-        for c in conns
-        if (P.connection_user_binding_mode(c) == _BM.USER_SECRET.value if secret_only else P.is_per_user_identity_connection(c))
-    }
+async def _load_ucreds_for_conns(db: AsyncSession, run: AgentRun, conns: Iterable[_MC]) -> dict[tuple[int, int], _MUC]:
+    pairs = {(int(c.id), int(P.effective_mcp_actor_for_connection(run, c))) for c in conns if P.is_per_user_identity_connection(c)}
     return await _load_active_user_credentials(db, pairs)
 
 

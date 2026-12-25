@@ -221,6 +221,7 @@ async def prepare_run_context(
     )
     context_contributions, summary_model = [], None
     attachment_text, image_blocks, annotation_sandbox_names = None, [], {}
+    has_att = False
     try:
         async with sessions() as db:
             t_ts_0 = time.time_ns()
@@ -245,55 +246,48 @@ async def prepare_run_context(
             with suppress(Exception):
                 summary_model = await (resolve_summary_model(db, run) if resolve_summary_model is not None else _resolve_default_summary_model(db, run))
             session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
-            rt_cfg = RuntimeRunConfig.from_run(
-                run,
-                toolset.tools,
-                tool_specs=toolset.tool_specs,
-                extra_tool_names=tuple(toolset.tool_specs),
-                context_window=caps.effective_context_window,
-                context_window_source=caps.source.value,
-                model_name=catalog_model.display_name if catalog_model else None,
-                model_external_id=catalog_model.external_id if catalog_model else None,
-                request_limit=active_settings.run.request_limit,
-            )
-            try:
-                max_inline = rt_cfg.max_inline_attachment_tokens()
-            except ValueError:
-                return await finish_interrupted(sessions, run_id, attempt, RunModelFailureReason.CONTEXT)
-            if not resume and not resuming_from_drain:
-                has_att = (
-                    await db.scalar(
-                        select(AgentMessageAttachment.id)
-                        .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
-                        .limit(1)
-                    )
-                ) is not None
-                if has_att or msg_annotations:
-                    try:
-                        if has_att:
-                            attachment_text = await load_model_attachment_context(
-                                db,
-                                run_id,
-                                run.owner_id,
-                                settings=active_settings.artifact,
-                                has_file_read_tool=toolset.has_file_read_tool,
-                                has_code_sandbox=toolset.has_code_sandbox,
-                                max_inline_tokens=max_inline,
-                            )
-                            image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
-                        if msg_annotations:
-                            annotation_sandbox_names = await load_run_attachment_sandbox_names(db, run_id, run.owner_id)
-                    except AttachmentContextUnavailable:
-                        return await finish_interrupted(sessions, run_id, attempt, "attachment_unavailable")
-                    except Exception as exc:
-                        logger.error("加载运行附件上下文异常 run_id={} err={}", run_id, type(exc).__name__)
-                        return await finish_interrupted(sessions, run_id, attempt, "runtime_error")
+            if not resume and not resuming_from_drain and input_message_id is not None:
+                has_att = (await db.scalar(select(AgentMessageAttachment.id).where(AgentMessageAttachment.message_id == input_message_id).limit(1))) is not None
     except RunConflictError:
         raise
     except Exception as exc:
         logger.error("准备运行上下文异常 run_id={} err={}", run_id, type(exc).__name__)
         return await finish_interrupted(sessions, run_id, attempt, "runtime_error")
+    rt_cfg = RuntimeRunConfig.from_run(
+        run,
+        toolset.tools,
+        tool_specs=toolset.tool_specs,
+        extra_tool_names=tuple(toolset.tool_specs),
+        context_window=caps.effective_context_window,
+        context_window_source=caps.source.value,
+        model_name=catalog_model.display_name if catalog_model else None,
+        model_external_id=catalog_model.external_id if catalog_model else None,
+        request_limit=active_settings.run.request_limit,
+    )
+    try:
+        max_inline = rt_cfg.max_inline_attachment_tokens()
+    except ValueError:
+        return await finish_interrupted(sessions, run_id, attempt, RunModelFailureReason.CONTEXT)
+    if not resume and not resuming_from_drain and has_att:
+        try:
+            async with sessions() as db:
+                attachment_text = await load_model_attachment_context(
+                    db,
+                    run_id,
+                    run.owner_id,
+                    settings=active_settings.artifact,
+                    has_file_read_tool=toolset.has_file_read_tool,
+                    has_code_sandbox=toolset.has_code_sandbox,
+                    max_inline_tokens=max_inline,
+                )
+                image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
+                if msg_annotations:
+                    annotation_sandbox_names = await load_run_attachment_sandbox_names(db, run_id, run.owner_id)
+        except AttachmentContextUnavailable:
+            return await finish_interrupted(sessions, run_id, attempt, "attachment_unavailable")
+        except Exception as exc:
+            logger.error("加载运行附件上下文异常 run_id={} err={}", run_id, type(exc).__name__)
+            return await finish_interrupted(sessions, run_id, attempt, "runtime_error")
     if image_blocks and (catalog_model is None or ModelCapability.VISION not in effective_capabilities(catalog_model)):
         return await finish_interrupted(sessions, run_id, attempt, "attachment_unavailable")
     context_messages: list[ModelRequest] = []

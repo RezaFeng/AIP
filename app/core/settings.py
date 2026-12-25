@@ -155,7 +155,7 @@ class TelemetrySettings:
     otlp_headers: str = ""
     content_run_ids: str = ""
     service_name: str = "loom"
-    timeout_seconds: int = 10  # noqa: E702
+    timeout_seconds: int = 5  # noqa: E702
 
 
 @dataclass(frozen=True, slots=True)

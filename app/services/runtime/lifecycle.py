@@ -358,7 +358,6 @@ async def create_run(
         [
             run,
             AgentRunEvent(
-                **({"tenant_id": int(run.tenant_id)} if run.tenant_id is not None else {}),
                 run_id=run.id,
                 sequence=1,
                 protocol_version=1,
@@ -413,7 +412,7 @@ async def update_queued_run_input(db: AsyncSession, run_id: str, *, input_text: 
     ) is not None:
         user_msg.content = input_text
     else:
-        db.add(AgentRunMessage(run_id=run.id, owner_id=run.owner_id, role=MessageRole.USER, content=input_text))
+        db.add(AgentRunMessage(tenant_id=int(run.tenant_id), run_id=run.id, owner_id=run.owner_id, role=MessageRole.USER, content=input_text))
     await db.flush()
     return run
 
@@ -539,6 +538,7 @@ async def create_interrupt_request(
     paused = await pause_for_interrupt(db, run_id, attempt, checkpoint_id, interrupt_kind=kind, notify_listeners=False)
     interrupt = RunInterrupt(
         id=str(uuid4()),
+        tenant_id=int(run.tenant_id),
         run_id=run_id,
         owner_id=run.owner_id,
         checkpoint_id=checkpoint_id,

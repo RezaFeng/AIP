@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,7 +14,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.governance import BuiltinRoleCode, OrgSyncMode, OrgUnitKind, PermissionCode, RoleSubjectType, TenantKind, TenantMemberStatus
 from app.core.security import RequestActorContext, utc_now
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
-from app.db.session import session_read_cache
+from app.db.session import session_read_cache, tx_advisory_lock
 from app.models.auth import Admin, AuthSession
 from app.models.base import shanghai_now
 from app.models.governance import Role, RoleBinding
@@ -54,8 +54,7 @@ def _audit(db: AsyncSession, action: str, actor_id: int, tid: int, rtype: str, r
 
 
 async def _lock_org_tree(db: AsyncSession, tenant_id: int) -> None:
-    if (bind := db.get_bind()) is not None and bind.dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": f"org_tree:{int(tenant_id)}"})
+    await tx_advisory_lock(db, f"org_tree:{int(tenant_id)}")
 
 
 def _pending_org_code() -> str:
@@ -220,15 +219,25 @@ async def get_tenant(db: AsyncSession, tenant_id: int) -> TenantOut:
 
 
 async def get_live_tenant_row(db: AsyncSession, tenant_id: int) -> Tenant | None:
+    with system_cross_tenant_scope("live_tenant_policy_lookup"):
+        return await db.scalar(select(Tenant).where(Tenant.id == int(tenant_id)).execution_options(populate_existing=True))
+
+
+async def _get_tenant_policy_snapshot(db: AsyncSession, tenant_id: int) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    """按列投影读取租户不可变策略快照并接入事务级只读复用，不触发 populate_existing 覆盖未刷盘实体。"""
     tid = int(tenant_id)
     cache = session_read_cache(db)
-    cache_key = ("live_tenant", tid)
-    if cache_key in cache:
-        return cache[cache_key]
-    with system_cross_tenant_scope("live_tenant_policy_lookup"):
-        row = await db.scalar(select(Tenant).where(Tenant.id == tid).execution_options(populate_existing=True))
-    cache[cache_key] = row
-    return row
+    cache_key = ("tenant_policy_snap", tid)
+    if (cached := cache.get(cache_key)) is not None:
+        return cached
+    row = (
+        await db.execute(select(Tenant.slug, Tenant.quota_policy, Tenant.governance_policy).where(Tenant.id == tid, Tenant.is_deleted == 0).limit(1))
+    ).first()
+    snap = (
+        (str(row[0] or ""), row[1] if isinstance(row[1], dict) else None, row[2] if isinstance(row[2], dict) else None) if row is not None else ("", None, None)
+    )
+    cache[cache_key] = snap
+    return snap
 
 
 async def has_any_tenant_member_record(db: AsyncSession) -> bool:
@@ -538,32 +547,30 @@ async def get_tenant_caller_identity(db: AsyncSession, *, tenant_id: int, user_i
     cache_key = ("tenant_caller_identity", tid, uid)
     if (cached := cache.get(cache_key)) is not None:
         return cached
-    t = await get_live_tenant_row(db, tid)
-    slug = (t.slug or "") if (t is not None and t.is_deleted == 0) else ""
-    emp_subq = select(_TM.employee_no).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0).limit(1).scalar_subquery()
-    org_subq = (
-        select(_OU.code)
-        .join(_MA, _MA.org_unit_id == _OU.id)
-        .where(_MA.tenant_id == tid, _MA.user_id == uid, _MA.is_primary.is_(True), _MA.is_deleted == 0, _OU.is_deleted == 0)
-        .limit(1)
-        .scalar_subquery()
-    )
-    row = (await db.execute(select(emp_subq, org_subq))).first()
+    slug, _, _ = await _get_tenant_policy_snapshot(db, tid)
+    with tenant_scope(tid):
+        emp_subq = select(_TM.employee_no).where(_TM.tenant_id == tid, _TM.user_id == uid, _TM.is_deleted == 0).limit(1).scalar_subquery()
+        org_subq = (
+            select(_OU.code)
+            .join(_MA, _MA.org_unit_id == _OU.id)
+            .where(_MA.tenant_id == tid, _MA.user_id == uid, _MA.is_primary.is_(True), _MA.is_deleted == 0, _OU.is_deleted == 0)
+            .limit(1)
+            .scalar_subquery()
+        )
+        row = (await db.execute(select(emp_subq, org_subq))).first()
     res = (slug, str(row[0] or "") if row else "", str(row[1] or "") if row else "")
     cache[cache_key] = res
     return res
 
 
 async def get_tenant_max_model_concurrency(db: AsyncSession, tenant_id: int) -> int | None:
-    t = await get_live_tenant_row(db, tenant_id)
-    p = t.quota_policy if (t is not None and t.is_deleted == 0) else None
+    _, p, _ = await _get_tenant_policy_snapshot(db, tenant_id)
     raw = p.get("max_model_concurrency") if isinstance(p, dict) else None
     return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
 
 
 async def get_tenant_trusted_4a_passthrough_hosts(db: AsyncSession, tenant_id: int) -> list[str]:
-    t = await get_live_tenant_row(db, tenant_id)
-    p = t.governance_policy if (t is not None and t.is_deleted == 0) else None
+    _, _, p = await _get_tenant_policy_snapshot(db, tenant_id)
     raw = p.get("trusted_4a_passthrough_hosts") if isinstance(p, dict) else None
     return [str(i).strip().lower() for i in raw if isinstance(i, str) and i.strip()] if isinstance(raw, list) else []
 

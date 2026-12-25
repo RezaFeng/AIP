@@ -56,10 +56,13 @@ async def uploaded_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list
 
 
 async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Artifact], context_ids: set[str]) -> None:
-    msg_id = await db.scalar(select(_M.id).where(_M.run_id == run_id, _M.role == MessageRole.USER))
+    msg_row = (await db.execute(select(_M.id, _M.tenant_id).where(_M.run_id == run_id, _M.role == MessageRole.USER).limit(1))).first()
+    if msg_row is None:
+        return
+    msg_id, msg_tid = int(msg_row[0]), int(msg_row[1])
 
     def _row(pos: int, i: Artifact) -> AgentMessageAttachment:
-        d = dict(message_id=msg_id, artifact_id=i.id, position=pos, filename=i.filename, media_type=i.media_type)
+        d = dict(tenant_id=msg_tid, message_id=msg_id, artifact_id=i.id, position=pos, filename=i.filename, media_type=i.media_type)
         return _MA(**d, byte_size=i.byte_size, included_in_context=i.id in context_ids)
 
     rows = [_row(pos, i) for pos, i in enumerate(artifacts)]
@@ -347,8 +350,9 @@ async def aggregate_runs_artifacts(
     main_items = list((await db.scalars(select(_A).where(*m_conds).order_by(_A.create_time, _A.id))).all())
     child_runs, child_items = {}, []
     if include_children:
+        run_id_set = set(run_ids)
         if preloaded_children is not None:
-            child_runs = {c.id: c for c in preloaded_children if c.owner_id == artifact_owner_id and c.is_deleted == 0}
+            child_runs = {c.id: c for c in preloaded_children if c.owner_id == artifact_owner_id and c.is_deleted == 0 and c.parent_run_id in run_id_set}
         else:
             c_q = select(_R).where(_R.parent_run_id.in_(run_ids), _R.owner_id == artifact_owner_id, _R.is_deleted == 0).order_by(_R.create_time, _R.id)
             child_runs = {c.id: c for c in (await db.scalars(c_q)).all()}
